@@ -2318,7 +2318,10 @@ fn enter_on_a_health_sync_warning_offers_the_repair() {
     let _ = std::fs::remove_file(&own);
     std::fs::write(&own, "account wrote this").unwrap();
     let report = crate::sync::check_account(&mut work, &Default::default()).unwrap();
-    assert_eq!(report.names(crate::sync::State::Shadowed), vec!["settings.json"]);
+    assert_eq!(
+        report.names(crate::sync::State::Shadowed),
+        vec!["settings.json"]
+    );
     let (mut app, _rx) = app();
     app.dispatch(Action::Go(Page::Health));
     let row = app
