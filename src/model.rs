@@ -18,6 +18,7 @@ pub enum WindowKind {
     WeeklyScoped,
     Daily,
     Monthly,
+    #[serde(other)]
     Other,
 }
 
@@ -37,6 +38,7 @@ impl WindowKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Window {
+    #[serde(flatten, with = "window_kind_wire")]
     pub kind: WindowKind,
     /// Short label, such as `5h`, `week`, `Opus`.
     pub label: String,
@@ -47,6 +49,44 @@ pub struct Window {
     /// Window length, when known. Lets the UI show pace against time elapsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_secs: Option<i64>,
+}
+
+mod window_kind_wire {
+    use super::WindowKind;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct StoredKind {
+        kind: WindowKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session_scoped: bool,
+    }
+
+    // 1.5 can still read a scoped short window as Other. It ignores the
+    // extra field, while 1.6 can recover the specific kind.
+    pub fn serialize<S: Serializer>(kind: &WindowKind, serializer: S) -> Result<S::Ok, S::Error> {
+        let session_scoped = *kind == WindowKind::SessionScoped;
+        StoredKind {
+            kind: if session_scoped {
+                WindowKind::Other
+            } else {
+                *kind
+            },
+            session_scoped,
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WindowKind, D::Error> {
+        let stored = StoredKind::deserialize(deserializer)?;
+        Ok(
+            if stored.session_scoped && stored.kind == WindowKind::Other {
+                WindowKind::SessionScoped
+            } else {
+                stored.kind
+            },
+        )
+    }
 }
 
 impl Window {
@@ -121,9 +161,11 @@ pub struct Credits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    #[default]
-    Manual,
     Api,
+    // Keep values from unknown sources when applying metadata from a vendor.
+    #[default]
+    #[serde(other)]
+    Manual,
 }
 
 /// A reset the account can still spend: it puts a limit back to zero before

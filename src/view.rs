@@ -558,9 +558,7 @@ mod tests {
         });
         a.meta.refresh.data = Some(snap);
         b.meta.refresh.data = Some(week(10.0, 5));
-        let mut reg = Registry {
-            accounts: vec![a, b],
-        };
+        let mut reg = Registry::from_accounts(vec![a, b]);
         let (logged_in, _) = facts(&mut reg);
         let events = limit_resets(&reg, &logged_in, now);
         // One line per account, soonest first. A model's limit that resets
@@ -599,7 +597,7 @@ mod tests {
             usable_now: None,
         };
         a.meta.grants = vec![grant(Some(1)), grant(None)];
-        let mut reg = Registry { accounts: vec![a] };
+        let mut reg = Registry::from_accounts(vec![a]);
         let (logged_in, _) = facts(&mut reg);
 
         // Two spare resets: the one that expires first, the one that never
@@ -717,7 +715,7 @@ mod tests {
             grant(Some(now + Duration::days(2))),
             grant(Some(late)),
         ];
-        let reg = Registry { accounts: vec![a] };
+        let reg = Registry::from_accounts(vec![a]);
         let out = grants(&reg, now);
         assert_eq!(out.len(), 3);
         assert!(out[0].at < out[1].at && out[2].at.is_none());
