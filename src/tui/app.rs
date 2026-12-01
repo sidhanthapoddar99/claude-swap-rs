@@ -1411,7 +1411,12 @@ impl App {
                 }
                 Page::Settings => self.dispatch(Action::SettingChange(0)),
                 Page::Health => {
-                    if let Some(c) = self.derived.checks.get(self.row()) {
+                    let fix = self.derived.checks.get(self.row()).and_then(|c| c.fix.clone());
+                    if let Some(crate::health::Fix::SyncRepair(key)) = fix {
+                        // The repair reads the account's latest sync report.
+                        self.check_sync();
+                        self.dispatch(Action::Repair(key));
+                    } else if let Some(c) = self.derived.checks.get(self.row()) {
                         let mut body = vec![c.title.clone()];
                         if !c.detail.is_empty() {
                             body.push(String::new());

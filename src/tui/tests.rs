@@ -997,21 +997,21 @@ fn permissions_present_the_launch_choices_in_both_sizes() {
     for (id, down, option, detail) in [
         (
             Id::StartMode(Harness::Claude),
-            4,
+            5,
             "Auto  AI",
-            "A model reviews eligible tool calls.",
+            "A model reviews each tool call",
         ),
         (
             Id::StartMode(Harness::Agy),
             2,
-            "Auto  Needs sandbox",
-            "Runs safe commands inside the sandbox.",
+            "Auto  SB",
+            "Runs commands without asking",
         ),
         (
             Id::Sandbox(Harness::Codex),
             2,
             "Workspace write",
-            "Can write in the workspace and allowed paths.",
+            "Commands can write in the workspace",
         ),
     ] {
         permission_row(&mut app, id);
@@ -1037,9 +1037,9 @@ fn permissions_present_the_launch_choices_in_both_sizes() {
         assert_eq!(
             before
                 .lines()
-                .position(|line| line.contains("AI Model review")),
+                .position(|line| line.contains("SB needs sandbox")),
             text.lines()
-                .position(|line| line.contains("AI Model review")),
+                .position(|line| line.contains("SB needs sandbox")),
         );
         key(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
@@ -1087,13 +1087,13 @@ fn permission_mouse_events_preview_without_leaking_to_the_background() {
     app.on_mouse(mouse_at(&text, "Auto  AI", MouseEventKind::Moved));
     assert!(saved().start_mode.is_none());
     let text = screen(&mut app, 84, 22);
-    assert!(text.contains("A model reviews eligible tool calls."));
+    assert!(text.contains("A model reviews each tool call"));
 
     let accept = mouse_at(&text, "Accept edits", click);
     app.on_mouse(accept);
     assert!(saved().start_mode.is_none());
     let text = screen(&mut app, 84, 22);
-    assert!(text.contains("Approves workspace edits."));
+    assert!(text.contains("Edits files in the workspace without asking."));
     app.on_mouse(accept);
     assert!(app.modal.is_none());
     assert_eq!(saved().start_mode.as_deref(), Some("acceptEdits"));
@@ -1151,7 +1151,7 @@ fn confirming_a_codex_mode_sandbox_preserves_the_fallback_used_after_leaving_it(
     let (mut app, _rx) = app();
     app.dispatch(Action::Go(Page::Settings));
     app.dispatch(Action::SettingsTab(2));
-    for (mode, steps) in [("bypass", 3), ("approve-for-me", 2)] {
+    for (mode, steps) in [("bypass", 6), ("approve-for-me", 4)] {
         HarnessSettings::update(h, |hs| {
             hs.start_mode = Some(mode.into());
             hs.sandbox = Some("read-only".into());
@@ -1218,7 +1218,7 @@ fn grok_sandbox_picker_distinguishes_an_override_from_the_saved_choice() {
         text.contains("This shell uses Off from GROK_SANDBOX."),
         "{text}"
     );
-    assert!(text.contains("✓ Saved"));
+    assert!(text.contains("✓ saved"));
     let Some(Modal::Permissions {
         items,
         marks,
@@ -1230,7 +1230,10 @@ fn grok_sandbox_picker_distinguishes_an_override_from_the_saved_choice() {
     };
     assert_eq!(items[*current].label, "Read only");
     assert_eq!(items[0].label, "Agent default · Off");
-    assert_eq!(marks[0].safety, Some(crate::harness::launch::Safety::Red));
+    assert_eq!(
+        marks[0].safety,
+        Some(crate::harness::launch::Safety::Unchecked)
+    );
     std::env::remove_var("GROK_SANDBOX");
 }
 
@@ -1262,7 +1265,7 @@ fn grok_agent_default_describes_the_config_used_without_the_shell_override() {
         "{text}"
     );
     assert!(
-        text.contains("With the override unset: No filesystem sandbox."),
+        text.contains("With the override unset: Commands run with no sandbox."),
         "{text}"
     );
     key(&mut app, KeyCode::Enter);
@@ -1483,7 +1486,7 @@ fn permission_picks_save_compatible_settings_and_enforce_sandbox_requirements() 
     let h = Harness::Codex;
     permission_row(&mut app, Id::StartMode(h));
     key(&mut app, KeyCode::Enter);
-    for _ in 0..3 {
+    for _ in 0..5 {
         key(&mut app, KeyCode::Down);
     }
     key(&mut app, KeyCode::Enter);
@@ -2261,4 +2264,83 @@ fn the_herdr_layout_installs_from_the_integrations_page() {
 
     std::env::remove_var("CSWAP_INTEGRATIONS");
     std::env::remove_var("CSWAP_HERDR_APP");
+}
+
+#[test]
+fn permission_details_name_the_agents_own_mode_and_the_flags_cswap_adds() {
+    use crate::tui::pages::settings::Id;
+    let _sb = Sandbox::new();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    for (id, down, shows, adds) in [
+        (
+            Id::StartMode(Harness::Codex),
+            6,
+            "Codex shows: Full Access",
+            "cswap adds: --ask-for-approval never --sandbox danger-full-access",
+        ),
+        (
+            Id::StartMode(Harness::Claude),
+            7,
+            "Claude Code shows: ⏵⏵ bypass permissions on",
+            "cswap adds: --permission-mode bypassPermissions",
+        ),
+        (
+            Id::Sandbox(Harness::Codex),
+            1,
+            "Codex shows: read-only",
+            "cswap adds: --sandbox read-only",
+        ),
+    ] {
+        permission_row(&mut app, id);
+        key(&mut app, KeyCode::Enter);
+        for _ in 0..down {
+            key(&mut app, KeyCode::Down);
+        }
+        let text = screen(&mut app, 84, 22);
+        show(&format!("{id:?} details"), &text);
+        assert!(text.contains(shows), "{text}");
+        assert!(text.contains(adds), "{text}");
+        assert!(text.contains("SB needs sandbox"), "{text}");
+        key(&mut app, KeyCode::Esc);
+    }
+}
+
+#[test]
+fn enter_on_a_health_sync_warning_offers_the_repair() {
+    let sb = Sandbox::new();
+    std::fs::write(sb.native(Harness::Claude).join("settings.json"), "native").unwrap();
+    let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
+    sb.login(&work);
+    // A new account links the shared file; a real file in its place hides it.
+    let own = work.config_dir().join("settings.json");
+    let _ = std::fs::remove_file(&own);
+    std::fs::write(&own, "account wrote this").unwrap();
+    let report = crate::sync::check_account(&mut work, &Default::default()).unwrap();
+    assert_eq!(
+        report.names(crate::sync::State::Shadowed),
+        vec!["settings.json"]
+    );
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Health));
+    let row = app
+        .derived
+        .checks
+        .iter()
+        .position(|c| c.fix.is_some())
+        .unwrap_or_else(|| {
+            let titles: Vec<_> = app.derived.checks.iter().map(|c| c.title.clone()).collect();
+            panic!("no sync warning with a fix: {titles:?}")
+        });
+    while app.row() < row {
+        key(&mut app, KeyCode::Down);
+    }
+    assert!(screen(&mut app, 84, 22).contains("repair"));
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.modal, Some(Modal::Confirm { title, .. }) if title.starts_with("Repair")),
+        "{:?}",
+        app.modal.as_ref().map(|_| "another dialog")
+    );
 }

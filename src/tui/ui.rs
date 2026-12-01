@@ -466,9 +466,14 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             action: Action::SettingChange(0),
         });
     } else if app.page == Page::Health {
+        let fix = app
+            .derived
+            .checks
+            .get(app.row())
+            .is_some_and(|c| c.fix.is_some());
         chips.push(Chip {
             key: "⏎",
-            label: "details",
+            label: if fix { "repair" } else { "details" },
             action: Action::Activate,
         });
     } else if app.page == Page::Resets {
@@ -567,7 +572,7 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
     };
     // Keep the details in the same place for every item, including wrapped
     // profile names and disabled choices, at the minimum dashboard size.
-    const DETAILS_H: u16 = 4;
+    const DETAILS_H: u16 = 5;
     let t = &app.theme;
     let rect = dialog(
         f,
@@ -590,29 +595,31 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
         let selected = i == *sel;
         let bg = if selected { t.raised() } else { t.panel() };
         pages::paint_row(f, row, Style::default().bg(bg));
-        let color = match mark.safety {
-            Some(Safety::Green) => t.ok(),
-            Some(Safety::Yellow) => t.warn(),
-            Some(Safety::Red) => t.bad(),
-            None => t.faint(),
-        };
+        let color = mark.safety.map_or(t.faint(), |s| t.safety(s));
         let dot = if mark.safety.is_some() { DOT } else { RING };
         let text = if item.enabled { t.text() } else { t.dim() };
         let ai = if mark.ai { "  AI" } else { "" };
-        let needs = if mark.needs_sandbox {
-            "  Needs sandbox"
-        } else {
-            ""
-        };
-        let label_w = (inner.width as usize).saturating_sub(4 + ai.len() + needs.len());
+        let needs = if mark.needs_sandbox { "  SB" } else { "" };
+        let room = (inner.width as usize).saturating_sub(4 + ai.len() + needs.len());
+        // The agent's own name goes on the right, dim, and gives way first.
+        let native_w = mark.native.map_or(0, |n| {
+            width(n).min(room.saturating_sub(width(&item.label) + 2))
+        });
+        let native = mark
+            .native
+            .filter(|_| native_w > 3)
+            .map(|n| crate::text::truncate_middle(n, native_w))
+            .unwrap_or_default();
+        let label_w = room.saturating_sub(width(&native));
         let label = crate::text::truncate_middle(&item.label, label_w);
         let padding = label_w.saturating_sub(width(&label));
         let spans = vec![
             Span::styled(format!("{dot} "), t.s(color).bg(bg)),
             Span::styled(label, t.s(text).bg(bg)),
-            Span::styled(ai, t.s(t.accent()).bg(bg)),
-            Span::styled(needs, t.s(t.warn()).bg(bg)),
+            Span::styled(ai, t.s(t.safety(Safety::AiReview)).bg(bg)),
+            Span::styled(needs, t.s(t.info()).bg(bg)),
             Span::raw(" ".repeat(padding)),
+            Span::styled(native, t.s(t.faint()).bg(bg)),
             Span::styled(if selected { ARROW } else { " " }, t.s(t.accent()).bg(bg)),
             Span::styled(
                 if i == *current { "✓" } else { " " },
@@ -657,27 +664,30 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
             area,
         );
     }
-    let legend = vec![
-        Span::styled(DOT, t.s(t.ok())),
-        Span::raw(" Ask/read   "),
-        Span::styled(DOT, t.s(t.warn())),
-        Span::raw(" Limited   "),
-        Span::styled(DOT, t.s(t.bad())),
-        Span::raw(" Unchecked   "),
-        Span::styled("AI", t.s(t.accent())),
-        Span::raw(if *inherited_sandbox {
-            " Model review   ✓ Saved"
-        } else {
-            " Model review   ✓ Current"
-        }),
-    ];
+    let mut legend = Vec::new();
+    for (level, name) in [
+        (Safety::ReadOnly, " Read only "),
+        (Safety::Asks, " Asks you "),
+        (Safety::Writes, " Writes "),
+        (Safety::AiReview, " AI review "),
+        (Safety::Unchecked, " No review  "),
+    ] {
+        legend.push(Span::styled(DOT, t.s(t.safety(level))));
+        legend.push(Span::raw(name));
+    }
+    legend.push(Span::styled("SB", t.s(t.info())));
+    legend.push(Span::raw(" needs sandbox"));
     f.render_widget(
         Paragraph::new(Line::from(legend)),
         Rect::new(inner.x, y, inner.width, 1),
     );
     f.render_widget(
         Paragraph::new(Span::styled(
-            "↑/↓ j/k move   ⏎ choose   esc cancel",
+            if *inherited_sandbox {
+                "↑/↓ j/k move   ⏎ choose   esc cancel   ✓ saved"
+            } else {
+                "↑/↓ j/k move   ⏎ choose   esc cancel   ✓ current"
+            },
             t.s_faint(),
         )),
         Rect::new(inner.x, y + 1, inner.width, 1),

@@ -33,6 +33,15 @@ pub struct Check {
     pub title: String,
     /// What to do about it; empty when nothing needs doing.
     pub detail: String,
+    /// The dashboard can fix it from the Health page.
+    pub fix: Option<Fix>,
+}
+
+/// A fix the dashboard can start from a health check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fix {
+    /// Move an account's own copies aside and relink them (`cswap sync --repair`).
+    SyncRepair(String),
 }
 
 fn check(level: Level, area: &str, title: impl Into<String>, detail: impl Into<String>) -> Check {
@@ -53,6 +62,7 @@ fn check(level: Level, area: &str, title: impl Into<String>, detail: impl Into<S
         agent,
         title: title.into(),
         detail: detail.into(),
+        fix: None,
     }
 }
 
@@ -337,9 +347,12 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
                         acc.meta.sync.shadowed.join(", ")
                     ),
                     format!(
-                        "What the agent writes there is not shared. Run: cswap sync {key} --repair"
+                        "What the agent writes there is not shared. Press Enter to repair it, or run: cswap sync {key} --repair"
                     ),
                 ));
+                if let Some(c) = out.last_mut() {
+                    c.fix = Some(Fix::SyncRepair(key.clone()));
+                }
             }
             if acc.meta.billing.ended(store::today()) {
                 out.push(check(
