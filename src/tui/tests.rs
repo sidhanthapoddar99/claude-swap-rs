@@ -50,6 +50,62 @@ fn show(name: &str, text: &str) {
 }
 
 #[test]
+fn antigravity_groups_fit_the_narrow_usage_and_accounts_columns() {
+    let sb = Sandbox::new();
+    let mut agy = crate::manage::create(Harness::Agy, "agy-work").unwrap();
+    sb.login(&agy);
+    let now = chrono::Utc::now();
+    let mut snap = crate::harness::agy::parse(
+        include_str!("../../tests/fixtures/agy-usage.json"),
+        "2026-12-01T08:55:00Z".parse().unwrap(),
+    )
+    .unwrap()
+    .0;
+    for w in &mut snap.windows {
+        w.resets_at = w
+            .window_secs
+            .filter(|_| w.resets_at.is_some())
+            .map(|secs| now + chrono::Duration::seconds(secs / 2));
+    }
+    snap.fetched_at = now;
+    agy.update(|m| m.refresh.data = Some(snap)).unwrap();
+    let (mut app, _rx) = app();
+    for (page, h) in [(Page::Usage, ui::MIN_H), (Page::Accounts, 32)] {
+        app.dispatch(Action::Go(page));
+        let text = screen(&mut app, ui::MIN_W, h);
+        show(&format!("Antigravity {page:?}"), &text);
+        let other = if page == Page::Accounts {
+            "C/GPT"
+        } else {
+            "Claude & GPT"
+        };
+        let week = format!("{other} wk");
+        let session = format!("{other} 5h");
+        for label in ["Gemini wk", "Gemini 5h", &week, &session] {
+            assert!(text.contains(label), "{text}");
+        }
+        for row in text
+            .lines()
+            .filter(|l| l.contains(&week) || l.contains(&session))
+        {
+            assert!(row.contains("0%") && !row.contains("reset"), "{row}");
+        }
+        if page == Page::Accounts {
+            for model in ["Opus 5.5", "Claude Sonnet", "Gemini 4 Neon"] {
+                assert!(text.contains(model), "{text}");
+            }
+            assert_eq!(text.matches("5.5").count(), 2, "{text}");
+        }
+    }
+    app.dispatch(Action::Go(Page::Overview));
+    let overview = screen(&mut app, ui::MIN_W, ui::MIN_H);
+    assert!(
+        overview.contains("agy-work") && !overview.contains("1970"),
+        "{overview}"
+    );
+}
+
+#[test]
 fn every_page_draws_at_both_sizes_and_shows_its_content() {
     let sb = Sandbox::new();
     sb.demo();

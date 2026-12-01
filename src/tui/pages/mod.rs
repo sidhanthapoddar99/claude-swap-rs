@@ -160,13 +160,14 @@ pub const fn window_w(bar_w: usize) -> usize {
 }
 
 /// The width of a limit's name: `week`, `Fable`, `5h`, `extra`.
-pub const LIMIT_W: usize = 7;
+const LIMIT_W: usize = 7;
 /// The narrowest a limit's bar gets before the date gives way to it.
 pub const BAR_MIN: usize = 8;
 
 /// The widths of one limit's line: its bar, and the date the limit resets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LimitCols {
+    pub label: usize,
     /// Zero leaves the bar out, on a line too narrow for one.
     pub bar: usize,
     /// Zero leaves the date out.
@@ -176,8 +177,15 @@ pub struct LimitCols {
 impl LimitCols {
     /// Fit a limit's line into `w` cells, with a bar of `bar_max` cells at
     /// the most. The date goes when there is no room for it and the bar.
-    pub fn new(w: usize, bar_max: usize, clock_24h: bool) -> LimitCols {
-        let rest = w.saturating_sub(LIMIT_W + 1 + window_w(0));
+    pub fn new(w: usize, bar_max: usize, clock_24h: bool, grouped: bool) -> LimitCols {
+        let label = if grouped {
+            crate::view::GROUP_LABEL_W
+                .min(w.saturating_sub(1 + 4 + 2 + IN_W))
+                .max(LIMIT_W)
+        } else {
+            LIMIT_W
+        };
+        let rest = w.saturating_sub(label + 1 + window_w(0));
         // `Fri 13 Nov · 13:05`, or `Fri 13 Nov · 12:05 pm`; sixteen cells
         // hold either once `fit_date` has shortened it.
         let full = if clock_24h { 18 } else { 21 };
@@ -187,7 +195,12 @@ impl LimitCols {
             .unwrap_or(0);
         let taken = if date > 0 { date + 1 } else { 0 };
         LimitCols {
-            bar: rest.saturating_sub(taken).clamp(BAR_MIN, bar_max),
+            label,
+            bar: if rest >= BAR_MIN {
+                (rest - taken).min(bar_max)
+            } else {
+                0
+            },
             date,
         }
     }
@@ -204,12 +217,12 @@ impl LimitCols {
 
     /// The whole line, the limit's name included.
     pub fn width(&self) -> usize {
-        LIMIT_W + 1 + self.cells_w()
+        self.label + 1 + self.cells_w()
     }
 
     /// The titles of the columns, as wide as the lines under them.
     pub fn header(&self, t: &Theme) -> Vec<Span<'static>> {
-        let mut out = vec![head(t, "LIMIT", LIMIT_W + 1)];
+        let mut out = vec![head(t, "LIMIT", self.label + 1)];
         if self.bar > 0 {
             out.push(head(t, "USED", self.bar + 1 + 4 + 2));
         } else {
@@ -249,7 +262,7 @@ pub fn limit_lines(
     for (i, win) in crate::view::all_windows(snap).into_iter().enumerate() {
         let mut cells = vec![
             Span::styled(
-                fit(&win.label, LIMIT_W),
+                fit(&crate::view::limit_label(snap, win, c.label), c.label),
                 if i == 0 { t.s_text() } else { t.s_dim() },
             ),
             Span::raw(" "),
@@ -276,14 +289,14 @@ pub fn limit_lines(
         // its pace marker already show everything else.
         if let Some(warning) = crate::view::pace_warning(win, now) {
             rows.push(vec![
-                Span::raw(" ".repeat(LIMIT_W + 1)),
+                Span::raw(" ".repeat(c.label + 1)),
                 Span::styled(widgets::truncate(&warning, note_w), t.s(t.warn())),
             ]);
         }
     }
     if let Some(text) = snap.credits.as_ref().and_then(crate::view::credits_text) {
         rows.push(vec![
-            Span::styled(fit("extra", LIMIT_W + 1), t.s_dim()),
+            Span::styled(fit("extra", c.label + 1), t.s_dim()),
             Span::styled(widgets::truncate(&text, note_w), t.s_dim()),
         ]);
     }
@@ -295,7 +308,7 @@ pub fn limit_lines(
     }
     if let Some(e) = &acc.meta.refresh.error {
         rows.push(vec![
-            Span::styled(fit("stale", LIMIT_W + 1), t.s(t.warn())),
+            Span::styled(fit("stale", c.label + 1), t.s(t.warn())),
             Span::styled(widgets::truncate(e, note_w), t.s(t.warn())),
         ]);
     }

@@ -1696,16 +1696,13 @@ impl App {
             .map(|(i, h)| {
                 let installed = self.derived.bins.get(&h).is_some_and(|b| b.is_some());
                 let count = self.reg.of(h).filter(|a| !a.is_native()).count();
-                let mut detail = if !installed {
+                let detail = if !installed {
                     format!("`{}` is not installed", h.spec().bins[0])
                 } else if count == 0 {
                     "no accounts yet".to_string()
                 } else {
                     format!("{count} account{}", if count == 1 { "" } else { "s" })
                 };
-                if h.spec().experimental && installed {
-                    detail.push_str(" · experimental");
-                }
                 ChoiceItem {
                     heading: None,
                     label: h.name().to_string(),

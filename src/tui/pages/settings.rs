@@ -208,7 +208,7 @@ fn harness(app: &App) -> Vec<Row> {
         Id::AutoSkip,
         "Auto-pick skips above",
         format!("{:.0}%", app.settings.auto_skip_above_pct),
-        "Auto-pick and the suggestions leave out an account whose week is this full.",
+        "Auto-pick and suggestions skip accounts whose week is this full. Antigravity uses the Gemini group's week when it is available.",
     )
     .under("All agents", None)];
     for h in Harness::ALL {
@@ -271,13 +271,6 @@ fn harness(app: &App) -> Vec<Row> {
                 "Read spare resets",
                 hs.cli_identity,
                 "Anthropic reports spare resets only to its own CLI. On: cswap names Claude Code in the User-Agent for that one read-only call, at most every 6 hours. Off: no resets are read; note them by hand instead.",
-            ));
-        }
-        if spec.experimental {
-            out.push(note(
-                "Status",
-                "experimental".to_string(),
-                "cswap accounts for this agent rely on behaviour its vendor does not document. The agent's root login always works.",
             ));
         }
     }

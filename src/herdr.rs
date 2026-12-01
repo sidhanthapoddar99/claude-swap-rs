@@ -307,7 +307,13 @@ fn usage_note(c: &Ctx, acc: &Account) -> String {
     match acc.snapshot() {
         Some(snap) => view::all_windows(snap)
             .iter()
-            .map(|w| format!("{} {:.0}%", w.label, w.used_now(c.now)))
+            .map(|w| {
+                format!(
+                    "{} {:.0}%",
+                    view::limit_label(snap, w, usize::MAX),
+                    w.used_now(c.now)
+                )
+            })
             .collect::<Vec<_>>()
             .join(" · "),
         None => String::new(),

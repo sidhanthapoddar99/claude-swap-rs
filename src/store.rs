@@ -9,7 +9,7 @@ use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::harness::Harness;
 use crate::model::{Grant, Snapshot, Source};
@@ -337,6 +337,16 @@ pub fn key_of(h: Harness, id: u32) -> String {
 }
 
 impl Account {
+    fn read_meta(file: &Path, harness: Harness) -> Result<Option<AccountMeta>> {
+        let mut meta = fsx::read_json::<AccountMeta>(file)?;
+        if harness == Harness::Agy {
+            if let Some(snapshot) = meta.as_mut().and_then(|m| m.refresh.data.as_mut()) {
+                crate::harness::agy::clear_unused_windows(snapshot);
+            }
+        }
+        Ok(meta)
+    }
+
     pub fn key(&self) -> String {
         key_of(self.harness, self.meta.id)
     }
@@ -431,7 +441,7 @@ impl Account {
             anyhow::bail!("{} no longer exists", self.key());
         }
         let meta = fsx::with_lock(&dir, || {
-            let mut meta: AccountMeta = fsx::read_json(&file)?.unwrap_or_else(|| self.meta.clone());
+            let mut meta = Self::read_meta(&file, harness)?.unwrap_or_else(|| self.meta.clone());
             f(&mut meta);
             meta.schema = SCHEMA;
             meta.harness = harness.id().to_string();
@@ -477,8 +487,8 @@ impl Registry {
                     continue;
                 };
                 let file = entry.path().join("settings.json");
-                let Some(mut meta) = fsx::read_json::<AccountMeta>(&file)
-                    .with_context(|| format!("account {name}"))?
+                let Some(mut meta) =
+                    Account::read_meta(&file, h).with_context(|| format!("account {name}"))?
                 else {
                     continue;
                 };

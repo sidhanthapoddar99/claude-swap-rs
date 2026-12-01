@@ -65,29 +65,58 @@ pub fn plan_text(acc: &Account, local: &HashMap<String, Local>) -> String {
         .unwrap_or_default()
 }
 
-/// The window an account is judged by in a one-line view: the weekly one, or
-/// for an agent with no weekly limit the longest one it has.
+/// The headline for a one-line view: the weekly limit, or the longest one
+/// the account reports when there is no week.
 pub fn main_window(snap: &Snapshot) -> Option<&Window> {
     snap.weekly()
         .or_else(|| snap.windows.iter().find(|w| !is_short(w)))
 }
 
-/// A window that comes round within hours. cswap keeps these to know when an
-/// account is blocked. Only the Usage page lists them.
+/// A window that comes round within hours.
 pub fn is_short(w: &Window) -> bool {
-    w.kind == WindowKind::Session || w.window_secs.is_some_and(|s| s <= 12 * 3600)
+    matches!(w.kind, WindowKind::Session | WindowKind::SessionScoped)
+        || w.window_secs.is_some_and(|s| s <= 12 * 3600)
 }
 
-/// Every limit of an account, for the one page that lists them all: the
-/// limits of `usage_windows`, then the short windows.
+/// Room for a model group and its period, such as `Claude & GPT 5h`.
+pub const GROUP_LABEL_W: usize = 15;
+
+/// A limit's label, with the period kept visible when the name is shortened.
+pub fn limit_label(snap: &Snapshot, w: &Window, width: usize) -> String {
+    let grouped = snap.quota_groups.iter().any(|g| g.label == w.label);
+    let period = match w.kind {
+        WindowKind::Weekly | WindowKind::WeeklyScoped if grouped => " wk",
+        WindowKind::SessionScoped => " 5h",
+        _ => "",
+    };
+    let room = width.saturating_sub(period.len());
+    let label = if grouped && w.label == "Claude & GPT" && room < w.label.len() {
+        "C/GPT"
+    } else {
+        &w.label
+    };
+    format!("{}{period}", crate::text::truncate(label, room))
+}
+
+/// The limits in text and JSON listings. Grouped quotas include the short
+/// windows so each group's two limits are visible together.
+pub fn listed_windows(snap: &Snapshot) -> Vec<&Window> {
+    if !snap.quota_groups.is_empty() || snap.first(WindowKind::SessionScoped).is_some() {
+        all_windows(snap)
+    } else {
+        usage_windows(snap)
+    }
+}
+
+/// Every limit of an account: the weekly and other long limits, then the
+/// short windows.
 pub fn all_windows(snap: &Snapshot) -> Vec<&Window> {
     let mut out = usage_windows(snap);
     out.extend(snap.windows.iter().filter(|w| is_short(w)));
     out
 }
 
-/// The limits to show for an account: the weekly one first, then the rest.
-/// The short windows are left out.
+/// The weekly and other long limits of an account, headline first.
 pub fn usage_windows(snap: &Snapshot) -> Vec<&Window> {
     let mut out: Vec<&Window> = snap.windows.iter().filter(|w| !is_short(w)).collect();
     out.sort_by_key(|w| match w.kind {

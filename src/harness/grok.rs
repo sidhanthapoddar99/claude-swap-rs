@@ -26,7 +26,6 @@ pub const SPEC: Spec = Spec {
     home_env: Some("GROK_HOME"),
     home_flag: None,
     nested: &[],
-    experimental: false,
     native: ".grok",
     private: &[
         "auth.json",

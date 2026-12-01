@@ -48,14 +48,13 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
 
 /// What an agent's box says on its border, at the right: where a launch
 /// that names no account goes when that is none of the accounts in the box
-/// (those wear a star), or that the agent is missing or experimental.
+/// (those wear a star), or that the agent is missing.
 fn box_note(app: &App, h: Harness) -> &'static str {
     let installed = app.derived.bins.get(&h).is_some_and(|b| b.is_some());
     match app.hs.get(&h).map(|s| s.start.as_str()) {
         _ if !installed => "not installed",
         Some("auto") => "default: auto",
         Some("root") => "default: root",
-        _ if h.spec().experimental => "experimental",
         _ => "",
     }
 }
@@ -338,20 +337,29 @@ fn usage(
     now: DateTime<Utc>,
     w: usize,
 ) -> (Option<Line<'static>>, Vec<Line<'static>>) {
-    let mut c = LimitCols::new(w, 24, app.settings.clock_24h);
-    // The bar is the first thing to go on a card too narrow for the line.
-    if c.width() > w {
-        c.bar = 0;
-    }
     let signed_in = app.derived.logged_in.contains(&acc.key());
-    let top = acc
-        .snapshot()
-        .filter(|s| signed_in && !s.windows.is_empty())
+    let snapshot = acc.snapshot().filter(|_| signed_in);
+    let grouped = snapshot.is_some_and(|s| !s.quota_groups.is_empty());
+    let c = LimitCols::new(w, 24, app.settings.clock_24h, grouped);
+    let top = snapshot
+        .filter(|s| !s.windows.is_empty())
         .map(|_| Line::from(clip(c.header(&app.theme), w)));
-    let lines = limit_lines(app, acc, &c, now)
+    let mut lines: Vec<_> = limit_lines(app, acc, &c, now)
         .into_iter()
         .map(|cells| Line::from(clip(cells, w)))
         .collect();
+    for group in snapshot
+        .into_iter()
+        .flat_map(|s| &s.quota_groups)
+        .filter(|g| !g.models.is_empty())
+    {
+        let text = format!("{} · {}", group.label, group.models.join(", "));
+        lines.extend(
+            widgets::wrap_spans(vec![Span::styled(text, app.theme.s_dim())], w)
+                .into_iter()
+                .map(Line::from),
+        );
+    }
     (top, lines)
 }
 

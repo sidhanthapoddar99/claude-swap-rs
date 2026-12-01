@@ -164,7 +164,7 @@ Each agent keeps all its state in one directory, and each has an official way to
 | Claude Code | `claude` | `~/.claude` | `CLAUDE_CONFIG_DIR` |
 | Codex | `codex` | `~/.codex` | `CODEX_HOME` |
 | Grok Build | `grok` | `~/.grok` | `GROK_HOME` |
-| Antigravity | `agy` | `~/.gemini` | `--gemini_dir=` (experimental) |
+| Antigravity | `agy` | `~/.gemini` | `--gemini_dir=` |
 
 A cswap account is a directory of its own that mirrors the agent's dir with links. Only the login and a few per-machine files are real:
 
@@ -259,7 +259,7 @@ Every bar, percent and countdown sits in the same column on every page. A countd
 
 The colour of the dot in front of an account's name tells its agent, so the agent is not written again beside the name. The dot stays a dot on every page: the default account of an agent is marked with a ★ on the Accounts page only, and in the Overview's DEFAULT column. The `grey` theme has no colours, so there the agent's command follows the name, except on the Usage page, where each agent has its own box.
 
-The weekly and monthly limits are what every page works with. The agents also have short windows of a few hours; cswap reads them to know when an account is rate limited right now, and lists them on the Usage page only.
+The weekly and monthly limits are what every page works with. The Usage page and each account's Usage card also show short limits. Antigravity lists each model group's week and five-hour limit in both places and in `cswap usage`. A window that has yet to start shows zero usage with no reset time. The account detail lists the models in each group.
 
 Usage is fetched when the dashboard opens and then in one round every 10 minutes while it stays open (change it in Settings). Each login is asked once per round: a root login that an account also holds takes that account's answer. Two dashboards open at once share the rounds instead of each asking. After a rate limit an account is left alone for half an hour. Nothing is fetched in the background when the dashboard is closed, and starting an agent never fetches.
 
@@ -328,7 +328,7 @@ A restart is a switch onto the account the agent is already on. The agent comes 
 
 Both refuse when the agent is in the middle of a turn and when cswap cannot tell which conversation the agent is in. `--fresh` allows the second case and starts a new conversation.
 
-Both also refuse while sub-agents of the agent are still working. A sub-agent reports by having herdr type into its parent's terminal, and while the parent is stopped that terminal is a bare shell: the report is lost there. Wait for them, or pass `--force` and check on them afterwards; the layout asks first. `cswap herdr info` lists them. Before the launch is typed cswap clears the prompt, and it types the launch again if the shell swallowed it. Finding the conversation reads `/proc`, so this is Linux only for Codex and Antigravity; the Antigravity part is not yet tested against a running agy.
+Both also refuse while sub-agents of the agent are still working. A sub-agent reports by having herdr type into its parent's terminal, and while the parent is stopped that terminal is a bare shell: the report is lost there. Wait for them, or pass `--force` and check on them afterwards; the layout asks first. `cswap herdr info` lists them. Before the launch is typed cswap clears the prompt, and it types the launch again if the shell swallowed it. Finding the conversation reads `/proc`, so this is Linux only for Codex and Antigravity. Antigravity's `-c` opens the most recent conversation. cswap looks up the open conversation and resumes it by ID when moving or restoring the session.
 
 ### After herdr was stopped: save and restore
 
@@ -371,7 +371,7 @@ cswap start [--default]    pick an agent and an account, then run it
 list                       every account and its state        (--json)
 root                       the agents' own logins             (--json)
 ps                         which agents are running, on which account
-usage [account]            weekly limits and when they reset  (--refresh)
+usage [account]            usage limits and when they reset   (--refresh)
 resets                     spare resets and what resets when
 suggest [agent]            which account to use next, and why
 
@@ -407,7 +407,9 @@ update                     install the latest release         (--check)
 | Claude Code | week, per-model week, extra usage | count and expiry | yes | set by hand |
 | Codex | week | count and expiry | yes | yes |
 | Grok Build | monthly credits | not reported | yes | not reported |
-| Antigravity | week of the Gemini models, through `agy /usage` | not reported | not reported | not reported |
+| Antigravity | week and five hours per model group, through `agy /usage` | not reported | when reported by agy | not reported |
+
+Antigravity's fullest week is the headline bar. Auto-pick and suggestions use Gemini's weekly and five-hour limits when agy reports them. If agy only reports other groups, cswap uses the first group it lists. Gemini stays available when the Claude & GPT group reaches its limit.
 
 Where the vendor does not report a renewal date or a reset, you can note it by hand on the Accounts page.
 

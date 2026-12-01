@@ -29,7 +29,6 @@ pub const SPEC: Spec = Spec {
     home_env: Some("CODEX_HOME"),
     home_flag: None,
     nested: &[],
-    experimental: false,
     native: ".codex",
     private: &[
         // The login and its write lock.

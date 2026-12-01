@@ -34,6 +34,7 @@ case "$name $*" in
   "codex login")
     if [ -n "${CSWAP_FAKE_FAIL:-}" ]; then echo "login cancelled"; exit 1; fi
     printf '{"tokens":{"access_token":"a.b.c","account_id":"%s"}}' "${CSWAP_FAKE_ACCT:-acct-new}" > "$CODEX_HOME/auth.json" ;;
+  "agy "*"/usage --output-format json") cat "$CSWAP_FAKE_AGY_USAGE" ;;
   *) echo "$name ran" ;;
 esac
 exit "${CSWAP_FAKE_EXIT:-0}"
@@ -192,6 +193,23 @@ impl Env {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+
+    /// Put a fake agy and its signed-in profile in this home.
+    fn add_agy(&self) {
+        let bin = self.home().join("bin/agy");
+        fs::write(&bin, FAKE_AGENT).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(self.home().join(".gemini/antigravity-cli")).unwrap();
+        let account = self.account_dir("agy-1");
+        let private = account.join("config_dir/antigravity-cli");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(
+            private.join("antigravity-oauth-token"),
+            r#"{"token":{"refresh_token":"r"}}"#,
+        )
+        .unwrap();
+        fs::write(account.join("settings.json"), r#"{"label":"agy-work"}"#).unwrap();
     }
 }
 
@@ -682,6 +700,106 @@ fn help_names_every_command_in_groups() {
     env.fails(&["nonsense"]);
 }
 
+#[test]
+fn agy_wraps_and_lists_both_windows_of_each_group() {
+    let env = Env::new();
+    env.add_agy();
+    assert!(env
+        .ok(&["shell-init", "zsh"])
+        .contains("agy() { command cswap agy \"$@\"; }"));
+    assert!(!env.ok(&["--help"]).contains("experimental"));
+
+    let usage_file = env.home().join("usage.json");
+    fs::write(&usage_file, include_str!("fixtures/agy-usage.json")).unwrap();
+    let out = env
+        .cmd(&["refresh", "agy-1"])
+        .env("CSWAP_FAKE_AGY_USAGE", &usage_file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let out = env.ok(&["usage", "agy-1"]);
+    for label in [
+        "Gemini wk",
+        "Gemini 5h",
+        "Claude & GPT wk",
+        "Claude & GPT 5h",
+        "Claude Opus 5.5, Claude Sonnet 5.5",
+    ] {
+        assert!(out.contains(label), "{out}");
+    }
+    for line in out
+        .lines()
+        .filter(|l| l.contains("Claude & GPT w") || l.contains("Claude & GPT 5h"))
+    {
+        assert!(line.contains("0%") && !line.contains("has reset"), "{line}");
+    }
+    let account = env.account("agy-1");
+    let windows = account["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 4);
+    for w in windows.iter().filter(|w| w["label"] == "Claude & GPT") {
+        assert!(w["resets_at"].is_null());
+        assert_eq!(w["used_pct"], 0.0);
+    }
+    assert_eq!(account["plan"], "");
+
+    // The old cache can still contain the epoch as a date.
+    let path = env.account_dir("agy-1").join("settings.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let w = &mut saved["refresh"]["data"]["windows"][0];
+    w["resets_at"] = "1970-01-01T00:00:00Z".into();
+    w["used_pct"] = 20.0.into();
+    fs::write(path, saved.to_string()).unwrap();
+    let account = env.account("agy-1");
+    let w = account["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["label"] == "Gemini" && w["kind"] == "session_scoped")
+        .unwrap();
+    assert_eq!(w["used_pct"], 0.0);
+    assert!(w["resets_at"].is_null());
+
+    let list = env.ok(&["ls"]);
+    assert!(
+        list.contains("Antigravity") && list.contains("agy-work"),
+        "{list}"
+    );
+    let menu: Value = serde_json::from_str(&env.ok(&["herdr", "menu"])).unwrap();
+    let agy = menu
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["agent"] == "agy")
+        .unwrap();
+    assert_eq!(agy["bins"], serde_json::json!(["agy"]));
+    assert_eq!(agy["accounts"][1]["selector"], "agy-work");
+    let doctor = env.run(&["doctor"]);
+    assert!(
+        text(&doctor.stdout).contains("Antigravity"),
+        "{}",
+        text(&doctor.stdout)
+    );
+
+    env.ok(&["shims", "on", "agy"]);
+    assert!(env.shims().join("agy").is_symlink());
+    env.log();
+    let run = env.bare("agy", &["--cswap=agy-work", "--conversation", SESSION]);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let log = env.log();
+    let config = env.account_dir("agy-1").join("config_dir");
+    let home_flag = format!("--gemini_dir={}", config.display());
+    assert_eq!(
+        args_of(&log),
+        [home_flag.as_str(), "--conversation", SESSION]
+    );
+    assert!(log.contains("CSWAP_ACCOUNT=agy-1"), "{log}");
+}
+
 /// A stand-in for herdr's `hc`. The terminal `t7` has the process named in
 /// `hc/pid` in front; Ctrl+C ends it, and a send puts the next agent there.
 /// With `hc/direct` the agent is the terminal's own program until it dies,
@@ -788,6 +906,77 @@ fn herdr_terminal(env: &Env, cmdline: &str) -> u32 {
         "claude\0",
     );
     next
+}
+
+#[test]
+fn herdr_moves_and_restores_an_agy_conversation_by_id() {
+    for operation in ["switch", "restart", "restore"] {
+        let env = Env::new();
+        env.add_agy();
+        let next = herdr_terminal(&env, "agy\0--model\0gemini-4-neon\0-c\0");
+        let h = env.home();
+        let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+        let proc = h.join("proc").join(&old);
+        fs::write(proc.join("comm"), "agy\n").unwrap();
+        let presence = h.join(".gemini/antigravity-cli/presence");
+        fs::create_dir_all(&presence).unwrap();
+        let lock = presence.join(format!("{SESSION}.lock"));
+        fs::write(&lock, "").unwrap();
+        fs::create_dir(proc.join("fd")).unwrap();
+        std::os::unix::fs::symlink(&lock, proc.join("fd/3")).unwrap();
+        let next_proc = h.join("hc/next-proc");
+        fs::write(next_proc.join("comm"), "agy\n").unwrap();
+        fs::write(next_proc.join("environ"), "HC_TERMINAL_ID=t7\0").unwrap();
+        let mut cmdline = String::from("agy\0");
+        if operation == "switch" {
+            let cfg = env.account_dir("agy-1").join("config_dir");
+            cmdline.push_str(&format!("--gemini_dir={}\0", cfg.display()));
+        }
+        fs::write(next_proc.join("cmdline"), cmdline).unwrap();
+
+        let target = if operation == "switch" {
+            "agy-work"
+        } else {
+            "root"
+        };
+        let command =
+            format!("cswap agy --cswap={target} --model gemini-4-neon --conversation {SESSION}");
+        if operation == "restore" {
+            let saved: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
+            assert_eq!(saved["terminals"][0]["session"], SESSION);
+            assert_eq!(
+                saved["terminals"][0]["resume"],
+                serde_json::json!(["--conversation", SESSION])
+            );
+            // The old terminal is an empty shell when the restore starts.
+            let _ = Command::new("kill").arg(&old).status();
+            while Command::new("kill")
+                .args(["-0", &old])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            fs::remove_dir_all(proc).unwrap();
+            let restored: Value =
+                serde_json::from_str(&env.ok(&["herdr", "restore", "--json"])).unwrap();
+            assert_eq!(restored["terminals"][0]["started"], true);
+        } else {
+            let mut args = vec!["herdr", operation, "t7"];
+            if operation == "switch" {
+                args.push(target);
+            }
+            args.push("--json");
+            let moved: Value = serde_json::from_str(&env.ok(&args)).unwrap();
+            assert_eq!(moved["resumed"], true);
+            assert_eq!(moved["started"], true);
+        }
+        let log = fs::read_to_string(h.join("hc/log")).unwrap();
+        assert!(log.contains(&command), "{operation}: {log}");
+        let _ = Command::new("kill").arg(next.to_string()).status();
+    }
 }
 
 #[test]

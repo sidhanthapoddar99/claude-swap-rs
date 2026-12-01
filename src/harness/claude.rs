@@ -35,7 +35,6 @@ pub const SPEC: Spec = Spec {
     home_env: Some("CLAUDE_CONFIG_DIR"),
     home_flag: None,
     nested: &[],
-    experimental: false,
     native: ".claude",
     private: &[
         // The login. Claude refuses to read it through a link.

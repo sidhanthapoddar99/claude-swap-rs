@@ -41,8 +41,6 @@ pub struct Spec {
     /// Directories mirrored one level deeper instead of linked whole, because
     /// they hold both shared and private entries. Paths relative to the dir.
     pub nested: &'static [&'static str],
-    /// The agent's support in cswap is new and not fully verified.
-    pub experimental: bool,
     /// The native config dir, relative to `$HOME`.
     pub native: &'static str,
     /// Names in the config dir that belong to one account and are never
