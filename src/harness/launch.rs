@@ -1,5 +1,6 @@
 //! Launch settings and the argument scan shared with herdr's launch recorder.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,13 +10,20 @@ use serde_json::{Map, Value};
 use super::Harness;
 use crate::store::{Account, HarnessSettings};
 
+mod replay;
+pub use replay::{is_replay, legacy as legacy_options, recorded_options, restore_defaults};
+
 pub const DEFAULT_LABEL: &str = "Agent's own default";
+pub const REPLAY_ENV: &str = "CSWAP_LAUNCH_REPLAY";
+const REPLAY: &str = "--cswap-replay";
+const REPLAY_SANDBOX: &str = "--cswap-replay=";
 
 pub struct Choice {
     pub id: &'static str,
     pub label: &'static str,
     args: &'static [&'static str],
     also_sandbox: bool,
+    blocked_by: Option<&'static str>,
 }
 
 impl Choice {
@@ -29,11 +37,17 @@ impl Choice {
             label,
             args,
             also_sandbox: false,
+            blocked_by: None,
         }
     }
 
     pub(super) const fn also_sandbox(mut self) -> Self {
         self.also_sandbox = true;
+        self
+    }
+
+    pub(super) const fn unless(mut self, flag: &'static str) -> Self {
+        self.blocked_by = Some(flag);
         self
     }
 }
@@ -203,6 +217,13 @@ impl<'a> Arguments<'a> {
             .filter(move |parsed| parsed.flag.names.contains(&name))
     }
 
+    fn carried(&self) -> impl Iterator<Item = &'_ ParsedFlag<'a>> {
+        self.flags.iter().filter(|p| {
+            p.flag.carry
+                && (matches!(p.flag.arity, Arity::Switch) || p.inline.is_some() || p.end > p.at + 1)
+        })
+    }
+
     pub(super) fn has(&self, name: &str) -> bool {
         self.matching(name).next().is_some()
     }
@@ -217,21 +238,31 @@ impl<'a> Arguments<'a> {
         })
     }
 
-    pub(super) fn replace_value(&self, name: &str, words: &mut [String], value: String) -> bool {
-        let Some(flag) = self.matching(name).last() else {
-            return false;
+    pub(super) fn apply_settings(
+        &self,
+        words: &mut [String],
+        extra: &mut Vec<String>,
+        settings: &Map<String, Value>,
+    ) -> Result<()> {
+        let path = cache_settings("merged", &serde_json::to_vec(settings)?)?;
+        let Some(flag) = self.matching("--settings").last() else {
+            extra.extend(["--settings".into(), path]);
+            return Ok(());
         };
         if flag.inline.is_some() {
             let original = self.words[flag.at]
                 .split_once('=')
-                .map_or(name, |(key, _)| key);
-            words[flag.at] = format!("{original}={value}");
-        } else if flag.end > flag.at + 1 {
-            words[flag.at + 1] = value;
+                .expect("inline settings")
+                .0;
+            words[flag.at] = format!("{original}={path}");
         } else {
-            return false;
+            let value = words
+                .get_mut(flag.at + 1)
+                .filter(|_| flag.at + 1 < flag.end)
+                .context("--settings needs a value")?;
+            *value = path;
         }
-        true
+        Ok(())
     }
 
     fn has_setting(&self, setting: Setting) -> bool {
@@ -239,6 +270,33 @@ impl<'a> Arguments<'a> {
             .iter()
             .any(|p| p.flag.setting == setting || p.flag.setting == Setting::Both)
     }
+}
+
+fn is_inline_settings(value: &str) -> bool {
+    value.trim_start().starts_with('{')
+}
+
+/// Give the agent a private file path. A live agent or a saved terminal may
+/// still refer to this file after cswap has handed off the process.
+fn settings_cache_dir(kind: &str) -> Result<PathBuf> {
+    Ok(std::path::absolute(
+        crate::paths::cache_dir().join("launch-settings").join(kind),
+    )?)
+}
+
+fn cache_settings(kind: &str, contents: &[u8]) -> Result<String> {
+    let dir = settings_cache_dir(kind)?;
+    crate::fsx::private_dir(&dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix("session-")
+        .suffix(".json")
+        .tempfile_in(dir)?;
+    crate::platform::make_private(file.path(), false)?;
+    file.write_all(contents)?;
+    let (_, path) = file.keep()?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("the session settings cache path is not UTF-8"))
 }
 
 pub(super) fn canonical_dir(dir: &Path) -> Result<PathBuf> {
@@ -265,7 +323,7 @@ pub(super) fn session_settings(args: &Arguments<'_>) -> Result<Option<Map<String
     args.values("--settings")
         .last()
         .map(|value| {
-            if value.trim_start().starts_with('{') {
+            if is_inline_settings(value) {
                 serde_json::from_str(value).context("invalid JSON in --settings")
             } else {
                 let contents = std::fs::read_to_string(value)
@@ -368,28 +426,41 @@ fn selected<'a>(
         .transpose()
 }
 
-fn defaults(
-    spec: &Spec,
+struct Defaults<'a> {
+    mode: Option<&'a Choice>,
+    sandbox: Option<&'a Choice>,
+}
+
+impl Defaults<'_> {
+    fn arguments(&self) -> Vec<String> {
+        self.mode
+            .into_iter()
+            .chain(self.sandbox)
+            .flat_map(|choice| choice.args.iter().map(|arg| arg.to_string()))
+            .collect()
+    }
+}
+
+fn defaults<'a>(
+    spec: &'a Spec,
     args: &Arguments<'_>,
     hs: &HarnessSettings,
     session: Session,
-) -> Result<Vec<String>> {
-    let mode_set = args.has_setting(Setting::Mode) || spec.mode_override.is_some_and(|f| f(args));
-    let sandbox_set =
-        args.has_setting(Setting::Sandbox) || spec.sandbox_override.is_some_and(|f| f(args));
+) -> Result<Defaults<'a>> {
     let mode = selected(spec.modes, hs.start_mode.as_deref(), "start mode")?;
     let sandbox = selected(spec.sandboxes, hs.sandbox.as_deref(), "sandbox")?;
+    let mode_set = mode.is_some()
+        && (args.has_setting(Setting::Mode) || spec.mode_override.is_some_and(|f| f(args)));
+    let sandbox_set = (sandbox.is_some() || mode.is_some_and(|m| m.also_sandbox))
+        && (args.has_setting(Setting::Sandbox) || spec.sandbox_override.is_some_and(|f| f(args)));
     let mode = mode.filter(|m| {
         !mode_set
             && (!m.also_sandbox || !sandbox_set)
             && (matches!(session, Session::Full) || m.also_sandbox)
+            && !m.blocked_by.is_some_and(|flag| args.has(flag))
     });
     let sandbox = sandbox.filter(|_| !sandbox_set && !mode.is_some_and(|m| m.also_sandbox));
-    Ok(mode
-        .into_iter()
-        .chain(sandbox)
-        .flat_map(|choice| choice.args.iter().map(|arg| arg.to_string()))
-        .collect())
+    Ok(Defaults { mode, sandbox })
 }
 
 /// Add defaults at the agent's session entry point. The same path is used
@@ -400,14 +471,13 @@ pub fn apply(
     hs: &HarnessSettings,
     words: &[String],
 ) -> Result<()> {
-    if !hs.trust_folder && hs.start_mode.is_none() && hs.sandbox.is_none() {
-        cmd.args(words);
-        return Ok(());
-    }
+    cmd.env_remove(REPLAY_ENV);
     let spec = spec(acc.harness);
     let args = Arguments::new(spec, words);
     if let Some((session, at)) = spec.session(&args, acc.harness) {
-        let mut extra = defaults(spec, &args, hs, session)?;
+        let defaults = defaults(spec, &args, hs, session)?;
+        replay::record(cmd, &args, &defaults, spec.overlay.is_some())?;
+        let mut extra = defaults.arguments();
         let mut words = words.to_vec();
         if let Some(overlay) = spec.overlay {
             overlay(&args, &mut extra, &mut words)?;
@@ -422,37 +492,44 @@ pub fn apply(
     Ok(())
 }
 
-/// Keep complete options, including those added by cswap. Resume must use
-/// the original launch mode even if the dashboard setting changed since.
-pub fn carried(h: Harness, words: &[String]) -> Vec<String> {
-    let args = Arguments::new(spec(h), words);
-    args.flags
-        .iter()
-        .filter(|p| p.flag.carry)
-        .filter(|p| matches!(p.flag.arity, Arity::Switch) || p.inline.is_some() || p.end > p.at + 1)
-        .flat_map(|p| words[p.at..p.end].iter().cloned())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::AccountMeta;
+    use crate::testutil::Sandbox;
 
     fn words(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
     }
 
-    fn applied(h: Harness, hs: &HarnessSettings, original: &[&str]) -> Vec<String> {
+    fn command(h: Harness, hs: &HarnessSettings, original: &[String]) -> Command {
         let mut cmd = Command::new(h.id());
         let acc = Account {
             harness: h,
             meta: AccountMeta::default(),
         };
-        apply(&mut cmd, &acc, hs, &words(original)).unwrap();
+        apply(&mut cmd, &acc, hs, original).unwrap();
+        cmd
+    }
+
+    fn argv(cmd: &Command) -> Vec<String> {
         cmd.get_args()
             .map(|a| a.to_str().unwrap().to_string())
             .collect()
+    }
+
+    fn replay(cmd: &Command) -> Vec<String> {
+        let raw = cmd
+            .get_envs()
+            .find(|(k, _)| *k == REPLAY_ENV)
+            .unwrap()
+            .1
+            .unwrap();
+        recorded_options(raw.to_str().unwrap(), std::process::id()).unwrap()
+    }
+
+    fn applied(h: Harness, hs: &HarnessSettings, original: &[&str]) -> Vec<String> {
+        argv(&command(h, hs, &words(original)))
     }
 
     #[test]
@@ -551,6 +628,7 @@ mod tests {
 
     #[test]
     fn claude_merges_sandbox_into_an_existing_settings_argument() {
+        let _sandbox = Sandbox::new();
         let hs = HarnessSettings {
             start_mode: Some("manual".into()),
             sandbox: Some("on".into()),
@@ -559,8 +637,8 @@ mod tests {
         let explicit = r#"--settings={"permissions":{"defaultMode":"plan"},"sandbox":{"autoAllowBashIfSandboxed":false}}"#;
         let args = applied(Harness::Claude, &hs, &[explicit, "hello"]);
         assert_eq!(args.len(), 2);
-        let settings: Value =
-            serde_json::from_str(args[0].strip_prefix("--settings=").unwrap()).unwrap();
+        let path = args[0].strip_prefix("--settings=").unwrap();
+        let settings: Value = crate::fsx::read_json(Path::new(path)).unwrap().unwrap();
         assert_eq!(settings["permissions"]["defaultMode"], "plan");
         assert_eq!(settings["sandbox"]["enabled"], true);
         assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
@@ -570,7 +648,181 @@ mod tests {
     }
 
     #[test]
+    fn claude_keeps_file_contents_out_of_argv_and_rebuilds_the_overlay_on_replay() {
+        let sandbox = Sandbox::new();
+        let source = sandbox.root().join("user settings.json");
+        let body = r#"{"env":{"GATEWAY_TOKEN":"secret-in-source"},"sandbox":{"autoAllowBashIfSandboxed":false}}"#;
+        crate::fsx::write_private(&source, body.as_bytes()).unwrap();
+        let original = words(&["--settings", source.to_str().unwrap(), "hello"]);
+        let hs = HarnessSettings {
+            start_mode: Some("manual".into()),
+            sandbox: Some("on".into()),
+            ..Default::default()
+        };
+        let first = command(Harness::Claude, &hs, &original);
+        let mut replay_args = replay(&first);
+        assert_eq!(
+            replay_args,
+            [
+                "--cswap-replay=on",
+                "--permission-mode",
+                "manual",
+                "--settings",
+                source.to_str().unwrap()
+            ]
+        );
+        let raw = first
+            .get_envs()
+            .find(|(k, _)| *k == REPLAY_ENV)
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(!raw.to_str().unwrap().contains("secret-in-source"));
+        let verify = |cmd: &Command| {
+            let args = argv(cmd);
+            assert_eq!(args[..3], ["--permission-mode", "manual", "--settings"]);
+            assert!(!args.join(" ").contains("secret-in-source"));
+            let path = Path::new(&args[3]);
+            assert!(path.starts_with(crate::paths::cache_dir()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            let settings: Value = crate::fsx::read_json(path).unwrap().unwrap();
+            assert_eq!(settings["env"]["GATEWAY_TOKEN"], "secret-in-source");
+            assert_eq!(settings["sandbox"]["enabled"], true);
+            assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
+            path.to_path_buf()
+        };
+        let cache = verify(&first);
+        assert!(legacy_options(Harness::Claude, &argv(&first)).is_err());
+        let mut changed = HarnessSettings {
+            start_mode: Some("plan".into()),
+            sandbox: Some("off".into()),
+            ..Default::default()
+        };
+        restore_defaults(&mut changed, &mut replay_args);
+        let resumed = command(Harness::Claude, &changed, &replay_args);
+        assert_ne!(verify(&resumed), cache);
+        assert_eq!(std::fs::read_to_string(source).unwrap(), body);
+    }
+
+    #[test]
+    fn agy_respects_explicit_sandbox_settings_from_json_or_a_file() {
+        let sb = Sandbox::new();
+        let file = sb.root().join("settings.json");
+        for (explicit, opposite) in [(true, "off"), (false, "on")] {
+            let json = format!(r#"{{"enableTerminalSandbox":{explicit}}}"#);
+            std::fs::write(&file, &json).unwrap();
+            let hs = HarnessSettings {
+                sandbox: Some(opposite.into()),
+                ..Default::default()
+            };
+            for value in [json.as_str(), file.to_str().unwrap()] {
+                let args = ["--settings", value, "hello"];
+                assert_eq!(applied(Harness::Agy, &hs, &args), args);
+            }
+        }
+    }
+
+    #[test]
+    fn claude_restricted_launch_suppresses_only_automatic_bypass() {
+        let bypass = HarnessSettings {
+            start_mode: Some("bypassPermissions".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            applied(Harness::Claude, &bypass, &["--restricted", "hello"]),
+            ["--restricted", "hello"]
+        );
+        let explicit = [
+            "--restricted",
+            "--permission-mode",
+            "bypassPermissions",
+            "hello",
+        ];
+        assert_eq!(applied(Harness::Claude, &bypass, &explicit), explicit);
+        let plan = HarnessSettings {
+            start_mode: Some("plan".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            applied(Harness::Claude, &plan, &["--restricted", "hello"]),
+            ["--permission-mode", "plan", "--restricted", "hello"]
+        );
+    }
+
+    #[test]
+    fn claude_prompt_file_values_are_skipped_when_finding_the_subcommand() {
+        let hs = HarnessSettings {
+            start_mode: Some("plan".into()),
+            ..Default::default()
+        };
+        for flag in ["--system-prompt-file", "--append-system-prompt-file"] {
+            let subcommand = [flag, "prompt.txt", "mcp", "list"];
+            assert_eq!(applied(Harness::Claude, &hs, &subcommand), subcommand);
+            assert_eq!(
+                applied(Harness::Claude, &hs, &[flag, "mcp", "hello"]),
+                ["--permission-mode", "plan", flag, "mcp", "hello"]
+            );
+        }
+    }
+
+    #[test]
+    fn codex_records_a_typed_trust_override_but_omits_automatic_trust() {
+        let sb = Sandbox::new();
+        let folder = canonical_dir(sb.root()).unwrap();
+        let folder = folder.to_str().unwrap();
+        let hs = HarnessSettings {
+            trust_folder: true,
+            start_mode: Some("never".into()),
+            ..Default::default()
+        };
+        let auto = command(Harness::Codex, &hs, &words(&["-C", folder]));
+        let launched = argv(&auto);
+        let trust = &launched[launched.iter().position(|arg| arg == "--config").unwrap() + 1];
+        assert!(trust.starts_with("projects="));
+        assert_eq!(
+            replay(&auto),
+            [
+                "--cswap-replay",
+                "--ask-for-approval",
+                "never",
+                "-C",
+                folder
+            ]
+        );
+        assert_eq!(
+            legacy_options(Harness::Codex, &launched).unwrap(),
+            ["--ask-for-approval", "never", "-C", folder]
+        );
+
+        let typed = command(
+            Harness::Codex,
+            &hs,
+            &words(&["-C", folder, "--config", trust]),
+        );
+        assert_eq!(
+            replay(&typed),
+            [
+                "--cswap-replay",
+                "--ask-for-approval",
+                "never",
+                "-C",
+                folder,
+                "--config",
+                trust
+            ]
+        );
+    }
+
+    #[test]
     fn herdr_keeps_the_modes_and_sandboxes_and_restores_them_once() {
+        let _sb = Sandbox::new();
         for (h, original, changed_mode, changed_sandbox) in [
             (
                 Harness::Claude,
@@ -603,15 +855,23 @@ mod tests {
         ] {
             let mut args = words(original);
             args.extend(words(&["--", "--model", "literal", "--sandbox=off"]));
-            let recorded = carried(h, &args);
-            assert_eq!(recorded, original);
-            let hs = HarnessSettings {
+            let mut recorded = replay(&command(h, &HarnessSettings::default(), &args));
+            let mut hs = HarnessSettings {
                 start_mode: Some(changed_mode.into()),
                 sandbox: Some(changed_sandbox.into()),
                 ..Default::default()
             };
-            let replay = recorded.iter().map(String::as_str).collect::<Vec<_>>();
-            assert_eq!(applied(h, &hs, &replay), original);
+            restore_defaults(&mut hs, &mut recorded);
+            let relaunched = argv(&command(h, &hs, &recorded));
+            if h == Harness::Claude {
+                assert_eq!(&relaunched[..2], &original[..2]);
+                assert_eq!(
+                    std::fs::read_to_string(&relaunched[2]).unwrap(),
+                    original[2]
+                );
+            } else {
+                assert_eq!(relaunched, original);
+            }
         }
     }
 

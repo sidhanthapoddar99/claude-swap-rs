@@ -45,9 +45,16 @@ const SHELLS: [&str; 9] = [
 /// Statuses in which an agent is in the middle of a turn.
 const BUSY: [&str; 2] = ["working", "blocked"];
 
-/// Options of the old launch that keep the next session in the same mode.
-pub(crate) fn kept_options(h: Harness, old_args: &[String]) -> Vec<String> {
-    crate::harness::launch::carried(h, old_args.get(1..).unwrap_or_default())
+/// Read the replay options cswap saved before it applied folder trust.
+pub(crate) fn recorded_options(h: Harness, pid: u32) -> Result<Vec<String>> {
+    use crate::harness::launch;
+    if let Some(options) = sessions::env_of(pid, launch::REPLAY_ENV)
+        .and_then(|raw| launch::recorded_options(&raw, pid))
+    {
+        return Ok(options);
+    }
+    let old_args = sessions::command_line(pid);
+    launch::legacy_options(h, old_args.get(1..).unwrap_or_default())
 }
 
 /// Run `hc` and return what it printed. `CSWAP_HC` names another program,
@@ -310,14 +317,14 @@ pub(crate) fn quote(arg: &str) -> String {
 }
 
 /// The line that starts `to`'s agent again, typed at the shell.
-fn launch_line(to: &Account, old_args: &[String], resume: &[String]) -> String {
+fn launch_line(to: &Account, options: &[String], resume: &[String]) -> String {
     let h = to.harness;
     let mut words = vec![
         "cswap".to_string(),
         h.id().to_string(),
         format!("--cswap={}", selector(to)),
     ];
-    words.extend(kept_options(h, old_args));
+    words.extend(options.iter().cloned());
     words.extend(resume.iter().cloned());
     words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")
 }
@@ -517,7 +524,7 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
              `--fresh` goes ahead anyway and starts a new one."
         ),
     };
-    let line = launch_line(target, &sessions::command_line(r.pid), &resume);
+    let line = launch_line(target, &recorded_options(h, r.pid)?, &resume);
 
     // A shell takes the front; herdr notices a moment later.
     let old = r.pid;
@@ -801,8 +808,9 @@ mod tests {
         ]
         .map(String::from);
         let resume = ["resume", "01a18f0e-3563-7043-886f-5dd31ed516a2"].map(String::from);
+        let options = crate::harness::launch::legacy_options(Harness::Codex, &old[1..]).unwrap();
         assert_eq!(
-            launch_line(codex, &old, &resume),
+            launch_line(codex, &options, &resume),
             format!(
                 "cswap codex --cswap={} --no-daemon -m some-model -c 'model_reasoning_effort=\"high\"' resume 01a18f0e-3563-7043-886f-5dd31ed516a2",
                 selector(codex)
@@ -818,18 +826,19 @@ mod tests {
         ]
         .map(String::from);
         assert_eq!(
-            kept_options(Harness::Claude, &claude),
+            crate::harness::launch::legacy_options(Harness::Claude, &claude[1..]).unwrap(),
             ["--model=opus", "--effort", "high"]
         );
         // An option whose value is missing is dropped, not passed half.
         let cut = ["claude", "--model"].map(String::from);
-        assert!(kept_options(Harness::Claude, &cut).is_empty());
+        assert!(
+            crate::harness::launch::legacy_options(Harness::Claude, &cut[1..])
+                .unwrap()
+                .is_empty()
+        );
         // A launch that had no such flag gets none, and a fresh start no resume.
         let root = c.reg.of(Harness::Claude).find(|a| a.is_native()).unwrap();
-        assert_eq!(
-            launch_line(root, &["claude".to_string()], &[]),
-            "cswap claude --cswap=root"
-        );
+        assert_eq!(launch_line(root, &[], &[]), "cswap claude --cswap=root");
     }
 
     #[test]

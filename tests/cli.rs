@@ -27,6 +27,9 @@ name=$(basename "$0")
   echo "CODEX_HOME=${CODEX_HOME:-}"
   echo "CSWAP_ACCOUNT=${CSWAP_ACCOUNT:-}"
 } >> "$CSWAP_FAKE_LOG"
+if [ -n "${CSWAP_FAKE_REPLAY_FILE:-}" ]; then
+  printf '%s' "$CSWAP_LAUNCH_REPLAY" > "$CSWAP_FAKE_REPLAY_FILE"
+fi
 case "$name $*" in
   "claude auth login")
     printf '%s' '{"claudeAiOauth":{"accessToken":"tok-new","refreshToken":"r","expiresAt":4102444800000}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
@@ -1029,6 +1032,74 @@ fn herdr_moves_and_restores_an_agy_conversation_by_id() {
         let old = fs::read_to_string(h.join("hc/pid")).unwrap();
         let proc = h.join("proc").join(&old);
         fs::write(proc.join("comm"), "agy\n").unwrap();
+        let source = h.join("session settings.json");
+        let secret = "source-settings-secret";
+        let body = format!(r#"{{"sessionMetadata":"{secret}"}}"#);
+        fs::write(&source, &body).unwrap();
+        let native_settings = h.join(".gemini/antigravity-cli/settings.json");
+        let managed_settings = env
+            .account_dir("agy-1")
+            .join("config_dir/antigravity-cli/settings.json");
+        for (path, name) in [
+            (&native_settings, "root-trust"),
+            (&managed_settings, "work-trust"),
+        ] {
+            fs::write(
+                path,
+                serde_json::json!({"trustedWorkspaces":[h.join(name)]}).to_string(),
+            )
+            .unwrap();
+        }
+        env.harness_settings(
+            "agy",
+            serde_json::json!({"trust_folder":true,"start_mode":"plan","sandbox":"on","sync":{"enabled":false}}),
+        );
+        let capture = h.join("replay.json");
+        let first = env
+            .cmd(&[
+                "agy",
+                "--model",
+                "gemini-4-neon",
+                "--settings",
+                source.to_str().unwrap(),
+                "-c",
+            ])
+            .current_dir(h)
+            .env("CSWAP_FAKE_REPLAY_FILE", &capture)
+            .output()
+            .unwrap();
+        assert!(first.status.success(), "{}", text(&first.stderr));
+        let first_log = env.log();
+        assert!(!first_log.contains(secret));
+        let first_args = args_of(&first_log);
+        let first_path = std::path::Path::new(
+            first_args[first_args.iter().position(|a| *a == "--settings").unwrap() + 1],
+        );
+        assert!(first_path.starts_with(env.cswap_home().join("cache")));
+        assert_eq!(
+            fs::metadata(first_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let first_settings: Value = serde_json::from_slice(&fs::read(first_path).unwrap()).unwrap();
+        assert_eq!(first_settings["sessionMetadata"], secret);
+        assert!(first_settings["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(h.join("root-trust"))));
+
+        let mut record: Value =
+            serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+        record["pid"] = serde_json::json!(old.parse::<u32>().unwrap());
+        fs::write(
+            proc.join("environ"),
+            format!("HC_TERMINAL_ID=t7\0CSWAP_LAUNCH_REPLAY={record}\0"),
+        )
+        .unwrap();
+        fs::write(
+            proc.join("cmdline"),
+            format!("agy\0{}\0", first_args.join("\0")),
+        )
+        .unwrap();
         let presence = h.join(".gemini/antigravity-cli/presence");
         fs::create_dir_all(&presence).unwrap();
         let lock = presence.join(format!("{SESSION}.lock"));
@@ -1050,10 +1121,35 @@ fn herdr_moves_and_restores_an_agy_conversation_by_id() {
         } else {
             "root"
         };
-        let command =
-            format!("cswap agy --cswap={target} --model gemini-4-neon --conversation {SESSION}");
+        let automatic_trust = operation == "switch";
+        env.harness_settings(
+            "agy",
+            serde_json::json!({"trust_folder":automatic_trust,"start_mode":"auto","sandbox":"off","sync":{"enabled":false}}),
+        );
+        let saved_json = env.ok(&["herdr", "save", "--json"]);
+        for value in [secret, "trustedWorkspaces", first_path.to_str().unwrap()] {
+            assert!(!saved_json.contains(value), "{saved_json}");
+        }
+        let saved: Value = serde_json::from_str(&saved_json).unwrap();
+        let options = saved["terminals"][0]["options"].as_array().unwrap();
+        assert_eq!(
+            options,
+            &[
+                serde_json::json!("--cswap-replay"),
+                serde_json::json!("--mode"),
+                serde_json::json!("plan"),
+                serde_json::json!("--sandbox=true"),
+                serde_json::json!("--model"),
+                serde_json::json!("gemini-4-neon"),
+                serde_json::json!("--settings"),
+                serde_json::json!(source),
+            ]
+        );
+        let command = format!(
+            "cswap agy --cswap={target} --cswap-replay --mode plan --sandbox=true --model gemini-4-neon --settings '{}' --conversation {SESSION}",
+            source.display()
+        );
         if operation == "restore" {
-            let saved: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
             assert_eq!(saved["terminals"][0]["session"], SESSION);
             assert_eq!(
                 saved["terminals"][0]["resume"],
@@ -1086,6 +1182,31 @@ fn herdr_moves_and_restores_an_agy_conversation_by_id() {
         }
         let log = fs::read_to_string(h.join("hc/log")).unwrap();
         assert!(log.contains(&command), "{operation}: {log}");
+        // The stand-in herdr logs the launch. Run those same recorded options
+        // through the wrapper to check the destination account's settings.
+        let selector = format!("--cswap={target}");
+        let mut replay_args = vec!["agy", &selector];
+        replay_args.extend(options.iter().map(|value| value.as_str().unwrap()));
+        replay_args.extend(["--conversation", SESSION]);
+        let output = env.cmd(&replay_args).current_dir(h).output().unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let log = env.log();
+        assert!(!log.contains(secret));
+        let args = args_of(&log);
+        assert!(args.windows(2).any(|a| a == ["--mode", "plan"]));
+        assert!(args.contains(&"--sandbox=true"));
+        let path = Path::new(args[args.iter().position(|a| *a == "--settings").unwrap() + 1]);
+        if automatic_trust {
+            assert_ne!(path, first_path);
+            let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let trusted = settings["trustedWorkspaces"].as_array().unwrap();
+            assert!(trusted.contains(&serde_json::json!(h.join("work-trust"))));
+            assert!(!trusted.contains(&serde_json::json!(h.join("root-trust"))));
+            assert_eq!(settings["sessionMetadata"], secret);
+        } else {
+            assert_eq!(path, source);
+        }
+        assert_eq!(fs::read_to_string(&source).unwrap(), body);
         let _ = Command::new("kill").arg(next.to_string()).status();
     }
 }

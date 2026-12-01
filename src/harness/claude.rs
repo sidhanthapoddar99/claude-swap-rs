@@ -42,6 +42,7 @@ pub const SPEC: Spec = Spec {
         // Identity, onboarding, per-project trust and per-account caches. With
         // a config dir set it lives inside the dir.
         ".claude.json",
+        ".claude.json.lock",
         ".claude.json.backup",
         // A non-empty legacy config here would override `.claude.json`.
         ".config.json",

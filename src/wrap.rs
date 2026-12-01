@@ -194,8 +194,9 @@ fn announce(acc: &Account, via: Via, note: Option<&str>, settings: &Settings) {
 
 /// `cswap <harness> [args…]`: decide the account and become the agent.
 pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
-    let (flag, rest) = split_args(args);
-    let hs = HarnessSettings::load(h)?;
+    let (flag, mut rest) = split_args(args);
+    let mut hs = HarnessSettings::load(h)?;
+    crate::harness::launch::restore_defaults(&mut hs, &mut rest);
     let env_var = format!("CSWAP_{}", h.id().to_uppercase());
     let from_env = std::env::var(&env_var)
         .ok()
