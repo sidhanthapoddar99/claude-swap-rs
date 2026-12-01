@@ -63,7 +63,7 @@ pub struct Snapshot {
     pub terminals: Vec<Entry>,
 }
 
-fn file(previous: bool) -> PathBuf {
+pub(crate) fn file(previous: bool) -> PathBuf {
     paths::root().join(if previous {
         "herdr-saved.prev.json"
     } else {

@@ -1,8 +1,11 @@
 //! Launch settings and the argument scan shared with herdr's launch recorder.
 
+use std::collections::HashSet;
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
@@ -276,14 +279,16 @@ fn is_inline_settings(value: &str) -> bool {
     value.trim_start().starts_with('{')
 }
 
-/// Give the agent a private file path. A live agent or a saved terminal may
-/// still refer to this file after cswap has handed off the process.
 fn settings_cache_dir(kind: &str) -> Result<PathBuf> {
-    Ok(std::path::absolute(
-        crate::paths::cache_dir().join("launch-settings").join(kind),
-    )?)
+    Ok(settings_cache_root()?.join(kind))
 }
 
+fn settings_cache_root() -> std::io::Result<PathBuf> {
+    std::path::absolute(crate::paths::cache_dir().join("launch-settings"))
+}
+
+/// Give the agent a private file path. A saved terminal may still refer to
+/// the file after cswap has handed off the process.
 fn cache_settings(kind: &str, contents: &[u8]) -> Result<String> {
     let dir = settings_cache_dir(kind)?;
     crate::fsx::private_dir(&dir)?;
@@ -294,9 +299,61 @@ fn cache_settings(kind: &str, contents: &[u8]) -> Result<String> {
     crate::platform::make_private(file.path(), false)?;
     file.write_all(contents)?;
     let (_, path) = file.keep()?;
+    let _ = prune_settings_cache();
     path.into_os_string()
         .into_string()
         .map_err(|_| anyhow::anyhow!("the session settings cache path is not UTF-8"))
+}
+
+const SETTINGS_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+fn prune_settings_cache() -> Result<()> {
+    let root = settings_cache_root()?;
+    if !fs::symlink_metadata(&root)?.is_dir() {
+        return Ok(());
+    }
+    let mut saved = HashSet::new();
+    for previous in [false, true] {
+        let path = crate::herdr_saved::file(previous);
+        // Read the save as written. Restoring old options can write cache files.
+        let snapshot = crate::fsx::read_json::<crate::herdr_saved::Snapshot>(&path)?;
+        for entry in snapshot.into_iter().flat_map(|snapshot| snapshot.terminals) {
+            for option in entry.options {
+                let path = PathBuf::from(
+                    option
+                        .strip_prefix("--settings=")
+                        .or_else(|| option.strip_prefix("-settings="))
+                        .unwrap_or(&option),
+                );
+                if path.is_absolute() {
+                    saved.insert(path);
+                } else if let Some(cwd) = &entry.cwd {
+                    saved.insert(Path::new(cwd).join(path));
+                }
+            }
+        }
+    }
+
+    let cutoff = SystemTime::now() - SETTINGS_CACHE_MAX_AGE;
+    for kind in ["merged", "sources"] {
+        let dir = root.join(kind);
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !saved.contains(&path)
+                    && entry.metadata().is_ok_and(|meta| {
+                        meta.is_file() && meta.modified().is_ok_and(|mtime| mtime < cutoff)
+                    })
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn canonical_dir(dir: &Path) -> Result<PathBuf> {
@@ -555,6 +612,59 @@ mod tests {
 
     fn applied(h: Harness, hs: &HarnessSettings, original: &[&str]) -> Vec<String> {
         argv(&command(h, hs, &words(original)))
+    }
+
+    #[test]
+    fn new_settings_prune_old_cache_files_except_both_herdr_saves() {
+        let _sb = Sandbox::new();
+        let merged = settings_cache_dir("merged").unwrap();
+        let sources = settings_cache_dir("sources").unwrap();
+        let age_file = |path: &Path| {
+            fs::File::create(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - SETTINGS_CACHE_MAX_AGE - Duration::from_secs(60))
+                .unwrap();
+        };
+        fs::create_dir_all(&merged).unwrap();
+        fs::create_dir_all(&sources).unwrap();
+        let current = sources.join("current.json");
+        let previous = sources.join("previous.json");
+        let expired = [merged.join("old.json"), sources.join("old.json")];
+        for path in expired.iter().chain([&current, &previous]) {
+            age_file(path);
+        }
+        let fresh = merged.join("fresh.json");
+        fs::write(&fresh, "{}").unwrap();
+
+        let save = |previous, options: Vec<String>| {
+            crate::fsx::write_json(
+                &crate::herdr_saved::file(previous),
+                &serde_json::json!({
+                    "saved_at": 0,
+                    "terminals": [{
+                        "terminal": "t1", "agent": "agy", "account": "agy-0",
+                        "account_name": "root", "conversation": "fresh", "resume": [],
+                        "options": options, "cwd": sources,
+                        "keep": false, "outlive": false, "notify": false,
+                    }]
+                }),
+            )
+            .unwrap();
+        };
+        save(false, words(&["--settings", current.to_str().unwrap()]));
+        save(true, words(&["--settings=previous.json"]));
+
+        let created = cache_settings("sources", b"{}").unwrap();
+        assert!(Path::new(&created).is_file());
+        assert!(expired.iter().all(|path| !path.exists()));
+        assert!(current.is_file() && previous.is_file() && fresh.is_file());
+
+        // If a save cannot be read, a launch still works and keeps files that
+        // might be needed for restore.
+        age_file(&expired[0]);
+        fs::write(crate::herdr_saved::file(true), "broken").unwrap();
+        assert!(Path::new(&cache_settings("merged", b"{}").unwrap()).is_file());
+        assert!(expired[0].is_file());
     }
 
     #[test]
