@@ -70,9 +70,9 @@ fn antigravity_groups_fit_the_narrow_usage_and_accounts_columns() {
     snap.fetched_at = now;
     agy.update(|m| m.refresh.data = Some(snap)).unwrap();
     let (mut app, _rx) = app();
-    for (page, h) in [(Page::Usage, ui::MIN_H), (Page::Accounts, 32)] {
+    for page in [Page::Usage, Page::Accounts] {
         app.dispatch(Action::Go(page));
-        let text = screen(&mut app, ui::MIN_W, h);
+        let text = screen(&mut app, 84, 22);
         show(&format!("Antigravity {page:?}"), &text);
         let other = if page == Page::Accounts {
             "C/GPT"
@@ -90,18 +90,114 @@ fn antigravity_groups_fit_the_narrow_usage_and_accounts_columns() {
         {
             assert!(row.contains("0%") && !row.contains("reset"), "{row}");
         }
-        if page == Page::Accounts {
-            for model in ["Opus 5.5", "Claude Sonnet", "Gemini 4 Neon"] {
-                assert!(text.contains(model), "{text}");
-            }
-            assert_eq!(text.matches("5.5").count(), 2, "{text}");
+        assert!(text.contains("m models"), "{text}");
+        key(&mut app, KeyCode::Char('m'));
+        let models = screen(&mut app, 84, 22);
+        for name in [
+            "Gemini",
+            "Claude & GPT",
+            "Gemini 4 Neon",
+            "Orchestrator (Neon)",
+            "Claude Opus 5.5",
+            "Claude Sonnet 5.5",
+        ] {
+            assert!(models.contains(name), "{models}");
         }
+        key(&mut app, KeyCode::Esc);
     }
+    // A longer list still reaches the second group without a taller terminal.
+    agy.update(|m| {
+        let models = &mut m.refresh.data.as_mut().unwrap().quota_groups[0].models;
+        models.extend((0..20).map(|i| format!("Gemini variant {i}")));
+    })
+    .unwrap();
+    app.reload();
+    key(&mut app, KeyCode::Char('m'));
+    let initial = screen(&mut app, 84, 22);
+    assert!(
+        initial.contains("↑↓ scroll") && !initial.contains("Claude Sonnet 5.5"),
+        "{initial}"
+    );
+    key(&mut app, KeyCode::PageDown);
+    key(&mut app, KeyCode::PageDown);
+    let after_scroll = screen(&mut app, 84, 22);
+    assert!(after_scroll.contains("Claude Sonnet 5.5"), "{after_scroll}");
+    key(&mut app, KeyCode::Esc);
+
     app.dispatch(Action::Go(Page::Overview));
     let overview = screen(&mut app, ui::MIN_W, ui::MIN_H);
     assert!(
         overview.contains("agy-work") && !overview.contains("1970"),
         "{overview}"
+    );
+}
+
+#[test]
+fn antigravity_analytics_keeps_the_same_quota_when_the_headline_changes() {
+    use crate::model::{QuotaGroup, Snapshot, Window, WindowKind};
+    use chrono::{Duration, Utc};
+
+    let sb = Sandbox::new();
+    let mut agy = crate::manage::create(Harness::Agy, "agy-work").unwrap();
+    sb.login(&agy);
+    let now = Utc::now();
+    let reset = now + Duration::days(3);
+    let snap = |hours_ago, gemini_used, other_used| {
+        let window = |label: &str, used, lead| Window {
+            label: label.into(),
+            kind: if lead {
+                WindowKind::Weekly
+            } else {
+                WindowKind::WeeklyScoped
+            },
+            used_pct: used,
+            resets_at: Some(reset),
+            window_secs: Some(7 * 86400),
+        };
+        let gemini_leads = gemini_used > other_used;
+        let mut snap = Snapshot::new(vec![
+            window("Gemini", gemini_used, gemini_leads),
+            window("Claude & GPT", other_used, !gemini_leads),
+        ]);
+        snap.fetched_at = now - Duration::hours(hours_ago);
+        snap.quota_groups = ["Gemini", "Claude & GPT"]
+            .into_iter()
+            .map(|label| QuotaGroup {
+                label: label.into(),
+                models: Vec::new(),
+            })
+            .collect();
+        snap
+    };
+    let mut unlabelled = snap(18, 5.0, 6.0);
+    unlabelled.quota_groups.clear();
+    crate::history::record(&agy.key(), &unlabelled);
+    crate::history::record(&agy.key(), &snap(12, 40.0, 39.0));
+    let current = snap(0, 41.0, 97.0);
+    assert_eq!(current.weekly().unwrap().label, "Claude & GPT");
+    crate::history::record(&agy.key(), &current);
+    agy.update(|m| m.refresh.data = Some(current)).unwrap();
+
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Analytics));
+    let samples = &app.history[&agy.key()];
+    assert_eq!(
+        samples.iter().map(|s| s.week).collect::<Vec<_>>(),
+        [Some(40.0), Some(41.0)]
+    );
+    assert!(samples
+        .iter()
+        .all(|s| s.quota_group.as_deref() == Some("Gemini") && s.week_reset == Some(reset)));
+    assert_eq!(crate::history::burn_per_day(samples, 24, now), Some(2.0));
+    let screen = screen(&mut app, 132, 40);
+    let row = screen
+        .lines()
+        .find(|line| line.contains("agy-work") && line.contains("2.0%"))
+        .unwrap();
+    assert!(row.contains("41%") && !row.contains("97%"), "{screen}");
+    assert!(
+        screen.contains("41% used") && !screen.contains("runs out"),
+        "{screen}"
     );
 }
 

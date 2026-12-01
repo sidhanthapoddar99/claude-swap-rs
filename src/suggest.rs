@@ -90,7 +90,7 @@ fn judge(acc: &Account, settings: &Settings, now: DateTime<Utc>) -> (Pick, Optio
             None,
         );
     };
-    let preferred = snap.quota_groups.first().map(|g| g.label.as_str());
+    let preferred = snap.preferred_quota_group();
     let week_name = |w: &crate::model::Window| match preferred {
         Some(label) => format!("{label} {}", w.period()),
         None => w.period().to_string(),

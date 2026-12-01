@@ -434,7 +434,7 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
         } else {
             usize::MAX
         };
-        for group in snap.quota_groups.iter().filter(|g| !g.models.is_empty()) {
+        for group in snap.model_groups() {
             let text = format!("  {} · {}", group.label, group.models.join(", "));
             if crate::text::width(&text) <= columns {
                 println!("{}", p.dim(&text));

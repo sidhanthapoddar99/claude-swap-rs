@@ -293,6 +293,7 @@ struct Bucket {
 struct Quota {
     buckets: Vec<Bucket>,
     groups: Vec<QuotaGroup>,
+    legacy_models: Vec<String>,
 }
 
 /// A group's name as a short label: `Gemini Models` is `Gemini`, and
@@ -405,7 +406,10 @@ fn walk(v: &Value, group: Option<&str>, out: &mut Quota) {
                 match child {
                     Value::Object(inner) if key == "models" => {
                         for (id, m) in inner {
+                            let start = out.buckets.len();
                             walk(m, Some(id), out);
+                            out.legacy_models
+                                .extend(out.buckets[start..].iter().map(|b| b.label.clone()));
                         }
                     }
                     _ => walk(child, g, out),
@@ -489,6 +493,7 @@ pub(crate) fn parse(stdout: &str, now: DateTime<Utc>) -> Fetch<(Snapshot, Local)
     let Quota {
         buckets,
         mut groups,
+        mut legacy_models,
     } = quota;
     if buckets.is_empty() {
         return Err(FetchError::new(
@@ -498,8 +503,20 @@ pub(crate) fn parse(stdout: &str, now: DateTime<Utc>) -> Fetch<(Snapshot, Local)
     }
 
     // Gemini is agy's own pool. A different group's limit doesn't stop it.
+    let gemini = |label: &str| label.to_ascii_lowercase().contains("gemini");
+    // The older models map has per-model quotas without group descriptions.
+    // Keep the models separate so an exhausted non-Gemini quota can't block
+    // Gemini or take over its history.
+    if groups.is_empty() && legacy_models.iter().any(|label| gemini(label)) {
+        legacy_models.sort();
+        legacy_models.dedup();
+        groups.extend(legacy_models.into_iter().map(|label| QuotaGroup {
+            label,
+            models: Vec::new(),
+        }));
+    }
     // Keep the vendor's order when it doesn't name a Gemini group.
-    groups.sort_by_key(|g| !g.label.to_ascii_lowercase().starts_with("gemini"));
+    groups.sort_by_key(|g| !gemini(&g.label));
 
     let mut windows: Vec<Window> = buckets
         .iter()
@@ -704,6 +721,38 @@ mod tests {
         let w = snap.weekly().unwrap();
         assert_eq!(w.used_pct, 50.0);
         assert!(w.resets_at.is_some());
+    }
+
+    #[test]
+    fn legacy_claude_quota_can_be_the_headline_without_blocking_gemini() {
+        let now = Utc::now();
+        let reset = (now + Duration::days(6)).timestamp();
+        let raw = json!({"models": {
+            "gemini-3-pro": {"quotaInfo": {"remainingFraction": 0.5, "resetTime": {"seconds": reset}}},
+            "claude-sonnet": {"quotaInfo": {"remainingFraction": 0, "resetTime": {"seconds": reset}}}
+        }});
+        let (snap, _) = parse(&raw.to_string(), now).unwrap();
+        assert_eq!(snap.weekly().unwrap().label, "claude-sonnet");
+        let gemini = snap.selection_weekly().unwrap();
+        assert_eq!(
+            (gemini.label.as_str(), gemini.used_pct),
+            ("gemini-3-pro", 50.0)
+        );
+        assert!(snap.blocking(now).is_none());
+
+        let sb = crate::testutil::Sandbox::new();
+        let mut account = crate::store::Account {
+            harness: Harness::Agy,
+            meta: crate::store::AccountMeta {
+                id: 1,
+                ..Default::default()
+            },
+        };
+        sb.login(&account);
+        account.meta.refresh.data = Some(snap);
+        let pick =
+            crate::suggest::best(&[&account], &crate::store::Settings::default(), now).unwrap();
+        assert_eq!(pick.key, "agy-1");
     }
 
     #[test]

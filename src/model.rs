@@ -227,16 +227,25 @@ impl Snapshot {
             })
     }
 
-    fn selection_windows(&self) -> impl Iterator<Item = &Window> {
-        self.windows
+    pub fn preferred_quota_group(&self) -> Option<&str> {
+        self.quota_groups.first().map(|group| group.label.as_str())
+    }
+
+    pub fn model_groups(&self) -> impl Iterator<Item = &QuotaGroup> {
+        self.quota_groups
             .iter()
-            .filter(|w| match self.quota_groups.first() {
-                Some(group) => w.label == group.label && w.kind != WindowKind::Other,
-                None => !matches!(
-                    w.kind,
-                    WindowKind::WeeklyScoped | WindowKind::SessionScoped | WindowKind::Other
-                ),
-            })
+            .filter(|group| !group.models.is_empty())
+    }
+
+    fn selection_windows(&self) -> impl Iterator<Item = &Window> {
+        let group = self.preferred_quota_group();
+        self.windows.iter().filter(move |w| match group {
+            Some(group) => w.label == group && w.kind != WindowKind::Other,
+            None => !matches!(
+                w.kind,
+                WindowKind::WeeklyScoped | WindowKind::SessionScoped | WindowKind::Other
+            ),
+        })
     }
 
     /// The account-wide or preferred group's limit that blocks a launch now.

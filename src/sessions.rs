@@ -58,14 +58,14 @@ pub fn scan(reg: &Registry) -> Live {
                 .find(|v| v.starts_with(prefix.as_bytes()))
                 .map(|v| PathBuf::from(String::from_utf8_lossy(&v[prefix.len()..]).to_string()))
         };
-        // An agent moved by a flag carries its dir on the command line.
-        let from_flag = h.spec().home_flag.and_then(|flag| {
-            let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
-            cmdline
-                .split(|b| *b == 0)
-                .find(|a| a.starts_with(flag.as_bytes()))
-                .map(|a| PathBuf::from(String::from_utf8_lossy(&a[flag.len()..]).to_string()))
-        });
+        // Antigravity carries its config dir in an option on the command line.
+        let from_flag = if h == Harness::Agy {
+            let args = command_line(pid);
+            crate::harness::launch::agy_config_dir(args.get(1..).unwrap_or_default())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
         let dir = from_flag.or_else(|| h.spec().home_env.and_then(var));
         let key = match dir {
             Some(dir) => reg
@@ -253,7 +253,7 @@ pub fn talk(h: crate::harness::Harness, pid: u32, config_dir: &std::path::Path) 
         Harness::Claude => claude_talk(pid, config_dir),
         Harness::Codex => codex_talk(pid),
         Harness::Grok => grok_talk(pid, config_dir),
-        Harness::Agy => agy_talk(pid, config_dir),
+        Harness::Agy => agy_talk(pid),
     }
 }
 
@@ -346,9 +346,9 @@ fn grok_talk(pid: u32, config_dir: &std::path::Path) -> Talk {
         .unwrap_or(Talk::Unknown)
 }
 
-/// agy holds a presence lock or its conversation's database open. When
-/// neither is open, a launch that named an existing conversation can resume it.
-fn agy_talk(pid: u32, config_dir: &std::path::Path) -> Talk {
+/// agy holds a presence lock or its conversation's database open. Only
+/// those files can tell which conversation is open now.
+fn agy_talk(pid: u32) -> Talk {
     let Some(files) = open_files(pid) else {
         return Talk::Unknown;
     };
@@ -358,13 +358,18 @@ fn agy_talk(pid: u32, config_dir: &std::path::Path) -> Talk {
             let Some(parent) = p.parent() else {
                 return false;
             };
-            parent
+            let agy_dir = parent
                 .parent()
                 .and_then(|d| d.file_name())
-                .is_some_and(|n| n == "antigravity-cli")
-                && parent
-                    .file_name()
-                    .is_some_and(|n| n == "conversations" || n == "presence")
+                .is_some_and(|n| n == "antigravity-cli");
+            let folder = parent.file_name().and_then(|n| n.to_str());
+            let extension = p.extension().and_then(|ext| ext.to_str());
+            agy_dir
+                && matches!(
+                    (folder, extension),
+                    (Some("conversations"), Some("db" | "db-wal" | "db-shm"))
+                        | (Some("presence"), Some("lock"))
+                )
         })
         .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
         .filter(|id| is_id(id))
@@ -373,39 +378,8 @@ fn agy_talk(pid: u32, config_dir: &std::path::Path) -> Talk {
     ids.dedup();
     match ids.as_slice() {
         [id] => Talk::open(id.clone(), "--conversation"),
-        [] => agy_resume_arg(pid, config_dir),
         _ => Talk::Unknown,
     }
-}
-
-fn agy_resume_arg(pid: u32, config_dir: &std::path::Path) -> Talk {
-    let args = command_line(pid);
-    let mut args = args.iter().skip(1).take_while(|a| a.as_str() != "--");
-    let mut id = None;
-    while let Some(arg) = args.next() {
-        if matches!(arg.as_str(), "-c" | "--continue") {
-            return Talk::Unknown;
-        }
-        let named = if arg == "--conversation" {
-            args.next().map(String::as_str)
-        } else {
-            arg.strip_prefix("--conversation=")
-        };
-        if let Some(named) = named {
-            if id.is_some() || !is_id(named) {
-                return Talk::Unknown;
-            }
-            id = Some(named);
-        }
-    }
-    id.filter(|id| {
-        config_dir
-            .join("antigravity-cli/conversations")
-            .join(format!("{id}.db"))
-            .is_file()
-    })
-    .map(|id| Talk::open(id.to_string(), "--conversation"))
-    .unwrap_or(Talk::Unknown)
 }
 
 #[cfg(test)]
@@ -533,13 +507,28 @@ mod talk_tests {
         assert_eq!(talk(Harness::Agy, 33, &config), Talk::Unknown);
         process(&sb, 34, &["agy", "--conversation", ID], &[]);
         process(&sb, 35, &["agy", &format!("--conversation={ID}")], &[]);
-        for pid in [34, 35] {
-            assert_eq!(
-                talk(Harness::Agy, pid, &config),
-                Talk::open(ID.into(), "--conversation")
-            );
+        process(
+            &sb,
+            36,
+            &["agy", "--log-file", &format!("--conversation={ID}")],
+            &[],
+        );
+        for pid in [34, 35, 36] {
+            assert_eq!(talk(Harness::Agy, pid, &config), Talk::Unknown);
         }
-        process(&sb, 36, &["agy", "--conversation", "1234567890abcdef"], &[]);
-        assert_eq!(talk(Harness::Agy, 36, &config), Talk::Unknown);
+        process(&sb, 37, &["agy", "--resume", OTHER], &[&lock]);
+        assert_eq!(
+            talk(Harness::Agy, 37, &config),
+            Talk::open(ID.into(), "--conversation")
+        );
+        let log = agy.join(format!("conversations/{OTHER}.log"));
+        fs::write(&log, "").unwrap();
+        process(
+            &sb,
+            38,
+            &["agy", "--log-file", log.to_str().unwrap()],
+            &[&log],
+        );
+        assert_eq!(talk(Harness::Agy, 38, &config), Talk::Unknown);
     }
 }

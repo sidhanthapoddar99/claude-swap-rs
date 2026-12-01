@@ -44,6 +44,14 @@ fn rate(v: Option<f64>) -> String {
     }
 }
 
+fn current_window(snap: &model::Snapshot) -> Option<&model::Window> {
+    if snap.preferred_quota_group().is_some() {
+        snap.selection_weekly()
+    } else {
+        main_window(snap)
+    }
+}
+
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let t = &app.theme;
     let now = Utc::now();
@@ -91,7 +99,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         let signed_in = app.derived.logged_in.contains(&key);
         let empty = Vec::new();
         let samples = app.history.get(&key).unwrap_or(&empty);
-        match acc.snapshot().and_then(main_window).filter(|_| signed_in) {
+        match acc
+            .snapshot()
+            .and_then(current_window)
+            .filter(|_| signed_in)
+        {
             Some(win) => {
                 let used = win.used_now(now);
                 let values = series(samples, spark_w, 7, now);
@@ -143,7 +155,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     if let Some(acc) = app.reg.accounts.get(sel) {
         let key = acc.key();
         let samples = app.history.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-        let win = acc.snapshot().and_then(main_window);
+        let win = acc.snapshot().and_then(current_window);
         let text = match (
             win,
             win.and_then(|w| crate::view::pace_text(w, now, app.settings.clock_24h)),
@@ -191,6 +203,7 @@ mod tests {
         let now = Utc::now();
         let s = |hours_ago: i64, week: f64| Sample {
             t: now - Duration::hours(hours_ago),
+            quota_group: None,
             week: Some(week),
             session: None,
             week_reset: None,

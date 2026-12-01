@@ -353,6 +353,14 @@ pub fn trust_help(h: Harness) -> Option<&'static str> {
     spec(h).trust_help
 }
 
+/// Which config directory a running Antigravity instance was started with.
+#[cfg(target_os = "linux")]
+pub fn agy_config_dir(words: &[String]) -> Option<&str> {
+    Arguments::new(spec(Harness::Agy), words)
+        .values("--gemini_dir")
+        .next()
+}
+
 fn selected<'a>(
     options: &'a [Choice],
     value: Option<&str>,
@@ -453,6 +461,23 @@ mod tests {
         cmd.get_args()
             .map(|a| a.to_str().unwrap().to_string())
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_config_dir_uses_an_option_and_skips_other_values() {
+        assert_eq!(
+            agy_config_dir(&words(&[
+                "--log-file",
+                "--gemini_dir=/log",
+                "--gemini_dir=/account"
+            ])),
+            Some("/account")
+        );
+        assert_eq!(
+            agy_config_dir(&words(&["--print", "--gemini_dir=/prompt"])),
+            None
+        );
     }
 
     #[test]

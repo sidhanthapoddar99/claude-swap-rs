@@ -344,22 +344,10 @@ fn usage(
     let top = snapshot
         .filter(|s| !s.windows.is_empty())
         .map(|_| Line::from(clip(c.header(&app.theme), w)));
-    let mut lines: Vec<_> = limit_lines(app, acc, &c, now)
+    let lines = limit_lines(app, acc, &c, now)
         .into_iter()
         .map(|cells| Line::from(clip(cells, w)))
         .collect();
-    for group in snapshot
-        .into_iter()
-        .flat_map(|s| &s.quota_groups)
-        .filter(|g| !g.models.is_empty())
-    {
-        let text = format!("{} · {}", group.label, group.models.join(", "));
-        lines.extend(
-            widgets::wrap_spans(vec![Span::styled(text, app.theme.s_dim())], w)
-                .into_iter()
-                .map(Line::from),
-        );
-    }
     (top, lines)
 }
 
