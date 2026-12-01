@@ -605,7 +605,7 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
             ""
         };
         let label_w = (inner.width as usize).saturating_sub(4 + ai.len() + needs.len());
-        let label = widgets::truncate(&item.label, label_w);
+        let label = crate::text::truncate_middle(&item.label, label_w);
         let padding = label_w.saturating_sub(width(&label));
         let spans = vec![
             Span::styled(format!("{dot} "), t.s(color).bg(bg)),
@@ -629,12 +629,31 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
         Paragraph::new(Span::styled("─".repeat(inner.width as usize), t.s_faint())),
         Rect::new(inner.x, separator, inner.width, 1),
     );
-    if let Some(item) = items.get(*sel) {
+    if let Some((item, mark)) = items.get(*sel).zip(marks.get(*sel)) {
+        let mut area = Rect::new(inner.x, separator + 1, inner.width, DETAILS_H);
+        if let Some(name) = &mark.profile {
+            let room = inner.width as usize;
+            let (first, last) = crate::text::split_at_width(name, room);
+            let profile = if width(last) > room {
+                vec![Line::raw(crate::text::truncate_middle(name, room))]
+            } else if last.is_empty() {
+                vec![Line::raw(first)]
+            } else {
+                vec![Line::raw(first), Line::raw(last)]
+            };
+            let height = profile.len() as u16;
+            f.render_widget(
+                Paragraph::new(profile).style(t.s_text()),
+                Rect::new(area.x, area.y, area.width, height),
+            );
+            area.y += height;
+            area.height -= height;
+        }
         f.render_widget(
             Paragraph::new(item.detail.as_str())
                 .style(t.s_dim())
                 .wrap(Wrap { trim: true }),
-            Rect::new(inner.x, separator + 1, inner.width, DETAILS_H),
+            area,
         );
     }
     let legend = vec![

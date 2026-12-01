@@ -17,6 +17,7 @@ pub struct NativeValue {
     pub detail: String,
     pub safety: Option<Safety>,
     pub ai: bool,
+    pub custom_profile: bool,
 }
 
 impl NativeValue {
@@ -30,6 +31,7 @@ impl NativeValue {
                 detail: c.detail.to_string(),
                 safety: Some(c.safety),
                 ai: c.ai,
+                custom_profile: false,
             })
     }
 
@@ -40,6 +42,14 @@ impl NativeValue {
             detail: detail.into(),
             safety,
             ai: false,
+            custom_profile: false,
+        }
+    }
+
+    fn profile(id: &str, detail: &str) -> Self {
+        Self {
+            custom_profile: true,
+            ..Self::named(id, detail, None)
         }
     }
 
@@ -234,7 +244,7 @@ fn codex(dir: &Path) -> Result<NativeDefaults> {
                 ":read-only" => NativeValue::from_choice(sandboxes, "read-only"),
                 ":workspace" => NativeValue::from_choice(sandboxes, "workspace-write"),
                 ":danger-full-access" => NativeValue::from_choice(sandboxes, "danger-full-access"),
-                _ => NativeValue::named(id, format!("Configured permission profile: {id}"), None),
+                _ => NativeValue::profile(id, "Uses this configured permission profile."),
             },
             Some(_) => NativeValue::unknown(),
             None => NativeValue::named(
@@ -333,7 +343,7 @@ fn grok_profile(id: &str) -> NativeValue {
     if value.choice.is_some() {
         value
     } else {
-        NativeValue::named(id, format!("Configured sandbox profile: {id}"), None)
+        NativeValue::profile(id, "Uses this configured sandbox profile.")
     }
 }
 

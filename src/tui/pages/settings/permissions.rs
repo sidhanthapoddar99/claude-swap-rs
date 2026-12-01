@@ -5,11 +5,12 @@ use crate::tui::app::{Action, App, ChoiceItem, Modal, Tone};
 
 use super::{toggle, Id, Kind, Row};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PermissionMark {
     pub safety: Option<Safety>,
     pub ai: bool,
     pub needs_sandbox: bool,
+    pub profile: Option<String>,
 }
 
 const MODE_HELP: &str = "Enter shows the permission choices. A mode you give on the command line comes first. Project settings can change the agent's default.";
@@ -71,11 +72,11 @@ fn mode(h: Harness, id: Option<&str>) -> Option<&'static Choice> {
 fn sandbox_label(h: Harness, hs: &HarnessSettings, native: &NativeDefaults) -> String {
     let choices = launch::sandboxes(h);
     if let Some(value) = native.sandbox_env.as_ref() {
-        let stored = hs.sandbox.as_deref().map_or_else(
-            || launch::DEFAULT_LABEL.to_string(),
-            |id| chosen_label(choices, Some(id), &native.sandbox),
-        );
-        return format!("{} via GROK_SANDBOX · saved {stored}", value.label);
+        let stored = match hs.sandbox.as_deref() {
+            Some(id) => format!("saved {}", chosen_label(choices, Some(id), &native.sandbox)),
+            None => format!("default {}", native.sandbox.label),
+        };
+        return format!("{} via GROK_SANDBOX · {stored}", value.label);
     }
     if let Some(id) = mode(h, hs.start_mode.as_deref()).and_then(|m| m.bundled_sandbox) {
         return format!(
@@ -134,7 +135,7 @@ pub(super) fn open(app: &mut App, id: Id, h: Harness) {
             "Sandbox",
             launch::sandboxes(h),
             bundled.or(hs.sandbox.as_deref()),
-            sandbox_env.unwrap_or(&native.sandbox),
+            &native.sandbox,
         ),
         _ => return,
     };
@@ -160,9 +161,12 @@ pub(super) fn open(app: &mut App, id: Id, h: Harness) {
         if let Some(reason) = reason.as_ref() {
             detail = format!("{reason}\n{detail}");
         } else if let Some(env) = sandbox_env {
-            detail = format!("This shell uses {} from GROK_SANDBOX.\n{detail}", env.label);
+            detail = format!(
+                "This shell uses {} from GROK_SANDBOX.\nWith the override unset: {detail}",
+                env.label
+            );
         } else if matches!(id, Id::Sandbox(_)) && bundled.is_some() {
-            detail.push_str(" The current start mode sets this sandbox.");
+            detail.push_str(" The current start mode sets this sandbox temporarily.");
         }
         let enabled = reason.is_none();
         items.push(ChoiceItem {
@@ -171,12 +175,17 @@ pub(super) fn open(app: &mut App, id: Id, h: Harness) {
             detail,
             enabled,
             key: None,
-            action: Action::PermissionChoice(id, option),
+            action: if matches!(id, Id::Sandbox(_)) && bundled.is_some() {
+                Action::ModalCancel
+            } else {
+                Action::PermissionChoice(id, option)
+            },
         });
         marks.push(PermissionMark {
             safety: choice.map_or(value.safety, |c| Some(c.safety)),
             ai: choice.map_or(value.ai, |c| c.ai),
             needs_sandbox,
+            profile: (choice.is_none() && value.custom_profile).then(|| value.label.clone()),
         });
     }
     app.hits.clear();
@@ -202,18 +211,28 @@ pub fn choose(app: &mut App, id: Id, value: Option<&'static str>) {
     let result = HarnessSettings::update(h, |hs| {
         if matches!(id, Id::StartMode(_)) {
             hs.start_mode = value.map(str::to_string);
-            if let Some(needed) = mode(h, value).and_then(|mode| mode.needs_sandbox) {
-                if hs.sandbox.as_deref().or(sandbox.choice) != Some(needed) {
-                    hs.sandbox = Some(needed.to_string());
-                    adjusted = launch::sandboxes(h)
-                        .iter()
-                        .find(|c| c.id == needed)
-                        .map(|c| c.label);
-                }
+            let Some(m) = mode(h, value) else { return };
+            let Some(needed) = m.needs_sandbox else {
+                return;
+            };
+            if hs.sandbox.as_deref().or(sandbox.choice) == Some(needed) {
+                return;
+            }
+            let label = launch::sandboxes(h)
+                .iter()
+                .find(|c| c.id == needed)
+                .map(|c| c.label)
+                .unwrap_or(needed);
+            if m.bundled_sandbox.is_some() {
+                adjusted = Some(format!("{label} applies while this mode is selected."));
+            } else {
+                hs.sandbox = Some(needed.to_string());
+                adjusted = Some(format!("Sandbox set to {label} for this mode."));
             }
         } else {
-            blocked = sandbox_reason(h, mode(h, hs.start_mode.as_deref()), value, sandbox.choice);
-            if blocked.is_none() {
+            let mode = mode(h, hs.start_mode.as_deref());
+            blocked = sandbox_reason(h, mode, value, sandbox.choice);
+            if blocked.is_none() && mode.is_none_or(|m| m.bundled_sandbox.is_none()) {
                 hs.sandbox = value.map(str::to_string);
             }
         }
@@ -221,8 +240,8 @@ pub fn choose(app: &mut App, id: Id, value: Option<&'static str>) {
     match result {
         Ok(_) => {
             app.reload();
-            if let Some(label) = adjusted {
-                app.say(Tone::Info, format!("Sandbox set to {label} for this mode."));
+            if let Some(note) = adjusted {
+                app.say(Tone::Info, note);
             }
             if let Some(reason) = blocked {
                 app.say(Tone::Warn, reason);
