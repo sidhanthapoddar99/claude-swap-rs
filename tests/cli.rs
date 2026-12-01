@@ -27,6 +27,9 @@ name=$(basename "$0")
   echo "CODEX_HOME=${CODEX_HOME:-}"
   echo "CSWAP_ACCOUNT=${CSWAP_ACCOUNT:-}"
 } >> "$CSWAP_FAKE_LOG"
+if [ -n "${CSWAP_FAKE_REPLAY_FILE:-}" ]; then
+  printf '%s' "$CSWAP_LAUNCH_REPLAY" > "$CSWAP_FAKE_REPLAY_FILE"
+fi
 case "$name $*" in
   "claude auth login")
     printf '%s' '{"claudeAiOauth":{"accessToken":"tok-new","refreshToken":"r","expiresAt":4102444800000}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
@@ -34,6 +37,7 @@ case "$name $*" in
   "codex login")
     if [ -n "${CSWAP_FAKE_FAIL:-}" ]; then echo "login cancelled"; exit 1; fi
     printf '{"tokens":{"access_token":"a.b.c","account_id":"%s"}}' "${CSWAP_FAKE_ACCT:-acct-new}" > "$CODEX_HOME/auth.json" ;;
+  "agy "*"/usage --output-format json") cat "$CSWAP_FAKE_AGY_USAGE" ;;
   *) echo "$name ran" ;;
 esac
 exit "${CSWAP_FAKE_EXIT:-0}"
@@ -102,6 +106,12 @@ impl Env {
         let mut c = self.program(BIN);
         c.args(args);
         c
+    }
+
+    fn harness_settings(&self, agent: &str, settings: Value) {
+        let dir = self.cswap_home().join("harness").join(agent);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
     }
 
     /// Any program, in this home's environment and with nothing of the real
@@ -193,6 +203,23 @@ impl Env {
             .unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
     }
+
+    /// Put a fake agy and its signed-in profile in this home.
+    fn add_agy(&self) {
+        let bin = self.home().join("bin/agy");
+        fs::write(&bin, FAKE_AGENT).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(self.home().join(".gemini/antigravity-cli")).unwrap();
+        let account = self.account_dir("agy-1");
+        let private = account.join("config_dir/antigravity-cli");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(
+            private.join("antigravity-oauth-token"),
+            r#"{"token":{"refresh_token":"r"}}"#,
+        )
+        .unwrap();
+        fs::write(account.join("settings.json"), r#"{"label":"agy-work"}"#).unwrap();
+    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -269,6 +296,111 @@ fn an_agents_arguments_reach_it_untouched() {
     // The agent's own login: nothing is redirected.
     assert!(log.contains("CLAUDE_CONFIG_DIR=\n"), "{log}");
     assert!(log.contains("CSWAP_ACCOUNT=claude-0\n"), "{log}");
+}
+
+#[test]
+fn launch_defaults_reach_direct_and_shim_launches_once() {
+    let env = Env::new();
+    env.harness_settings(
+        "codex",
+        serde_json::json!({"start_mode":"never","sandbox":"workspace-write"}),
+    );
+    let shim = env.home().join("shims/codex");
+    fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(BIN, &shim).unwrap();
+    assert!(env
+        .program(&shim)
+        .args(["--cswap=root", "fix the test"])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        args_of(&env.log()),
+        [
+            "--ask-for-approval",
+            "never",
+            "--sandbox",
+            "workspace-write",
+            "fix the test"
+        ]
+    );
+    env.ok(&["codex", "--cswap=root", "-s", "read-only", "resume", "abc"]);
+    assert_eq!(
+        args_of(&env.log()),
+        [
+            "-s",
+            "read-only",
+            "resume",
+            "--ask-for-approval",
+            "never",
+            "abc"
+        ]
+    );
+    env.ok(&["codex", "login", "status"]);
+    assert_eq!(args_of(&env.log()), ["login", "status"]);
+}
+
+#[test]
+fn claude_trust_only_changes_the_chosen_cswap_account() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    env.log();
+    env.harness_settings("claude", serde_json::json!({"trust_folder": true}));
+    let root = env.home().join(".claude.json");
+    let root_before = fs::read(&root).unwrap();
+    let account = env.account_dir("claude-1").join("config_dir/.claude.json");
+    let account_before: Value = serde_json::from_slice(&fs::read(&account).unwrap()).unwrap();
+    let folder = env.home().join("new folder");
+    fs::create_dir(&folder).unwrap();
+    let opts = |selector| {
+        env.cmd(&["claude", selector, "hello"])
+            .current_dir(&folder)
+            .output()
+            .unwrap()
+    };
+    assert!(opts("--cswap=root").status.success());
+    assert_eq!(fs::read(&root).unwrap(), root_before);
+    assert!(opts("--cswap=work").status.success());
+    let mut expected = account_before;
+    let key = folder.canonicalize().unwrap();
+    expected["projects"][key.to_str().unwrap()]["hasTrustDialogAccepted"] = Value::Bool(true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&account).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&root).unwrap(), root_before);
+}
+
+#[test]
+fn codex_already_trusted_folder_needs_no_override_or_config_write() {
+    let env = Env::new();
+    env.harness_settings("codex", serde_json::json!({"trust_folder": true}));
+    let folder = env.home().join("another.worktree");
+    fs::create_dir(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let config = env.home().join(".codex/config.toml");
+    let run = || {
+        env.cmd(&["codex", "-C", folder.to_str().unwrap(), "hello"])
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    let first = env.log();
+    let first = args_of(&first);
+    assert_eq!(first[0], "--config");
+    assert!(first[1].contains(folder.to_str().unwrap()));
+    assert_eq!(first[2..], ["-C", folder.to_str().unwrap(), "hello"]);
+    let text = format!(
+        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+        folder.display()
+    );
+    fs::write(&config, &text).unwrap();
+    assert!(run().status.success());
+    assert_eq!(
+        args_of(&env.log()),
+        ["-C", folder.to_str().unwrap(), "hello"]
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), text);
 }
 
 #[test]
@@ -682,6 +814,189 @@ fn help_names_every_command_in_groups() {
     env.fails(&["nonsense"]);
 }
 
+#[test]
+fn agy_wraps_and_lists_both_windows_of_each_group() {
+    let env = Env::new();
+    env.add_agy();
+    assert!(env
+        .ok(&["shell-init", "zsh"])
+        .contains("agy() { command cswap agy \"$@\"; }"));
+    assert!(!env.ok(&["--help"]).contains("experimental"));
+
+    let usage_file = env.home().join("usage.json");
+    fs::write(&usage_file, include_str!("fixtures/agy-usage.json")).unwrap();
+    let out = env
+        .cmd(&["refresh", "agy-1"])
+        .env("CSWAP_FAKE_AGY_USAGE", &usage_file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let out = env.ok(&["usage", "agy-1"]);
+    for label in [
+        "Gemini wk",
+        "Gemini 5h",
+        "Claude & GPT wk",
+        "Claude & GPT 5h",
+        "Claude Opus 5.5, Claude Sonnet 5.5",
+    ] {
+        assert!(out.contains(label), "{out}");
+    }
+    for line in out
+        .lines()
+        .filter(|l| l.contains("Claude & GPT w") || l.contains("Claude & GPT 5h"))
+    {
+        assert!(line.contains("0%") && !line.contains("has reset"), "{line}");
+    }
+    let account = env.account("agy-1");
+    let windows = account["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 4);
+    for w in windows.iter().filter(|w| w["label"] == "Claude & GPT") {
+        assert!(w["resets_at"].is_null());
+        assert_eq!(w["used_pct"], 0.0);
+    }
+    assert_eq!(account["plan"], "");
+
+    // The old cache can still contain the epoch as a date.
+    let path = env.account_dir("agy-1").join("settings.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let w = &mut saved["refresh"]["data"]["windows"][0];
+    // A 1.5 reader understands Other and ignores the optional marker.
+    assert_eq!(w["kind"], "other");
+    assert_eq!(w["session_scoped"], true);
+    // This build can still read the spelling written before the fix.
+    w["kind"] = "session_scoped".into();
+    w.as_object_mut().unwrap().remove("session_scoped");
+    w["resets_at"] = "1970-01-01T00:00:00Z".into();
+    w["used_pct"] = 20.0.into();
+    fs::write(path, saved.to_string()).unwrap();
+    let account = env.account("agy-1");
+    let w = account["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["label"] == "Gemini" && w["kind"] == "session_scoped")
+        .unwrap();
+    assert_eq!(w["used_pct"], 0.0);
+    assert!(w["resets_at"].is_null());
+
+    let list = env.ok(&["ls"]);
+    assert!(
+        list.contains("Antigravity") && list.contains("agy-work"),
+        "{list}"
+    );
+    let menu: Value = serde_json::from_str(&env.ok(&["herdr", "menu"])).unwrap();
+    let agy = menu
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["agent"] == "agy")
+        .unwrap();
+    assert_eq!(agy["bins"], serde_json::json!(["agy"]));
+    assert_eq!(agy["accounts"][1]["selector"], "agy-work");
+    let doctor = env.run(&["doctor"]);
+    assert!(
+        text(&doctor.stdout).contains("Antigravity"),
+        "{}",
+        text(&doctor.stdout)
+    );
+
+    env.ok(&["shims", "on", "agy"]);
+    assert!(env.shims().join("agy").is_symlink());
+    env.log();
+    let run = env.bare("agy", &["--cswap=agy-work", "--conversation", SESSION]);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    let log = env.log();
+    let config = env.account_dir("agy-1").join("config_dir");
+    let home_flag = format!("--gemini_dir={}", config.display());
+    assert_eq!(
+        args_of(&log),
+        [home_flag.as_str(), "--conversation", SESSION]
+    );
+    assert!(log.contains("CSWAP_ACCOUNT=agy-1"), "{log}");
+}
+
+#[test]
+fn a_corrupt_agy_account_does_not_prevent_other_launches_or_listing() {
+    let env = Env::new();
+    env.add_agy();
+    env.add_claude("work", "work@example.com");
+    env.log();
+    let corrupt = env.account_dir("agy-2").join("settings.json");
+    fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+    fs::write(&corrupt, b"{not JSON").unwrap();
+    env.harness_settings(
+        "claude",
+        serde_json::json!({
+            "start_mode": "future_mode",
+            "sandbox": "future_sandbox"
+        }),
+    );
+    env.harness_settings("agy", serde_json::json!({"start": "2"}));
+
+    let check = |out: Output| {
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("skipping account agy-2").count(),
+            1,
+            "{stderr}"
+        );
+        assert!(stderr.contains("settings.json"), "{stderr}");
+        text(&out.stdout)
+    };
+    check(env.run(&["claude", "--cswap=work", "continue work"]));
+    let log = env.log();
+    assert_eq!(args_of(&log), ["continue work"]);
+    assert!(log.contains("CSWAP_ACCOUNT=claude-1"), "{log}");
+
+    env.ok(&["shims", "on", "claude"]);
+    check(env.bare("claude", &["--cswap=work", "through the shim"]));
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-1"));
+    check(env.run(&["agy", "--cswap=agy-2,agy-1"]));
+    assert!(env.log().contains("CSWAP_ACCOUNT=agy-1"));
+
+    for args in [
+        &["agy"][..],
+        &["agy", "--cswap=agy-2"],
+        &["agy", "--cswap=2"],
+    ] {
+        let stderr = env.fails(args);
+        assert!(stderr.contains("cannot use account agy-2"), "{stderr}");
+    }
+    assert!(env.log().is_empty());
+    let list: Vec<Value> = serde_json::from_str(&check(env.run(&["list", "--json"]))).unwrap();
+    assert!(list.iter().any(|a| a["key"] == "claude-1"));
+    assert!(list.iter().any(|a| a["key"] == "agy-1"));
+    assert!(!list.iter().any(|a| a["key"] == "agy-2"));
+    assert!(check(env.run(&["usage", "claude-1", "-r"])).contains("work"));
+
+    let menu: Value = serde_json::from_str(&check(env.run(&["herdr", "menu"]))).unwrap();
+    let agy = menu
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["agent"] == "agy")
+        .unwrap();
+    assert!(agy["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["key"] != "agy-2"));
+    let live: Value = serde_json::from_str(&check(env.run(&["herdr", "ls", "--json"]))).unwrap();
+    assert_eq!(live, serde_json::json!([]));
+    let hc = env.home().join("bin/hc");
+    fs::write(&hc, "#!/bin/sh\nprintf '%s\\n' '{\"uptime_ms\":0}'\n").unwrap();
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
+    let save: Value = serde_json::from_str(&check(env.run(&["herdr", "save", "--json"]))).unwrap();
+    assert_eq!(save["wrote"], "yes");
+    assert_eq!(fs::read(corrupt).unwrap(), b"{not JSON");
+}
+
 /// A stand-in for herdr's `hc`. The terminal `t7` has the process named in
 /// `hc/pid` in front; Ctrl+C ends it, and a send puts the next agent there.
 /// With `hc/direct` the agent is the terminal's own program until it dies,
@@ -788,6 +1103,195 @@ fn herdr_terminal(env: &Env, cmdline: &str) -> u32 {
         "claude\0",
     );
     next
+}
+
+#[test]
+fn herdr_moves_and_restores_an_agy_conversation_by_id() {
+    for operation in ["switch", "restart", "restore"] {
+        let env = Env::new();
+        env.add_agy();
+        let next = herdr_terminal(&env, "agy\0--model\0gemini-4-neon\0-c\0");
+        let h = env.home();
+        let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+        let proc = h.join("proc").join(&old);
+        fs::write(proc.join("comm"), "agy\n").unwrap();
+        let source = h.join("session settings.json");
+        let secret = "source-settings-secret";
+        let body = format!(r#"{{"sessionMetadata":"{secret}"}}"#);
+        fs::write(&source, &body).unwrap();
+        let native_settings = h.join(".gemini/antigravity-cli/settings.json");
+        let managed_settings = env
+            .account_dir("agy-1")
+            .join("config_dir/antigravity-cli/settings.json");
+        for (path, name) in [
+            (&native_settings, "root-trust"),
+            (&managed_settings, "work-trust"),
+        ] {
+            fs::write(
+                path,
+                serde_json::json!({"trustedWorkspaces":[h.join(name)]}).to_string(),
+            )
+            .unwrap();
+        }
+        env.harness_settings(
+            "agy",
+            serde_json::json!({"trust_folder":true,"start_mode":"plan","sandbox":"on","sync":{"enabled":false}}),
+        );
+        let capture = h.join("replay.json");
+        let first = env
+            .cmd(&[
+                "agy",
+                "--model",
+                "gemini-4-neon",
+                "--settings",
+                source.to_str().unwrap(),
+                "-c",
+            ])
+            .current_dir(h)
+            .env("CSWAP_FAKE_REPLAY_FILE", &capture)
+            .output()
+            .unwrap();
+        assert!(first.status.success(), "{}", text(&first.stderr));
+        let first_log = env.log();
+        assert!(!first_log.contains(secret));
+        let first_args = args_of(&first_log);
+        let first_path = std::path::Path::new(
+            first_args[first_args.iter().position(|a| *a == "--settings").unwrap() + 1],
+        );
+        assert!(first_path.starts_with(env.cswap_home().join("cache")));
+        assert_eq!(
+            fs::metadata(first_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let first_settings: Value = serde_json::from_slice(&fs::read(first_path).unwrap()).unwrap();
+        assert_eq!(first_settings["sessionMetadata"], secret);
+        assert!(first_settings["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(h.join("root-trust"))));
+
+        let mut record: Value =
+            serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+        record["pid"] = serde_json::json!(old.parse::<u32>().unwrap());
+        fs::write(
+            proc.join("environ"),
+            format!("HC_TERMINAL_ID=t7\0CSWAP_LAUNCH_REPLAY={record}\0"),
+        )
+        .unwrap();
+        fs::write(
+            proc.join("cmdline"),
+            format!("agy\0{}\0", first_args.join("\0")),
+        )
+        .unwrap();
+        let presence = h.join(".gemini/antigravity-cli/presence");
+        fs::create_dir_all(&presence).unwrap();
+        let lock = presence.join(format!("{SESSION}.lock"));
+        fs::write(&lock, "").unwrap();
+        fs::create_dir(proc.join("fd")).unwrap();
+        std::os::unix::fs::symlink(&lock, proc.join("fd/3")).unwrap();
+        let next_proc = h.join("hc/next-proc");
+        fs::write(next_proc.join("comm"), "agy\n").unwrap();
+        fs::write(next_proc.join("environ"), "HC_TERMINAL_ID=t7\0").unwrap();
+        let mut cmdline = String::from("agy\0");
+        if operation == "switch" {
+            let cfg = env.account_dir("agy-1").join("config_dir");
+            cmdline.push_str(&format!("--gemini_dir={}\0", cfg.display()));
+        }
+        fs::write(next_proc.join("cmdline"), cmdline).unwrap();
+
+        let target = if operation == "switch" {
+            "agy-work"
+        } else {
+            "root"
+        };
+        let automatic_trust = operation == "switch";
+        env.harness_settings(
+            "agy",
+            serde_json::json!({"trust_folder":automatic_trust,"start_mode":"auto","sandbox":"off","sync":{"enabled":false}}),
+        );
+        let saved_json = env.ok(&["herdr", "save", "--json"]);
+        for value in [secret, "trustedWorkspaces", first_path.to_str().unwrap()] {
+            assert!(!saved_json.contains(value), "{saved_json}");
+        }
+        let saved: Value = serde_json::from_str(&saved_json).unwrap();
+        let options = saved["terminals"][0]["options"].as_array().unwrap();
+        assert_eq!(
+            options,
+            &[
+                serde_json::json!("--cswap-replay"),
+                serde_json::json!("--mode"),
+                serde_json::json!("plan"),
+                serde_json::json!("--sandbox=true"),
+                serde_json::json!("--model"),
+                serde_json::json!("gemini-4-neon"),
+                serde_json::json!("--settings"),
+                serde_json::json!(source),
+            ]
+        );
+        let command = format!(
+            "cswap agy --cswap={target} --cswap-replay --mode plan --sandbox=true --model gemini-4-neon --settings '{}' --conversation {SESSION}",
+            source.display()
+        );
+        if operation == "restore" {
+            assert_eq!(saved["terminals"][0]["session"], SESSION);
+            assert_eq!(
+                saved["terminals"][0]["resume"],
+                serde_json::json!(["--conversation", SESSION])
+            );
+            // The old terminal is an empty shell when the restore starts.
+            let _ = Command::new("kill").arg(&old).status();
+            while Command::new("kill")
+                .args(["-0", &old])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            fs::remove_dir_all(proc).unwrap();
+            let restored: Value =
+                serde_json::from_str(&env.ok(&["herdr", "restore", "--json"])).unwrap();
+            assert_eq!(restored["terminals"][0]["started"], true);
+        } else {
+            let mut args = vec!["herdr", operation, "t7"];
+            if operation == "switch" {
+                args.push(target);
+            }
+            args.push("--json");
+            let moved: Value = serde_json::from_str(&env.ok(&args)).unwrap();
+            assert_eq!(moved["resumed"], true);
+            assert_eq!(moved["started"], true);
+        }
+        let log = fs::read_to_string(h.join("hc/log")).unwrap();
+        assert!(log.contains(&command), "{operation}: {log}");
+        // The stand-in herdr logs the launch. Run those same recorded options
+        // through the wrapper to check the destination account's settings.
+        let selector = format!("--cswap={target}");
+        let mut replay_args = vec!["agy", &selector];
+        replay_args.extend(options.iter().map(|value| value.as_str().unwrap()));
+        replay_args.extend(["--conversation", SESSION]);
+        let output = env.cmd(&replay_args).current_dir(h).output().unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let log = env.log();
+        assert!(!log.contains(secret));
+        let args = args_of(&log);
+        assert!(args.windows(2).any(|a| a == ["--mode", "plan"]));
+        assert!(args.contains(&"--sandbox=true"));
+        let path = Path::new(args[args.iter().position(|a| *a == "--settings").unwrap() + 1]);
+        if automatic_trust {
+            assert_ne!(path, first_path);
+            let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let trusted = settings["trustedWorkspaces"].as_array().unwrap();
+            assert!(trusted.contains(&serde_json::json!(h.join("work-trust"))));
+            assert!(!trusted.contains(&serde_json::json!(h.join("root-trust"))));
+            assert_eq!(settings["sessionMetadata"], secret);
+        } else {
+            assert_eq!(path, source);
+        }
+        assert_eq!(fs::read_to_string(&source).unwrap(), body);
+        let _ = Command::new("kill").arg(next.to_string()).status();
+    }
 }
 
 #[test]

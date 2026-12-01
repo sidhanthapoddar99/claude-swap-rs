@@ -132,11 +132,22 @@ fn resolve<'a>(
             Ok((reg.get(&key).context("picked account vanished")?, None))
         }
         Selector::Named(names) => {
-            let found: Vec<&Account> = names
-                .iter()
-                .map(|n| reg.find(h, n))
-                .collect::<Result<_>>()?;
-            let first = *found.first().context("`--cswap=` needs an account")?;
+            let mut found = Vec::new();
+            let mut unreadable = None;
+            for name in names {
+                match reg.find(h, name) {
+                    Ok(account) => found.push(account),
+                    Err(error) if error.is::<crate::store::UnreadableAccount>() => {
+                        unreadable.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some(&first) = found.first() else {
+                return Err(
+                    unreadable.unwrap_or_else(|| anyhow::anyhow!("`--cswap=` needs an account"))
+                );
+            };
             if found.len() == 1 {
                 return Ok((first, None));
             }
@@ -194,8 +205,9 @@ fn announce(acc: &Account, via: Via, note: Option<&str>, settings: &Settings) {
 
 /// `cswap <harness> [args…]`: decide the account and become the agent.
 pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
-    let (flag, rest) = split_args(args);
-    let hs = HarnessSettings::load(h)?;
+    let (flag, mut rest) = split_args(args);
+    let mut hs = HarnessSettings::load(h)?;
+    crate::harness::launch::restore_defaults(&mut hs, &mut rest);
     let env_var = format!("CSWAP_{}", h.id().to_uppercase());
     let from_env = std::env::var(&env_var)
         .ok()
@@ -234,7 +246,10 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
         // A stored default that no longer resolves (the account was removed by
         // hand) must not lock the user out of the agent: fall back to its
         // default login.
-        Err(e) if matches!(via, Via::Default | Via::Env) => {
+        Err(e)
+            if matches!(via, Via::Default | Via::Env)
+                && !e.is::<crate::store::UnreadableAccount>() =>
+        {
             let native = reg
                 .of(h)
                 .find(|a| a.is_native())
@@ -311,7 +326,7 @@ fn launch(
     let mut cmd = Command::new(&bin);
     manage::apply_env(&mut cmd, &acc);
     cmd.env(crate::shim::GUARD, format!("{}:{now}", depth + 1));
-    cmd.args(args);
+    crate::harness::launch::apply(&mut cmd, &acc, hs, args)?;
     sessions::register(&acc.key());
     match platform::become_program(cmd)? {}
 }

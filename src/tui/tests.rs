@@ -31,6 +31,30 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
     out
 }
 
+#[test]
+fn the_dashboard_opens_with_healthy_accounts_when_one_file_is_corrupt() {
+    let sb = Sandbox::new();
+    sb.native(Harness::Claude);
+    let account = crate::manage::create(Harness::Claude, "work").unwrap();
+    sb.login(&account);
+    let dir = crate::paths::account_dir("agy-2");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.json"), "{bad").unwrap();
+
+    let (mut app, _rx) = app();
+    assert!(app.reg.get("claude-1").is_some());
+    assert!(app.all.get("agy-2").is_none());
+    assert_eq!(app.all.next_id(Harness::Agy), 3);
+    assert!(app
+        .derived
+        .checks
+        .iter()
+        .any(|check| check.title == "agy-2 was skipped"));
+    app.dispatch(Action::Go(Page::Accounts));
+    let text = screen(&mut app, 84, 22);
+    assert!(text.contains("work"), "{text}");
+}
+
 fn key(app: &mut App, code: KeyCode) {
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
@@ -47,6 +71,158 @@ fn show(name: &str, text: &str) {
     if std::env::var_os("CSWAP_SHOW").is_some() {
         println!("──── {name}\n{text}");
     }
+}
+
+#[test]
+fn antigravity_groups_fit_the_narrow_usage_and_accounts_columns() {
+    let sb = Sandbox::new();
+    let mut agy = crate::manage::create(Harness::Agy, "agy-work").unwrap();
+    sb.login(&agy);
+    let now = chrono::Utc::now();
+    let mut snap = crate::harness::agy::parse(
+        include_str!("../../tests/fixtures/agy-usage.json"),
+        "2026-12-01T08:55:00Z".parse().unwrap(),
+    )
+    .unwrap()
+    .0;
+    for w in &mut snap.windows {
+        w.resets_at = w
+            .window_secs
+            .filter(|_| w.resets_at.is_some())
+            .map(|secs| now + chrono::Duration::seconds(secs / 2));
+    }
+    snap.fetched_at = now;
+    agy.update(|m| m.refresh.data = Some(snap)).unwrap();
+    let (mut app, _rx) = app();
+    for page in [Page::Usage, Page::Accounts] {
+        app.dispatch(Action::Go(page));
+        let text = screen(&mut app, 84, 22);
+        show(&format!("Antigravity {page:?}"), &text);
+        let other = if page == Page::Accounts {
+            "C/GPT"
+        } else {
+            "Claude & GPT"
+        };
+        let week = format!("{other} wk");
+        let session = format!("{other} 5h");
+        for label in ["Gemini wk", "Gemini 5h", &week, &session] {
+            assert!(text.contains(label), "{text}");
+        }
+        for row in text
+            .lines()
+            .filter(|l| l.contains(&week) || l.contains(&session))
+        {
+            assert!(row.contains("0%") && !row.contains("reset"), "{row}");
+        }
+        assert!(text.contains("m models"), "{text}");
+        key(&mut app, KeyCode::Char('m'));
+        let models = screen(&mut app, 84, 22);
+        for name in [
+            "Gemini",
+            "Claude & GPT",
+            "Gemini 4 Neon",
+            "Orchestrator (Neon)",
+            "Claude Opus 5.5",
+            "Claude Sonnet 5.5",
+        ] {
+            assert!(models.contains(name), "{models}");
+        }
+        key(&mut app, KeyCode::Esc);
+    }
+    // A longer list still reaches the second group without a taller terminal.
+    agy.update(|m| {
+        let models = &mut m.refresh.data.as_mut().unwrap().quota_groups[0].models;
+        models.extend((0..20).map(|i| format!("Gemini variant {i}")));
+    })
+    .unwrap();
+    app.reload();
+    key(&mut app, KeyCode::Char('m'));
+    let initial = screen(&mut app, 84, 22);
+    assert!(
+        initial.contains("↑↓ scroll") && !initial.contains("Claude Sonnet 5.5"),
+        "{initial}"
+    );
+    key(&mut app, KeyCode::PageDown);
+    key(&mut app, KeyCode::PageDown);
+    let after_scroll = screen(&mut app, 84, 22);
+    assert!(after_scroll.contains("Claude Sonnet 5.5"), "{after_scroll}");
+    key(&mut app, KeyCode::Esc);
+
+    app.dispatch(Action::Go(Page::Overview));
+    let overview = screen(&mut app, ui::MIN_W, ui::MIN_H);
+    assert!(
+        overview.contains("agy-work") && !overview.contains("1970"),
+        "{overview}"
+    );
+}
+
+#[test]
+fn antigravity_analytics_keeps_the_same_quota_when_the_headline_changes() {
+    use crate::model::{QuotaGroup, Snapshot, Window, WindowKind};
+    use chrono::{Duration, Utc};
+
+    let sb = Sandbox::new();
+    let mut agy = crate::manage::create(Harness::Agy, "agy-work").unwrap();
+    sb.login(&agy);
+    let now = Utc::now();
+    let reset = now + Duration::days(3);
+    let snap = |hours_ago, gemini_used, other_used| {
+        let window = |label: &str, used, lead| Window {
+            label: label.into(),
+            kind: if lead {
+                WindowKind::Weekly
+            } else {
+                WindowKind::WeeklyScoped
+            },
+            used_pct: used,
+            resets_at: Some(reset),
+            window_secs: Some(7 * 86400),
+        };
+        let gemini_leads = gemini_used > other_used;
+        let mut snap = Snapshot::new(vec![
+            window("Gemini", gemini_used, gemini_leads),
+            window("Claude & GPT", other_used, !gemini_leads),
+        ]);
+        snap.fetched_at = now - Duration::hours(hours_ago);
+        snap.quota_groups = ["Gemini", "Claude & GPT"]
+            .into_iter()
+            .map(|label| QuotaGroup {
+                label: label.into(),
+                models: Vec::new(),
+            })
+            .collect();
+        snap
+    };
+    let mut unlabelled = snap(18, 5.0, 6.0);
+    unlabelled.quota_groups.clear();
+    crate::history::record(&agy.key(), &unlabelled);
+    crate::history::record(&agy.key(), &snap(12, 40.0, 39.0));
+    let current = snap(0, 41.0, 97.0);
+    assert_eq!(current.weekly().unwrap().label, "Claude & GPT");
+    crate::history::record(&agy.key(), &current);
+    agy.update(|m| m.refresh.data = Some(current)).unwrap();
+
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Analytics));
+    let samples = &app.history[&agy.key()];
+    assert_eq!(
+        samples.iter().map(|s| s.week).collect::<Vec<_>>(),
+        [Some(40.0), Some(41.0)]
+    );
+    assert!(samples
+        .iter()
+        .all(|s| s.quota_group.as_deref() == Some("Gemini") && s.week_reset == Some(reset)));
+    assert_eq!(crate::history::burn_per_day(samples, 24, now), Some(2.0));
+    let screen = screen(&mut app, 132, 40);
+    let row = screen
+        .lines()
+        .find(|line| line.contains("agy-work") && line.contains("2.0%"))
+        .unwrap();
+    assert!(row.contains("41%") && !row.contains("97%"), "{screen}");
+    assert!(
+        screen.contains("41% used") && !screen.contains("runs out"),
+        "{screen}"
+    );
 }
 
 #[test]
@@ -759,6 +935,31 @@ fn settings_change_on_disk() {
     app.sel[Page::Settings.index()] = rows.len() - 1;
     let text = screen(&mut app, ui::MIN_W, ui::MIN_H);
     assert!(text.contains("GROK BUILD"), "{text}");
+}
+
+#[test]
+fn the_harness_settings_save_session_defaults() {
+    let _sb = Sandbox::new();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(1));
+    use crate::tui::pages::settings::{rows, Id};
+    let h = Harness::Codex;
+    let row = |app: &App, id| rows(app).iter().position(|r| r.id == Some(id)).unwrap();
+    for id in [Id::TrustFolder(h), Id::StartMode(h), Id::Sandbox(h)] {
+        app.sel[Page::Settings.index()] = row(&app, id);
+        key(&mut app, KeyCode::Enter);
+    }
+    let settings = crate::store::HarnessSettings::load(h).unwrap();
+    assert!(settings.trust_folder);
+    assert_eq!(settings.start_mode.as_deref(), Some("on-request"));
+    assert_eq!(settings.sandbox.as_deref(), Some("read-only"));
+    app.sel[Page::Settings.index()] = row(&app, Id::Sandbox(h));
+    key(&mut app, KeyCode::Left);
+    assert_eq!(
+        crate::store::HarnessSettings::load(h).unwrap().sandbox,
+        None
+    );
 }
 
 #[test]

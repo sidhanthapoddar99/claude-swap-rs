@@ -140,6 +140,7 @@ pub enum Action {
     /// Make an account for the login an agent's root holds.
     NewFromRoot(String),
     AccountMenu(String),
+    QuotaModels(String),
     Login(String),
     DoLogin(String),
     Remove(String),
@@ -283,6 +284,11 @@ pub enum Modal {
     Info {
         title: String,
         body: Vec<String>,
+    },
+    Models {
+        title: String,
+        body: Vec<String>,
+        offset: usize,
     },
 }
 
@@ -502,9 +508,7 @@ impl App {
         let now = Utc::now();
         let mut d = Derived::default();
         (d.logged_in, d.local) = crate::view::facts(&mut self.all);
-        self.reg = Registry {
-            accounts: self.all.profiles().cloned().collect(),
-        };
+        self.reg = Registry::from_accounts(self.all.profiles().cloned().collect());
         for h in Harness::ALL {
             let accounts: Vec<&Account> = self.reg.of(h).collect();
             d.picks
@@ -549,7 +553,11 @@ impl App {
             .reg
             .accounts
             .iter()
-            .map(|a| (a.key(), history::load(&a.key())))
+            .map(|a| {
+                let key = a.key();
+                let samples = history::for_snapshot(&key, a.snapshot());
+                (key, samples)
+            })
             .collect();
     }
 
@@ -1039,6 +1047,9 @@ impl App {
             ('n', Some(k)) if on_account => self.dispatch(Action::AddGrant(k)),
             ('x', Some(k)) if on_account => self.dispatch(Action::Remove(k)),
             ('u', Some(k)) if on_account => self.dispatch(Action::Refresh(k)),
+            ('m', Some(k)) if matches!(self.page, Page::Accounts | Page::Usage) => {
+                self.dispatch(Action::QuotaModels(k))
+            }
             _ => {}
         }
     }
@@ -1063,6 +1074,7 @@ impl App {
         let list = match &mut self.modal {
             Some(Modal::Choice { items, sel, .. }) => Some((items.len(), sel)),
             Some(Modal::Ticks { items, sel, .. }) => Some((items.len(), sel)),
+            Some(Modal::Models { body, offset, .. }) => Some((body.len(), offset)),
             _ => None,
         };
         if let Some((n, sel)) = list {
@@ -1078,6 +1090,14 @@ impl App {
         let Some(modal) = &mut self.modal else { return };
         match modal {
             Modal::Info { .. } => self.modal = None,
+            Modal::Models { .. } => match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.modal = None,
+                KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
+                KeyCode::PageUp => self.scroll(-8),
+                KeyCode::PageDown => self.scroll(8),
+                _ => {}
+            },
             Modal::Confirm { danger, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.dispatch(Action::ModalOk),
                 KeyCode::Enter if !*danger => self.dispatch(Action::ModalOk),
@@ -1428,6 +1448,7 @@ impl App {
             ),
             Action::NewFromRoot(key) => self.new_from_root(&key),
             Action::AccountMenu(key) => self.account_menu(&key),
+            Action::QuotaModels(key) => self.quota_models(&key),
             Action::Login(key) => self.login(&key),
             Action::DoLogin(key) => {
                 self.modal = None;
@@ -1696,16 +1717,13 @@ impl App {
             .map(|(i, h)| {
                 let installed = self.derived.bins.get(&h).is_some_and(|b| b.is_some());
                 let count = self.reg.of(h).filter(|a| !a.is_native()).count();
-                let mut detail = if !installed {
+                let detail = if !installed {
                     format!("`{}` is not installed", h.spec().bins[0])
                 } else if count == 0 {
                     "no accounts yet".to_string()
                 } else {
                     format!("{count} account{}", if count == 1 { "" } else { "s" })
                 };
-                if h.spec().experimental && installed {
-                    detail.push_str(" · experimental");
-                }
                 ChoiceItem {
                     heading: None,
                     label: h.name().to_string(),
@@ -2037,6 +2055,25 @@ impl App {
         });
     }
 
+    fn quota_models(&mut self, key: &str) {
+        let Some(acc) = self.all.get(key) else { return };
+        let Some(snap) = acc.snapshot() else { return };
+        let body: Vec<_> = snap
+            .model_groups()
+            .flat_map(|group| {
+                std::iter::once(group.label.clone())
+                    .chain(group.models.iter().map(|model| format!("  {model}")))
+            })
+            .collect();
+        if !body.is_empty() {
+            self.modal = Some(Modal::Models {
+                title: format!("Models · {}", acc.title()),
+                body,
+                offset: 0,
+            });
+        }
+    }
+
     fn account_menu(&mut self, key: &str) {
         let Some(acc) = self.all.get(key) else { return };
         if acc.is_native() {
@@ -2073,6 +2110,21 @@ impl App {
                 Action::AddGrant(k.clone()),
             ),
         ];
+        if acc
+            .snapshot()
+            .is_some_and(|snap| snap.model_groups().next().is_some())
+        {
+            usage.insert(
+                1,
+                item(
+                    "Models by quota group",
+                    "",
+                    'm',
+                    true,
+                    Action::QuotaModels(k.clone()),
+                ),
+            );
+        }
         if !acc.meta.grants.is_empty() {
             usage.push(item(
                 "Clear hand-noted resets",

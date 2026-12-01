@@ -1,7 +1,6 @@
-//! Google Antigravity CLI (`agy`). Experimental.
+//! Google Antigravity CLI (`agy`).
 //!
-//! Checked against agy 1.5.5, with two parts that could not be exercised
-//! without a live login and are marked below.
+//! Checked against agy 1.5.
 //!
 //! - There is no env var that moves agy's state. The undocumented flag
 //!   `--gemini_dir=<absolute path>` moves the whole `~/.gemini` tree, so a
@@ -15,8 +14,8 @@
 //!   the documented fallback but UNVERIFIED here.
 //! - Usage is asked of agy itself (`agy -p "/usage" --output-format json`),
 //!   which the vendor says spends no quota. So cswap never reads or renews an
-//!   Antigravity token. The shape of that JSON is UNVERIFIED: the reader below
-//!   looks for quota buckets wherever they are, in either naming style.
+//!   Antigravity token for usage. The JSON lists model groups and their quota
+//!   buckets under `command.data.groups`. Older bucket shapes are also read.
 //!
 //! A fresh config dir makes agy run its self-updater, which replaces the shared
 //! binary, so every cswap launch sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`
@@ -32,7 +31,7 @@ use std::time::Instant;
 
 use super::{rfc3339, unix, Fetched, Harness, Local, Spec};
 use crate::http::{Fetch, FetchError, Why};
-use crate::model::{Credits, Snapshot, Window, WindowKind};
+use crate::model::{Credits, QuotaGroup, Snapshot, Window, WindowKind};
 use crate::store::{HarnessSettings, Identity};
 use crate::{fsx, paths};
 
@@ -45,7 +44,6 @@ pub const SPEC: Spec = Spec {
     home_env: None,
     home_flag: Some("--gemini_dir="),
     nested: &["antigravity-cli", "antigravity-cli/cache"],
-    experimental: true,
     native: ".gemini",
     private: &[
         "antigravity-cli/antigravity-oauth-token",
@@ -270,11 +268,32 @@ fn time(v: &Value) -> Option<DateTime<Utc>> {
     }
 }
 
+fn is_unused(reset: Option<DateTime<Utc>>) -> bool {
+    reset == unix(0)
+}
+
+/// Versions that stored the epoch as a date can still have it in their cache.
+pub(crate) fn clear_unused_windows(snapshot: &mut Snapshot) {
+    for window in &mut snapshot.windows {
+        if is_unused(window.resets_at) {
+            window.resets_at = None;
+            window.used_pct = 0.0;
+        }
+    }
+}
+
 struct Bucket {
     label: String,
     window: String,
     used_pct: f64,
     resets_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Default)]
+struct Quota {
+    buckets: Vec<Bucket>,
+    groups: Vec<QuotaGroup>,
+    legacy_models: Vec<String>,
 }
 
 /// A group's name as a short label: `Gemini Models` is `Gemini`, and
@@ -295,7 +314,8 @@ fn tidy(name: &str) -> String {
 fn bucket(v: &Value, owner: Option<&str>, fallback: Option<&str>) -> Option<Bucket> {
     let quota = get(v, &["quotaInfo", "quota_info"]).unwrap_or(v);
     let fraction = get(quota, &["remainingFraction", "remaining_fraction"])
-        .and_then(|f| f.as_f64().or_else(|| f.as_str()?.parse().ok()))?;
+        .and_then(|f| f.as_f64().or_else(|| f.as_str()?.parse().ok()))
+        .filter(|f| f.is_finite())?;
     if get(v, &["disabled"]).and_then(Value::as_bool) == Some(true) {
         return None;
     }
@@ -305,33 +325,73 @@ fn bucket(v: &Value, owner: Option<&str>, fallback: Option<&str>) -> Option<Buck
         .or_else(|| text(v, &["modelId", "model_id", "bucketId", "bucket_id", "name"]))
         .or_else(|| fallback.map(String::from))
         .unwrap_or_else(|| "quota".to_string());
+    // agy uses Unix epoch for a window that has not started.
+    let reset = get(quota, &["resetTime", "reset_time"]).and_then(time);
+    let unused = is_unused(reset);
     Some(Bucket {
         label,
         window: text(v, &["window", "refreshWindowLabel", "refresh_window_label"])
             .unwrap_or_default(),
-        used_pct: ((1.0 - fraction) * 100.0).clamp(0.0, 100.0),
-        resets_at: get(quota, &["resetTime", "reset_time"]).and_then(time),
+        used_pct: if unused {
+            0.0
+        } else {
+            ((1.0 - fraction) * 100.0).clamp(0.0, 100.0)
+        },
+        resets_at: reset.filter(|_| !unused),
     })
 }
 
+fn group_models(v: &Value) -> Vec<String> {
+    let Some((heading, models)) = v
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(|s| s.split_once(':'))
+    else {
+        return Vec::new();
+    };
+    if !heading
+        .trim()
+        .eq_ignore_ascii_case("Models within this group")
+    {
+        return Vec::new();
+    }
+    models
+        .split(',')
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 /// Collect every object that looks like a quota bucket, wherever it sits.
-fn walk(v: &Value, group: Option<&str>, out: &mut Vec<Bucket>) {
+fn walk(v: &Value, group: Option<&str>, out: &mut Quota) {
     match v {
         Value::Array(items) => items.iter().for_each(|i| walk(i, group, out)),
         Value::Object(map) => {
             // What agy 1.5 prints: groups of models, each with its buckets.
             if let Some(Value::Array(items)) = get(v, &["buckets"]) {
                 let owner = text(v, &["displayName", "display_name", "name"]).map(|n| tidy(&n));
+                let start = out.buckets.len();
                 for item in items {
-                    match bucket(item, owner.as_deref(), group) {
-                        Some(b) => out.push(b),
-                        None => walk(item, owner.as_deref().or(group), out),
+                    if let Some(b) = bucket(item, owner.as_deref(), group) {
+                        out.buckets.push(b);
+                    } else {
+                        walk(item, owner.as_deref().or(group), out);
                     }
+                }
+                if let Some(label) = owner.filter(|label| {
+                    out.buckets[start..].iter().any(|b| b.label == *label)
+                        && !out.groups.iter().any(|g| g.label == *label)
+                }) {
+                    out.groups.push(QuotaGroup {
+                        label,
+                        models: group_models(v),
+                    });
                 }
                 return;
             }
             if let Some(b) = bucket(v, None, group) {
-                out.push(b);
+                out.buckets.push(b);
                 return;
             }
             let name = text(v, &["displayName", "display_name"]);
@@ -346,7 +406,10 @@ fn walk(v: &Value, group: Option<&str>, out: &mut Vec<Bucket>) {
                 match child {
                     Value::Object(inner) if key == "models" => {
                         for (id, m) in inner {
+                            let start = out.buckets.len();
                             walk(m, Some(id), out);
+                            out.legacy_models
+                                .extend(out.buckets[start..].iter().map(|b| b.label.clone()));
                         }
                     }
                     _ => walk(child, g, out),
@@ -425,8 +488,13 @@ pub(crate) fn parse(stdout: &str, now: DateTime<Utc>) -> Fetch<(Snapshot, Local)
         ));
     }
     let doc = Value::Array(docs);
-    let mut buckets = Vec::new();
-    walk(&doc, None, &mut buckets);
+    let mut quota = Quota::default();
+    walk(&doc, None, &mut quota);
+    let Quota {
+        buckets,
+        mut groups,
+        mut legacy_models,
+    } = quota;
     if buckets.is_empty() {
         return Err(FetchError::new(
             Why::Shape,
@@ -434,13 +502,21 @@ pub(crate) fn parse(stdout: &str, now: DateTime<Utc>) -> Fetch<(Snapshot, Local)
         ));
     }
 
-    // Antigravity also meters the Claude and GPT models it offers, as a
-    // group of their own. Only its own Gemini limits are shown. When no group
-    // names Gemini, everything is kept rather than showing nothing.
-    let gemini = |b: &Bucket| b.label.to_lowercase().contains("gemini");
-    if buckets.iter().any(gemini) {
-        buckets.retain(gemini);
+    // Gemini is agy's own pool. A different group's limit doesn't stop it.
+    let gemini = |label: &str| label.to_ascii_lowercase().contains("gemini");
+    // The older models map has per-model quotas without group descriptions.
+    // Keep the models separate so an exhausted non-Gemini quota can't block
+    // Gemini or take over its history.
+    if groups.is_empty() && legacy_models.iter().any(|label| gemini(label)) {
+        legacy_models.sort();
+        legacy_models.dedup();
+        groups.extend(legacy_models.into_iter().map(|label| QuotaGroup {
+            label,
+            models: Vec::new(),
+        }));
     }
+    // Keep the vendor's order when it doesn't name a Gemini group.
+    groups.sort_by_key(|g| !gemini(&g.label));
 
     let mut windows: Vec<Window> = buckets
         .iter()
@@ -457,32 +533,36 @@ pub(crate) fn parse(stdout: &str, now: DateTime<Utc>) -> Fetch<(Snapshot, Local)
         .collect();
     // Antigravity meters each group of models on its own. The fullest weekly
     // bucket stands for the account and the others are shown as scoped
-    // limits, each under its group's name. Of the short windows only the
-    // fullest is kept: it is the one that can stop you.
-    for (kind, short) in [(WindowKind::Weekly, "week"), (WindowKind::Session, "5h")] {
+    // limits, each under its group's name. Every short bucket is kept too.
+    for (kind, scoped, short) in [
+        (WindowKind::Weekly, WindowKind::WeeklyScoped, "week"),
+        (WindowKind::Session, WindowKind::SessionScoped, "5h"),
+    ] {
         let of_kind: Vec<usize> = (0..windows.len())
             .filter(|i| windows[*i].kind == kind)
             .collect();
-        let Some(lead) = of_kind
-            .iter()
-            .copied()
-            .max_by(|a, b| windows[*a].used_pct.total_cmp(&windows[*b].used_pct))
-        else {
+        let Some(lead) = of_kind.iter().copied().max_by(|&a, &b| {
+            let (a, b) = (&windows[a], &windows[b]);
+            let active = |w: &Window| w.resets_at.is_some_and(|at| at > now);
+            let preferred = |w: &Window| groups.first().is_some_and(|g| g.label == w.label);
+            a.used_now(now)
+                .total_cmp(&b.used_now(now))
+                .then_with(|| active(a).cmp(&active(b)))
+                .then_with(|| preferred(a).cmp(&preferred(b)))
+        }) else {
             continue;
         };
-        if of_kind.len() == 1 || kind == WindowKind::Session {
+        if of_kind.len() == 1 && groups.is_empty() {
             windows[lead].label = short.to_string();
         }
-        for i in of_kind.into_iter().rev().filter(|i| *i != lead) {
-            if kind == WindowKind::Session {
-                windows.remove(i);
-            } else {
-                windows[i].kind = WindowKind::WeeklyScoped;
+        for i in of_kind {
+            if i != lead || (kind == WindowKind::Session && !groups.is_empty()) {
+                windows[i].kind = scoped;
             }
         }
     }
     windows.sort_by_key(|w| match w.kind {
-        WindowKind::Session => 0,
+        WindowKind::Session | WindowKind::SessionScoped => 0,
         WindowKind::Daily => 1,
         WindowKind::Weekly => 2,
         WindowKind::Monthly => 3,
@@ -492,6 +572,7 @@ pub(crate) fn parse(stdout: &str, now: DateTime<Utc>) -> Fetch<(Snapshot, Local)
 
     let mut snapshot = Snapshot::new(windows);
     snapshot.fetched_at = now;
+    snapshot.quota_groups = groups;
     if let Some(balance) = find_number(
         &doc,
         &[
@@ -557,7 +638,7 @@ mod tests {
         assert_eq!(local.plan.as_deref(), Some("Google AI Pro"));
         assert_eq!(snap.session().unwrap().used_pct, 25.0);
         let w = snap.weekly().unwrap();
-        assert_eq!((w.label.as_str(), w.used_pct.round()), ("week", 60.0));
+        assert_eq!((w.label.as_str(), w.used_pct.round()), ("Gemini Pro", 60.0));
         assert_eq!(w.window_secs, Some(604800));
     }
 
@@ -581,39 +662,52 @@ mod tests {
 
     #[test]
     fn groups_of_models_as_agy_prints_them() {
-        let now = Utc::now();
-        let t = |hours: i64| (now + Duration::hours(hours)).to_rfc3339();
-        // The shape of `agy -p /usage --output-format json`, agy 1.5.
-        let doc = json!({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
-            {"name": "Gemini Models", "buckets": [
-                {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
-                 "remaining_fraction": 0.98, "reset_time": t(80)},
-                {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
-                 "remaining_fraction": 1, "reset_time": t(4)}
-            ]},
-            {"name": "Claude and GPT models", "buckets": [
-                {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
-                 "remaining_fraction": 1, "reset_time": t(160)},
-                {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
-                 "remaining_fraction": 0.5, "reset_time": t(4)}
-            ]}
-        ]}}});
-        let (snap, _) = parse(&doc.to_string(), now).unwrap();
-        let seen: Vec<(WindowKind, &str, f64)> = snap
+        let now = rfc3339("2026-12-01T08:55:00Z").unwrap();
+        let raw = include_str!("../../tests/fixtures/agy-usage.json");
+        let (snap, local) = parse(raw, now).unwrap();
+        let seen: Vec<_> = snap
             .windows
             .iter()
-            .map(|w| (w.kind, w.label.as_str(), w.used_pct.round()))
+            .map(|w| {
+                (
+                    w.kind,
+                    w.label.as_str(),
+                    (w.used_pct * 100.0).round() as u32,
+                )
+            })
             .collect();
         assert_eq!(
             seen,
             [
-                (WindowKind::Session, "5h", 0.0),
-                (WindowKind::Weekly, "week", 2.0),
-            ],
-            "the Claude and GPT group is left out"
+                (WindowKind::SessionScoped, "Gemini", 207),
+                (WindowKind::SessionScoped, "Claude & GPT", 0),
+                (WindowKind::Weekly, "Gemini", 52),
+                (WindowKind::WeeklyScoped, "Claude & GPT", 0),
+            ]
         );
+        for w in snap.windows.iter().filter(|w| w.label == "Claude & GPT") {
+            assert_eq!(w.resets_at, None);
+            assert!(!w.rolled_over(now));
+        }
+        assert_eq!(snap.quota_groups[0].models.len(), 4);
+        assert_eq!(
+            snap.quota_groups[1].models,
+            ["Claude Opus 5.5", "Claude Sonnet 5.5"]
+        );
+        assert!(local.plan.is_none());
+        assert!(snap.grants.is_empty());
         assert_eq!(tidy("Gemini Models"), "Gemini");
         assert_eq!(tidy("models"), "models");
+    }
+
+    #[test]
+    fn model_descriptions_are_optional() {
+        assert!(group_models(&json!({"description": "See quota for each model"})).is_empty());
+        assert!(group_models(&json!({"description": 4})).is_empty());
+        assert_eq!(
+            group_models(&json!({"description": " models within this group : Opus,  , Sonnet "})),
+            ["Opus", "Sonnet"]
+        );
     }
 
     #[test]
@@ -627,6 +721,38 @@ mod tests {
         let w = snap.weekly().unwrap();
         assert_eq!(w.used_pct, 50.0);
         assert!(w.resets_at.is_some());
+    }
+
+    #[test]
+    fn legacy_claude_quota_can_be_the_headline_without_blocking_gemini() {
+        let now = Utc::now();
+        let reset = (now + Duration::days(6)).timestamp();
+        let raw = json!({"models": {
+            "gemini-3-pro": {"quotaInfo": {"remainingFraction": 0.5, "resetTime": {"seconds": reset}}},
+            "claude-sonnet": {"quotaInfo": {"remainingFraction": 0, "resetTime": {"seconds": reset}}}
+        }});
+        let (snap, _) = parse(&raw.to_string(), now).unwrap();
+        assert_eq!(snap.weekly().unwrap().label, "claude-sonnet");
+        let gemini = snap.selection_weekly().unwrap();
+        assert_eq!(
+            (gemini.label.as_str(), gemini.used_pct),
+            ("gemini-3-pro", 50.0)
+        );
+        assert!(snap.blocking(now).is_none());
+
+        let sb = crate::testutil::Sandbox::new();
+        let mut account = crate::store::Account {
+            harness: Harness::Agy,
+            meta: crate::store::AccountMeta {
+                id: 1,
+                ..Default::default()
+            },
+        };
+        sb.login(&account);
+        account.meta.refresh.data = Some(snap);
+        let pick =
+            crate::suggest::best(&[&account], &crate::store::Settings::default(), now).unwrap();
+        assert_eq!(pick.key, "agy-1");
     }
 
     #[test]
@@ -652,3 +778,5 @@ mod tests {
         assert!(l.token_expires.is_some());
     }
 }
+
+pub(super) mod launch;

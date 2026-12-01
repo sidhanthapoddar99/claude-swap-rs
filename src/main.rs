@@ -412,15 +412,7 @@ fn help(p: &Paint) -> String {
     out.push('\n');
     out.push_str(&head("AGENTS"));
     for a in Harness::ALL {
-        let note = if a.spec().experimental {
-            "  (experimental)"
-        } else {
-            ""
-        };
-        out.push_str(&row(
-            a.spec().bins[0],
-            &format!("{}{}", a.name(), p.dim(note)),
-        ));
+        out.push_str(&row(a.spec().bins[0], a.name()));
     }
     out.push_str("\n  Everything after the agent's name goes to the agent untouched, except:\n");
     for (flag, what) in wrap::FLAGS {
@@ -434,7 +426,7 @@ fn help(p: &Paint) -> String {
                 ("list", "every account and its state"),
                 ("root", "the agents' own logins"),
                 ("ps", "which agents are running, on which account"),
-                ("usage [account]", "weekly limits and when they reset"),
+                ("usage [account]", "usage limits and when they reset"),
                 ("resets", "spare resets and what resets when (view only)"),
                 ("suggest [agent]", "which account to use next, and why"),
             ],

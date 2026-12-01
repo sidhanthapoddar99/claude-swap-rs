@@ -373,6 +373,19 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                 label: "set default",
                 action: Action::SetDefault(k.clone()),
             });
+            if matches!(app.page, Page::Accounts | Page::Usage)
+                && app
+                    .reg
+                    .get(k)
+                    .and_then(|acc| acc.snapshot())
+                    .is_some_and(|snap| snap.model_groups().next().is_some())
+            {
+                chips.push(Chip {
+                    key: "m",
+                    label: "models",
+                    action: Action::QuotaModels(k.clone()),
+                });
+            }
             if app.page == Page::Accounts {
                 chips.push(Chip {
                     key: "l",
@@ -894,7 +907,7 @@ fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
                 t,
             );
         }
-        Modal::Info { title, body } => {
+        Modal::Info { title, body } | Modal::Models { title, body, .. } => {
             let w = body
                 .iter()
                 .map(|l| width(l))
@@ -905,10 +918,24 @@ fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
             let rect = dialog(f, screen, w, body.len() as u16 + 5);
             hits.add(rect, Action::ModalCancel);
             let inner = card(f, rect, title, t, Some(t.accent()));
+            let max_lines = inner.height.saturating_sub(2) as usize;
+            let (body, footer) = match modal {
+                Modal::Models { offset, .. } => (
+                    &body[*offset..(*offset + max_lines).min(body.len())],
+                    if body.len() > max_lines {
+                        "↑↓ scroll · esc close"
+                    } else {
+                        "esc close"
+                    },
+                ),
+                _ => (body.as_slice(), "any key closes"),
+            };
             let lines: Vec<Line> = std::iter::once(Line::default())
                 .chain(body.iter().map(|l| {
                     // A line with no indent is a section heading.
-                    let heading = !l.starts_with(' ') && !l.is_empty() && body.len() > 6;
+                    let heading = !l.starts_with(' ')
+                        && !l.is_empty()
+                        && (matches!(modal, Modal::Models { .. }) || body.len() > 6);
                     Line::from(Span::styled(
                         l.clone(),
                         if heading {
@@ -921,7 +948,7 @@ fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
                 .collect();
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
             f.render_widget(
-                Paragraph::new(Span::styled("any key closes", t.s_faint())),
+                Paragraph::new(Span::styled(footer, t.s_faint())),
                 Rect::new(inner.x, rect.y + rect.height - 2, inner.width, 1),
             );
         }

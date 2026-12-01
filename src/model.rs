@@ -10,12 +10,15 @@ use serde::{Deserialize, Serialize};
 pub enum WindowKind {
     /// The short rolling window (5 hours on Claude and Codex).
     Session,
+    /// A short rolling window for one model group.
+    SessionScoped,
     /// The account-wide weekly limit.
     Weekly,
     /// A weekly limit for one model or one feature.
     WeeklyScoped,
     Daily,
     Monthly,
+    #[serde(other)]
     Other,
 }
 
@@ -35,6 +38,7 @@ impl WindowKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Window {
+    #[serde(flatten, with = "window_kind_wire")]
     pub kind: WindowKind,
     /// Short label, such as `5h`, `week`, `Opus`.
     pub label: String,
@@ -47,13 +51,52 @@ pub struct Window {
     pub window_secs: Option<i64>,
 }
 
+mod window_kind_wire {
+    use super::WindowKind;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct StoredKind {
+        kind: WindowKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session_scoped: bool,
+    }
+
+    // 1.5 can still read a scoped short window as Other. It ignores the
+    // extra field, while 1.6 can recover the specific kind.
+    pub fn serialize<S: Serializer>(kind: &WindowKind, serializer: S) -> Result<S::Ok, S::Error> {
+        let session_scoped = *kind == WindowKind::SessionScoped;
+        StoredKind {
+            kind: if session_scoped {
+                WindowKind::Other
+            } else {
+                *kind
+            },
+            session_scoped,
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WindowKind, D::Error> {
+        let stored = StoredKind::deserialize(deserializer)?;
+        Ok(
+            if stored.session_scoped && stored.kind == WindowKind::Other {
+                WindowKind::SessionScoped
+            } else {
+                stored.kind
+            },
+        )
+    }
+}
+
 impl Window {
     /// The stretch of time this limit covers, as a word for a sentence:
     /// `week`. The label cannot stand in for it, because it may name a group
     /// of models instead (`Gemini`).
     pub fn period(&self) -> &str {
         match self.kind {
-            WindowKind::Weekly => "week",
+            WindowKind::Weekly | WindowKind::WeeklyScoped => "week",
+            WindowKind::SessionScoped => "5h",
             WindowKind::Monthly => "month",
             WindowKind::Daily => "day",
             _ => &self.label,
@@ -118,9 +161,11 @@ pub struct Credits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    #[default]
-    Manual,
     Api,
+    // Keep values from unknown sources when applying metadata from a vendor.
+    #[default]
+    #[serde(other)]
+    Manual,
 }
 
 /// A reset the account can still spend: it puts a limit back to zero before
@@ -152,12 +197,23 @@ impl Grant {
     }
 }
 
+/// Models that share quota. The label names the group's windows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaGroup {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
 /// One successful usage fetch for one account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub fetched_at: DateTime<Utc>,
     #[serde(default)]
     pub windows: Vec<Window>,
+    /// The group used for account selection comes first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_groups: Vec<QuotaGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<Credits>,
     /// Resets the API itself reports as available.
@@ -176,6 +232,7 @@ impl Snapshot {
         Snapshot {
             fetched_at: Utc::now(),
             windows,
+            quota_groups: Vec::new(),
             credits: None,
             grants: Vec::new(),
             grants_at: None,
@@ -187,8 +244,7 @@ impl Snapshot {
         self.windows.iter().find(|w| w.kind == kind)
     }
 
-    /// The account-wide weekly window; the longest account-wide window when the
-    /// harness has no weekly one (so every account has a "main" bar).
+    /// The headline window: weekly, or the longest one when there is no week.
     pub fn weekly(&self) -> Option<&Window> {
         self.first(WindowKind::Weekly)
             .or_else(|| self.first(WindowKind::Monthly))
@@ -196,15 +252,47 @@ impl Snapshot {
     }
 
     pub fn session(&self) -> Option<&Window> {
-        self.first(WindowKind::Session)
+        self.selection_windows()
+            .find(|w| matches!(w.kind, WindowKind::Session | WindowKind::SessionScoped))
     }
 
-    /// The window that blocks the account right now, if any: an account-wide
-    /// limit at 100% whose reset is still ahead.
-    pub fn blocking(&self, now: DateTime<Utc>) -> Option<&Window> {
-        self.windows
+    pub fn selection_weekly(&self) -> Option<&Window> {
+        self.selection_windows()
+            .find(|w| matches!(w.kind, WindowKind::Weekly | WindowKind::WeeklyScoped))
+            .or_else(|| {
+                self.selection_windows()
+                    .find(|w| w.kind == WindowKind::Monthly)
+            })
+            .or_else(|| {
+                self.selection_windows()
+                    .find(|w| w.kind == WindowKind::Daily)
+            })
+    }
+
+    pub fn preferred_quota_group(&self) -> Option<&str> {
+        self.quota_groups.first().map(|group| group.label.as_str())
+    }
+
+    pub fn model_groups(&self) -> impl Iterator<Item = &QuotaGroup> {
+        self.quota_groups
             .iter()
-            .filter(|w| w.kind != WindowKind::WeeklyScoped && w.kind != WindowKind::Other)
+            .filter(|group| !group.models.is_empty())
+    }
+
+    fn selection_windows(&self) -> impl Iterator<Item = &Window> {
+        let group = self.preferred_quota_group();
+        self.windows.iter().filter(move |w| match group {
+            Some(group) => w.label == group && w.kind != WindowKind::Other,
+            None => !matches!(
+                w.kind,
+                WindowKind::WeeklyScoped | WindowKind::SessionScoped | WindowKind::Other
+            ),
+        })
+    }
+
+    /// The account-wide or preferred group's limit that blocks a launch now.
+    pub fn blocking(&self, now: DateTime<Utc>) -> Option<&Window> {
+        self.selection_windows()
             .filter(|w| w.used_now(now) >= 99.5)
             .max_by_key(|w| w.resets_at)
     }

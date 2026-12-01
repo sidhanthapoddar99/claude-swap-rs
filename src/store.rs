@@ -7,9 +7,11 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::harness::Harness;
 use crate::model::{Grant, Snapshot, Source};
@@ -142,6 +144,11 @@ pub struct HarnessSettings {
     /// Identify as the agent's own CLI on the one read that needs it. Claude
     /// lists reset grants only to its CLI; off means no grant details.
     pub cli_identity: bool,
+    /// Trust a folder at launch where the agent supports it.
+    pub trust_folder: bool,
+    /// The permission mode and sandbox cswap adds when the launch leaves them open.
+    pub start_mode: Option<String>,
+    pub sandbox: Option<String>,
     pub sync: SyncSettings,
 }
 
@@ -154,6 +161,9 @@ impl Default for HarnessSettings {
             binary: None,
             announce: true,
             cli_identity: true,
+            trust_folder: false,
+            start_mode: None,
+            sandbox: None,
             sync: SyncSettings::default(),
         }
     }
@@ -198,6 +208,8 @@ pub struct Identity {
 pub enum Cycle {
     Monthly,
     Yearly,
+    #[serde(other)]
+    Unknown,
 }
 
 impl Cycle {
@@ -205,6 +217,7 @@ impl Cycle {
         match self {
             Cycle::Monthly => "monthly",
             Cycle::Yearly => "yearly",
+            Cycle::Unknown => "unknown",
         }
     }
 }
@@ -214,6 +227,7 @@ impl Cycle {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Billing {
+    #[serde(default, deserialize_with = "known_cycle")]
     pub cycle: Option<Cycle>,
     /// A renewal date. When it has passed and the plan renews, the next one is
     /// worked out from the cycle.
@@ -223,6 +237,12 @@ pub struct Billing {
     pub source: Source,
 }
 
+fn known_cycle<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cycle>, D::Error> {
+    Ok(Option::<Cycle>::deserialize(deserializer)?.filter(|cycle| *cycle != Cycle::Unknown))
+}
+
 impl Billing {
     /// The next renewal (or end) date on or after `today`.
     pub fn next(&self, today: NaiveDate) -> Option<NaiveDate> {
@@ -230,12 +250,10 @@ impl Billing {
         if self.cancelled {
             return Some(date);
         }
-        let Some(cycle) = self.cycle else {
-            return (date >= today).then_some(date);
-        };
-        let step = match cycle {
-            Cycle::Monthly => Months::new(1),
-            Cycle::Yearly => Months::new(12),
+        let step = match self.cycle {
+            Some(Cycle::Monthly) => Months::new(1),
+            Some(Cycle::Yearly) => Months::new(12),
+            _ => return (date >= today).then_some(date),
         };
         // Step from the original date each time, so the 31st does not drift to
         // the 28th for the rest of the year after one February.
@@ -337,6 +355,16 @@ pub fn key_of(h: Harness, id: u32) -> String {
 }
 
 impl Account {
+    fn read_meta(file: &Path, harness: Harness) -> Result<Option<AccountMeta>> {
+        let mut meta = fsx::read_json::<AccountMeta>(file)?;
+        if harness == Harness::Agy {
+            if let Some(snapshot) = meta.as_mut().and_then(|m| m.refresh.data.as_mut()) {
+                crate::harness::agy::clear_unused_windows(snapshot);
+            }
+        }
+        Ok(meta)
+    }
+
     pub fn key(&self) -> String {
         key_of(self.harness, self.meta.id)
     }
@@ -431,7 +459,7 @@ impl Account {
             anyhow::bail!("{} no longer exists", self.key());
         }
         let meta = fsx::with_lock(&dir, || {
-            let mut meta: AccountMeta = fsx::read_json(&file)?.unwrap_or_else(|| self.meta.clone());
+            let mut meta = Self::read_meta(&file, harness)?.unwrap_or_else(|| self.meta.clone());
             f(&mut meta);
             meta.schema = SCHEMA;
             meta.harness = harness.id().to_string();
@@ -465,11 +493,51 @@ pub fn valid_label(label: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct Registry {
     pub accounts: Vec<Account>,
+    unreadable: BTreeSet<(Harness, u32)>,
+}
+
+#[derive(Debug)]
+pub struct UnreadableAccount(String);
+
+impl std::fmt::Display for UnreadableAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot use account {}: its settings.json could not be loaded",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnreadableAccount {}
+
+fn warn_unreadable(name: &str, file: &Path, error: &anyhow::Error) {
+    // Refresh, usage and the dashboard may all load the registry more than
+    // once in one process. Keep the diagnostic on stderr and print it once.
+    static WARNED: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    let first = WARNED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|lock| lock.into_inner())
+        .insert(file.to_owned());
+    if first {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "cswap: skipping account {name}: {error:#}"
+        );
+    }
 }
 
 impl Registry {
+    pub fn from_accounts(accounts: Vec<Account>) -> Registry {
+        Registry {
+            accounts,
+            ..Registry::default()
+        }
+    }
+
     pub fn load() -> Result<Registry> {
-        let mut accounts = Vec::new();
+        let mut reg = Registry::default();
         if let Ok(rd) = fs::read_dir(paths::accounts_dir()) {
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -477,22 +545,33 @@ impl Registry {
                     continue;
                 };
                 let file = entry.path().join("settings.json");
-                let Some(mut meta) = fsx::read_json::<AccountMeta>(&file)
-                    .with_context(|| format!("account {name}"))?
-                else {
-                    continue;
+                let meta = match Account::read_meta(&file, h) {
+                    Ok(Some(meta)) => Ok(meta),
+                    Ok(None) if id != 0 && entry.path().join("config_dir").is_dir() => {
+                        Err(anyhow::anyhow!("{} is missing", file.display()))
+                    }
+                    Ok(None) => continue,
+                    Err(error) => Err(error),
+                };
+                let mut meta = match meta {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        reg.unreadable.insert((h, id));
+                        warn_unreadable(&name, &file, &error);
+                        continue;
+                    }
                 };
                 meta.harness = h.id().to_string();
                 meta.id = id;
-                accounts.push(Account { harness: h, meta });
+                reg.accounts.push(Account { harness: h, meta });
             }
         }
         // The native login of each installed harness is account 0, whether or
         // not cswap has stored anything about it yet.
         for h in Harness::ALL {
-            let known = accounts.iter().any(|a| a.harness == h && a.is_native());
+            let known = reg.unreadable.contains(&(h, 0)) || reg.of(h).any(Account::is_native);
             if !known && h.native_dir().is_dir() {
-                accounts.push(Account {
+                reg.accounts.push(Account {
                     harness: h,
                     meta: AccountMeta {
                         harness: h.id().to_string(),
@@ -501,8 +580,15 @@ impl Registry {
                 });
             }
         }
-        accounts.sort_by_key(|a| (a.harness.order(), a.meta.id));
-        Ok(Registry { accounts })
+        reg.accounts.sort_by_key(|a| (a.harness.order(), a.meta.id));
+        Ok(reg)
+    }
+
+    pub fn unreadable_keys(&self, harness: Harness) -> impl Iterator<Item = String> + '_ {
+        self.unreadable
+            .iter()
+            .filter(move |(h, _)| *h == harness)
+            .map(|&(h, id)| key_of(h, id))
     }
 
     pub fn of(&self, h: Harness) -> impl Iterator<Item = &Account> {
@@ -529,6 +615,17 @@ impl Registry {
 
     /// Resolve what the user typed to one account of `h`.
     pub fn find(&self, h: Harness, sel: &str) -> Result<&Account> {
+        let key = sel.trim().to_ascii_lowercase();
+        let id = match key.as_str() {
+            "root" | "native" | "default" => Some(0),
+            _ => key.parse::<u32>().ok().or_else(|| {
+                let (agent, id) = parse_key(&key)?;
+                (agent == h).then_some(id)
+            }),
+        };
+        if let Some(id) = id.filter(|id| self.unreadable.contains(&(h, *id))) {
+            return Err(UnreadableAccount(key_of(h, id)).into());
+        }
         let hits: Vec<&Account> = self.of(h).filter(|a| a.matches(sel)).collect();
         match hits.as_slice() {
             [one] => Ok(one),
@@ -562,6 +659,11 @@ impl Registry {
         if let Some(acc) = self.get(text) {
             return Ok(acc);
         }
+        if let Some((h, id)) = parse_key(&text.trim().to_ascii_lowercase()) {
+            if self.unreadable.contains(&(h, id)) {
+                return Err(UnreadableAccount(key_of(h, id)).into());
+            }
+        }
         if let Some((h, sel)) = text.split_once(':') {
             if let Some(h) = Harness::from_id(h) {
                 return self.find(h, sel);
@@ -579,7 +681,17 @@ impl Registry {
     }
 
     pub fn next_id(&self, h: Harness) -> u32 {
-        self.of(h).map(|a| a.meta.id).max().unwrap_or(0) + 1
+        self.of(h)
+            .map(|a| a.meta.id)
+            .chain(
+                self.unreadable
+                    .iter()
+                    .filter(|(agent, _)| *agent == h)
+                    .map(|(_, id)| *id),
+            )
+            .max()
+            .unwrap_or(0)
+            + 1
     }
 
     /// Is `label` free within `h` (ignoring the account `except`)?
@@ -651,5 +763,33 @@ mod tests {
         assert_eq!(parse_key("claude-2"), Some((Harness::Claude, 2)));
         assert_eq!(parse_key("nope-2"), None);
         assert_eq!(parse_key("claude-x"), None);
+    }
+
+    #[test]
+    fn future_enum_values_do_not_make_account_settings_unreadable() {
+        let meta: AccountMeta = serde_json::from_value(serde_json::json!({
+            "plan_source": "future_source",
+            "billing": {"cycle": "every_quarter", "renews_on": "2026-12-31", "source": "future_source"},
+            "grants": [{"scope": "weekly", "source": "future_source"}],
+            "refresh": {"data": {
+                "fetched_at": "2026-12-01T00:00:00Z",
+                "windows": [{"kind": "future_quota_window", "label": "later", "used_pct": 90.0}],
+                "grants": [{"scope": "week", "source": "future_source"}],
+                "renewal_hint": {"cycle": "every_quarter", "source": "future_source"}
+            }}
+        })).unwrap();
+        assert_eq!(meta.plan_source, Source::Manual);
+        assert_eq!(meta.billing.cycle, None);
+        assert_eq!(meta.billing.source, Source::Manual);
+        assert_eq!(meta.billing.next(d(2026, 12, 30)), Some(d(2026, 12, 31)));
+        assert_eq!(meta.billing.next(d(2027, 1, 1)), None);
+        assert_eq!(meta.grants[0].source, Source::Manual);
+        let snap = meta.refresh.data.unwrap();
+        assert_eq!(snap.windows[0].kind, crate::model::WindowKind::Other);
+        assert!(snap.blocking(snap.fetched_at).is_none());
+        assert_eq!(snap.grants[0].source, Source::Manual);
+        let renewal = snap.renewal_hint.unwrap();
+        assert_eq!(renewal.cycle, None);
+        assert_eq!(renewal.source, Source::Manual);
     }
 }

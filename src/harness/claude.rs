@@ -35,7 +35,6 @@ pub const SPEC: Spec = Spec {
     home_env: Some("CLAUDE_CONFIG_DIR"),
     home_flag: None,
     nested: &[],
-    experimental: false,
     native: ".claude",
     private: &[
         // The login. Claude refuses to read it through a link.
@@ -43,6 +42,7 @@ pub const SPEC: Spec = Spec {
         // Identity, onboarding, per-project trust and per-account caches. With
         // a config dir set it lives inside the dir.
         ".claude.json",
+        ".claude.json.lock",
         ".claude.json.backup",
         // A non-empty legacy config here would override `.claude.json`.
         ".config.json",
@@ -721,3 +721,5 @@ mod tests {
         assert!(seeded.get("oauthAccount").is_none());
     }
 }
+
+pub(super) mod launch;

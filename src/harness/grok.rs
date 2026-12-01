@@ -26,7 +26,6 @@ pub const SPEC: Spec = Spec {
     home_env: Some("GROK_HOME"),
     home_flag: None,
     nested: &[],
-    experimental: false,
     native: ".grok",
     private: &[
         "auth.json",
@@ -271,3 +270,5 @@ mod tests {
         assert_eq!(parse(&json!({"error": "x"})).unwrap_err().why, Why::Shape);
     }
 }
+
+pub(super) mod launch;

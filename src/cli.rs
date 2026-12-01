@@ -103,9 +103,6 @@ impl Ctx {
         if !manage::installed(h) {
             notes.push("not installed".to_string());
         }
-        if h.spec().experimental {
-            notes.push("experimental".to_string());
-        }
         format!(
             "{}  {}",
             self.p.bold(h.name()),
@@ -147,7 +144,8 @@ pub fn account_json(c: &Ctx, acc: &Account) -> serde_json::Value {
         "signed_in": c.signed_in(acc),
         "state": c.state(acc).label(),
         "fetched_at": snap.map(|s| s.fetched_at),
-        "windows": snap.map(|s| view::usage_windows(s).into_iter().map(|w| json!({
+        "windows": snap.map(|s| view::listed_windows(s).into_iter().map(|w| json!({
+            "kind": w.kind,
             "label": w.label,
             "used_pct": w.used_now(c.now),
             "resets_at": w.resets_at,
@@ -409,7 +407,12 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
             continue;
         };
         // One line per limit, in one grid: name, bar, percent, time left.
-        for w in view::usage_windows(snap) {
+        let label_w = if snap.quota_groups.is_empty() {
+            12
+        } else {
+            view::GROUP_LABEL_W
+        };
+        for w in view::listed_windows(snap) {
             let used = w.used_now(c.now);
             let reset = match w.resets_at {
                 Some(at) if at > c.now => format!("in {}", model::until(at, c.now)),
@@ -419,12 +422,23 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
             let warning = view::pace_warning(w, c.now).unwrap_or_default();
             println!(
                 "  {} {} {}  {} {}",
-                fit(&w.label, 12),
+                fit(&view::limit_label(snap, w, label_w), label_w),
                 p.bar(used, 24),
                 p.severity(used, &format!("{used:>3.0}%")),
                 fit(&reset, 10),
                 p.warn(&warning)
             );
+        }
+        let columns = if std::io::stdout().is_terminal() {
+            ratatui::crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w))
+        } else {
+            usize::MAX
+        };
+        for group in snap.model_groups() {
+            let text = format!("  {} · {}", group.label, group.models.join(", "));
+            if crate::text::width(&text) <= columns {
+                println!("{}", p.dim(&text));
+            }
         }
         if let Some(text) = snap.credits.as_ref().and_then(view::credits_text) {
             println!("  {} {text}", fit("extra usage", 12));

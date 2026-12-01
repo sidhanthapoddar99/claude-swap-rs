@@ -90,15 +90,18 @@ fn judge(acc: &Account, settings: &Settings, now: DateTime<Utc>) -> (Pick, Optio
             None,
         );
     };
+    let preferred = snap.preferred_quota_group();
+    let week_name = |w: &crate::model::Window| match preferred {
+        Some(label) => format!("{label} {}", w.period()),
+        None => w.period().to_string(),
+    };
 
     if let Some(w) = snap.blocking(now) {
         let back = w.resets_at;
-        // A short window is never named anywhere in cswap: what matters is
-        // that the account is out for now, and when it is back.
-        let what = if crate::view::is_short(w) {
-            "limit reached".to_string()
-        } else {
-            format!("{} limit reached", w.label)
+        let what = match preferred {
+            Some(label) => format!("{label} {} limit reached", w.period()),
+            None if crate::view::is_short(w) => "limit reached".to_string(),
+            None => format!("{} limit reached", w.label),
         };
         let mut text = match back {
             Some(t) => format!("{what}, back {}", model::landing(t, settings.clock_24h)),
@@ -114,13 +117,14 @@ fn judge(acc: &Account, settings: &Settings, now: DateTime<Utc>) -> (Pick, Optio
     let mut reasons = Vec::new();
     let mut headline;
 
-    if let Some(w) = snap.weekly() {
+    if let Some(w) = snap.selection_weekly() {
         let used = w.used_now(now);
         let left = 100.0 - used;
+        let period = week_name(w);
         if used >= settings.auto_skip_above_pct {
             return blocked(
                 acc,
-                format!("{} at {used:.0}%, nothing left to plan with", w.period()),
+                format!("{period} at {used:.0}%, nothing left to plan with"),
                 w.resets_at,
             );
         }
@@ -138,12 +142,11 @@ fn judge(acc: &Account, settings: &Settings, now: DateTime<Utc>) -> (Pick, Optio
         headline = match w.resets_at {
             Some(t) if t > now => {
                 format!(
-                    "{left:.0}% of the {} left, resets in {}",
-                    w.period(),
+                    "{left:.0}% of the {period} left, resets in {}",
                     model::span(t - now)
                 )
             }
-            _ => format!("fresh {}, {left:.0}% left", w.period()),
+            _ => format!("fresh {period}, {left:.0}% left"),
         };
         if burn >= 2.0 && left >= 15.0 {
             reasons.push(format!("{headline}: use it or lose it"));
@@ -177,16 +180,28 @@ fn judge(acc: &Account, settings: &Settings, now: DateTime<Utc>) -> (Pick, Optio
         }
     }
 
-    // A scoped weekly limit (one model) that is exhausted does not block the
-    // account, but it is worth saying.
-    for w in snap
-        .windows
-        .iter()
-        .filter(|w| w.kind == WindowKind::WeeklyScoped)
-    {
+    // For independent groups only the preferred group's limits affect the
+    // pick. Other exhausted groups are still worth mentioning.
+    for w in snap.windows.iter().filter(|w| match preferred {
+        Some(label) => {
+            w.label != label
+                && matches!(
+                    w.kind,
+                    WindowKind::Weekly | WindowKind::WeeklyScoped | WindowKind::SessionScoped
+                )
+        }
+        None => w.kind == WindowKind::WeeklyScoped,
+    }) {
         if w.used_now(now) >= 99.5 {
-            score -= 10.0;
-            reasons.push(format!("{} weekly limit reached", w.label));
+            if preferred.is_none() {
+                score -= 10.0;
+            }
+            let period = if w.kind == WindowKind::SessionScoped {
+                "5h"
+            } else {
+                "weekly"
+            };
+            reasons.push(format!("{} {period} limit reached", w.label));
         }
     }
 
@@ -358,5 +373,59 @@ mod tests {
             usable_now: None,
         });
         assert_eq!(order(&[&plain, &granted]), ["claude-2", "claude-1"]);
+    }
+
+    #[test]
+    fn antigravity_picks_by_gemini_even_when_claude_and_gpt_are_full() {
+        let sb = Sandbox::new();
+        let now = "2026-12-01T08:55:00Z".parse().unwrap();
+        let mut acc = Account {
+            harness: Harness::Agy,
+            meta: AccountMeta {
+                harness: "agy".into(),
+                id: 1,
+                ..Default::default()
+            },
+        };
+        sb.login(&acc);
+        let mut raw: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/agy-usage.json")).unwrap();
+        let groups = raw
+            .pointer_mut("/command/data/groups")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        // Arriving first does not make the third-party pool the default.
+        groups.swap(0, 1);
+        for bucket in groups[0]["buckets"].as_array_mut().unwrap() {
+            bucket["remaining_fraction"] = 0.0.into();
+            bucket["reset_time"] = "2026-12-01T13:50:14Z".into();
+        }
+        let snap =
+            |raw: &serde_json::Value| crate::harness::agy::parse(&raw.to_string(), now).unwrap().0;
+        acc.meta.refresh.data = Some(snap(&raw));
+        let settings = Settings::default();
+        let cached = acc.snapshot().unwrap();
+        assert_eq!(cached.weekly().unwrap().label, "Claude & GPT");
+        assert!(cached.blocking(now).is_none());
+        let pick = best(&[&acc], &settings, now).unwrap();
+        assert!(pick.headline.contains("Gemini week"));
+        assert!(pick
+            .reasons
+            .iter()
+            .any(|r| r == "Claude & GPT 5h limit reached"));
+
+        raw["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = 0.02.into();
+        acc.meta.refresh.data = Some(snap(&raw));
+        assert!(
+            !rank(&[&acc], &settings, now)[0].usable,
+            "Gemini's week is above the 97% cutoff"
+        );
+
+        raw["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = 0.5.into();
+        raw["command"]["data"]["groups"][1]["buckets"][1]["remaining_fraction"] = 0.0.into();
+        acc.meta.refresh.data = Some(snap(&raw));
+        let pick = &rank(&[&acc], &settings, now)[0];
+        assert!(!pick.usable && pick.headline.contains("Gemini 5h limit reached"));
     }
 }

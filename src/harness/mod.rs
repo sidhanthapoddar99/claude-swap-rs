@@ -18,6 +18,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod grok;
+pub mod launch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Harness {
@@ -41,8 +42,6 @@ pub struct Spec {
     /// Directories mirrored one level deeper instead of linked whole, because
     /// they hold both shared and private entries. Paths relative to the dir.
     pub nested: &'static [&'static str],
-    /// The agent's support in cswap is new and not fully verified.
-    pub experimental: bool,
     /// The native config dir, relative to `$HOME`.
     pub native: &'static str,
     /// Names in the config dir that belong to one account and are never
@@ -262,7 +261,7 @@ impl Harness {
     pub fn harden(self, config_dir: &Path) {
         for name in self.spec().private.iter().filter(|n| !n.contains('*')) {
             let p = config_dir.join(name);
-            if p.is_file() {
+            if std::fs::symlink_metadata(&p).is_ok_and(|meta| meta.is_file()) {
                 let _ = crate::platform::make_private(&p, false);
             }
         }

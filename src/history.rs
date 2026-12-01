@@ -12,6 +12,9 @@ use crate::paths;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sample {
     pub t: DateTime<Utc>,
+    /// The group behind the sample for accounts with separate quota pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
     /// Weekly usage, 0–100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub week: Option<f64>,
@@ -26,11 +29,13 @@ pub struct Sample {
 /// Append one sample for `key`. Best effort: a history that cannot be written
 /// must never fail a refresh.
 pub fn record(key: &str, snap: &Snapshot) {
+    let week = snap.selection_weekly();
     let sample = Sample {
         t: snap.fetched_at,
-        week: snap.weekly().map(|w| w.used_pct),
+        quota_group: snap.preferred_quota_group().map(str::to_string),
+        week: week.map(|w| w.used_pct),
         session: snap.session().map(|w| w.used_pct),
-        week_reset: snap.weekly().and_then(|w| w.resets_at),
+        week_reset: week.and_then(|w| w.resets_at),
     };
     let path = paths::history_file(key);
     let Some(parent) = path.parent() else { return };
@@ -55,6 +60,17 @@ pub fn load(key: &str) -> Vec<Sample> {
     text.lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
+}
+
+/// Only chart samples known to belong to the current quota pool. Old
+/// unlabelled Antigravity samples may have measured a different group.
+pub fn for_snapshot(key: &str, snap: Option<&Snapshot>) -> Vec<Sample> {
+    let mut samples = load(key);
+    if let Some(snap) = snap {
+        let group = snap.preferred_quota_group();
+        samples.retain(|sample| sample.quota_group.as_deref() == group);
+    }
+    samples
 }
 
 /// Drop samples older than `days`. Called once when the dashboard opens.
@@ -102,6 +118,7 @@ mod tests {
     fn s(hours_ago: i64, week: f64, reset: DateTime<Utc>) -> Sample {
         Sample {
             t: Utc::now() - Duration::hours(hours_ago),
+            quota_group: None,
             week: Some(week),
             session: None,
             week_reset: Some(reset),
