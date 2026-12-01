@@ -17,11 +17,12 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         Flag::value(&["--ask-for-approval", "-a"]).mode(),
         Flag::value(&["--sandbox", "-s"]).sandbox(),
         Flag::switch(&["--approve-for-me", "--full-auto", "--dangerously-bypass-approvals-and-sandbox"]).both(),
-        Flag::value(&["--cd", "-C"]),
-        Flag::value(&["--enable", "--disable", "--local-provider", "--remote", "--remote-auth-token-env", "--add-dir"]),
+        Flag::value(&["--cd", "-C"]).carry(),
+        Flag::value(&["--add-dir"]).carry(),
+        Flag::value(&["--enable", "--disable", "--local-provider", "--remote", "--remote-auth-token-env"]),
         Flag::value(&["--output-schema", "--color", "--output-last-message", "-o"]),
         Flag::many(&["--image", "-i"]),
-        Flag::switch(&["--trust"]),
+        Flag::switch(&["--trust"]).carry(),
         Flag::switch(&["--ignore-user-config"]),
     ],
     commands: &[
@@ -67,6 +68,22 @@ fn trust_override(dir: &Path) -> Result<String> {
     Ok(format!(
         "projects={{ {key} = {{ trust_level = \"trusted\" }} }}"
     ))
+}
+
+/// Older launches did not record where the option came from. Recognize the
+/// exact form they generated while keeping other project overrides.
+pub(in crate::harness) fn is_legacy_trust(value: &str) -> bool {
+    if !value.starts_with("projects={ ") {
+        return false;
+    }
+    let Ok(table) = value.parse::<toml::Table>() else {
+        return false;
+    };
+    table
+        .get("projects")
+        .and_then(toml::Value::as_table)
+        .and_then(|projects| projects.keys().next())
+        .is_some_and(|path| trust_override(Path::new(path)).is_ok_and(|word| word == value))
 }
 
 fn trust(

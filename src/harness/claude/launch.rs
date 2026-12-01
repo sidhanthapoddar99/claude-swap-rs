@@ -1,6 +1,7 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Map, Value};
@@ -15,10 +16,11 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         Flag::switch(&["--version", "-v"]),
         Flag::value(&["--permission-mode"]).mode(),
         Flag::switch(&["--dangerously-skip-permissions"]).mode(),
+        Flag::switch(&["--restricted"]).carry(),
         Flag::value(&["--settings"]).carry(),
         Flag::value(&["--model"]).carry(),
         Flag::value(&["--effort"]).carry(),
-        Flag::many(&["--add-dir"]),
+        Flag::many(&["--add-dir"]).carry(),
         Flag::many(&["--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools"]),
         Flag::many(&["--betas", "--file", "--mcp-config", "--tools"]),
         Flag::optional(&["--resume", "-r", "--worktree", "-w", "--debug", "-d"]),
@@ -27,7 +29,7 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         Flag::value(&["--environment", "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd"]),
         Flag::value(&["--name", "-n", "--output-format", "--permission-prompts", "--plugin-dir", "--plugin-url"]),
         Flag::value(&["--remote-control-session-name-prefix", "--session-id", "--setting-sources"]),
-        Flag::value(&["--system-prompt", "--system-prompt-snapshot"]),
+        Flag::value(&["--system-prompt", "--system-prompt-snapshot", "--system-prompt-file", "--append-system-prompt-file"]),
     ],
     commands: &[
         "agents", "attach", "auto-mode", "doctor", "gateway", "help", "import", "install", "kill",
@@ -40,7 +42,7 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         Choice::new("plan", "Plan only", &["--permission-mode", "plan"]),
         Choice::new("auto", "Auto", &["--permission-mode", "auto"]),
         Choice::new("dontAsk", "Deny instead of asking", &["--permission-mode", "dontAsk"]),
-        Choice::new("bypassPermissions", "Bypass all permission checks", &["--permission-mode", "bypassPermissions"]),
+        Choice::new("bypassPermissions", "Bypass all permission checks", &["--permission-mode", "bypassPermissions"]).unless("--restricted"),
     ],
     sandboxes: &[
         Choice::new("on", "On", &["--settings", r#"{"sandbox":{"enabled":true}}"#]),
@@ -78,9 +80,8 @@ fn overlay_sandbox(
         .context("Claude's sandbox setting must be a JSON object")?;
     let default: Value = serde_json::from_str(&extra[at + 1])?;
     sandbox.insert("enabled".into(), default["sandbox"]["enabled"].clone());
-    args.replace_value("--settings", words, serde_json::to_string(&settings)?);
     extra.drain(at..at + 2);
-    Ok(())
+    args.apply_settings(words, extra, &settings)
 }
 
 fn trust(
@@ -105,12 +106,43 @@ fn trust(
         fs::symlink_metadata(&account)?.is_dir() && fs::symlink_metadata(&config)?.is_dir(),
         "refusing to change Claude trust outside its cswap account"
     );
-    fsx::with_lock(&account, || trust_dirs(&config.join(".claude.json"), &dirs))
+    trust_dirs(&config.join(".claude.json"), &dirs)
+}
+
+/// Claude Code 2.1.333 takes this directory lock before replacing its config.
+/// Wait briefly without breaking any lock held by another process.
+struct ConfigLock(PathBuf);
+
+impl ConfigLock {
+    fn acquire(file: &Path) -> Result<Self> {
+        let path = file.with_file_name(".claude.json.lock");
+        for wait in [10, 20, 40, 80, 160, 320, 500, 0] {
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && wait > 0 => {
+                    std::thread::sleep(Duration::from_millis(wait));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("cannot acquire Claude's config lock at {}", path.display())
+                    })
+                }
+            }
+        }
+        unreachable!("the final attempt returns")
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 /// Change only trust for directories Claude does not already trust through
-/// that directory or an ancestor. The account lock serializes cswap writes.
-fn trust_dirs(file: &Path, dirs: &[std::path::PathBuf]) -> Result<()> {
+/// that directory or an ancestor.
+fn trust_dirs(file: &Path, dirs: &[PathBuf]) -> Result<()> {
+    let _lock = ConfigLock::acquire(file)?;
     match fs::symlink_metadata(file) {
         Ok(md) => ensure!(
             md.is_file(),
@@ -155,6 +187,40 @@ fn trust_dirs(file: &Path, dirs: &[std::path::PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_waits_for_claudes_lock_and_reads_the_new_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join(".claude.json");
+        let dir = temp.path().join("project");
+        fsx::write_json(&file, &json!({"counter":1})).unwrap();
+        let vendor = ConfigLock::acquire(&file).unwrap();
+        let (signal, started) = std::sync::mpsc::channel();
+        let (result, done) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                signal.send(()).unwrap();
+                result
+                    .send(trust_dirs(&file, std::slice::from_ref(&dir)))
+                    .unwrap();
+            });
+            started.recv().unwrap();
+            assert!(matches!(
+                done.recv_timeout(Duration::from_millis(35)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            fsx::write_json(&file, &json!({"counter":2})).unwrap();
+            drop(vendor);
+            done.recv().unwrap().unwrap();
+        });
+        let state = fsx::read_json::<Value>(&file).unwrap().unwrap();
+        assert_eq!(state["counter"], 2);
+        assert_eq!(
+            state["projects"][dir.to_str().unwrap()]["hasTrustDialogAccepted"],
+            true
+        );
+        assert!(!file.with_file_name(".claude.json.lock").exists());
+    }
 
     #[test]
     fn only_the_missing_trust_key_is_written() {

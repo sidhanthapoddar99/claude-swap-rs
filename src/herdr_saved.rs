@@ -71,6 +71,25 @@ fn file(previous: bool) -> PathBuf {
     })
 }
 
+fn read_snapshot(path: &Path) -> Result<Option<Snapshot>> {
+    let Some(mut snapshot) = fsx::read_json::<Snapshot>(path)? else {
+        return Ok(None);
+    };
+    for entry in &mut snapshot.terminals {
+        if entry
+            .options
+            .first()
+            .is_some_and(|word| crate::harness::launch::is_replay(word))
+        {
+            continue;
+        }
+        if let Some(h) = Harness::from_id(&entry.agent) {
+            entry.options = crate::harness::launch::legacy_options(h, &entry.options)?;
+        }
+    }
+    Ok(Some(snapshot))
+}
+
 /// When herdr's core started, in seconds since 1970. A stop of herdr or of
 /// the machine ends every program, and the core that runs afterwards is a
 /// new one. An error when herdr does not say: a guess here would let an
@@ -147,7 +166,7 @@ fn automatic(old: Option<&Snapshot>, seen: &Seen, minutes: u64) -> Wrote {
 }
 
 /// Every agent in a herdr terminal, as it runs now.
-fn taken(c: &Ctx) -> Vec<Entry> {
+fn taken(c: &Ctx) -> Result<Vec<Entry>> {
     herdr::in_terminals(c)
         .into_iter()
         .filter_map(|(address, pid, acc)| {
@@ -162,22 +181,24 @@ fn taken(c: &Ctx) -> Vec<Entry> {
                 .cwd
                 .map(|p| p.to_string_lossy().to_string())
                 .or(term.cwd);
-            Some(Entry {
-                terminal: term.address,
-                name: term.name,
-                agent: acc.harness.id().to_string(),
-                account: acc.key(),
-                account_name: acc.title(),
-                conversation: talk.word().to_string(),
-                session,
-                resume,
-                options: herdr::kept_options(acc.harness, &sessions::command_line(pid)),
-                cwd,
-                parent: term.parent,
-                keep: term.keep,
-                outlive: term.outlive,
-                notify: term.notify,
-            })
+            Some(
+                herdr::recorded_options(acc.harness, pid).map(|options| Entry {
+                    terminal: term.address,
+                    name: term.name,
+                    agent: acc.harness.id().to_string(),
+                    account: acc.key(),
+                    account_name: acc.title(),
+                    conversation: talk.word().to_string(),
+                    session,
+                    resume,
+                    options,
+                    cwd,
+                    parent: term.parent,
+                    keep: term.keep,
+                    outlive: term.outlive,
+                    notify: term.notify,
+                }),
+            )
         })
         .collect()
 }
@@ -193,7 +214,7 @@ pub fn save(c: &Ctx, auto: bool) -> Result<Saved> {
     let now = c.now.timestamp();
     // Asked also for a save by hand: it fails here when herdr is not running.
     let started = core_started(now)?;
-    let old: Option<Snapshot> = fsx::read_json(&file(false))?;
+    let old = read_snapshot(&file(false))?;
     let wrote = if auto {
         let seen = Seen {
             now,
@@ -215,7 +236,7 @@ pub fn save(c: &Ctx, auto: bool) -> Result<Saved> {
     }
     let snapshot = Snapshot {
         saved_at: now,
-        terminals: taken(c),
+        terminals: taken(c)?,
     };
     // A save by hand, or the one after a restore, replaces a file that may
     // list more than runs now: that one stays within reach.
@@ -423,7 +444,7 @@ fn restore_one(c: &Ctx, e: &Entry, moved: &HashMap<String, String>, how: How) ->
 /// Bring the saved agents back. `only` picks some by address or name.
 pub fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>)> {
     let path = file(how.previous);
-    let snapshot: Snapshot = fsx::read_json(&path)?.with_context(|| {
+    let snapshot = read_snapshot(&path)?.with_context(|| {
         format!(
             "nothing is saved in {}: `cswap herdr save` writes it while the agents run",
             path.display()

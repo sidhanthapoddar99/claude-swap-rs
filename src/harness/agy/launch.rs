@@ -18,7 +18,7 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         Flag::value(&["--agent", "-agent"]).carry(),
         Flag::value(&["--model", "-model"]).carry(),
         Flag::value(&["--effort", "-effort"]).carry(),
-        Flag::value(&["--add-dir", "-add-dir"]),
+        Flag::value(&["--add-dir", "-add-dir"]).carry(),
         Flag::value(&["--gemini_dir", "-gemini_dir", "--input-format", "-input-format"]),
         Flag::value(&["--conversation", "-conversation", "--resume", "-resume", "-r", "--json-schema", "-json-schema"]),
         Flag::value(&["--log-file", "-log-file", "--output-format", "-output-format", "--print-timeout", "-print-timeout"]),
@@ -42,7 +42,7 @@ pub(in crate::harness) const SPEC: Spec = Spec {
     trust: Some(trust),
     trust_help: Some("Skip Antigravity's own folder safety question for any folder it starts in. Trust is set for this launch only."),
     mode_override: Some(|args| settings_has(args, "agentMode")),
-    sandbox_override: Some(|args| settings_has(args, "sandbox")),
+    sandbox_override: Some(|args| settings_has(args, "enableTerminalSandbox")),
     ..Spec::EMPTY
 };
 
@@ -98,11 +98,7 @@ fn trust(
     }
     if changed {
         settings.insert("trustedWorkspaces".into(), Value::Array(trusted));
-        let settings = serde_json::to_string(&settings)?;
-        if !args.replace_value("--settings", words, settings.clone()) {
-            extra.push("--settings".into());
-            extra.push(settings);
-        }
+        args.apply_settings(words, extra, &settings)?;
     }
     Ok(())
 }
