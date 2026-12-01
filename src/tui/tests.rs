@@ -818,6 +818,31 @@ fn settings_change_on_disk() {
 }
 
 #[test]
+fn the_harness_settings_save_session_defaults() {
+    let _sb = Sandbox::new();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(1));
+    use crate::tui::pages::settings::{rows, Id};
+    let h = Harness::Codex;
+    let row = |app: &App, id| rows(app).iter().position(|r| r.id == Some(id)).unwrap();
+    for id in [Id::TrustFolder(h), Id::StartMode(h), Id::Sandbox(h)] {
+        app.sel[Page::Settings.index()] = row(&app, id);
+        key(&mut app, KeyCode::Enter);
+    }
+    let settings = crate::store::HarnessSettings::load(h).unwrap();
+    assert!(settings.trust_folder);
+    assert_eq!(settings.start_mode.as_deref(), Some("on-request"));
+    assert_eq!(settings.sandbox.as_deref(), Some("read-only"));
+    app.sel[Page::Settings.index()] = row(&app, Id::Sandbox(h));
+    key(&mut app, KeyCode::Left);
+    assert_eq!(
+        crate::store::HarnessSettings::load(h).unwrap().sandbox,
+        None
+    );
+}
+
+#[test]
 fn an_update_check_can_be_asked_for_and_says_what_it_found() {
     let sb = Sandbox::new();
     sb.demo();

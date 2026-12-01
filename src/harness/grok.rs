@@ -270,3 +270,5 @@ mod tests {
         assert_eq!(parse(&json!({"error": "x"})).unwrap_err().why, Why::Shape);
     }
 }
+
+pub(super) mod launch;

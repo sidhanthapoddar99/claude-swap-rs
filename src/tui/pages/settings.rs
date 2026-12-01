@@ -9,7 +9,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::{head, paint_row, row_style, scroll_start};
-use crate::harness::Harness;
+use crate::harness::{launch, Harness};
 use crate::manage;
 use crate::paths;
 use crate::shell;
@@ -57,6 +57,9 @@ pub enum Id {
     CheckNow,
     AutoPick(Harness),
     Announce(Harness),
+    TrustFolder(Harness),
+    StartMode(Harness),
+    Sandbox(Harness),
     SyncEnabled(Harness),
     Exclude(Harness),
     Binary(Harness),
@@ -125,6 +128,26 @@ fn button(id: Id, label: &str, value: String, help: &str) -> Row {
 
 fn note(label: &str, value: String, help: &str) -> Row {
     Row::new(None, Kind::Note, label, value, help)
+}
+
+fn choice_label(choices: &[launch::Choice], current: Option<&str>) -> String {
+    choices
+        .iter()
+        .find(|choice| Some(choice.id) == current)
+        .map_or(launch::DEFAULT_LABEL, |choice| choice.label)
+        .to_string()
+}
+
+fn step_choice(choices: &[launch::Choice], current: &mut Option<String>, dir: i32) {
+    let at = choices
+        .iter()
+        .position(|choice| Some(choice.id) == current.as_deref())
+        .map_or(0, |index| index + 1);
+    let count = choices.len() + 1;
+    let next = if dir < 0 { at + count - 1 } else { at + 1 } % count;
+    *current = next
+        .checked_sub(1)
+        .map(|index| choices[index].id.to_string());
 }
 
 /// Where the check for a newer cswap stands, in a few words.
@@ -249,6 +272,28 @@ fn harness(app: &App) -> Vec<Row> {
             hs.announce,
             "One dim line on stderr before the agent starts, and only when cswap chose something other than the agent's root login.",
         ));
+        if let Some(help) = launch::trust_help(h) {
+            out.push(toggle(
+                Id::TrustFolder(h),
+                "Trust the folder it starts in",
+                hs.trust_folder,
+                help,
+            ));
+        }
+        out.push(value(
+            Id::StartMode(h),
+            "Start in",
+            choice_label(launch::modes(h), hs.start_mode.as_deref()),
+            "The permission mode for a new session. A mode you give on the command line comes first. Enter or the left and right arrows change the choice.",
+        ));
+        if !launch::sandboxes(h).is_empty() {
+            out.push(value(
+                Id::Sandbox(h),
+                "Sandbox",
+                choice_label(launch::sandboxes(h), hs.sandbox.as_deref()),
+                "What the agent can access in a new session. A sandbox you give on the command line comes first. Some start modes also pick a sandbox. Enter or the left and right arrows change the choice.",
+            ));
+        }
         out.push(toggle(
             Id::SyncEnabled(h),
             "Sync links at launch",
@@ -518,6 +563,15 @@ pub fn change(app: &mut App, dir: i32) {
             return;
         }
         Id::Announce(h) => flip_h(h, |s| s.announce = !s.announce),
+        Id::TrustFolder(h) => flip_h(h, |s| s.trust_folder = !s.trust_folder),
+        Id::StartMode(h) => {
+            HarnessSettings::update(h, |s| step_choice(launch::modes(h), &mut s.start_mode, dir))
+                .map(|_| ())
+        }
+        Id::Sandbox(h) => HarnessSettings::update(h, |s| {
+            step_choice(launch::sandboxes(h), &mut s.sandbox, dir)
+        })
+        .map(|_| ()),
         Id::SyncEnabled(h) => flip_h(h, |s| s.sync.enabled = !s.sync.enabled),
         Id::CliIdentity(h) => flip_h(h, |s| s.cli_identity = !s.cli_identity),
         // Off goes back to the agent's root login: the account that was the
@@ -743,16 +797,40 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let list_h = inner.height.saturating_sub(help_h) as usize;
     let sel = app.row().min(rows.len().saturating_sub(1));
     let sel_line = lines.iter().position(|l| *l == Vis::Row(sel)).unwrap_or(0);
-    let start = scroll_start(sel_line, lines.len(), list_h);
+    let mut start = scroll_start(sel_line, lines.len(), list_h);
+    // A harness group can be taller than the viewport. Keep the agent's
+    // name over the visible rows when its title has scrolled out of view.
+    let group_above = |start| {
+        if app.settings_tab == 1 && list_h > 1 && matches!(lines.get(start), Some(Vis::Row(_))) {
+            lines[..start]
+                .iter()
+                .rev()
+                .find(|line| matches!(line, Vis::Title(_)))
+                .copied()
+        } else {
+            None
+        }
+    };
+    let title = if group_above(start).is_some() {
+        start = scroll_start(sel_line, lines.len(), list_h - 1);
+        group_above(start)
+    } else {
+        None
+    };
     let w = inner.width as usize;
-    let label_w = (w / 2).clamp(18, 32);
+    let label_w = (w / 2).clamp(if app.settings_tab == 1 { 29 } else { 18 }, 32);
     // The shell table: the name, then two columns that share the rest.
     let on_w = w.saturating_sub(1 + SHELL_W) / 2;
     let off_w = w.saturating_sub(1 + SHELL_W) - on_w;
 
-    for (n, line) in lines.iter().enumerate().skip(start).take(list_h) {
-        let rect = Rect::new(inner.x, inner.y + (n - start) as u16, inner.width, 1);
-        let i = match *line {
+    for (n, line) in title
+        .into_iter()
+        .chain(lines[start..].iter().copied())
+        .take(list_h)
+        .enumerate()
+    {
+        let rect = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
+        let i = match line {
             Vis::Gap => continue,
             Vis::Title(i) => {
                 let Some((title, agent)) = &rows[i].group else {

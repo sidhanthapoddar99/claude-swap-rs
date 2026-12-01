@@ -142,6 +142,11 @@ pub struct HarnessSettings {
     /// Identify as the agent's own CLI on the one read that needs it. Claude
     /// lists reset grants only to its CLI; off means no grant details.
     pub cli_identity: bool,
+    /// Trust a folder at launch where the agent supports it.
+    pub trust_folder: bool,
+    /// The permission mode and sandbox cswap adds when the launch leaves them open.
+    pub start_mode: Option<String>,
+    pub sandbox: Option<String>,
     pub sync: SyncSettings,
 }
 
@@ -154,6 +159,9 @@ impl Default for HarnessSettings {
             binary: None,
             announce: true,
             cli_identity: true,
+            trust_folder: false,
+            start_mode: None,
+            sandbox: None,
             sync: SyncSettings::default(),
         }
     }

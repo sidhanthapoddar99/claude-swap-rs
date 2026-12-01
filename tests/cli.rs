@@ -105,6 +105,12 @@ impl Env {
         c
     }
 
+    fn harness_settings(&self, agent: &str, settings: Value) {
+        let dir = self.cswap_home().join("harness").join(agent);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+    }
+
     /// Any program, in this home's environment and with nothing of the real
     /// one: the tests may themselves be run by an agent that cswap started.
     fn program(&self, bin: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -287,6 +293,111 @@ fn an_agents_arguments_reach_it_untouched() {
     // The agent's own login: nothing is redirected.
     assert!(log.contains("CLAUDE_CONFIG_DIR=\n"), "{log}");
     assert!(log.contains("CSWAP_ACCOUNT=claude-0\n"), "{log}");
+}
+
+#[test]
+fn launch_defaults_reach_direct_and_shim_launches_once() {
+    let env = Env::new();
+    env.harness_settings(
+        "codex",
+        serde_json::json!({"start_mode":"never","sandbox":"workspace-write"}),
+    );
+    let shim = env.home().join("shims/codex");
+    fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(BIN, &shim).unwrap();
+    assert!(env
+        .program(&shim)
+        .args(["--cswap=root", "fix the test"])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        args_of(&env.log()),
+        [
+            "--ask-for-approval",
+            "never",
+            "--sandbox",
+            "workspace-write",
+            "fix the test"
+        ]
+    );
+    env.ok(&["codex", "--cswap=root", "-s", "read-only", "resume", "abc"]);
+    assert_eq!(
+        args_of(&env.log()),
+        [
+            "-s",
+            "read-only",
+            "resume",
+            "--ask-for-approval",
+            "never",
+            "abc"
+        ]
+    );
+    env.ok(&["codex", "login", "status"]);
+    assert_eq!(args_of(&env.log()), ["login", "status"]);
+}
+
+#[test]
+fn claude_trust_only_changes_the_chosen_cswap_account() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    env.log();
+    env.harness_settings("claude", serde_json::json!({"trust_folder": true}));
+    let root = env.home().join(".claude.json");
+    let root_before = fs::read(&root).unwrap();
+    let account = env.account_dir("claude-1").join("config_dir/.claude.json");
+    let account_before: Value = serde_json::from_slice(&fs::read(&account).unwrap()).unwrap();
+    let folder = env.home().join("new folder");
+    fs::create_dir(&folder).unwrap();
+    let opts = |selector| {
+        env.cmd(&["claude", selector, "hello"])
+            .current_dir(&folder)
+            .output()
+            .unwrap()
+    };
+    assert!(opts("--cswap=root").status.success());
+    assert_eq!(fs::read(&root).unwrap(), root_before);
+    assert!(opts("--cswap=work").status.success());
+    let mut expected = account_before;
+    let key = folder.canonicalize().unwrap();
+    expected["projects"][key.to_str().unwrap()]["hasTrustDialogAccepted"] = Value::Bool(true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&account).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&root).unwrap(), root_before);
+}
+
+#[test]
+fn codex_already_trusted_folder_needs_no_override_or_config_write() {
+    let env = Env::new();
+    env.harness_settings("codex", serde_json::json!({"trust_folder": true}));
+    let folder = env.home().join("another.worktree");
+    fs::create_dir(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let config = env.home().join(".codex/config.toml");
+    let run = || {
+        env.cmd(&["codex", "-C", folder.to_str().unwrap(), "hello"])
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    let first = env.log();
+    let first = args_of(&first);
+    assert_eq!(first[0], "--config");
+    assert!(first[1].contains(folder.to_str().unwrap()));
+    assert_eq!(first[2..], ["-C", folder.to_str().unwrap(), "hello"]);
+    let text = format!(
+        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+        folder.display()
+    );
+    fs::write(&config, &text).unwrap();
+    assert!(run().status.success());
+    assert_eq!(
+        args_of(&env.log()),
+        ["-C", folder.to_str().unwrap(), "hello"]
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), text);
 }
 
 #[test]
