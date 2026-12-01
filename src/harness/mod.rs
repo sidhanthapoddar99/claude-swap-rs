@@ -18,6 +18,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod grok;
+pub mod launch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Harness {
@@ -262,7 +263,7 @@ impl Harness {
     pub fn harden(self, config_dir: &Path) {
         for name in self.spec().private.iter().filter(|n| !n.contains('*')) {
             let p = config_dir.join(name);
-            if p.is_file() {
+            if std::fs::symlink_metadata(&p).is_ok_and(|meta| meta.is_file()) {
                 let _ = crate::platform::make_private(&p, false);
             }
         }

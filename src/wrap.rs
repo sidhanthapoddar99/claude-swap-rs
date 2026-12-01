@@ -311,7 +311,7 @@ fn launch(
     let mut cmd = Command::new(&bin);
     manage::apply_env(&mut cmd, &acc);
     cmd.env(crate::shim::GUARD, format!("{}:{now}", depth + 1));
-    cmd.args(args);
+    crate::harness::launch::apply(&mut cmd, &acc, hs, args)?;
     sessions::register(&acc.key());
     match platform::become_program(cmd)? {}
 }

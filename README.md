@@ -212,7 +212,7 @@ cswap start                     # pick the agent, then the account
 cswap start --default           # pick the agent, start on its default
 ```
 
-Everything after the agent's name goes to the agent untouched, `--help` and `-h` included. The only arguments cswap takes out are `--cswap` and `--cswap=…`.
+Arguments after the agent's name go to the agent, including `--help` and `-h`. cswap takes out `--cswap` and `--cswap=…` and applies any session defaults you set on the dashboard.
 
 With the shell integration, `claude` is `cswap claude`, so every line above also works without the `cswap` in front: `claude --cswap`, `claude --cswap=work`.
 
@@ -233,6 +233,16 @@ All of this needs the launch to reach cswap. `cswap claude …` always does. A b
 An account answers to its name (`work`), its aliases, its key (`claude-2`), its number within the agent (`2`) and its email. `root` is the agent's own login; `default`, its name in earlier versions, still works.
 
 `cswap ps` lists the agents that are running and which account each is on.
+
+### Session defaults
+
+Open **Settings → Harness** to set defaults for each agent. Out of the box, each agent starts with its own permission mode, sandbox and folder trust rules.
+
+- **Start in** sets the session's permission mode. Modes that bypass checks or approve every tool request are labelled in the list.
+- **Sandbox** sets the session's access limits. Codex's automatic approval review uses the workspace-write sandbox, and its bypass mode turns sandboxing off. A sandbox you name on the command line takes precedence over either mode. Grok also accepts a profile set in `GROK_SANDBOX`.
+- **Trust the folder it starts in** skips the agent's own folder safety question. Turn this on only if you trust the contents of any folder where you start that agent, including its local hooks and settings. For Claude, cswap saves the choice in the selected cswap account and counts a trusted parent folder. Claude's root login keeps its own trust rules. Codex and Antigravity use trust overrides for the launch. Grok skips the folder trust gate for the whole session.
+
+These settings apply to agent sessions started through cswap, including shell wrappers and PATH shims. Commands such as `codex login`, `claude mcp` and `agy models` keep their own behavior. A mode or sandbox you set on the command line wins. herdr carries the session's recorded mode and sandbox flags when it switches accounts, restarts, or saves and restores a session.
 
 ## The dashboard
 

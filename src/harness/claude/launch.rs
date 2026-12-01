@@ -1,0 +1,200 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Map, Value};
+
+use crate::fsx;
+use crate::harness::launch::{canonical_dir, session_settings, Arguments, Choice, Flag, Spec};
+use crate::store::Account;
+
+pub(in crate::harness) const SPEC: Spec = Spec {
+    flags: &[
+        Flag::switch(&["--help", "-h"]),
+        Flag::switch(&["--version", "-v"]),
+        Flag::value(&["--permission-mode"]).mode(),
+        Flag::switch(&["--dangerously-skip-permissions"]).mode(),
+        Flag::value(&["--settings"]).carry(),
+        Flag::value(&["--model"]).carry(),
+        Flag::value(&["--effort"]).carry(),
+        Flag::many(&["--add-dir"]),
+        Flag::many(&["--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools"]),
+        Flag::many(&["--betas", "--file", "--mcp-config", "--tools"]),
+        Flag::optional(&["--resume", "-r", "--worktree", "-w", "--debug", "-d"]),
+        Flag::optional(&["--cloud", "--from-pr", "--prompt-suggestions", "--remote-control", "--teleport"]),
+        Flag::value(&["--agent", "--agents", "--append-system-prompt", "--autocompact", "--debug-file"]),
+        Flag::value(&["--environment", "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd"]),
+        Flag::value(&["--name", "-n", "--output-format", "--permission-prompts", "--plugin-dir", "--plugin-url"]),
+        Flag::value(&["--remote-control-session-name-prefix", "--session-id", "--setting-sources"]),
+        Flag::value(&["--system-prompt", "--system-prompt-snapshot"]),
+    ],
+    commands: &[
+        "agents", "attach", "auto-mode", "doctor", "gateway", "help", "import", "install", "kill",
+        "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop",
+        "ultrareview", "upgrade",
+    ],
+    modes: &[
+        Choice::new("manual", "Manual", &["--permission-mode", "manual"]),
+        Choice::new("acceptEdits", "Accept edits", &["--permission-mode", "acceptEdits"]),
+        Choice::new("plan", "Plan only", &["--permission-mode", "plan"]),
+        Choice::new("auto", "Auto", &["--permission-mode", "auto"]),
+        Choice::new("dontAsk", "Deny instead of asking", &["--permission-mode", "dontAsk"]),
+        Choice::new("bypassPermissions", "Bypass all permission checks", &["--permission-mode", "bypassPermissions"]),
+    ],
+    sandboxes: &[
+        Choice::new("on", "On", &["--settings", r#"{"sandbox":{"enabled":true}}"#]),
+        Choice::new("off", "Off", &["--settings", r#"{"sandbox":{"enabled":false}}"#]),
+    ],
+    trust: Some(trust),
+    trust_help: Some("Skip Claude's own folder safety question for any folder it starts in on a cswap account. The root login keeps asking where it needs to."),
+    mode_override: Some(|args| session_settings(args).ok().flatten().is_some_and(|settings| {
+        settings.get("permissions").and_then(|permissions| permissions.get("defaultMode")).is_some()
+    })),
+    sandbox_override: Some(|args| session_settings(args).ok().flatten().is_some_and(|settings| {
+        settings.get("sandbox").and_then(|sandbox| sandbox.get("enabled")).is_some()
+    })),
+    overlay: Some(overlay_sandbox),
+    ..Spec::EMPTY
+};
+
+fn overlay_sandbox(
+    args: &Arguments<'_>,
+    extra: &mut Vec<String>,
+    words: &mut [String],
+) -> Result<()> {
+    let Some(at) = extra
+        .iter()
+        .position(|word| word == "--settings")
+        .filter(|_| args.has("--settings"))
+    else {
+        return Ok(());
+    };
+    let mut settings = session_settings(args)?.context("--settings needs a value")?;
+    let sandbox = settings
+        .entry("sandbox")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("Claude's sandbox setting must be a JSON object")?;
+    let default: Value = serde_json::from_str(&extra[at + 1])?;
+    sandbox.insert("enabled".into(), default["sandbox"]["enabled"].clone());
+    args.replace_value("--settings", words, serde_json::to_string(&settings)?);
+    extra.drain(at..at + 2);
+    Ok(())
+}
+
+fn trust(
+    args: &Arguments<'_>,
+    acc: &Account,
+    _: &mut Command,
+    _: &mut Vec<String>,
+    _: &mut [String],
+) -> Result<()> {
+    if acc.is_native() {
+        return Ok(());
+    }
+    let cwd = std::env::current_dir()?;
+    let dirs =
+        std::iter::once(cwd.clone()).chain(args.values("--add-dir").map(|dir| cwd.join(dir)));
+    let dirs = dirs
+        .map(|dir| canonical_dir(&dir))
+        .collect::<Result<Vec<_>>>()?;
+    let account = acc.dir();
+    let config = acc.config_dir();
+    ensure!(
+        fs::symlink_metadata(&account)?.is_dir() && fs::symlink_metadata(&config)?.is_dir(),
+        "refusing to change Claude trust outside its cswap account"
+    );
+    fsx::with_lock(&account, || trust_dirs(&config.join(".claude.json"), &dirs))
+}
+
+/// Change only trust for directories Claude does not already trust through
+/// that directory or an ancestor. The account lock serializes cswap writes.
+fn trust_dirs(file: &Path, dirs: &[std::path::PathBuf]) -> Result<()> {
+    match fs::symlink_metadata(file) {
+        Ok(md) => ensure!(
+            md.is_file(),
+            "refusing to change trust in {}",
+            file.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut config = fsx::read_json::<Map<String, Value>>(file)?.unwrap_or_default();
+    let projects = config
+        .entry("projects")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("Claude's projects setting is not a JSON object")?;
+    let mut changed = false;
+    for dir in dirs {
+        let names = dir.ancestors().filter_map(|p| p.to_str());
+        if names.clone().any(|name| {
+            projects
+                .get(name)
+                .and_then(|project| project.get("hasTrustDialogAccepted"))
+                == Some(&Value::Bool(true))
+        }) {
+            continue;
+        }
+        let name = dir.to_str().context("Claude's folder path is not UTF-8")?;
+        let project = projects
+            .entry(name)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .with_context(|| format!("Claude's project {name} is not a JSON object"))?;
+        project.insert("hasTrustDialogAccepted".into(), Value::Bool(true));
+        changed = true;
+    }
+    if changed {
+        fsx::write_json(file, &config)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_missing_trust_key_is_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join(".claude.json");
+        let dir = temp.path().join("project");
+        let original = json!({
+            "oneSetting": "keep",
+            "projects": {dir.to_str().unwrap(): {"someKey": "keep", "hasTrustDialogAccepted": false}}
+        });
+        fsx::write_json(&file, &original).unwrap();
+        #[cfg(unix)]
+        let old_file = fs::File::open(&file).unwrap();
+        trust_dirs(&file, std::slice::from_ref(&dir)).unwrap();
+        let mut expected = original.clone();
+        expected["projects"][dir.to_str().unwrap()]["hasTrustDialogAccepted"] = json!(true);
+        assert_eq!(fsx::read_json::<Value>(&file).unwrap().unwrap(), expected);
+        // Replacing the file leaves an already-open reader on the old version.
+        #[cfg(unix)]
+        assert_eq!(
+            serde_json::from_reader::<_, Value>(old_file).unwrap(),
+            original
+        );
+
+        let compact = serde_json::to_vec(&expected).unwrap();
+        fs::write(&file, &compact).unwrap();
+        trust_dirs(&file, &[dir.join("nested"), dir]).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), compact);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_trust_file_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("root.json");
+        let file = temp.path().join(".claude.json");
+        fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert!(trust_dirs(&file, &[temp.path().to_path_buf()]).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"{}");
+        assert!(file.is_symlink());
+    }
+}

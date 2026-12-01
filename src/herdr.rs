@@ -45,67 +45,9 @@ const SHELLS: [&str; 9] = [
 /// Statuses in which an agent is in the middle of a turn.
 const BUSY: [&str; 2] = ["working", "blocked"];
 
-/// Options of the old launch that the new one keeps, and whether each takes
-/// a value: the model and the like, so the agent comes back as it was. Herdr
-/// starts Codex with `--no-daemon`, because a shared daemon would tie
-/// terminals together.
-fn carried(h: Harness) -> &'static [(&'static str, bool)] {
-    match h {
-        Harness::Claude => &[
-            ("--model", true),
-            ("--effort", true),
-            ("--permission-mode", true),
-            ("--dangerously-skip-permissions", false),
-        ],
-        Harness::Codex => &[
-            ("--no-daemon", false),
-            ("-m", true),
-            ("--model", true),
-            ("-c", true),
-            ("--config", true),
-            ("-p", true),
-            ("--profile", true),
-            ("-s", true),
-            ("--sandbox", true),
-            ("-a", true),
-            ("--ask-for-approval", true),
-            ("--full-auto", false),
-            ("--dangerously-bypass-approvals-and-sandbox", false),
-        ],
-        Harness::Grok => &[("-m", true), ("--model", true)],
-        Harness::Agy => &[
-            ("--model", true),
-            ("--effort", true),
-            ("--mode", true),
-            ("--agent", true),
-        ],
-    }
-}
-
-/// The carried options among the arguments of the old launch, in their order.
-/// Only a whole argument counts, so a task that mentions `--model` does not.
+/// Options of the old launch that keep the next session in the same mode.
 pub(crate) fn kept_options(h: Harness, old_args: &[String]) -> Vec<String> {
-    let known = carried(h);
-    let mut out = Vec::new();
-    let mut args = old_args.iter().skip(1);
-    while let Some(arg) = args.next() {
-        let Some((_, takes_value)) = known
-            .iter()
-            .find(|(flag, v)| arg == flag || (*v && arg.starts_with(&format!("{flag}="))))
-        else {
-            continue;
-        };
-        out.push(arg.clone());
-        if *takes_value && !arg.contains('=') {
-            match args.next() {
-                Some(value) => out.push(value.clone()),
-                None => {
-                    out.pop();
-                }
-            }
-        }
-    }
-    out
+    crate::harness::launch::carried(h, old_args.get(1..).unwrap_or_default())
 }
 
 /// Run `hc` and return what it printed. `CSWAP_HC` names another program,
