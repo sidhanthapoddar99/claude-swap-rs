@@ -3,7 +3,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
-use crate::harness::launch::{Arguments, Choice, Flag, Session, Spec};
+use crate::harness::launch::{Arguments, Choice, Flag, Safety, Session, Spec};
 use crate::store::Account;
 
 pub(in crate::harness) const SPEC: Spec = Spec {
@@ -37,15 +37,15 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         ("e", Session::Exec),
     ],
     modes: &[
-        Choice::new("on-request", "Ask on request", &["--ask-for-approval", "on-request"]),
-        Choice::new("never", "Never ask for approval", &["--ask-for-approval", "never"]),
-        Choice::new("approve-for-me", "Automatic approval review", &["--approve-for-me"]).also_sandbox(),
-        Choice::new("bypass", "Bypass approvals and sandbox", &["--dangerously-bypass-approvals-and-sandbox"]).also_sandbox(),
+        Choice::new("on-request", "Ask on request", Safety::Yellow, "Works in its sandbox and can ask to go outside.", &["--ask-for-approval", "on-request"]),
+        Choice::new("never", "Never ask for approval", Safety::Yellow, "Works in its sandbox and never asks to go outside.", &["--ask-for-approval", "never"]),
+        Choice::new("approve-for-me", "Automatic approval review", Safety::Yellow, "A model reviews approval requests.", &["--approve-for-me"]) .ai().needs_sandbox("workspace-write").also_sandbox(),
+        Choice::new("bypass", "Bypass approvals and sandbox", Safety::Red, "Skips approval prompts and runs unsandboxed.", &["--dangerously-bypass-approvals-and-sandbox"]).also_sandbox(),
     ],
     sandboxes: &[
-        Choice::new("read-only", "Read only", &["--sandbox", "read-only"]),
-        Choice::new("workspace-write", "Workspace write", &["--sandbox", "workspace-write"]),
-        Choice::new("danger-full-access", "Full access (sandbox off)", &["--sandbox", "danger-full-access"]),
+        Choice::new("read-only", "Read only", Safety::Green, "Can read files. Writes need approval.", &["--sandbox", "read-only"]),
+        Choice::new("workspace-write", "Workspace write", Safety::Yellow, "Can write in the workspace and allowed paths.", &["--sandbox", "workspace-write"]),
+        Choice::new("danger-full-access", "Full access (sandbox off)", Safety::Red, "No filesystem sandbox.", &["--sandbox", "danger-full-access"]),
     ],
     trust: Some(trust),
     trust_help: Some("Skip Codex's own folder safety question for any folder it starts in. Trust is set for this launch only."),

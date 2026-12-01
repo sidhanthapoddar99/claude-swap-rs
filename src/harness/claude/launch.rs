@@ -7,7 +7,9 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::fsx;
-use crate::harness::launch::{canonical_dir, session_settings, Arguments, Choice, Flag, Spec};
+use crate::harness::launch::{
+    canonical_dir, session_settings, Arguments, Choice, Flag, Safety, Spec,
+};
 use crate::store::Account;
 
 pub(in crate::harness) const SPEC: Spec = Spec {
@@ -37,16 +39,16 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         "ultrareview", "upgrade",
     ],
     modes: &[
-        Choice::new("manual", "Manual", &["--permission-mode", "manual"]),
-        Choice::new("acceptEdits", "Accept edits", &["--permission-mode", "acceptEdits"]),
-        Choice::new("plan", "Plan only", &["--permission-mode", "plan"]),
-        Choice::new("auto", "Auto", &["--permission-mode", "auto"]),
-        Choice::new("dontAsk", "Deny instead of asking", &["--permission-mode", "dontAsk"]),
-        Choice::new("bypassPermissions", "Bypass all permission checks", &["--permission-mode", "bypassPermissions"]).unless("--restricted"),
+        Choice::new("manual", "Manual", Safety::Green, "Asks before most edits and commands.", &["--permission-mode", "manual"]),
+        Choice::new("acceptEdits", "Accept edits", Safety::Yellow, "Approves workspace edits. Commands can still ask.", &["--permission-mode", "acceptEdits"]),
+        Choice::new("plan", "Plan only", Safety::Green, "Reads files and plans before making edits.", &["--permission-mode", "plan"]),
+        Choice::new("auto", "Auto", Safety::Yellow, "A model reviews eligible tool calls.", &["--permission-mode", "auto"]) .ai(),
+        Choice::new("dontAsk", "Deny instead of asking", Safety::Yellow, "Denies actions that would need approval.", &["--permission-mode", "dontAsk"]),
+        Choice::new("bypassPermissions", "Bypass all permission checks", Safety::Red, "Skips tool approval prompts.", &["--permission-mode", "bypassPermissions"]).unless("--restricted"),
     ],
     sandboxes: &[
-        Choice::new("on", "On", &["--settings", r#"{"sandbox":{"enabled":true}}"#]),
-        Choice::new("off", "Off", &["--settings", r#"{"sandbox":{"enabled":false}}"#]),
+        Choice::new("on", "On", Safety::Yellow, "Restricts shell commands to allowed paths.", &["--settings", r#"{"sandbox":{"enabled":true}}"#]),
+        Choice::new("off", "Off", Safety::Red, "No shell sandbox.", &["--settings", r#"{"sandbox":{"enabled":false}}"#]),
     ],
     trust: Some(trust),
     trust_help: Some("Skip Claude's own folder safety question for any folder it starts in on a cswap account. The root login keeps asking where it needs to."),

@@ -3,6 +3,11 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## Unreleased
+
+- Settings has a Permissions tab for folder trust, start mode and sandbox for each agent. The start mode and sandbox pickers show choice descriptions, safety levels, model review, and the defaults read from agent config files.
+- The pickers set the required sandbox when you choose Antigravity’s Auto mode or Codex’s automatic approval review.
+
 ## 1.6.0
 
 ### Antigravity is a full agent now

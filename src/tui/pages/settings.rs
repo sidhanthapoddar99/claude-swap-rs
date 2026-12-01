@@ -1,5 +1,4 @@
-//! Settings, in three tabs: the dashboard's own options, the options of
-//! every agent in one list, and the shells with the agents each one wraps.
+//! Settings for the dashboard, agents, permissions, and shells.
 
 use anyhow::Result;
 use ratatui::layout::Rect;
@@ -9,7 +8,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::{head, paint_row, row_style, scroll_start};
-use crate::harness::{launch, Harness};
+use crate::harness::Harness;
 use crate::manage;
 use crate::paths;
 use crate::shell;
@@ -22,16 +21,25 @@ use crate::tui::widgets::{self, card, clip, fit, truncate, width, Hits};
 pub enum Tab {
     General,
     Harness,
+    Permissions,
     Shell,
 }
 
-pub const TABS: [Tab; 3] = [Tab::General, Tab::Harness, Tab::Shell];
+pub const TABS: [Tab; 4] = [Tab::General, Tab::Harness, Tab::Permissions, Tab::Shell];
+
+mod permissions;
+pub use permissions::{choose as choose_permission, PermissionMark};
+
+pub fn tab(index: usize) -> Tab {
+    TABS[index.min(TABS.len() - 1)]
+}
 
 impl Tab {
     fn title(self) -> &'static str {
         match self {
             Tab::General => "General",
             Tab::Harness => "Harness",
+            Tab::Permissions => "Permissions",
             Tab::Shell => "Shell",
         }
     }
@@ -77,6 +85,8 @@ pub enum Kind {
     Toggle(bool),
     /// A value that steps, or is typed in.
     Value,
+    /// A list of options opened by Enter or a click.
+    Picker,
     /// Something to do: enter does it.
     Button,
     /// One shell of the table: an index into the shells found.
@@ -128,26 +138,6 @@ fn button(id: Id, label: &str, value: String, help: &str) -> Row {
 
 fn note(label: &str, value: String, help: &str) -> Row {
     Row::new(None, Kind::Note, label, value, help)
-}
-
-fn choice_label(choices: &[launch::Choice], current: Option<&str>) -> String {
-    choices
-        .iter()
-        .find(|choice| Some(choice.id) == current)
-        .map_or(launch::DEFAULT_LABEL, |choice| choice.label)
-        .to_string()
-}
-
-fn step_choice(choices: &[launch::Choice], current: &mut Option<String>, dir: i32) {
-    let at = choices
-        .iter()
-        .position(|choice| Some(choice.id) == current.as_deref())
-        .map_or(0, |index| index + 1);
-    let count = choices.len() + 1;
-    let next = if dir < 0 { at + count - 1 } else { at + 1 } % count;
-    *current = next
-        .checked_sub(1)
-        .map(|index| choices[index].id.to_string());
 }
 
 /// Where the check for a newer cswap stands, in a few words.
@@ -272,28 +262,6 @@ fn harness(app: &App) -> Vec<Row> {
             hs.announce,
             "One dim line on stderr before the agent starts, and only when cswap chose something other than the agent's root login.",
         ));
-        if let Some(help) = launch::trust_help(h) {
-            out.push(toggle(
-                Id::TrustFolder(h),
-                "Trust the folder it starts in",
-                hs.trust_folder,
-                help,
-            ));
-        }
-        out.push(value(
-            Id::StartMode(h),
-            "Start in",
-            choice_label(launch::modes(h), hs.start_mode.as_deref()),
-            "The permission mode for a new session. A mode you give on the command line comes first. Enter or the left and right arrows change the choice.",
-        ));
-        if !launch::sandboxes(h).is_empty() {
-            out.push(value(
-                Id::Sandbox(h),
-                "Sandbox",
-                choice_label(launch::sandboxes(h), hs.sandbox.as_deref()),
-                "What the agent can access in a new session. A sandbox you give on the command line comes first. Some start modes also pick a sandbox. Enter or the left and right arrows change the choice.",
-            ));
-        }
         out.push(toggle(
             Id::SyncEnabled(h),
             "Sync links at launch",
@@ -445,9 +413,10 @@ fn shells(app: &App) -> Vec<Row> {
 }
 
 pub fn rows(app: &App) -> Vec<Row> {
-    match TABS[app.settings_tab.min(TABS.len() - 1)] {
+    match tab(app.settings_tab) {
         Tab::General => general(app),
         Tab::Harness => harness(app),
+        Tab::Permissions => permissions::rows(app),
         Tab::Shell => shells(app),
     }
 }
@@ -564,14 +533,12 @@ pub fn change(app: &mut App, dir: i32) {
         }
         Id::Announce(h) => flip_h(h, |s| s.announce = !s.announce),
         Id::TrustFolder(h) => flip_h(h, |s| s.trust_folder = !s.trust_folder),
-        Id::StartMode(h) => {
-            HarnessSettings::update(h, |s| step_choice(launch::modes(h), &mut s.start_mode, dir))
-                .map(|_| ())
+        Id::StartMode(h) | Id::Sandbox(h) => {
+            if dir == 0 {
+                permissions::open(app, id, h);
+            }
+            return;
         }
-        Id::Sandbox(h) => HarnessSettings::update(h, |s| {
-            step_choice(launch::sandboxes(h), &mut s.sandbox, dir)
-        })
-        .map(|_| ()),
         Id::SyncEnabled(h) => flip_h(h, |s| s.sync.enabled = !s.sync.enabled),
         Id::CliIdentity(h) => flip_h(h, |s| s.cli_identity = !s.cli_identity),
         // Off goes back to the agent's root login: the account that was the
@@ -798,10 +765,14 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let sel = app.row().min(rows.len().saturating_sub(1));
     let sel_line = lines.iter().position(|l| *l == Vis::Row(sel)).unwrap_or(0);
     let mut start = scroll_start(sel_line, lines.len(), list_h);
-    // A harness group can be taller than the viewport. Keep the agent's
+    let current_tab = tab(app.settings_tab);
+    // A group can be taller than the viewport. Keep the agent's
     // name over the visible rows when its title has scrolled out of view.
     let group_above = |start| {
-        if app.settings_tab == 1 && list_h > 1 && matches!(lines.get(start), Some(Vis::Row(_))) {
+        if matches!(current_tab, Tab::Harness | Tab::Permissions)
+            && list_h > 1
+            && matches!(lines.get(start), Some(Vis::Row(_)))
+        {
             lines[..start]
                 .iter()
                 .rev()
@@ -818,7 +789,14 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         None
     };
     let w = inner.width as usize;
-    let label_w = (w / 2).clamp(if app.settings_tab == 1 { 29 } else { 18 }, 32);
+    let label_w = (w / 2).clamp(
+        if matches!(current_tab, Tab::Harness | Tab::Permissions) {
+            29
+        } else {
+            18
+        },
+        32,
+    );
     // The shell table: the name, then two columns that share the rest.
     let on_w = w.saturating_sub(1 + SHELL_W) / 2;
     let off_w = w.saturating_sub(1 + SHELL_W) - on_w;
@@ -868,7 +846,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         if selected {
             paint_row(f, rect, bg);
         }
-        hits.add(rect, Action::Row(i));
+        if row.kind == Kind::Picker {
+            hits.add(rect, Action::OpenSettingsPicker(i));
+        } else {
+            hits.add(rect, Action::Row(i));
+        }
         if let Kind::Shell(at) = row.kind {
             let Some(sh) = app.derived.shells.get(at) else {
                 continue;
@@ -885,6 +867,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         } else {
             t.s_dim()
         };
+        let label_w = if row.kind == Kind::Picker {
+            10
+        } else {
+            label_w
+        };
         let room = w.saturating_sub(label_w + 2);
         let (text, style) = match row.kind {
             Kind::Toggle(true) => (format!("{DOT} on "), t.s(t.ok())),
@@ -892,6 +879,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             Kind::Value if selected => (
                 format!("‹ {} ›", truncate(&row.value, room.saturating_sub(4))),
                 t.s_accent(),
+            ),
+            Kind::Picker => (
+                format!("{} ▾", truncate(&row.value, room.saturating_sub(2))),
+                if selected { t.s_accent() } else { t.s_text() },
             ),
             Kind::Button if selected => (
                 format!("{} ⏎", truncate(&row.value, room.saturating_sub(2))),

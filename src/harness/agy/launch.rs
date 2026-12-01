@@ -4,7 +4,9 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::harness::launch::{canonical_dir, session_settings, Arguments, Choice, Flag, Spec};
+use crate::harness::launch::{
+    canonical_dir, session_settings, Arguments, Choice, Flag, Safety, Spec,
+};
 use crate::store::Account;
 
 pub(in crate::harness) const SPEC: Spec = Spec {
@@ -30,14 +32,14 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         "models", "plugin", "plugins", "remote-control", "update",
     ],
     modes: &[
-        Choice::new("accept-edits", "Accept edits", &["--mode", "accept-edits"]),
-        Choice::new("auto", "Auto", &["--mode", "auto"]),
-        Choice::new("plan", "Plan only", &["--mode", "plan"]),
-        Choice::new("skip-permissions", "Auto-approve all tool requests", &["--dangerously-skip-permissions"]),
+        Choice::new("accept-edits", "Accept edits", Safety::Yellow, "Approves workspace edits. Commands can still ask.", &["--mode", "accept-edits"]),
+        Choice::new("auto", "Auto", Safety::Yellow, "Runs safe commands inside the sandbox.", &["--mode", "auto"]) .needs_sandbox("on"),
+        Choice::new("plan", "Plan only", Safety::Green, "Reads files and plans before making edits.", &["--mode", "plan"]),
+        Choice::new("skip-permissions", "Auto-approve all tool requests", Safety::Red, "Skips ordinary tool approval prompts.", &["--dangerously-skip-permissions"]),
     ],
     sandboxes: &[
-        Choice::new("on", "On", &["--sandbox=true"]),
-        Choice::new("off", "Off", &["--sandbox=false"]),
+        Choice::new("on", "On", Safety::Yellow, "Restricts agent terminal commands.", &["--sandbox=true"]),
+        Choice::new("off", "Off", Safety::Red, "No terminal sandbox.", &["--sandbox=false"]),
     ],
     trust: Some(trust),
     trust_help: Some("Skip Antigravity's own folder safety question for any folder it starts in. Trust is set for this launch only."),

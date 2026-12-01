@@ -11,7 +11,7 @@ use super::app::{Action, App, Focus, Modal, Page, Tone};
 use super::pages;
 use super::theme::{ARROW, DOT, RING};
 use super::widgets::{self, card, fit, fit_right, width, Chip, Hits};
-use crate::harness::Harness;
+use crate::harness::{launch::Safety, Harness};
 use crate::health::{self, Level};
 use crate::model;
 use crate::refresh;
@@ -457,7 +457,11 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             action: Action::SettingsTab((app.settings_tab + 1) % pages::settings::TABS.len()),
         });
         chips.push(Chip {
-            key: "⏎ ←→",
+            key: if pages::settings::tab(app.settings_tab) == pages::settings::Tab::Permissions {
+                "⏎"
+            } else {
+                "⏎ ←→"
+            },
             label: "change",
             action: Action::SettingChange(0),
         });
@@ -549,12 +553,126 @@ fn dialog(f: &mut Frame, screen: Rect, w: u16, h: u16) -> Rect {
     rect
 }
 
+fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
+    let Some(Modal::Permissions {
+        title,
+        items,
+        marks,
+        sel,
+        current,
+    }) = &app.modal
+    else {
+        return;
+    };
+    let t = &app.theme;
+    let label_w = items
+        .iter()
+        .map(|item| width(&item.label))
+        .max()
+        .unwrap_or(0)
+        .min(46)
+        + 2;
+    let detail_w = items
+        .iter()
+        .map(|item| width(&item.detail))
+        .max()
+        .unwrap_or(0);
+    let requested = (label_w + detail_w + 11).clamp(72, 108);
+    let width = (screen.width as usize).saturating_sub(4).min(requested);
+    let row_h = if label_w + detail_w + 7 <= width.saturating_sub(4) {
+        1
+    } else {
+        2
+    };
+    let rect = dialog(f, screen, width as u16, (items.len() * row_h + 4) as u16);
+    let inner = card(f, rect, title, t, Some(t.accent()));
+    hits.add(rect, Action::Ignore);
+    let visible = inner.height.saturating_sub(2) as usize / row_h;
+    let start = pages::scroll_start(*sel, items.len(), visible);
+    let hint_w = (inner.width as usize).saturating_sub(label_w + 7);
+    for (i, (item, mark)) in items
+        .iter()
+        .zip(marks)
+        .enumerate()
+        .skip(start)
+        .take(visible)
+    {
+        let y = inner.y + ((i - start) * row_h) as u16;
+        let row = Rect::new(inner.x, y, inner.width, row_h as u16);
+        let selected = i == *sel;
+        let bg = if selected { t.raised() } else { t.panel() };
+        pages::paint_row(f, row, Style::default().bg(bg));
+        let color = match mark.safety {
+            Some(Safety::Green) => t.ok(),
+            Some(Safety::Yellow) => t.warn(),
+            Some(Safety::Red) => t.bad(),
+            None => t.faint(),
+        };
+        let dot = if mark.safety.is_some() { DOT } else { RING };
+        let text = if item.enabled { t.text() } else { t.dim() };
+        let label = widgets::truncate(&item.label, label_w - 2);
+        let ai = if mark.ai { "  AI" } else { "" };
+        let padding = label_w + 3 - widgets::width(&label) - ai.len();
+        let spans = vec![
+            Span::styled(format!("{dot} "), t.s(color).bg(bg)),
+            Span::styled(label, t.s(text).bg(bg)),
+            Span::styled(ai, t.s(t.accent()).bg(bg)),
+            Span::raw(" ".repeat(padding)),
+            Span::styled(
+                fit(if row_h == 1 { &item.detail } else { "" }, hint_w),
+                t.s_dim().bg(bg),
+            ),
+            Span::styled(if selected { ARROW } else { " " }, t.s(t.accent()).bg(bg)),
+            Span::styled(
+                if i == *current { "✓" } else { " " },
+                t.s(t.accent()).bg(bg),
+            ),
+        ];
+        let mut lines = vec![Line::from(spans)];
+        if row_h == 2 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    widgets::truncate(&item.detail, inner.width.saturating_sub(2) as usize)
+                ),
+                t.s_dim().bg(bg),
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), row);
+        hits.add(row, Action::ModalPick(i));
+    }
+
+    let y = inner.y + inner.height.saturating_sub(2);
+    let legend = vec![
+        Span::styled(DOT, t.s(t.ok())),
+        Span::raw(" Ask/read   "),
+        Span::styled(DOT, t.s(t.warn())),
+        Span::raw(" Limited   "),
+        Span::styled(DOT, t.s(t.bad())),
+        Span::raw(" Unchecked   "),
+        Span::styled("AI", t.s(t.accent())),
+        Span::raw(" Model review   ✓ Current"),
+    ];
+    f.render_widget(
+        Paragraph::new(Line::from(legend)),
+        Rect::new(inner.x, y, inner.width, 1),
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            "↑/↓ j/k move   ⏎ choose   esc cancel",
+            t.s_faint(),
+        )),
+        Rect::new(inner.x, y + 1, inner.width, 1),
+    );
+}
+
 fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
     let t = &app.theme;
     let Some(modal) = &app.modal else { return };
     // Clicks that miss the dialog fall through to nothing, and close it.
     hits.clear();
     match modal {
+        Modal::Permissions { .. } => permission_picker(f, screen, app, hits),
         Modal::Choice {
             title,
             hint,

@@ -13,10 +13,12 @@ use serde_json::{Map, Value};
 use super::Harness;
 use crate::store::{Account, HarnessSettings};
 
+mod native_defaults;
 mod replay;
+pub use native_defaults::{agent_defaults, NativeDefaults, NativeValue};
 pub use replay::{is_replay, legacy as legacy_options, recorded_options, restore_defaults};
 
-pub const DEFAULT_LABEL: &str = "Agent's own default";
+pub const DEFAULT_LABEL: &str = "Agent default";
 pub const REPLAY_ENV: &str = "CSWAP_LAUNCH_REPLAY";
 const REPLAY: &str = "--cswap-replay";
 const REPLAY_SANDBOX: &str = "--cswap-replay=";
@@ -24,24 +26,51 @@ const REPLAY_SANDBOX: &str = "--cswap-replay=";
 pub struct Choice {
     pub id: &'static str,
     pub label: &'static str,
+    pub detail: &'static str,
+    pub safety: Safety,
+    pub ai: bool,
+    pub needs_sandbox: Option<&'static str>,
     args: &'static [&'static str],
     also_sandbox: bool,
     blocked_by: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Safety {
+    Green,
+    Yellow,
+    Red,
 }
 
 impl Choice {
     pub(super) const fn new(
         id: &'static str,
         label: &'static str,
+        safety: Safety,
+        detail: &'static str,
         args: &'static [&'static str],
     ) -> Self {
         Self {
             id,
             label,
+            detail,
+            safety,
+            ai: false,
+            needs_sandbox: None,
             args,
             also_sandbox: false,
             blocked_by: None,
         }
+    }
+
+    pub(super) const fn ai(mut self) -> Self {
+        self.ai = true;
+        self
+    }
+
+    pub(super) const fn needs_sandbox(mut self, sandbox: &'static str) -> Self {
+        self.needs_sandbox = Some(sandbox);
+        self
     }
 
     pub(super) const fn also_sandbox(mut self) -> Self {
