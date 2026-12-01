@@ -9,7 +9,7 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
 
 - Antigravity is no longer marked experimental.
 - Every model group shows its own limits. Gemini and the Claude & GPT group (Claude Opus, Claude Sonnet) each show a weekly and a five-hour limit, on the Usage page, on each account's card and in `cswap usage`.
-- Each account lists which models are in each group.
+- Each account lists which models are in each group. Press `m` on the Accounts or Usage page to see the lists in full.
 - A limit that has not started yet shows as unused, with no reset time.
 - Auto-pick and the "use next" suggestion go by Gemini's limits. A full Claude & GPT group no longer stops cswap from picking that account for Gemini work.
 - herdr switch, restart, save and restore resume an Antigravity conversation by its ID.
@@ -26,3 +26,9 @@ New rows for each agent under **Settings → Harness** on the dashboard. All of 
   - Codex, Antigravity and Grok get it for that session only, so cswap writes nothing into `~/.codex`, `~/.gemini` or `~/.grok`.
 
 A flag you type yourself always wins over a default. Agent subcommands such as `codex login` or `agy models` get no defaults. herdr keeps a session's mode and sandbox when it switches, restarts or restores it.
+
+### Sturdier
+
+- One account file that cswap can't read no longer stops every agent from starting. cswap skips that account with a warning, and every other account and agent still starts.
+- A cswap version that meets a limit type it doesn't know yet, such as one written by a newer cswap, reads it as a plain limit instead of failing. 1.6.0 also saves its new limits in a form 1.5 can read.
+- Settings files that cswap merges for a session are written privately (mode 0600) and passed by path, so their contents never show in a process list or in herdr's save. Files older than 30 days are cleaned up.
