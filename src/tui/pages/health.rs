@@ -184,6 +184,7 @@ mod tests {
             agent: None,
             title: String::new(),
             detail: String::new(),
+            fix: None,
         }
     }
 

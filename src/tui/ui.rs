@@ -466,9 +466,14 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             action: Action::SettingChange(0),
         });
     } else if app.page == Page::Health {
+        let fix = app
+            .derived
+            .checks
+            .get(app.row())
+            .is_some_and(|c| c.fix.is_some());
         chips.push(Chip {
             key: "⏎",
-            label: "details",
+            label: if fix { "repair" } else { "details" },
             action: Action::Activate,
         });
     } else if app.page == Page::Resets {

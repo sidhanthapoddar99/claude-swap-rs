@@ -17,6 +17,10 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
 - Codex has its own permission presets in the list: Read Only, Ask for approval and Full Access, next to Approve for me. Each one sets Codex's approval rule and its sandbox together, as Codex's `/permissions` menu does.
 - Claude Code has **Manual, bypass on Shift+Tab** (`--allow-dangerously-skip-permissions`). It starts asking as usual, and lets you switch to bypass permissions during the session.
 
+### Repair from Health
+
+- An account that keeps its own copy of a shared file shows a warning on the Health page. Press Enter on it to repair the account, as `cswap sync --repair` does. Its own copies move to `~/.cswap/parked/` and are replaced by links, after you confirm. The Sync page's `R` key does the same.
+
 Settings saved by 1.7.0 keep their meaning, and their launches pass the same flags.
 
 ## 1.7.0

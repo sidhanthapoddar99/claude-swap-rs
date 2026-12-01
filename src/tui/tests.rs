@@ -2306,3 +2306,38 @@ fn permission_details_name_the_agents_own_mode_and_the_flags_cswap_adds() {
         key(&mut app, KeyCode::Esc);
     }
 }
+
+#[test]
+fn enter_on_a_health_sync_warning_offers_the_repair() {
+    let sb = Sandbox::new();
+    std::fs::write(sb.native(Harness::Claude).join("settings.json"), "native").unwrap();
+    let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
+    sb.login(&work);
+    // A new account links the shared file; a real file in its place hides it.
+    let own = work.config_dir().join("settings.json");
+    let _ = std::fs::remove_file(&own);
+    std::fs::write(&own, "account wrote this").unwrap();
+    let report = crate::sync::check_account(&mut work, &Default::default()).unwrap();
+    assert_eq!(report.names(crate::sync::State::Shadowed), vec!["settings.json"]);
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Health));
+    let row = app
+        .derived
+        .checks
+        .iter()
+        .position(|c| c.fix.is_some())
+        .unwrap_or_else(|| {
+            let titles: Vec<_> = app.derived.checks.iter().map(|c| c.title.clone()).collect();
+            panic!("no sync warning with a fix: {titles:?}")
+        });
+    while app.row() < row {
+        key(&mut app, KeyCode::Down);
+    }
+    assert!(screen(&mut app, 84, 22).contains("repair"));
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.modal, Some(Modal::Confirm { title, .. }) if title.starts_with("Repair")),
+        "{:?}",
+        app.modal.as_ref().map(|_| "another dialog")
+    );
+}
