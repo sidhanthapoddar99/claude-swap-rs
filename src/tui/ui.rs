@@ -632,10 +632,11 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
     if let Some((item, mark)) = items.get(*sel).zip(marks.get(*sel)) {
         let mut area = Rect::new(inner.x, separator + 1, inner.width, DETAILS_H);
         if let Some(name) = &mark.profile {
+            let name = crate::text::replace_controls(name);
             let room = inner.width as usize;
-            let (first, last) = crate::text::split_at_width(name, room);
+            let (first, last) = crate::text::split_at_width(&name, room);
             let profile = if width(last) > room {
-                vec![Line::raw(crate::text::truncate_middle(name, room))]
+                vec![Line::raw(crate::text::truncate_middle(&name, room))]
             } else if last.is_empty() {
                 vec![Line::raw(first)]
             } else {

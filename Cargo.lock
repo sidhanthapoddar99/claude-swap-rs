@@ -281,7 +281,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
- "unicode-width",
+ "unicode-segmentation",
  "ureq",
 ]
 

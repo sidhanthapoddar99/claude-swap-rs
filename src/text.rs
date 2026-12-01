@@ -1,17 +1,43 @@
 //! Text for a terminal: fitting to a width, and colour for the plain commands.
 
-use std::io::IsTerminal;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use std::{borrow::Cow, io::IsTerminal};
 
-pub fn width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+use ratatui::buffer::CellWidth;
+use unicode_segmentation::UnicodeSegmentation;
+
+fn grapheme_width(grapheme: &str) -> usize {
+    if grapheme.contains(char::is_control) {
+        0
+    } else {
+        usize::from(grapheme.cell_width())
+    }
 }
 
-/// Split before the first character that would exceed the available cells.
+pub fn width(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.bytes().filter(|b| !b.is_ascii_control()).count();
+    }
+    s.graphemes(true).map(grapheme_width).sum()
+}
+
+/// Replace controls in text that will be displayed on a single line.
+pub fn replace_controls(s: &str) -> Cow<'_, str> {
+    if s.contains(char::is_control) {
+        Cow::Owned(
+            s.chars()
+                .map(|ch| if ch.is_control() { '�' } else { ch })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Split before the first grapheme that would exceed the available cells.
 pub fn split_at_width(s: &str, w: usize) -> (&str, &str) {
     let mut used = 0;
-    for (i, ch) in s.char_indices() {
-        used += ch.width().unwrap_or(0);
+    for (i, grapheme) in s.grapheme_indices(true) {
+        used += grapheme_width(grapheme);
         if used > w {
             return s.split_at(i);
         }
@@ -21,30 +47,32 @@ pub fn split_at_width(s: &str, w: usize) -> (&str, &str) {
 
 /// Cut `s` to at most `w` cells, ending in `…` when something was cut.
 pub fn truncate(s: &str, w: usize) -> String {
-    if width(s) <= w {
-        return s.to_string();
+    let s = replace_controls(s);
+    if width(&s) <= w {
+        return s.into_owned();
     }
     let Some(room) = w.checked_sub(1) else {
         return String::new();
     };
-    let (head, _) = split_at_width(s, room);
+    let (head, _) = split_at_width(&s, room);
     format!("{head}…")
 }
 
 /// Preserve both ends when a name exceeds the available cells.
 pub fn truncate_middle(s: &str, w: usize) -> String {
-    if width(s) <= w {
-        return s.to_string();
+    let s = replace_controls(s);
+    if width(&s) <= w {
+        return s.into_owned();
     }
     let Some(room) = w.checked_sub(1) else {
         return String::new();
     };
-    let (head, _) = split_at_width(s, room / 2);
+    let (head, _) = split_at_width(&s, room / 2);
     let tail_room = room - width(head);
     let mut used = 0;
     let mut tail = s.len();
-    for (i, ch) in s.char_indices().rev() {
-        used += ch.width().unwrap_or(0);
+    for (i, grapheme) in s.grapheme_indices(true).rev() {
+        used += grapheme_width(grapheme);
         if used > tail_room {
             break;
         }

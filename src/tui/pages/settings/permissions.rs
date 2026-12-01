@@ -163,7 +163,7 @@ pub(super) fn open(app: &mut App, id: Id, h: Harness) {
         } else if let Some(env) = sandbox_env {
             detail = format!(
                 "This shell uses {} from GROK_SANDBOX.\nWith the override unset: {detail}",
-                env.label
+                crate::text::replace_controls(&env.label)
             );
         } else if matches!(id, Id::Sandbox(_)) && bundled.is_some() {
             detail.push_str(" The current start mode sets this sandbox temporarily.");

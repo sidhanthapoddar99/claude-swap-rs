@@ -1339,6 +1339,69 @@ fn long_codex_permission_profiles_are_distinguishable_in_picker_details() {
     }
 }
 
+fn codex_profile_picker_at_minimum_size(name: &str) -> String {
+    use crate::tui::pages::settings::Id;
+    let sb = Sandbox::new();
+    let h = Harness::Codex;
+    let quoted = serde_json::to_string(name).unwrap();
+    std::fs::write(
+        sb.native(h).join("config.toml"),
+        format!("default_permissions = {quoted}\n[permissions.{quoted}]\nextends = ':read-only'\n"),
+    )
+    .unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::Sandbox(h));
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 84, 22);
+    assert!(matches!(&app.modal, Some(Modal::Permissions { .. })));
+    text
+}
+
+#[test]
+fn codex_profile_picker_renders_both_lines_of_an_emoji_name() {
+    for suffix in ["-audit-tail", "-edit-tail"] {
+        let text =
+            codex_profile_picker_at_minimum_size(&format!("build-{}{suffix}", "⚙️".repeat(40)));
+        let option = text
+            .lines()
+            .find(|line| line.contains("Agent default · build-"))
+            .unwrap();
+        assert!(option.contains(suffix) && option.contains('✓'), "{text}");
+        let mut details = text
+            .lines()
+            .skip_while(|line| !line.contains("build-") || line.contains("Agent default"));
+        let first = details.next().unwrap();
+        let second = details.next().unwrap();
+        assert!(!first.contains('…') && second.contains(suffix), "{text}");
+        assert_eq!(
+            first.matches("⚙️").count() + second.matches("⚙️").count(),
+            40
+        );
+    }
+}
+
+#[test]
+fn codex_profile_picker_replaces_escaped_tabs_and_stays_open() {
+    let text = codex_profile_picker_at_minimum_size(&format!("team-{}-tail", "\t".repeat(80)));
+    let option = text
+        .lines()
+        .find(|line| line.contains("Agent default · team-"))
+        .unwrap();
+    assert!(
+        text.contains("Codex · Sandbox") && option.contains('✓'),
+        "{text}"
+    );
+    assert!(option.contains("-tail") && option.contains('�'), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| !line.contains("Agent default") && line.contains("�-tail")),
+        "{text}"
+    );
+    assert!(!text.contains('\t'), "{text}");
+}
+
 #[test]
 fn permission_picks_save_compatible_settings_and_enforce_sandbox_requirements() {
     use crate::store::HarnessSettings;
