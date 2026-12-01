@@ -14,7 +14,7 @@ use crate::store::Registry;
 pub struct NativeValue {
     pub label: String,
     pub choice: Option<&'static str>,
-    pub detail: &'static str,
+    pub detail: String,
     pub safety: Option<Safety>,
     pub ai: bool,
 }
@@ -27,17 +27,17 @@ impl NativeValue {
             .map_or_else(Self::unknown, |c| Self {
                 label: c.label.to_string(),
                 choice: Some(c.id),
-                detail: c.detail,
+                detail: c.detail.to_string(),
                 safety: Some(c.safety),
                 ai: c.ai,
             })
     }
 
-    fn named(label: impl Into<String>, detail: &'static str, safety: Option<Safety>) -> Self {
+    fn named(label: impl Into<String>, detail: impl Into<String>, safety: Option<Safety>) -> Self {
         Self {
             label: label.into(),
             choice: None,
-            detail,
+            detail: detail.into(),
             safety,
             ai: false,
         }
@@ -64,6 +64,7 @@ impl NativeValue {
 pub struct NativeDefaults {
     pub mode: NativeValue,
     pub sandbox: NativeValue,
+    pub sandbox_env: Option<NativeValue>,
 }
 
 impl Default for NativeDefaults {
@@ -71,16 +72,21 @@ impl Default for NativeDefaults {
         Self {
             mode: NativeValue::unknown(),
             sandbox: NativeValue::unknown(),
+            sandbox_env: None,
         }
     }
 }
 
 pub fn agent_defaults(h: Harness, reg: &Registry) -> NativeDefaults {
-    let mut out = read(h, &h.native_dir()).unwrap_or_default();
+    let mut out = read(h, &crate::manage::root_launch_config_dir(h)).unwrap_or_default();
     for account in reg.of(h).filter(|a| !a.is_native()) {
         let next = read(h, &account.config_dir()).unwrap_or_default();
         out.mode.combine(next.mode);
         out.sandbox.combine(next.sandbox);
+    }
+    if h == Harness::Grok {
+        out.sandbox_env = crate::harness::grok::launch::inherited_sandbox()
+            .map(|value| grok_profile(&value.to_string_lossy()));
     }
     out
 }
@@ -122,26 +128,80 @@ fn claude(dir: &Path) -> Result<NativeDefaults> {
     let cfg = json(&dir.join("settings.json"))?;
     let modes = modes(Harness::Claude);
     let sandbox = sandboxes(Harness::Claude);
-    let mode = match cfg.get("permissions") {
-        Some(Value::Object(permissions)) => permissions.get("defaultMode"),
+    let permissions = match cfg.get("permissions") {
+        Some(Value::Object(permissions)) => Some(permissions),
         Some(_) => return Ok(NativeDefaults::default()),
         None => None,
     };
-    let no_auto = cfg.get("disableAutoMode").and_then(Value::as_str) == Some("disable");
-    // Installed Claude Code 2.1.333 starts interactive sessions in Auto.
-    let mode = match mode.and_then(Value::as_str) {
-        Some("default" | "manual") => NativeValue::from_choice(modes, "manual"),
-        Some("auto") | None if no_auto && mode.is_none_or(Value::is_string) => {
-            NativeValue::from_choice(modes, "manual")
+    let mode = permissions.and_then(|p| p.get("defaultMode"));
+    let no_auto = [
+        cfg.get("disableAutoMode"),
+        permissions.and_then(|p| p.get("disableAutoMode")),
+    ]
+    .into_iter()
+    .any(|value| value.and_then(Value::as_str) == Some("disable"));
+    let mode = match mode.map(Value::as_str) {
+        Some(Some("default" | "manual")) => NativeValue::from_choice(modes, "manual"),
+        None | Some(Some("auto")) => {
+            if no_auto {
+                NativeValue::from_choice(modes, "manual")
+            } else {
+                NativeValue::named(
+                    "Auto if available",
+                    "Uses model review when Auto is available. Otherwise starts in Manual.",
+                    None,
+                )
+            }
         }
-        _ => choice(modes, mode, "auto"),
+        _ => choice(modes, mode, "manual"),
     };
     let sandbox = match cfg.get("sandbox") {
         Some(Value::Object(settings)) => toggle(sandbox, settings.get("enabled")),
         Some(_) => NativeValue::unknown(),
         None => toggle(sandbox, None),
     };
-    Ok(NativeDefaults { mode, sandbox })
+    Ok(NativeDefaults {
+        mode,
+        sandbox,
+        sandbox_env: None,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct GranularApprovals {
+    sandbox_approval: bool,
+    rules: bool,
+    mcp_elicitations: bool,
+    #[serde(default)]
+    request_permissions: bool,
+    #[serde(default)]
+    skill_approval: bool,
+}
+
+fn granular_approvals(table: &toml::Table, ai: bool) -> NativeValue {
+    let Some(policy) = table
+        .get("granular")
+        .cloned()
+        .and_then(|v| v.try_into::<GranularApprovals>().ok())
+    else {
+        return NativeValue::unknown();
+    };
+    let interactive = policy.sandbox_approval
+        || policy.rules
+        || policy.mcp_elicitations
+        || policy.request_permissions
+        || policy.skill_approval;
+    let mut value = NativeValue::named(
+        "Granular approvals",
+        if interactive {
+            "Approvals follow your configured rules."
+        } else {
+            "All approval prompt categories are disabled."
+        },
+        Some(Safety::Yellow),
+    );
+    value.ai = interactive && ai;
+    value
 }
 
 fn codex(dir: &Path) -> Result<NativeDefaults> {
@@ -154,25 +214,17 @@ fn codex(dir: &Path) -> Result<NativeDefaults> {
             NativeValue::from_choice(modes, "approve-for-me")
         }
         Some(toml::Value::String(id)) => NativeValue::from_choice(modes, id),
-        Some(toml::Value::Table(table)) if table.contains_key("granular") => {
-            let mut value = NativeValue::named(
-                "Granular approvals",
-                "Approvals follow your configured rules.",
-                Some(Safety::Yellow),
-            );
-            value.ai = ai;
-            value
-        }
+        Some(toml::Value::Table(table)) if table.len() == 1 => granular_approvals(table, ai),
         Some(_) => NativeValue::unknown(),
-        None => {
-            let mut value = NativeValue::named(
-                "By folder trust",
-                "On request when trusted. Stricter when untrusted.",
-                None,
-            );
-            value.ai = ai;
-            value
-        }
+        None => NativeValue::named(
+            "By folder trust",
+            if ai {
+                "Model review when the folder's approval policy allows it."
+            } else {
+                "On request when trusted. Stricter when untrusted."
+            },
+            None,
+        ),
     };
     let sandbox = match cfg.get("sandbox_mode") {
         Some(toml::Value::String(id)) => NativeValue::from_choice(sandboxes, id),
@@ -182,7 +234,7 @@ fn codex(dir: &Path) -> Result<NativeDefaults> {
                 ":read-only" => NativeValue::from_choice(sandboxes, "read-only"),
                 ":workspace" => NativeValue::from_choice(sandboxes, "workspace-write"),
                 ":danger-full-access" => NativeValue::from_choice(sandboxes, "danger-full-access"),
-                _ => NativeValue::named(id, "Uses a configured permission profile.", None),
+                _ => NativeValue::named(id, format!("Configured permission profile: {id}"), None),
             },
             Some(_) => NativeValue::unknown(),
             None => NativeValue::named(
@@ -192,7 +244,11 @@ fn codex(dir: &Path) -> Result<NativeDefaults> {
             ),
         },
     };
-    Ok(NativeDefaults { mode, sandbox })
+    Ok(NativeDefaults {
+        mode,
+        sandbox,
+        sandbox_env: None,
+    })
 }
 
 fn agy(dir: &Path) -> Result<NativeDefaults> {
@@ -233,7 +289,11 @@ fn agy(dir: &Path) -> Result<NativeDefaults> {
     } else {
         toggle(sandboxes, enabled)
     };
-    Ok(NativeDefaults { mode, sandbox })
+    Ok(NativeDefaults {
+        mode,
+        sandbox,
+        sandbox_env: None,
+    })
 }
 
 fn grok(dir: &Path) -> Result<NativeDefaults> {
@@ -257,18 +317,24 @@ fn grok(dir: &Path) -> Result<NativeDefaults> {
         None => NativeValue::from_choice(modes, if auto_enabled { "auto" } else { "default" }),
     };
     let sandbox = match cfg.get("sandbox").and_then(|s| s.get("profile")) {
-        Some(toml::Value::String(id)) => {
-            let value = NativeValue::from_choice(sandboxes, id);
-            if value.choice.is_some() {
-                value
-            } else {
-                NativeValue::named(id, "Uses a configured sandbox profile.", None)
-            }
-        }
+        Some(toml::Value::String(id)) => grok_profile(id),
         Some(_) => NativeValue::unknown(),
         None => NativeValue::from_choice(sandboxes, "off"),
     };
-    Ok(NativeDefaults { mode, sandbox })
+    Ok(NativeDefaults {
+        mode,
+        sandbox,
+        sandbox_env: None,
+    })
+}
+
+fn grok_profile(id: &str) -> NativeValue {
+    let value = NativeValue::from_choice(sandboxes(Harness::Grok), id);
+    if value.choice.is_some() {
+        value
+    } else {
+        NativeValue::named(id, format!("Configured sandbox profile: {id}"), None)
+    }
 }
 
 fn read(h: Harness, dir: &Path) -> Result<NativeDefaults> {
@@ -277,5 +343,117 @@ fn read(h: Harness, dir: &Path) -> Result<NativeDefaults> {
         Harness::Codex => codex(dir),
         Harness::Agy => agy(dir),
         Harness::Grok => grok(dir),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Sandbox;
+
+    #[test]
+    fn root_defaults_follow_user_redirects_but_ignore_cswap_redirects() {
+        let sb = Sandbox::new();
+        let h = Harness::Codex;
+        fs::write(
+            sb.native(h).join("config.toml"),
+            "sandbox_mode = 'read-only'",
+        )
+        .unwrap();
+        let external = sb.root().join("external-codex");
+        let injected = crate::paths::root().join("injected-codex");
+        for dir in [&external, &injected] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join("config.toml"),
+                "sandbox_mode = 'danger-full-access'",
+            )
+            .unwrap();
+        }
+        let reg = Registry::default();
+        std::env::set_var("CODEX_HOME", &external);
+        assert_eq!(
+            agent_defaults(h, &reg).sandbox.choice,
+            Some("danger-full-access")
+        );
+        std::env::set_var("CODEX_HOME", &injected);
+        assert_eq!(agent_defaults(h, &reg).sandbox.choice, Some("read-only"));
+        std::env::remove_var("CODEX_HOME");
+    }
+
+    #[test]
+    fn claude_only_shows_a_confirmed_mode_with_plain_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (json, expected) in [
+            (r#"{}"#, "Auto if available"),
+            (
+                r#"{"permissions":{"defaultMode":"auto"}}"#,
+                "Auto if available",
+            ),
+            (r#"{"permissions":{"disableAutoMode":"disable"}}"#, "Manual"),
+            (
+                r#"{"disableAutoMode":"disable","permissions":{"defaultMode":"auto"}}"#,
+                "Manual",
+            ),
+            (
+                r#"{"disableAutoMode":"disable","permissions":{"defaultMode":"plan"}}"#,
+                "Plan only",
+            ),
+        ] {
+            fs::write(&path, json).unwrap();
+            let mode = claude(dir.path()).unwrap().mode;
+            assert_eq!(mode.label, expected);
+            assert!(!mode.ai);
+        }
+    }
+
+    #[test]
+    fn agy_reports_a_sandbox_request_as_conditional() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("antigravity-cli");
+        fs::create_dir(&config).unwrap();
+        fs::write(
+            config.join("settings.json"),
+            r#"{"enableTerminalSandbox":true}"#,
+        )
+        .unwrap();
+        let sandbox = agy(dir.path()).unwrap().sandbox;
+        assert_eq!(sandbox.label, "On (if supported)");
+        assert!(sandbox.detail.contains("Requires host support."));
+        assert_eq!(sandbox.choice, Some("on"));
+    }
+
+    #[test]
+    fn codex_auto_review_requires_an_eligible_approval_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("config.toml");
+        let mode_for = |policy: &str| {
+            fs::write(
+                &settings,
+                format!("approvals_reviewer = 'auto_review'\n{policy}"),
+            )
+            .unwrap();
+            codex(dir.path()).unwrap().mode
+        };
+        let disabled = "approval_policy.granular = { sandbox_approval = false, rules = false, mcp_elicitations = false, request_permissions = false, skill_approval = false }";
+        let inactive = mode_for(disabled);
+        assert_eq!(inactive.label, "Granular approvals");
+        assert!(!inactive.ai);
+        assert!(mode_for(&disabled.replace("rules = false", "rules = true")).ai);
+        assert_eq!(
+            mode_for("approval_policy = { granular = false }"),
+            NativeValue::unknown()
+        );
+        assert_eq!(
+            mode_for("approval_policy.granular = { rules = true }"),
+            NativeValue::unknown()
+        );
+        assert!(!mode_for("").ai);
+        assert!(mode_for("")
+            .detail
+            .contains("when the folder's approval policy allows it"));
+        assert!(mode_for("approval_policy = 'on-request'").ai);
+        assert!(!mode_for("approval_policy = 'never'").ai);
     }
 }

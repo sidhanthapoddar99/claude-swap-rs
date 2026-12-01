@@ -38,7 +38,7 @@ pub(in crate::harness) const SPEC: Spec = Spec {
         Choice::new("skip-permissions", "Auto-approve all tool requests", Safety::Red, "Skips ordinary tool approval prompts.", &["--dangerously-skip-permissions"]),
     ],
     sandboxes: &[
-        Choice::new("on", "On", Safety::Yellow, "Restricts agent terminal commands.", &["--sandbox=true"]),
+        Choice::new("on", "On (if supported)", Safety::Yellow, "Requests terminal sandboxing. Requires host support.", &["--sandbox=true"]),
         Choice::new("off", "Off", Safety::Red, "No terminal sandbox.", &["--sandbox=false"]),
     ],
     trust: Some(trust),

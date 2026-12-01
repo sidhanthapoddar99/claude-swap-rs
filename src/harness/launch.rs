@@ -31,7 +31,7 @@ pub struct Choice {
     pub ai: bool,
     pub needs_sandbox: Option<&'static str>,
     args: &'static [&'static str],
-    also_sandbox: bool,
+    pub bundled_sandbox: Option<&'static str>,
     blocked_by: Option<&'static str>,
 }
 
@@ -58,7 +58,7 @@ impl Choice {
             ai: false,
             needs_sandbox: None,
             args,
-            also_sandbox: false,
+            bundled_sandbox: None,
             blocked_by: None,
         }
     }
@@ -73,8 +73,8 @@ impl Choice {
         self
     }
 
-    pub(super) const fn also_sandbox(mut self) -> Self {
-        self.also_sandbox = true;
+    pub(super) const fn bundles_sandbox(mut self, sandbox: &'static str) -> Self {
+        self.bundled_sandbox = Some(sandbox);
         self
     }
 
@@ -534,15 +534,16 @@ fn defaults<'a>(
     let sandbox = selected(spec.sandboxes, hs.sandbox.as_deref());
     let mode_set = mode.is_some()
         && (args.has_setting(Setting::Mode) || spec.mode_override.is_some_and(|f| f(args)));
-    let sandbox_set = (sandbox.is_some() || mode.is_some_and(|m| m.also_sandbox))
+    let sandbox_set = (sandbox.is_some() || mode.is_some_and(|m| m.bundled_sandbox.is_some()))
         && (args.has_setting(Setting::Sandbox) || spec.sandbox_override.is_some_and(|f| f(args)));
     let mode = mode.filter(|m| {
         !mode_set
-            && (!m.also_sandbox || !sandbox_set)
-            && (matches!(session, Session::Full) || m.also_sandbox)
+            && (m.bundled_sandbox.is_none() || !sandbox_set)
+            && (matches!(session, Session::Full) || m.bundled_sandbox.is_some())
             && !m.blocked_by.is_some_and(|flag| args.has(flag))
     });
-    let sandbox = sandbox.filter(|_| !sandbox_set && !mode.is_some_and(|m| m.also_sandbox));
+    let sandbox =
+        sandbox.filter(|_| !sandbox_set && !mode.is_some_and(|m| m.bundled_sandbox.is_some()));
     Defaults { mode, sandbox }
 }
 

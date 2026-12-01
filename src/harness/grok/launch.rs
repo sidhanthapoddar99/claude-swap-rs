@@ -47,7 +47,7 @@ pub(in crate::harness) const SPEC: Spec = Spec {
     ],
     trust: Some(trust),
     trust_help: Some("Skip Grok's own folder safety question for any folder it opens this session. The launch does not save a trust choice."),
-    sandbox_override: Some(|_| std::env::var_os("GROK_SANDBOX").is_some_and(|v| !v.is_empty())),
+    sandbox_override: Some(|_| inherited_sandbox().is_some()),
     ..Spec::EMPTY
 };
 
@@ -63,4 +63,8 @@ fn trust(
         cmd.env("GROK_FOLDER_TRUST", "0");
     }
     Ok(())
+}
+
+pub(crate) fn inherited_sandbox() -> Option<std::ffi::OsString> {
+    std::env::var_os("GROK_SANDBOX").filter(|value| !value.is_empty())
 }

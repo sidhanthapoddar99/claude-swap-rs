@@ -235,6 +235,10 @@ impl Hits {
         self.items.clear();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     pub fn add(&mut self, rect: Rect, action: Action) {
         if rect.width > 0 && rect.height > 0 {
             self.items.push((rect, action));

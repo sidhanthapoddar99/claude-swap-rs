@@ -994,44 +994,221 @@ fn permissions_present_the_launch_choices_in_both_sizes() {
     key(&mut app, KeyCode::End);
     assert!(screen(&mut app, 84, 22).contains("GROK BUILD"));
 
-    for (id, expected) in [
+    for (id, down, option, detail) in [
         (
             Id::StartMode(Harness::Claude),
-            "Bypass all permission checks",
+            4,
+            "Auto  AI",
+            "A model reviews eligible tool calls.",
         ),
-        (Id::StartMode(Harness::Agy), "Needs sandbox"),
-        (Id::Sandbox(Harness::Codex), "Full access (sandbox off)"),
+        (
+            Id::StartMode(Harness::Agy),
+            2,
+            "Auto  Needs sandbox",
+            "Runs safe commands inside the sandbox.",
+        ),
+        (
+            Id::Sandbox(Harness::Codex),
+            2,
+            "Workspace write",
+            "Can write in the workspace and allowed paths.",
+        ),
     ] {
         permission_row(&mut app, id);
         key(&mut app, KeyCode::Enter);
+        let before = screen(&mut app, 84, 22);
+        assert!(!before.contains(detail), "{before}");
+        for _ in 0..down {
+            key(&mut app, KeyCode::Down);
+        }
         let text = screen(&mut app, 84, 22);
         show(&format!("{id:?} picker"), &text);
-        assert!(
-            text.contains(expected) && text.contains("AI Model review") && text.contains("✓"),
-            "{text}"
+        let (highlight, _) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(option) && line.contains('▸'))
+            .unwrap_or_else(|| panic!("{text}"));
+        let (description, _) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(detail))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(description > highlight && text.contains("✓"));
+        assert_eq!(
+            before
+                .lines()
+                .position(|line| line.contains("AI Model review")),
+            text.lines()
+                .position(|line| line.contains("AI Model review")),
         );
         key(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
     }
+}
 
-    // A single press on a dropdown row is enough to open it.
-    permission_row(&mut app, Id::TrustFolder(Harness::Claude));
-    let text = screen(&mut app, 84, 22);
+fn mouse_at(text: &str, label: &str, kind: MouseEventKind) -> MouseEvent {
     let (y, line) = text
         .lines()
         .enumerate()
-        .find(|(_, line)| line.contains("Start in"))
-        .unwrap();
-    let x = line.split("Start in").next().unwrap().chars().count();
-    app.on_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
+        .find(|(_, line)| line.contains(label))
+        .unwrap_or_else(|| panic!("missing {label} in {text}"));
+    let x = line.split(label).next().unwrap().chars().count();
+    MouseEvent {
+        kind,
         column: x as u16,
         row: y as u16,
         modifiers: KeyModifiers::NONE,
-    });
+    }
+}
+
+#[test]
+fn permission_mouse_events_preview_without_leaking_to_the_background() {
+    use crate::store::HarnessSettings;
+    use crate::tui::pages::settings::Id;
+    let _sb = Sandbox::new();
+    let h = Harness::Claude;
+    let saved = || HarnessSettings::load(h).unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::TrustFolder(h));
+    let text = screen(&mut app, 84, 22);
+    let click = MouseEventKind::Down(MouseButton::Left);
+    let trust = mouse_at(&text, "Trust the folder it starts in", click);
+    app.on_mouse(mouse_at(&text, "Start in", click));
+    // The rest of the queued events arrive before a new frame.
+    app.on_mouse(trust);
+    app.on_mouse(trust);
+    assert!(!saved().trust_folder);
+    assert!(matches!(&app.modal, Some(Modal::Permissions { title, .. })
+        if title == "Claude Code · Start in"));
+
+    let text = screen(&mut app, 84, 22);
+    app.on_mouse(mouse_at(&text, "Auto  AI", MouseEventKind::Moved));
+    assert!(saved().start_mode.is_none());
+    let text = screen(&mut app, 84, 22);
+    assert!(text.contains("A model reviews eligible tool calls."));
+
+    let accept = mouse_at(&text, "Accept edits", click);
+    app.on_mouse(accept);
+    assert!(saved().start_mode.is_none());
+    let text = screen(&mut app, 84, 22);
+    assert!(text.contains("Approves workspace edits."));
+    app.on_mouse(accept);
+    assert!(app.modal.is_none());
+    assert_eq!(saved().start_mode.as_deref(), Some("acceptEdits"));
+}
+
+#[test]
+fn codex_sandbox_picker_shows_the_sandbox_bundled_with_old_modes() {
+    use crate::store::HarnessSettings;
+    use crate::tui::pages::settings::Id;
+    let _sb = Sandbox::new();
+    let h = Harness::Codex;
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    for (mode, expected) in [
+        ("bypass", "Full access (sandbox off)"),
+        ("approve-for-me", "Workspace write"),
+    ] {
+        HarnessSettings::update(h, |hs| {
+            hs.start_mode = Some(mode.into());
+            hs.sandbox = Some("read-only".into());
+        })
+        .unwrap();
+        app.reload();
+        permission_row(&mut app, Id::Sandbox(h));
+        assert!(screen(&mut app, 84, 22).contains(&format!("{expected} · set by mode")));
+        key(&mut app, KeyCode::Enter);
+        let Some(Modal::Permissions { items, current, .. }) = &app.modal else {
+            panic!("expected a sandbox picker");
+        };
+        assert_eq!(items[*current].label, expected);
+        let read_only = items
+            .iter()
+            .position(|item| item.label == "Read only")
+            .unwrap();
+        assert!(!items[read_only].enabled && !items[0].enabled);
+        assert!(items[read_only].detail.contains("Change Start in"));
+        app.dispatch(Action::ModalPick(read_only));
+        assert!(app.modal.is_some());
+        assert_eq!(
+            HarnessSettings::load(h).unwrap().sandbox.as_deref(),
+            Some("read-only")
+        );
+        key(&mut app, KeyCode::Esc);
+    }
+}
+
+#[test]
+fn grok_sandbox_picker_distinguishes_an_override_from_the_saved_choice() {
+    use crate::store::HarnessSettings;
+    use crate::tui::pages::settings::Id;
+    let _sb = Sandbox::new();
+    let h = Harness::Grok;
+    std::env::set_var("GROK_SANDBOX", "off");
+    HarnessSettings::update(h, |hs| hs.sandbox = Some("read-only".into())).unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::Sandbox(h));
+    let text = screen(&mut app, 84, 22);
     assert!(
-        matches!(&app.modal, Some(Modal::Permissions { title, .. }) if title == "Claude Code · Start in")
+        text.contains("Off via GROK_SANDBOX · saved Read only"),
+        "{text}"
     );
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 84, 22);
+    assert!(
+        text.contains("This shell uses Off from GROK_SANDBOX."),
+        "{text}"
+    );
+    assert!(text.contains("✓ Saved"));
+    let Some(Modal::Permissions {
+        items,
+        marks,
+        current,
+        ..
+    }) = &app.modal
+    else {
+        panic!("expected a sandbox picker");
+    };
+    assert_eq!(items[*current].label, "Read only");
+    assert_eq!(items[0].label, "Agent default · Off");
+    assert_eq!(marks[0].safety, Some(crate::harness::launch::Safety::Red));
+    std::env::remove_var("GROK_SANDBOX");
+}
+
+#[test]
+fn long_codex_permission_profiles_are_distinguishable_in_picker_details() {
+    use crate::tui::pages::settings::Id;
+    let sb = Sandbox::new();
+    let cfg = sb.native(Harness::Codex).join("config.toml");
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    let mut option_rows = Vec::new();
+    for suffix in ["audit-only", "audit-edit"] {
+        let name = format!(
+            "company-production-{}-{suffix}",
+            "permission-profile-".repeat(4)
+        );
+        std::fs::write(&cfg, format!("default_permissions = '{name}'")).unwrap();
+        app.reload();
+        permission_row(&mut app, Id::Sandbox(Harness::Codex));
+        key(&mut app, KeyCode::Enter);
+        let text = screen(&mut app, 84, 22);
+        let row = text
+            .lines()
+            .find(|line| line.contains("Agent default · company"))
+            .unwrap();
+        assert!(!row.contains(suffix), "{text}");
+        assert!(text.contains(suffix), "{text}");
+        option_rows.push(row.to_string());
+        key(&mut app, KeyCode::Esc);
+    }
+    assert_eq!(option_rows[0], option_rows[1]);
 }
 
 #[test]
@@ -1082,7 +1259,7 @@ fn permission_picks_save_compatible_settings_and_enforce_sandbox_requirements() 
     key(&mut app, KeyCode::Enter);
     match &app.modal {
         Some(Modal::Permissions { items, current, .. }) => {
-            assert_eq!(items[*current].label, "On");
+            assert_eq!(items[*current].label, "On (if supported)");
             let off = items.iter().find(|item| item.label == "Off").unwrap();
             assert!(!off.enabled && off.detail.contains("Auto"), "{off:?}");
         }

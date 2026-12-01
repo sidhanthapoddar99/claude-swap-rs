@@ -39,8 +39,8 @@ pub(in crate::harness) const SPEC: Spec = Spec {
     modes: &[
         Choice::new("on-request", "Ask on request", Safety::Yellow, "Works in its sandbox and can ask to go outside.", &["--ask-for-approval", "on-request"]),
         Choice::new("never", "Never ask for approval", Safety::Yellow, "Works in its sandbox and never asks to go outside.", &["--ask-for-approval", "never"]),
-        Choice::new("approve-for-me", "Automatic approval review", Safety::Yellow, "A model reviews approval requests.", &["--approve-for-me"]) .ai().needs_sandbox("workspace-write").also_sandbox(),
-        Choice::new("bypass", "Bypass approvals and sandbox", Safety::Red, "Skips approval prompts and runs unsandboxed.", &["--dangerously-bypass-approvals-and-sandbox"]).also_sandbox(),
+        Choice::new("approve-for-me", "Automatic approval review", Safety::Yellow, "A model reviews approval requests.", &["--approve-for-me"]) .ai().needs_sandbox("workspace-write").bundles_sandbox("workspace-write"),
+        Choice::new("bypass", "Bypass approvals and sandbox", Safety::Red, "Skips approval prompts and runs unsandboxed.", &["--dangerously-bypass-approvals-and-sandbox"]).bundles_sandbox("danger-full-access"),
     ],
     sandboxes: &[
         Choice::new("read-only", "Read only", Safety::Green, "Can read files. Writes need approval.", &["--sandbox", "read-only"]),

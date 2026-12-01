@@ -560,36 +560,25 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
         marks,
         sel,
         current,
+        inherited_sandbox,
     }) = &app.modal
     else {
         return;
     };
+    // Keep the details in the same place for every item, including wrapped
+    // profile names and disabled choices, at the minimum dashboard size.
+    const DETAILS_H: u16 = 4;
     let t = &app.theme;
-    let label_w = items
-        .iter()
-        .map(|item| width(&item.label))
-        .max()
-        .unwrap_or(0)
-        .min(46)
-        + 2;
-    let detail_w = items
-        .iter()
-        .map(|item| width(&item.detail))
-        .max()
-        .unwrap_or(0);
-    let requested = (label_w + detail_w + 11).clamp(72, 108);
-    let width = (screen.width as usize).saturating_sub(4).min(requested);
-    let row_h = if label_w + detail_w + 7 <= width.saturating_sub(4) {
-        1
-    } else {
-        2
-    };
-    let rect = dialog(f, screen, width as u16, (items.len() * row_h + 4) as u16);
+    let rect = dialog(
+        f,
+        screen,
+        screen.width.saturating_sub(4).min(108),
+        items.len() as u16 + DETAILS_H + 5,
+    );
     let inner = card(f, rect, title, t, Some(t.accent()));
     hits.add(rect, Action::Ignore);
-    let visible = inner.height.saturating_sub(2) as usize / row_h;
+    let visible = inner.height.saturating_sub(DETAILS_H + 3) as usize;
     let start = pages::scroll_start(*sel, items.len(), visible);
-    let hint_w = (inner.width as usize).saturating_sub(label_w + 7);
     for (i, (item, mark)) in items
         .iter()
         .zip(marks)
@@ -597,8 +586,7 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
         .skip(start)
         .take(visible)
     {
-        let y = inner.y + ((i - start) * row_h) as u16;
-        let row = Rect::new(inner.x, y, inner.width, row_h as u16);
+        let row = Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1);
         let selected = i == *sel;
         let bg = if selected { t.raised() } else { t.panel() };
         pages::paint_row(f, row, Style::default().bg(bg));
@@ -610,39 +598,45 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
         };
         let dot = if mark.safety.is_some() { DOT } else { RING };
         let text = if item.enabled { t.text() } else { t.dim() };
-        let label = widgets::truncate(&item.label, label_w - 2);
         let ai = if mark.ai { "  AI" } else { "" };
-        let padding = label_w + 3 - widgets::width(&label) - ai.len();
+        let needs = if mark.needs_sandbox {
+            "  Needs sandbox"
+        } else {
+            ""
+        };
+        let label_w = (inner.width as usize).saturating_sub(4 + ai.len() + needs.len());
+        let label = widgets::truncate(&item.label, label_w);
+        let padding = label_w.saturating_sub(width(&label));
         let spans = vec![
             Span::styled(format!("{dot} "), t.s(color).bg(bg)),
             Span::styled(label, t.s(text).bg(bg)),
             Span::styled(ai, t.s(t.accent()).bg(bg)),
+            Span::styled(needs, t.s(t.warn()).bg(bg)),
             Span::raw(" ".repeat(padding)),
-            Span::styled(
-                fit(if row_h == 1 { &item.detail } else { "" }, hint_w),
-                t.s_dim().bg(bg),
-            ),
             Span::styled(if selected { ARROW } else { " " }, t.s(t.accent()).bg(bg)),
             Span::styled(
                 if i == *current { "✓" } else { " " },
                 t.s(t.accent()).bg(bg),
             ),
         ];
-        let mut lines = vec![Line::from(spans)];
-        if row_h == 2 {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {}",
-                    widgets::truncate(&item.detail, inner.width.saturating_sub(2) as usize)
-                ),
-                t.s_dim().bg(bg),
-            )));
-        }
-        f.render_widget(Paragraph::new(lines), row);
+        f.render_widget(Paragraph::new(Line::from(spans)), row);
         hits.add(row, Action::ModalPick(i));
     }
 
     let y = inner.y + inner.height.saturating_sub(2);
+    let separator = y.saturating_sub(DETAILS_H + 1);
+    f.render_widget(
+        Paragraph::new(Span::styled("─".repeat(inner.width as usize), t.s_faint())),
+        Rect::new(inner.x, separator, inner.width, 1),
+    );
+    if let Some(item) = items.get(*sel) {
+        f.render_widget(
+            Paragraph::new(item.detail.as_str())
+                .style(t.s_dim())
+                .wrap(Wrap { trim: true }),
+            Rect::new(inner.x, separator + 1, inner.width, DETAILS_H),
+        );
+    }
     let legend = vec![
         Span::styled(DOT, t.s(t.ok())),
         Span::raw(" Ask/read   "),
@@ -651,7 +645,11 @@ fn permission_picker(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
         Span::styled(DOT, t.s(t.bad())),
         Span::raw(" Unchecked   "),
         Span::styled("AI", t.s(t.accent())),
-        Span::raw(" Model review   ✓ Current"),
+        Span::raw(if *inherited_sandbox {
+            " Model review   ✓ Saved"
+        } else {
+            " Model review   ✓ Current"
+        }),
     ];
     f.render_widget(
         Paragraph::new(Line::from(legend)),

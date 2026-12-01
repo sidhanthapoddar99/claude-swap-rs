@@ -266,6 +266,7 @@ pub enum Modal {
         marks: Vec<pages::settings::PermissionMark>,
         sel: usize,
         current: usize,
+        inherited_sandbox: bool,
     },
     /// Boxes to tick. Nothing changes until it is saved.
     Ticks {
@@ -1079,11 +1080,28 @@ impl App {
 
     pub fn on_mouse(&mut self, ev: MouseEvent) {
         match ev.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                match self.hits.at(ev.column, ev.row) {
+            MouseEventKind::Moved => {
+                if let (Some(Modal::Permissions { sel, .. }), Some(Action::ModalPick(i))) =
+                    (&mut self.modal, self.hits.at(ev.column, ev.row))
+                {
+                    *sel = i;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if !self.hits.is_empty() => {
+                let target = self.hits.at(ev.column, ev.row);
+                if let (Some(Modal::Permissions { sel, .. }), Some(Action::ModalPick(i))) =
+                    (&mut self.modal, &target)
+                {
+                    // A click also previews the option on terminals without hover events.
+                    if *sel != *i {
+                        *sel = *i;
+                        return;
+                    }
+                }
+                match target {
                     Some(action) => self.dispatch(action),
                     // A click outside a dialog closes it.
-                    None if self.modal.is_some() => self.modal = None,
+                    None if self.modal.is_some() => self.dispatch(Action::ModalCancel),
                     None => {}
                 }
             }
@@ -1131,7 +1149,7 @@ impl App {
             },
             Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. } => {
                 match key.code {
-                    KeyCode::Esc => self.modal = None,
+                    KeyCode::Esc => self.dispatch(Action::ModalCancel),
                     KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
                         *sel = (*sel + 1).min(items.len().saturating_sub(1))
@@ -1707,12 +1725,17 @@ impl App {
             Action::PermissionChoice(id, value) => pages::settings::choose_permission(self, id, value),
 
             // ---- modal plumbing
-            Action::ModalCancel => self.modal = None,
+            Action::ModalCancel => {
+                if matches!(self.modal, Some(Modal::Permissions { .. })) {
+                    self.hits.clear();
+                }
+                self.modal = None;
+            }
             Action::ModalPick(i) => {
                 if let Some(Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. }) = &mut self.modal {
                     *sel = i;
                     if let Some(item) = items.get(i).filter(|it| it.enabled).cloned() {
-                        self.modal = None;
+                        self.dispatch(Action::ModalCancel);
                         self.dispatch(item.action);
                     }
                 }

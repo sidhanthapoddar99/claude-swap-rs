@@ -36,7 +36,11 @@ impl Sandbox {
         std::env::remove_var("ZDOTDIR");
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var("XDG_DATA_HOME");
+        std::env::remove_var("GROK_SANDBOX");
         for h in Harness::ALL {
+            if let Some(name) = h.spec().home_env {
+                std::env::remove_var(name);
+            }
             std::env::remove_var(format!("CSWAP_NATIVE_{}", h.id().to_uppercase()));
             std::env::remove_var(format!("CSWAP_{}", h.id().to_uppercase()));
             std::env::remove_var(format!("CSWAP_{}_BIN", h.id().to_uppercase()));
