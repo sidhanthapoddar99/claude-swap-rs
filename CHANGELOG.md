@@ -3,10 +3,38 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
-## Unreleased
+## 1.7.0
 
-- Settings has a Permissions tab for folder trust, start mode and sandbox for each agent. The start mode and sandbox pickers show choice descriptions, safety levels, model review, and the defaults read from agent config files.
-- The pickers set the required sandbox when you choose Antigravity’s Auto mode or Codex’s automatic approval review.
+### A Permissions tab in Settings
+
+- Folder trust, start mode and sandbox for each agent now have their own tab, **Settings → Permissions**, grouped by agent. They are no longer on the Harness tab.
+- Press Enter or click **Start in** or **Sandbox** to open a picker that lists every option the agent has, one per line.
+- A coloured dot shows how much each option lets the agent do without asking:
+  - **Green**: it asks first, or it can only read.
+  - **Yellow**: it acts on its own within limits. It may edit files, work inside a sandbox, or have a model review each request.
+  - **Red**: it runs with no checks at all.
+- An **AI** tag marks the modes where a model reviews requests: Claude Code's Auto, Codex's automatic approval review and Grok's Auto.
+- A box under the list explains the highlighted option. Arrow keys, `j`/`k` or the mouse move the highlight without saving. Enter, or a click on the highlighted option, saves it. Esc closes the picker unchanged.
+
+### "Agent default" shows what that means
+
+- "Agent default" now names the value the agent will use, such as **Agent default · Manual**. cswap reads it from the agent's own config files for each cswap account and for your own login. It never opens login files.
+- It says **differs by account** when your accounts disagree, and **unknown** when a config file can't be read, rather than guessing.
+- It finds config files the way the launcher does, including `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `GROK_HOME`. It respects Claude Code's `disableAutoMode`, and it shows a `GROK_SANDBOX` set in your shell apart from your saved choice.
+- A project's own settings can still change the mode an agent starts in.
+
+### Modes that need a sandbox
+
+- Antigravity's Auto is marked **Needs sandbox**. Choosing it turns Antigravity's sandbox on, and the Sandbox picker won't offer Off while Auto is chosen.
+- Codex's Bypass and automatic approval review each set their own sandbox. The Sandbox row shows the sandbox Codex will really use, and your saved sandbox choice comes back when you pick another mode.
+- Antigravity's sandbox shows as **On (if supported)**. On Ubuntu, AppArmor blocks the user namespaces it needs by default. Antigravity then quietly runs Auto as manual mode. Its log names the fix: an AppArmor profile that lets `agy` create user namespaces.
+
+### Fixes
+
+- A click made just as a picker opens or closes no longer lands on the page behind it. Before, such a click could turn on folder trust.
+- Long Codex permission profile names keep their start and end visible, including names with emoji or tabs.
+
+Launches are unchanged. Saved settings pass the same flags as in 1.6.0, and 1.6.0 can read settings saved by 1.7.0.
 
 ## 1.6.0
 
