@@ -26,6 +26,9 @@ const REPLAY_SANDBOX: &str = "--cswap-replay=";
 pub struct Choice {
     pub id: &'static str,
     pub label: &'static str,
+    /// What the agent itself calls this, as its status line or mode switcher
+    /// shows it. Where that text can't be confirmed, the flag value it takes.
+    pub native: &'static str,
     pub detail: &'static str,
     pub safety: Safety,
     pub ai: bool,
@@ -35,11 +38,20 @@ pub struct Choice {
     blocked_by: Option<&'static str>,
 }
 
+/// How much a choice lets the agent do before anyone checks it, from least
+/// to most. The picker gives each its own colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Safety {
-    Green,
-    Yellow,
-    Red,
+    /// It can only read.
+    ReadOnly,
+    /// It asks you before edits and commands, or runs only what your rules allow.
+    Asks,
+    /// It writes on its own, inside limits, and asks or stops at the rest.
+    Writes,
+    /// A model approves its requests.
+    AiReview,
+    /// Nothing checks it.
+    Unchecked,
 }
 
 impl Choice {
@@ -53,6 +65,7 @@ impl Choice {
         Self {
             id,
             label,
+            native: label,
             detail,
             safety,
             ai: false,
@@ -61,6 +74,16 @@ impl Choice {
             bundled_sandbox: None,
             blocked_by: None,
         }
+    }
+
+    pub(super) const fn called(mut self, native: &'static str) -> Self {
+        self.native = native;
+        self
+    }
+
+    /// The flags cswap adds for this choice, as typed on a command line.
+    pub fn flags(&self) -> String {
+        self.args.join(" ")
     }
 
     pub(super) const fn ai(mut self) -> Self {

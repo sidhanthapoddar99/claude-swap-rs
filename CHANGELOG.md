@@ -3,6 +3,22 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.7.1
+
+### Clearer permission pickers
+
+- Each option now shows the agent's own name for it beside cswap's, as the agent's status line or permission menu shows it. Examples are Claude Code's `⏵⏵ bypass permissions on` and Codex's `Full Access`.
+- The details under the list explain each option in plain words and show the exact flags cswap adds, such as `--dangerously-bypass-approvals-and-sandbox`.
+- Five colours instead of three. Green can only read, blue asks you, purple writes on its own within limits, marigold has a model review its requests, and red runs unchecked.
+- "Needs sandbox" is now a short **SB** tag, explained in the legend.
+
+### More choices
+
+- Codex has its own permission presets in the list: Read Only, Ask for approval and Full Access, next to Approve for me. Each one sets Codex's approval rule and its sandbox together, as Codex's `/permissions` menu does.
+- Claude Code has **Manual, bypass on Shift+Tab** (`--allow-dangerously-skip-permissions`). It starts asking as usual, and lets you switch to bypass permissions during the session.
+
+Settings saved by 1.7.0 keep their meaning, and their launches pass the same flags.
+
 ## 1.7.0
 
 ### A Permissions tab in Settings

@@ -208,7 +208,13 @@ fn granular_approvals(table: &toml::Table, ai: bool) -> NativeValue {
         } else {
             "All approval prompt categories are disabled."
         },
-        Some(Safety::Yellow),
+        Some(if interactive && ai {
+            Safety::AiReview
+        } else if interactive {
+            Safety::Asks
+        } else {
+            Safety::Writes
+        }),
     );
     value.ai = interactive && ai;
     value
@@ -275,17 +281,17 @@ fn agy(dir: &Path) -> Result<NativeDefaults> {
         (Some("strict"), _) => NativeValue::named(
             "Strict",
             "Asks before every tool action.",
-            Some(Safety::Green),
+            Some(Safety::Asks),
         ),
         (_, Some(Value::String(id))) if id.is_empty() || id == "default" => NativeValue::named(
             "Manual",
             "Asks before edits and commands.",
-            Some(Safety::Green),
+            Some(Safety::Asks),
         ),
         (_, _) if auto => NativeValue::named(
             "Auto if available",
             "Otherwise uses manual approvals.",
-            Some(Safety::Yellow),
+            Some(Safety::Writes),
         ),
         _ => choice(modes, configured, "auto"),
     };
@@ -430,7 +436,7 @@ mod tests {
         .unwrap();
         let sandbox = agy(dir.path()).unwrap().sandbox;
         assert_eq!(sandbox.label, "On (if supported)");
-        assert!(sandbox.detail.contains("Requires host support."));
+        assert!(sandbox.detail.contains("Needs host support"));
         assert_eq!(sandbox.choice, Some("on"));
     }
 

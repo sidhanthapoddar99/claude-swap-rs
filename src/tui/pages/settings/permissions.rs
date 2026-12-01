@@ -11,6 +11,8 @@ pub struct PermissionMark {
     pub ai: bool,
     pub needs_sandbox: bool,
     pub profile: Option<String>,
+    /// What the agent itself calls the choice, shown beside cswap's name.
+    pub native: Option<&'static str>,
 }
 
 const MODE_HELP: &str = "Enter shows the permission choices. A mode you give on the command line comes first. Project settings can change the agent's default.";
@@ -168,6 +170,16 @@ pub(super) fn open(app: &mut App, id: Id, h: Harness) {
         } else if matches!(id, Id::Sandbox(_)) && bundled.is_some() {
             detail.push_str(" The current start mode sets this sandbox temporarily.");
         }
+        if let Some(c) = choice {
+            detail = format!(
+                "{} shows: {}\n{detail}\ncswap adds: {}",
+                h.name(),
+                c.native,
+                c.flags()
+            );
+        } else {
+            detail.push_str("\ncswap adds nothing. The agent's own settings decide.");
+        }
         let enabled = reason.is_none();
         items.push(ChoiceItem {
             heading: None,
@@ -185,6 +197,9 @@ pub(super) fn open(app: &mut App, id: Id, h: Harness) {
             safety: choice.map_or(value.safety, |c| Some(c.safety)),
             ai: choice.map_or(value.ai, |c| c.ai),
             needs_sandbox,
+            native: choice
+                .map(|c| c.native)
+                .filter(|n| !n.eq_ignore_ascii_case(choice.map_or("", |c| c.label))),
             profile: (choice.is_none() && value.custom_profile).then(|| value.label.clone()),
         });
     }

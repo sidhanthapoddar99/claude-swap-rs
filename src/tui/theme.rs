@@ -9,6 +9,7 @@
 
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::harness::launch::Safety;
 use crate::harness::Harness;
 
 type Rgb = (u8, u8, u8);
@@ -341,7 +342,25 @@ impl Theme {
     }
 
     pub fn harness(&self, h: Harness) -> Color {
-        let (r, g, b) = h.spec().rgb;
+        self.fixed(h.spec().rgb)
+    }
+
+    /// The colour of a permission choice's safety level. These hues keep
+    /// their meaning in every theme: green reads, blue asks, purple writes,
+    /// marigold has a model review, red runs unchecked.
+    pub fn safety(&self, s: Safety) -> Color {
+        self.fixed(match s {
+            Safety::ReadOnly => (80, 220, 120),
+            Safety::Asks => (80, 140, 250),
+            Safety::Writes => (200, 120, 240),
+            Safety::AiReview => (255, 176, 0),
+            Safety::Unchecked => (240, 80, 80),
+        })
+    }
+
+    /// A colour that is the same in every theme except the terminal's own
+    /// and greyscale ones.
+    fn fixed(&self, (r, g, b): Rgb) -> Color {
         match self.scheme {
             Scheme::Terminal => to_ansi((r, g, b)),
             // Greyscale keeps each agent's brightness and drops its hue.
