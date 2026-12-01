@@ -419,19 +419,8 @@ pub fn agy_config_dir(words: &[String]) -> Option<&str> {
         .next()
 }
 
-fn selected<'a>(
-    options: &'a [Choice],
-    value: Option<&str>,
-    setting: &str,
-) -> Result<Option<&'a Choice>> {
-    value
-        .map(|v| {
-            options
-                .iter()
-                .find(|choice| choice.id == v)
-                .with_context(|| format!("unknown {setting} in cswap settings: {v}"))
-        })
-        .transpose()
+fn selected<'a>(options: &'a [Choice], value: Option<&str>) -> Option<&'a Choice> {
+    options.iter().find(|choice| Some(choice.id) == value)
 }
 
 struct Defaults<'a> {
@@ -454,9 +443,9 @@ fn defaults<'a>(
     args: &Arguments<'_>,
     hs: &HarnessSettings,
     session: Session,
-) -> Result<Defaults<'a>> {
-    let mode = selected(spec.modes, hs.start_mode.as_deref(), "start mode")?;
-    let sandbox = selected(spec.sandboxes, hs.sandbox.as_deref(), "sandbox")?;
+) -> Defaults<'a> {
+    let mode = selected(spec.modes, hs.start_mode.as_deref());
+    let sandbox = selected(spec.sandboxes, hs.sandbox.as_deref());
     let mode_set = mode.is_some()
         && (args.has_setting(Setting::Mode) || spec.mode_override.is_some_and(|f| f(args)));
     let sandbox_set = (sandbox.is_some() || mode.is_some_and(|m| m.also_sandbox))
@@ -468,7 +457,7 @@ fn defaults<'a>(
             && !m.blocked_by.is_some_and(|flag| args.has(flag))
     });
     let sandbox = sandbox.filter(|_| !sandbox_set && !mode.is_some_and(|m| m.also_sandbox));
-    Ok(Defaults { mode, sandbox })
+    Defaults { mode, sandbox }
 }
 
 /// Add defaults at the agent's session entry point. The same path is used
@@ -483,7 +472,7 @@ pub fn apply(
     let spec = spec(acc.harness);
     let args = Arguments::new(spec, words);
     if let Some((session, at)) = spec.session(&args, acc.harness) {
-        let defaults = defaults(spec, &args, hs, session)?;
+        let defaults = defaults(spec, &args, hs, session);
         replay::record(cmd, &args, &defaults, spec.overlay.is_some())?;
         let mut extra = defaults.arguments();
         let mut words = words.to_vec();

@@ -210,6 +210,15 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
 
     // ---- each harness
     for h in Harness::ALL {
+        for key in reg.unreadable_keys(h) {
+            let file = paths::account_dir(&key).join("settings.json");
+            out.push(check(
+                Level::Warn,
+                &key,
+                format!("{key} was skipped"),
+                format!("cswap could not read {}.", paths::tilde(&file)),
+            ));
+        }
         let hs = HarnessSettings::load(h).unwrap_or_default();
         let accounts: Vec<_> = reg.of(h).collect();
         match manage::find_bin(h, &hs) {

@@ -185,6 +185,8 @@ A cswap account is a directory of its own that mirrors the agent's dir with link
     codex-1/ …
 ```
 
+If an account's settings file is unreadable, cswap warns on stderr and skips that account. Other accounts stay available, and the dashboard's Health page shows the skipped account.
+
 What follows from this:
 
 - **Install once, use everywhere.** A plugin, skill or MCP server set up under one account is there under every account of that agent.

@@ -31,6 +31,30 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
     out
 }
 
+#[test]
+fn the_dashboard_opens_with_healthy_accounts_when_one_file_is_corrupt() {
+    let sb = Sandbox::new();
+    sb.native(Harness::Claude);
+    let account = crate::manage::create(Harness::Claude, "work").unwrap();
+    sb.login(&account);
+    let dir = crate::paths::account_dir("agy-2");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.json"), "{bad").unwrap();
+
+    let (mut app, _rx) = app();
+    assert!(app.reg.get("claude-1").is_some());
+    assert!(app.all.get("agy-2").is_none());
+    assert_eq!(app.all.next_id(Harness::Agy), 3);
+    assert!(app
+        .derived
+        .checks
+        .iter()
+        .any(|check| check.title == "agy-2 was skipped"));
+    app.dispatch(Action::Go(Page::Accounts));
+    let text = screen(&mut app, 84, 22);
+    assert!(text.contains("work"), "{text}");
+}
+
 fn key(app: &mut App, code: KeyCode) {
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
 }

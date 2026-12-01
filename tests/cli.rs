@@ -865,6 +865,12 @@ fn agy_wraps_and_lists_both_windows_of_each_group() {
     let path = env.account_dir("agy-1").join("settings.json");
     let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let w = &mut saved["refresh"]["data"]["windows"][0];
+    // A 1.5 reader understands Other and ignores the optional marker.
+    assert_eq!(w["kind"], "other");
+    assert_eq!(w["session_scoped"], true);
+    // This build can still read the spelling written before the fix.
+    w["kind"] = "session_scoped".into();
+    w.as_object_mut().unwrap().remove("session_scoped");
     w["resets_at"] = "1970-01-01T00:00:00Z".into();
     w["used_pct"] = 20.0.into();
     fs::write(path, saved.to_string()).unwrap();
@@ -912,6 +918,83 @@ fn agy_wraps_and_lists_both_windows_of_each_group() {
         [home_flag.as_str(), "--conversation", SESSION]
     );
     assert!(log.contains("CSWAP_ACCOUNT=agy-1"), "{log}");
+}
+
+#[test]
+fn a_corrupt_agy_account_does_not_prevent_other_launches_or_listing() {
+    let env = Env::new();
+    env.add_agy();
+    env.add_claude("work", "work@example.com");
+    env.log();
+    let corrupt = env.account_dir("agy-2").join("settings.json");
+    fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+    fs::write(&corrupt, b"{not JSON").unwrap();
+    env.harness_settings(
+        "claude",
+        serde_json::json!({
+            "start_mode": "future_mode",
+            "sandbox": "future_sandbox"
+        }),
+    );
+    env.harness_settings("agy", serde_json::json!({"start": "2"}));
+
+    let check = |out: Output| {
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("skipping account agy-2").count(),
+            1,
+            "{stderr}"
+        );
+        assert!(stderr.contains("settings.json"), "{stderr}");
+        text(&out.stdout)
+    };
+    check(env.run(&["claude", "--cswap=work", "continue work"]));
+    let log = env.log();
+    assert_eq!(args_of(&log), ["continue work"]);
+    assert!(log.contains("CSWAP_ACCOUNT=claude-1"), "{log}");
+
+    env.ok(&["shims", "on", "claude"]);
+    check(env.bare("claude", &["--cswap=work", "through the shim"]));
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-1"));
+    check(env.run(&["agy", "--cswap=agy-2,agy-1"]));
+    assert!(env.log().contains("CSWAP_ACCOUNT=agy-1"));
+
+    for args in [
+        &["agy"][..],
+        &["agy", "--cswap=agy-2"],
+        &["agy", "--cswap=2"],
+    ] {
+        let stderr = env.fails(args);
+        assert!(stderr.contains("cannot use account agy-2"), "{stderr}");
+    }
+    assert!(env.log().is_empty());
+    let list: Vec<Value> = serde_json::from_str(&check(env.run(&["list", "--json"]))).unwrap();
+    assert!(list.iter().any(|a| a["key"] == "claude-1"));
+    assert!(list.iter().any(|a| a["key"] == "agy-1"));
+    assert!(!list.iter().any(|a| a["key"] == "agy-2"));
+    assert!(check(env.run(&["usage", "claude-1", "-r"])).contains("work"));
+
+    let menu: Value = serde_json::from_str(&check(env.run(&["herdr", "menu"]))).unwrap();
+    let agy = menu
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["agent"] == "agy")
+        .unwrap();
+    assert!(agy["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["key"] != "agy-2"));
+    let live: Value = serde_json::from_str(&check(env.run(&["herdr", "ls", "--json"]))).unwrap();
+    assert_eq!(live, serde_json::json!([]));
+    let hc = env.home().join("bin/hc");
+    fs::write(&hc, "#!/bin/sh\nprintf '%s\\n' '{\"uptime_ms\":0}'\n").unwrap();
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
+    let save: Value = serde_json::from_str(&check(env.run(&["herdr", "save", "--json"]))).unwrap();
+    assert_eq!(save["wrote"], "yes");
+    assert_eq!(fs::read(corrupt).unwrap(), b"{not JSON");
 }
 
 /// A stand-in for herdr's `hc`. The terminal `t7` has the process named in

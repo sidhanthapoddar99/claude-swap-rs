@@ -508,9 +508,7 @@ impl App {
         let now = Utc::now();
         let mut d = Derived::default();
         (d.logged_in, d.local) = crate::view::facts(&mut self.all);
-        self.reg = Registry {
-            accounts: self.all.profiles().cloned().collect(),
-        };
+        self.reg = Registry::from_accounts(self.all.profiles().cloned().collect());
         for h in Harness::ALL {
             let accounts: Vec<&Account> = self.reg.of(h).collect();
             d.picks

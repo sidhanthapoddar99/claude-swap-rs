@@ -132,11 +132,22 @@ fn resolve<'a>(
             Ok((reg.get(&key).context("picked account vanished")?, None))
         }
         Selector::Named(names) => {
-            let found: Vec<&Account> = names
-                .iter()
-                .map(|n| reg.find(h, n))
-                .collect::<Result<_>>()?;
-            let first = *found.first().context("`--cswap=` needs an account")?;
+            let mut found = Vec::new();
+            let mut unreadable = None;
+            for name in names {
+                match reg.find(h, name) {
+                    Ok(account) => found.push(account),
+                    Err(error) if error.is::<crate::store::UnreadableAccount>() => {
+                        unreadable.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some(&first) = found.first() else {
+                return Err(
+                    unreadable.unwrap_or_else(|| anyhow::anyhow!("`--cswap=` needs an account"))
+                );
+            };
             if found.len() == 1 {
                 return Ok((first, None));
             }
@@ -235,7 +246,10 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
         // A stored default that no longer resolves (the account was removed by
         // hand) must not lock the user out of the agent: fall back to its
         // default login.
-        Err(e) if matches!(via, Via::Default | Via::Env) => {
+        Err(e)
+            if matches!(via, Via::Default | Via::Env)
+                && !e.is::<crate::store::UnreadableAccount>() =>
+        {
             let native = reg
                 .of(h)
                 .find(|a| a.is_native())
