@@ -2,7 +2,9 @@
 //! and show what it is for, at the smallest size and at a roomy one.
 
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Terminal;
 use std::sync::mpsc;
 
@@ -892,8 +894,12 @@ fn settings_change_on_disk() {
     key(&mut app, KeyCode::Char('t'));
     assert_eq!(app.settings_tab, 2);
     key(&mut app, KeyCode::Char('t'));
+    assert_eq!(app.settings_tab, 3);
+    key(&mut app, KeyCode::Char('t'));
     assert_eq!(app.settings_tab, 0);
     key(&mut app, KeyCode::Char('T'));
+    assert_eq!(app.settings_tab, 3);
+    key(&mut app, KeyCode::Char('['));
     assert_eq!(app.settings_tab, 2);
     key(&mut app, KeyCode::Char('['));
     assert_eq!(app.settings_tab, 1);
@@ -937,29 +943,616 @@ fn settings_change_on_disk() {
     assert!(text.contains("GROK BUILD"), "{text}");
 }
 
+fn permission_row(app: &mut App, id: crate::tui::pages::settings::Id) {
+    app.sel[Page::Settings.index()] = crate::tui::pages::settings::rows(app)
+        .iter()
+        .position(|row| row.id == Some(id))
+        .unwrap();
+}
+
 #[test]
-fn the_harness_settings_save_session_defaults() {
-    let _sb = Sandbox::new();
+fn permissions_present_the_launch_choices_in_both_sizes() {
+    use crate::tui::pages::settings::Id;
+    let sb = Sandbox::new();
+    for (h, name, contents) in [
+        (
+            Harness::Claude,
+            "settings.json",
+            r#"{"permissions":{"defaultMode":"default"}}"#,
+        ),
+        (
+            Harness::Codex,
+            "config.toml",
+            "sandbox_mode = 'read-only'\napproval_policy = 'on-request'",
+        ),
+        (
+            Harness::Agy,
+            "antigravity-cli/settings.json",
+            r#"{"agentMode":"","enableTerminalSandbox":false}"#,
+        ),
+    ] {
+        let path = sb.native(h).join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
     let (mut app, _rx) = app();
     app.dispatch(Action::Go(Page::Settings));
     app.dispatch(Action::SettingsTab(1));
-    use crate::tui::pages::settings::{rows, Id};
-    let h = Harness::Codex;
-    let row = |app: &App, id| rows(app).iter().position(|r| r.id == Some(id)).unwrap();
-    for id in [Id::TrustFolder(h), Id::StartMode(h), Id::Sandbox(h)] {
-        app.sel[Page::Settings.index()] = row(&app, id);
-        key(&mut app, KeyCode::Enter);
+    assert!(crate::tui::pages::settings::rows(&app)
+        .iter()
+        .all(|row| !matches!(
+            row.id,
+            Some(Id::StartMode(_) | Id::Sandbox(_) | Id::TrustFolder(_))
+        )));
+    app.dispatch(Action::SettingsTab(2));
+    for (w, h) in [(84, 22), (120, 36)] {
+        let text = screen(&mut app, w, h);
+        show(&format!("Permissions {w}×{h}"), &text);
+        assert!(text.contains("Trust the folder it starts in"), "{text}");
+        assert!(text.contains("Agent default · Manual"), "{text}");
     }
-    let settings = crate::store::HarnessSettings::load(h).unwrap();
-    assert!(settings.trust_folder);
-    assert_eq!(settings.start_mode.as_deref(), Some("on-request"));
-    assert_eq!(settings.sandbox.as_deref(), Some("read-only"));
-    app.sel[Page::Settings.index()] = row(&app, Id::Sandbox(h));
-    key(&mut app, KeyCode::Left);
-    assert_eq!(
-        crate::store::HarnessSettings::load(h).unwrap().sandbox,
-        None
+    key(&mut app, KeyCode::End);
+    assert!(screen(&mut app, 84, 22).contains("GROK BUILD"));
+
+    for (id, down, option, detail) in [
+        (
+            Id::StartMode(Harness::Claude),
+            4,
+            "Auto  AI",
+            "A model reviews eligible tool calls.",
+        ),
+        (
+            Id::StartMode(Harness::Agy),
+            2,
+            "Auto  Needs sandbox",
+            "Runs safe commands inside the sandbox.",
+        ),
+        (
+            Id::Sandbox(Harness::Codex),
+            2,
+            "Workspace write",
+            "Can write in the workspace and allowed paths.",
+        ),
+    ] {
+        permission_row(&mut app, id);
+        key(&mut app, KeyCode::Enter);
+        let before = screen(&mut app, 84, 22);
+        assert!(!before.contains(detail), "{before}");
+        for _ in 0..down {
+            key(&mut app, KeyCode::Down);
+        }
+        let text = screen(&mut app, 84, 22);
+        show(&format!("{id:?} picker"), &text);
+        let (highlight, _) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(option) && line.contains('▸'))
+            .unwrap_or_else(|| panic!("{text}"));
+        let (description, _) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(detail))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(description > highlight && text.contains("✓"));
+        assert_eq!(
+            before
+                .lines()
+                .position(|line| line.contains("AI Model review")),
+            text.lines()
+                .position(|line| line.contains("AI Model review")),
+        );
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+    }
+}
+
+fn mouse_at(text: &str, label: &str, kind: MouseEventKind) -> MouseEvent {
+    let (y, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(label))
+        .unwrap_or_else(|| panic!("missing {label} in {text}"));
+    let x = line.split(label).next().unwrap().chars().count();
+    MouseEvent {
+        kind,
+        column: x as u16,
+        row: y as u16,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn permission_mouse_events_preview_without_leaking_to_the_background() {
+    use crate::store::HarnessSettings;
+    use crate::tui::pages::settings::Id;
+    let _sb = Sandbox::new();
+    let h = Harness::Claude;
+    let saved = || HarnessSettings::load(h).unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::TrustFolder(h));
+    let text = screen(&mut app, 84, 22);
+    let click = MouseEventKind::Down(MouseButton::Left);
+    let trust = mouse_at(&text, "Trust the folder it starts in", click);
+    app.on_mouse(mouse_at(&text, "Start in", click));
+    // The rest of the queued events arrive before a new frame.
+    app.on_mouse(trust);
+    app.on_mouse(trust);
+    assert!(!saved().trust_folder);
+    assert!(matches!(&app.modal, Some(Modal::Permissions { title, .. })
+        if title == "Claude Code · Start in"));
+
+    let text = screen(&mut app, 84, 22);
+    app.on_mouse(mouse_at(&text, "Auto  AI", MouseEventKind::Moved));
+    assert!(saved().start_mode.is_none());
+    let text = screen(&mut app, 84, 22);
+    assert!(text.contains("A model reviews eligible tool calls."));
+
+    let accept = mouse_at(&text, "Accept edits", click);
+    app.on_mouse(accept);
+    assert!(saved().start_mode.is_none());
+    let text = screen(&mut app, 84, 22);
+    assert!(text.contains("Approves workspace edits."));
+    app.on_mouse(accept);
+    assert!(app.modal.is_none());
+    assert_eq!(saved().start_mode.as_deref(), Some("acceptEdits"));
+}
+
+#[test]
+fn codex_sandbox_picker_shows_the_sandbox_bundled_with_old_modes() {
+    use crate::store::HarnessSettings;
+    use crate::tui::pages::settings::Id;
+    let _sb = Sandbox::new();
+    let h = Harness::Codex;
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    for (mode, expected) in [
+        ("bypass", "Full access (sandbox off)"),
+        ("approve-for-me", "Workspace write"),
+    ] {
+        HarnessSettings::update(h, |hs| {
+            hs.start_mode = Some(mode.into());
+            hs.sandbox = Some("read-only".into());
+        })
+        .unwrap();
+        app.reload();
+        permission_row(&mut app, Id::Sandbox(h));
+        assert!(screen(&mut app, 84, 22).contains(&format!("{expected} · set by mode")));
+        key(&mut app, KeyCode::Enter);
+        let Some(Modal::Permissions { items, current, .. }) = &app.modal else {
+            panic!("expected a sandbox picker");
+        };
+        assert_eq!(items[*current].label, expected);
+        let read_only = items
+            .iter()
+            .position(|item| item.label == "Read only")
+            .unwrap();
+        assert!(!items[read_only].enabled && !items[0].enabled);
+        assert!(items[read_only].detail.contains("Change Start in"));
+        app.dispatch(Action::ModalPick(read_only));
+        assert!(app.modal.is_some());
+        assert_eq!(
+            HarnessSettings::load(h).unwrap().sandbox.as_deref(),
+            Some("read-only")
+        );
+        key(&mut app, KeyCode::Esc);
+    }
+}
+
+#[test]
+fn confirming_a_codex_mode_sandbox_preserves_the_fallback_used_after_leaving_it() {
+    use crate::store::{Account, AccountMeta, HarnessSettings};
+    use crate::tui::pages::settings::Id;
+
+    let _sb = Sandbox::new();
+    let h = Harness::Codex;
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    for (mode, steps) in [("bypass", 3), ("approve-for-me", 2)] {
+        HarnessSettings::update(h, |hs| {
+            hs.start_mode = Some(mode.into());
+            hs.sandbox = Some("read-only".into());
+        })
+        .unwrap();
+        app.reload();
+
+        permission_row(&mut app, Id::Sandbox(h));
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_none());
+        assert_eq!(
+            HarnessSettings::load(h).unwrap().sandbox.as_deref(),
+            Some("read-only")
+        );
+
+        permission_row(&mut app, Id::StartMode(h));
+        key(&mut app, KeyCode::Enter);
+        for _ in 0..steps {
+            key(&mut app, KeyCode::Up);
+        }
+        key(&mut app, KeyCode::Enter);
+        let saved = HarnessSettings::load(h).unwrap();
+        let account = Account {
+            harness: h,
+            meta: AccountMeta::default(),
+        };
+        let mut command = std::process::Command::new("codex");
+        crate::harness::launch::apply(&mut command, &account, &saved, &["probe".to_string()])
+            .unwrap();
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "--ask-for-approval",
+                "on-request",
+                "--sandbox",
+                "read-only",
+                "probe"
+            ]
+        );
+    }
+}
+
+#[test]
+fn grok_sandbox_picker_distinguishes_an_override_from_the_saved_choice() {
+    use crate::store::HarnessSettings;
+    use crate::tui::pages::settings::Id;
+    let _sb = Sandbox::new();
+    let h = Harness::Grok;
+    std::env::set_var("GROK_SANDBOX", "off");
+    HarnessSettings::update(h, |hs| hs.sandbox = Some("read-only".into())).unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::Sandbox(h));
+    let text = screen(&mut app, 84, 22);
+    assert!(
+        text.contains("Off via GROK_SANDBOX · saved Read only"),
+        "{text}"
     );
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 84, 22);
+    assert!(
+        text.contains("This shell uses Off from GROK_SANDBOX."),
+        "{text}"
+    );
+    assert!(text.contains("✓ Saved"));
+    let Some(Modal::Permissions {
+        items,
+        marks,
+        current,
+        ..
+    }) = &app.modal
+    else {
+        panic!("expected a sandbox picker");
+    };
+    assert_eq!(items[*current].label, "Read only");
+    assert_eq!(items[0].label, "Agent default · Off");
+    assert_eq!(marks[0].safety, Some(crate::harness::launch::Safety::Red));
+    std::env::remove_var("GROK_SANDBOX");
+}
+
+#[test]
+fn grok_agent_default_describes_the_config_used_without_the_shell_override() {
+    use crate::store::HarnessSettings;
+    use crate::tui::pages::settings::Id;
+    let sb = Sandbox::new();
+    let h = Harness::Grok;
+    let managed = crate::manage::create(h, "work")
+        .unwrap()
+        .config_dir()
+        .join("config.toml");
+    for path in [sb.native(h).join("config.toml"), managed.clone()] {
+        std::fs::write(path, "[sandbox]\nprofile = 'off'").unwrap();
+    }
+    std::env::set_var("GROK_SANDBOX", "read-only");
+    HarnessSettings::update(h, |hs| hs.sandbox = Some("workspace".into())).unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::Sandbox(h));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Up);
+    let text = screen(&mut app, 84, 22);
+    assert!(text.contains("Agent default · Off"), "{text}");
+    assert!(
+        text.contains("This shell uses Read only from GROK_SANDBOX."),
+        "{text}"
+    );
+    assert!(
+        text.contains("With the override unset: No filesystem sandbox."),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Enter);
+    assert!(HarnessSettings::load(h).unwrap().sandbox.is_none());
+
+    std::fs::write(managed, "[sandbox]\nprofile = 'strict'").unwrap();
+    app.reload();
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 84, 22);
+    assert!(
+        text.contains("Agent default · differs by account"),
+        "{text}"
+    );
+    assert!(
+        text.contains("This shell uses Read only from GROK_SANDBOX."),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Esc);
+
+    std::env::remove_var("GROK_SANDBOX");
+    app.reload();
+    let text = screen(&mut app, 84, 22);
+    assert!(
+        text.contains("Agent default · differs by account"),
+        "{text}"
+    );
+}
+
+#[test]
+fn long_codex_permission_profiles_are_distinguishable_in_picker_details() {
+    use crate::tui::pages::settings::Id;
+    let sb = Sandbox::new();
+    let cfg = sb.native(Harness::Codex).join("config.toml");
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    for repeats in [4, 20] {
+        for suffix in ["audit-only", "audit-edit"] {
+            let name = format!(
+                "company-production-{}{suffix}",
+                "permission-profile-".repeat(repeats)
+            );
+            std::fs::write(
+                &cfg,
+                format!("default_permissions = '{name}'\n[permissions.'{name}']\nextends = ':read-only'\n"),
+            ).unwrap();
+            app.reload();
+            permission_row(&mut app, Id::Sandbox(Harness::Codex));
+            key(&mut app, KeyCode::Enter);
+            let text = screen(&mut app, 84, 22);
+            let mut named = text
+                .lines()
+                .filter(|line| line.contains("company-production-"));
+            let option = named.next().unwrap();
+            assert!(
+                option.contains("Agent default · ") && option.contains(suffix),
+                "{text}"
+            );
+            let detail = named.next().unwrap();
+            if repeats == 20 {
+                assert!(name.len() > 4 * 84);
+                assert!(detail.contains('…') && detail.contains(suffix), "{text}");
+            } else {
+                assert!(!detail.contains('…'), "{text}");
+                assert!(
+                    text.lines()
+                        .filter(|line| !line.contains("Agent default"))
+                        .any(|line| line.contains(suffix)),
+                    "{text}"
+                );
+            }
+            key(&mut app, KeyCode::Esc);
+        }
+    }
+}
+
+fn codex_profile_picker_at_minimum_size(name: &str) -> String {
+    use crate::tui::pages::settings::Id;
+    let sb = Sandbox::new();
+    let h = Harness::Codex;
+    let quoted = serde_json::to_string(name).unwrap();
+    std::fs::write(
+        sb.native(h).join("config.toml"),
+        format!("default_permissions = {quoted}\n[permissions.{quoted}]\nextends = ':read-only'\n"),
+    )
+    .unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::Sandbox(h));
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 84, 22);
+    assert!(matches!(&app.modal, Some(Modal::Permissions { .. })));
+    text
+}
+
+#[test]
+fn codex_profile_picker_renders_both_lines_of_an_emoji_name() {
+    for suffix in ["-audit-tail", "-edit-tail"] {
+        let text =
+            codex_profile_picker_at_minimum_size(&format!("build-{}{suffix}", "⚙️".repeat(40)));
+        let option = text
+            .lines()
+            .find(|line| line.contains("Agent default · build-"))
+            .unwrap();
+        assert!(option.contains(suffix) && option.contains('✓'), "{text}");
+        let mut details = text
+            .lines()
+            .skip_while(|line| !line.contains("build-") || line.contains("Agent default"));
+        let first = details.next().unwrap();
+        let second = details.next().unwrap();
+        assert!(!first.contains('…') && second.contains(suffix), "{text}");
+        assert_eq!(
+            first.matches("⚙️").count() + second.matches("⚙️").count(),
+            40
+        );
+    }
+}
+
+#[test]
+fn codex_profile_picker_replaces_escaped_tabs_and_stays_open() {
+    let text = codex_profile_picker_at_minimum_size(&format!("team-{}-tail", "\t".repeat(80)));
+    let option = text
+        .lines()
+        .find(|line| line.contains("Agent default · team-"))
+        .unwrap();
+    assert!(
+        text.contains("Codex · Sandbox") && option.contains('✓'),
+        "{text}"
+    );
+    assert!(option.contains("-tail") && option.contains('�'), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| !line.contains("Agent default") && line.contains("�-tail")),
+        "{text}"
+    );
+    assert!(!text.contains('\t'), "{text}");
+}
+
+#[test]
+fn permission_picks_save_compatible_settings_and_enforce_sandbox_requirements() {
+    use crate::store::HarnessSettings;
+    use crate::tui::pages::settings::Id;
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.native(Harness::Agy).join("antigravity-cli")).unwrap();
+    let h = Harness::Agy;
+    let saved = || HarnessSettings::load(h).unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::TrustFolder(h));
+    key(&mut app, KeyCode::Enter);
+    assert!(saved().trust_folder);
+    permission_row(&mut app, Id::StartMode(h));
+    key(&mut app, KeyCode::Right);
+    assert!(app.modal.is_none() && saved().start_mode.is_none());
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Esc);
+    assert!(saved().start_mode.is_none());
+
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(saved().start_mode.as_deref(), Some("auto"));
+    assert_eq!(saved().sandbox.as_deref(), Some("on"));
+    assert!(app
+        .toast
+        .as_ref()
+        .unwrap()
+        .text
+        .contains("Sandbox set to On"));
+    let path = crate::paths::harness_settings("agy");
+    let record = crate::fsx::read_json::<serde_json::Value>(&path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record["start_mode"], "auto");
+    assert_eq!(record["sandbox"], "on");
+    assert_eq!(record["trust_folder"], true);
+    assert!(record.get("sandbox_chosen").is_none());
+
+    permission_row(&mut app, Id::Sandbox(h));
+    key(&mut app, KeyCode::Enter);
+    match &app.modal {
+        Some(Modal::Permissions { items, current, .. }) => {
+            assert_eq!(items[*current].label, "On (if supported)");
+            let off = items.iter().find(|item| item.label == "Off").unwrap();
+            assert!(!off.enabled && off.detail.contains("Auto"), "{off:?}");
+        }
+        _ => panic!("sandbox picker did not open"),
+    }
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_some() && saved().sandbox.as_deref() == Some("on"));
+    key(&mut app, KeyCode::Esc);
+    permission_row(&mut app, Id::StartMode(h));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(saved().start_mode.as_deref(), Some("plan"));
+    permission_row(&mut app, Id::Sandbox(h));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(saved().sandbox.as_deref(), Some("off"));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Enter);
+    assert!(saved().sandbox.is_none());
+    let record = crate::fsx::read_json::<serde_json::Value>(&path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.get("sandbox"), Some(&serde_json::Value::Null));
+
+    let h = Harness::Codex;
+    permission_row(&mut app, Id::StartMode(h));
+    key(&mut app, KeyCode::Enter);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Down);
+    }
+    key(&mut app, KeyCode::Enter);
+    let settings = HarnessSettings::load(h).unwrap();
+    assert_eq!(settings.start_mode.as_deref(), Some("approve-for-me"));
+    assert_eq!(settings.sandbox, None);
+    permission_row(&mut app, Id::Sandbox(h));
+    key(&mut app, KeyCode::Enter);
+    let Some(Modal::Permissions { items, .. }) = &app.modal else {
+        panic!("sandbox picker did not open");
+    };
+    assert!(
+        !items
+            .iter()
+            .find(|item| item.label == "Read only")
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        !items
+            .iter()
+            .find(|item| item.label.starts_with("Full access"))
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn displayed_agent_defaults_are_scoped_to_the_configs_and_cached_until_reload() {
+    use crate::tui::pages::settings::Id;
+    let sb = Sandbox::new();
+    let native = sb.native(Harness::Claude).join("settings.json");
+    let work = crate::manage::create(Harness::Claude, "work").unwrap();
+    let managed = work.config_dir().join("settings.json");
+    let manual = r#"{"permissions":{"defaultMode":"manual"},"sandbox":{"enabled":true}}"#;
+    std::fs::write(&native, manual).unwrap();
+    std::fs::write(&managed, manual).unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(2));
+    permission_row(&mut app, Id::StartMode(Harness::Claude));
+    let label = |app: &App| {
+        crate::tui::pages::settings::rows(app)[app.row()]
+            .value
+            .clone()
+    };
+    assert_eq!(label(&app), "Agent default · Manual");
+    std::fs::write(&managed, r#"{"permissions":{"defaultMode":"plan"}}"#).unwrap();
+    assert_eq!(label(&app), "Agent default · Manual");
+    app.reload();
+    assert_eq!(label(&app), "Agent default · differs by account");
+    std::fs::write(&managed, "{ invalid").unwrap();
+    app.reload();
+    assert_eq!(label(&app), "Agent default · unknown");
+
+    permission_row(&mut app, Id::Sandbox(Harness::Agy));
+    assert_eq!(label(&app), "Agent default · On in Auto");
+    let grok = sb.native(Harness::Grok);
+    std::fs::create_dir_all(&grok).unwrap();
+    std::fs::write(
+        grok.join("config.toml"),
+        "[auto_mode]\nenabled = false\n[sandbox]\nprofile = 'strict'\n",
+    )
+    .unwrap();
+    app.reload();
+    permission_row(&mut app, Id::StartMode(Harness::Grok));
+    assert_eq!(label(&app), "Agent default · Ask");
+    permission_row(&mut app, Id::Sandbox(Harness::Grok));
+    assert_eq!(label(&app), "Agent default · Strict");
 }
 
 #[test]
@@ -1012,6 +1605,7 @@ fn path_shims_are_turned_on_and_off_from_the_shell_tab() {
     sb.fake_agents();
     let (mut app, _rx) = app();
     key(&mut app, KeyCode::Char('0'));
+    key(&mut app, KeyCode::Char(']'));
     key(&mut app, KeyCode::Char(']'));
     key(&mut app, KeyCode::Char(']'));
     let text = screen(&mut app, 132, 40);
@@ -1106,6 +1700,7 @@ fn the_shell_tab_lists_shells_and_a_dialog_wraps_agents_in_one() {
     sb.fake_agents();
     let (mut app, _rx) = app();
     key(&mut app, KeyCode::Char('0'));
+    key(&mut app, KeyCode::Char(']'));
     key(&mut app, KeyCode::Char(']'));
     key(&mut app, KeyCode::Char(']'));
     let text = screen(&mut app, 132, 40);

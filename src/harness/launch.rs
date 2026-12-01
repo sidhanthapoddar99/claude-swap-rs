@@ -13,10 +13,12 @@ use serde_json::{Map, Value};
 use super::Harness;
 use crate::store::{Account, HarnessSettings};
 
+mod native_defaults;
 mod replay;
+pub use native_defaults::{agent_defaults, NativeDefaults, NativeValue};
 pub use replay::{is_replay, legacy as legacy_options, recorded_options, restore_defaults};
 
-pub const DEFAULT_LABEL: &str = "Agent's own default";
+pub const DEFAULT_LABEL: &str = "Agent default";
 pub const REPLAY_ENV: &str = "CSWAP_LAUNCH_REPLAY";
 const REPLAY: &str = "--cswap-replay";
 const REPLAY_SANDBOX: &str = "--cswap-replay=";
@@ -24,28 +26,55 @@ const REPLAY_SANDBOX: &str = "--cswap-replay=";
 pub struct Choice {
     pub id: &'static str,
     pub label: &'static str,
+    pub detail: &'static str,
+    pub safety: Safety,
+    pub ai: bool,
+    pub needs_sandbox: Option<&'static str>,
     args: &'static [&'static str],
-    also_sandbox: bool,
+    pub bundled_sandbox: Option<&'static str>,
     blocked_by: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Safety {
+    Green,
+    Yellow,
+    Red,
 }
 
 impl Choice {
     pub(super) const fn new(
         id: &'static str,
         label: &'static str,
+        safety: Safety,
+        detail: &'static str,
         args: &'static [&'static str],
     ) -> Self {
         Self {
             id,
             label,
+            detail,
+            safety,
+            ai: false,
+            needs_sandbox: None,
             args,
-            also_sandbox: false,
+            bundled_sandbox: None,
             blocked_by: None,
         }
     }
 
-    pub(super) const fn also_sandbox(mut self) -> Self {
-        self.also_sandbox = true;
+    pub(super) const fn ai(mut self) -> Self {
+        self.ai = true;
+        self
+    }
+
+    pub(super) const fn needs_sandbox(mut self, sandbox: &'static str) -> Self {
+        self.needs_sandbox = Some(sandbox);
+        self
+    }
+
+    pub(super) const fn bundles_sandbox(mut self, sandbox: &'static str) -> Self {
+        self.bundled_sandbox = Some(sandbox);
         self
     }
 
@@ -505,15 +534,16 @@ fn defaults<'a>(
     let sandbox = selected(spec.sandboxes, hs.sandbox.as_deref());
     let mode_set = mode.is_some()
         && (args.has_setting(Setting::Mode) || spec.mode_override.is_some_and(|f| f(args)));
-    let sandbox_set = (sandbox.is_some() || mode.is_some_and(|m| m.also_sandbox))
+    let sandbox_set = (sandbox.is_some() || mode.is_some_and(|m| m.bundled_sandbox.is_some()))
         && (args.has_setting(Setting::Sandbox) || spec.sandbox_override.is_some_and(|f| f(args)));
     let mode = mode.filter(|m| {
         !mode_set
-            && (!m.also_sandbox || !sandbox_set)
-            && (matches!(session, Session::Full) || m.also_sandbox)
+            && (m.bundled_sandbox.is_none() || !sandbox_set)
+            && (matches!(session, Session::Full) || m.bundled_sandbox.is_some())
             && !m.blocked_by.is_some_and(|flag| args.has(flag))
     });
-    let sandbox = sandbox.filter(|_| !sandbox_set && !mode.is_some_and(|m| m.also_sandbox));
+    let sandbox =
+        sandbox.filter(|_| !sandbox_set && !mode.is_some_and(|m| m.bundled_sandbox.is_some()));
     Defaults { mode, sandbox }
 }
 

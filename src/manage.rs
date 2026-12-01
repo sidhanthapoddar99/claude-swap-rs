@@ -118,6 +118,22 @@ pub fn prepare(acc: &mut Account, hs: &HarnessSettings) -> Result<Report> {
     }
 }
 
+/// A redirect inherited from the shell, and whether cswap supplied it.
+fn root_redirect(h: Harness) -> Option<(&'static str, PathBuf, bool)> {
+    let name = h.spec().home_env?;
+    let path = PathBuf::from(std::env::var_os(name)?);
+    let ours = path.starts_with(paths::root());
+    Some((name, path, ours))
+}
+
+/// The root launch keeps a redirect set by the user.
+pub fn root_launch_config_dir(h: Harness) -> PathBuf {
+    match root_redirect(h) {
+        Some((_, path, false)) if !path.as_os_str().is_empty() => path,
+        _ => h.native_dir(),
+    }
+}
+
 /// Point the agent at this account: the environment, and for an agent moved
 /// by a flag, that flag. Call this BEFORE adding the user's own arguments.
 pub fn apply_env(cmd: &mut Command, acc: &Account) {
@@ -129,14 +145,10 @@ pub fn apply_env(cmd: &mut Command, acc: &Account) {
     if acc.is_native() {
         // Only undo a redirect cswap itself made. A config dir the user set
         // on purpose is theirs.
-        if let Some(home_env) = spec.home_env {
-            let ours = std::env::var_os(home_env)
-                .is_some_and(|v| PathBuf::from(v).starts_with(paths::root()));
-            if ours {
-                cmd.env_remove(home_env);
-                for (name, _) in acc.harness.launch_env() {
-                    cmd.env_remove(name);
-                }
+        if let Some((home_env, _, true)) = root_redirect(acc.harness) {
+            cmd.env_remove(home_env);
+            for (name, _) in acc.harness.launch_env() {
+                cmd.env_remove(name);
             }
         }
         return;

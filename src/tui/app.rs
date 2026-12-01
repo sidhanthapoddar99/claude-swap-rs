@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use super::pages;
 use super::theme::Theme;
 use super::widgets::Hits;
-use crate::harness::{Harness, Local};
+use crate::harness::{launch, Harness, Local};
 use crate::health::{self, Check};
 use crate::history::{self, Sample};
 use crate::model::{Grant, Source};
@@ -160,6 +160,8 @@ pub enum Action {
     Repair(String),
     DoRepair(String),
     SettingsTab(usize),
+    OpenSettingsPicker(usize),
+    PermissionChoice(pages::settings::Id, Option<&'static str>),
     /// -1 and +1 step a value; 0 activates the row (toggle or edit).
     SettingChange(i32),
     ModalPick(usize),
@@ -257,6 +259,14 @@ pub enum Modal {
         hint: String,
         items: Vec<ChoiceItem>,
         sel: usize,
+    },
+    Permissions {
+        title: String,
+        items: Vec<ChoiceItem>,
+        marks: Vec<pages::settings::PermissionMark>,
+        sel: usize,
+        current: usize,
+        inherited_sandbox: bool,
     },
     /// Boxes to tick. Nothing changes until it is saved.
     Ticks {
@@ -364,6 +374,7 @@ pub struct Derived {
 pub struct App {
     pub settings: Settings,
     pub hs: HashMap<Harness, HarnessSettings>,
+    pub permission_defaults: HashMap<Harness, launch::NativeDefaults>,
     /// The accounts cswap holds. Every list of accounts shows these.
     pub reg: Registry,
     /// The same, plus each agent's own login. Only the Root page and the
@@ -448,6 +459,7 @@ impl App {
             theme: Theme::detect(settings.paint_background, &settings.theme),
             settings,
             hs: HashMap::new(),
+            permission_defaults: HashMap::new(),
             reg: Registry::default(),
             all: Registry::default(),
             live: Live::new(),
@@ -522,9 +534,20 @@ impl App {
             .then(crate::update::known_newer)
             .flatten();
         self.derived = d;
+        self.read_permission_defaults();
         self.last_reload = Instant::now();
         self.last_scan = Instant::now();
         self.clamp();
+    }
+
+    fn read_permission_defaults(&mut self) {
+        use pages::settings::{tab, Tab};
+        if self.page == Page::Settings && tab(self.settings_tab) == Tab::Permissions {
+            self.permission_defaults = Harness::ALL
+                .into_iter()
+                .map(|h| (h, launch::agent_defaults(h, &self.all)))
+                .collect();
+        }
     }
 
     /// Find the running agents and what is known about each.
@@ -949,6 +972,7 @@ impl App {
             Page::Analytics => self.load_history(),
             Page::Health => self.reload(),
             Page::Integrations => self.integration = crate::integration::state(),
+            Page::Settings => self.read_permission_defaults(),
             _ => {}
         }
         self.clamp();
@@ -1056,11 +1080,28 @@ impl App {
 
     pub fn on_mouse(&mut self, ev: MouseEvent) {
         match ev.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                match self.hits.at(ev.column, ev.row) {
+            MouseEventKind::Moved => {
+                if let (Some(Modal::Permissions { sel, .. }), Some(Action::ModalPick(i))) =
+                    (&mut self.modal, self.hits.at(ev.column, ev.row))
+                {
+                    *sel = i;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if !self.hits.is_empty() => {
+                let target = self.hits.at(ev.column, ev.row);
+                if let (Some(Modal::Permissions { sel, .. }), Some(Action::ModalPick(i))) =
+                    (&mut self.modal, &target)
+                {
+                    // A click also previews the option on terminals without hover events.
+                    if *sel != *i {
+                        *sel = *i;
+                        return;
+                    }
+                }
+                match target {
                     Some(action) => self.dispatch(action),
                     // A click outside a dialog closes it.
-                    None if self.modal.is_some() => self.modal = None,
+                    None if self.modal.is_some() => self.dispatch(Action::ModalCancel),
                     None => {}
                 }
             }
@@ -1072,7 +1113,9 @@ impl App {
 
     fn scroll(&mut self, delta: i64) {
         let list = match &mut self.modal {
-            Some(Modal::Choice { items, sel, .. }) => Some((items.len(), sel)),
+            Some(Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. }) => {
+                Some((items.len(), sel))
+            }
             Some(Modal::Ticks { items, sel, .. }) => Some((items.len(), sel)),
             Some(Modal::Models { body, offset, .. }) => Some((body.len(), offset)),
             _ => None,
@@ -1104,23 +1147,25 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('n') => self.modal = None,
                 _ => {}
             },
-            Modal::Choice { items, sel, .. } => match key.code {
-                KeyCode::Esc => self.modal = None,
-                KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *sel = (*sel + 1).min(items.len().saturating_sub(1))
-                }
-                KeyCode::Enter => {
-                    let i = *sel;
-                    self.dispatch(Action::ModalPick(i));
-                }
-                KeyCode::Char(c) => {
-                    if let Some(i) = items.iter().position(|it| it.key == Some(c)) {
+            Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. } => {
+                match key.code {
+                    KeyCode::Esc => self.dispatch(Action::ModalCancel),
+                    KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *sel = (*sel + 1).min(items.len().saturating_sub(1))
+                    }
+                    KeyCode::Enter => {
+                        let i = *sel;
                         self.dispatch(Action::ModalPick(i));
                     }
+                    KeyCode::Char(c) => {
+                        if let Some(i) = items.iter().position(|it| it.key == Some(c)) {
+                            self.dispatch(Action::ModalPick(i));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Modal::Ticks { items, sel, .. } => match key.code {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
@@ -1669,16 +1714,28 @@ impl App {
                 self.settings_tab = i.min(pages::settings::TABS.len() - 1);
                 self.sel[Page::Settings.index()] = 0;
                 self.focus = Focus::Main;
+                self.read_permission_defaults();
             }
             Action::SettingChange(dir) => pages::settings::change(self, dir),
+            Action::OpenSettingsPicker(i) => {
+                self.sel[Page::Settings.index()] = i;
+                self.focus = Focus::Main;
+                pages::settings::change(self, 0);
+            }
+            Action::PermissionChoice(id, value) => pages::settings::choose_permission(self, id, value),
 
             // ---- modal plumbing
-            Action::ModalCancel => self.modal = None,
+            Action::ModalCancel => {
+                if matches!(self.modal, Some(Modal::Permissions { .. })) {
+                    self.hits.clear();
+                }
+                self.modal = None;
+            }
             Action::ModalPick(i) => {
-                if let Some(Modal::Choice { items, sel, .. }) = &mut self.modal {
+                if let Some(Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. }) = &mut self.modal {
                     *sel = i;
                     if let Some(item) = items.get(i).filter(|it| it.enabled).cloned() {
-                        self.modal = None;
+                        self.dispatch(Action::ModalCancel);
                         self.dispatch(item.action);
                     }
                 }
@@ -1700,7 +1757,7 @@ impl App {
                     self.dispatch(*action);
                 }
                 Some(Modal::Input { then, value, .. }) => self.submit(then, value),
-                Some(Modal::Choice { sel, .. }) => self.dispatch(Action::ModalPick(sel)),
+                Some(Modal::Choice { sel, .. } | Modal::Permissions { sel, .. }) => self.dispatch(Action::ModalPick(sel)),
                 Some(Modal::Ticks { items, then, .. }) => {
                     self.modal = None;
                     self.save_ticks(then, items);
