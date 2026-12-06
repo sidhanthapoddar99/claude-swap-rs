@@ -150,6 +150,8 @@ pub struct HarnessSettings {
     pub start_mode: Option<String>,
     pub sandbox: Option<String>,
     pub sync: SyncSettings,
+    /// The agent's instruction file is a link to `~/.cswap/instructions.md`.
+    pub share_instructions: bool,
 }
 
 impl Default for HarnessSettings {
@@ -165,6 +167,7 @@ impl Default for HarnessSettings {
             start_mode: None,
             sandbox: None,
             sync: SyncSettings::default(),
+            share_instructions: false,
         }
     }
 }

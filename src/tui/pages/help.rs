@@ -90,6 +90,19 @@ fn keys() -> Vec<Section> {
             ],
         ),
         section(
+            "Keys · Instructions page",
+            &[
+                (
+                    "Enter",
+                    "read the main file · an agent's choices: share, stop, repair",
+                ),
+                (
+                    "R",
+                    "put back the link of an agent whose file is a copy now",
+                ),
+            ],
+        ),
+        section(
             "Keys · Settings page",
             &[
                 ("t  T", "next / previous tab; [ and ] do the same"),

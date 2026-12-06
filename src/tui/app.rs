@@ -35,6 +35,7 @@ pub enum Page {
     Accounts,
     Root,
     Sync,
+    Instructions,
     Sessions,
     Analytics,
     Health,
@@ -45,13 +46,14 @@ pub enum Page {
 
 impl Page {
     /// In the order of the menu, which is also the order of the number keys.
-    pub const ALL: [Page; 12] = [
+    pub const ALL: [Page; 13] = [
         Page::Overview,
         Page::Usage,
         Page::Resets,
         Page::Accounts,
         Page::Root,
         Page::Sync,
+        Page::Instructions,
         Page::Sessions,
         Page::Analytics,
         Page::Health,
@@ -69,6 +71,7 @@ impl Page {
             Page::Sessions => "Sessions",
             Page::Resets => "Resets",
             Page::Sync => "Sync",
+            Page::Instructions => "Instructions",
             Page::Analytics => "Analytics",
             Page::Health => "Health",
             Page::Integrations => "Integrations",
@@ -86,6 +89,7 @@ impl Page {
             Page::Sessions => "the agents running right now",
             Page::Resets => "what resets when, and the resets you hold · view only",
             Page::Sync => "what each account shares with the agent's own config dir",
+            Page::Instructions => "one instruction file that every agent reads · view only",
             Page::Analytics => "how fast each account burns through its week",
             Page::Health => "checks for the problems that are otherwise silent",
             Page::Integrations => {
@@ -96,14 +100,22 @@ impl Page {
         }
     }
 
-    /// The key that jumps to this page: 1 to 9 down the menu, then `i` for
-    /// Integrations, 0 for Settings and `?` for Help.
+    /// The key that jumps to this page: 1 to 9 down the menu, `I` for
+    /// Instructions, `i` for Integrations, 0 for Settings and `?` for Help.
     pub fn hotkey(self) -> char {
         match self {
             Page::Help => '?',
+            Page::Instructions => 'I',
             Page::Integrations => 'i',
             Page::Settings => '0',
-            _ => char::from_digit(self.index() as u32 + 1, 10).unwrap_or('1'),
+            _ => {
+                // The pages with a letter of their own do not use up a digit.
+                let n = Page::ALL[..self.index()]
+                    .iter()
+                    .filter(|p| !matches!(p, Page::Instructions))
+                    .count();
+                char::from_digit(n as u32 + 1, 10).unwrap_or('1')
+            }
         }
     }
 
@@ -158,6 +170,13 @@ pub enum Action {
     SyncAll,
     SyncOne(String),
     Repair(String),
+    /// Enter on a row of the Instructions page.
+    InstructionsOpen,
+    /// What can be done about one agent's instruction file.
+    InstructionsMenu(Harness),
+    /// Ask before a change to the instruction files.
+    InstructionsAsk(InstrOp),
+    InstructionsDo(InstrOp),
     DoRepair(String),
     SettingsTab(usize),
     OpenSettingsPicker(usize),
@@ -252,6 +271,17 @@ pub enum Ticks {
     Shims,
 }
 
+/// A change to the shared instruction file or an agent's link to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstrOp {
+    Setup,
+    Share(Harness),
+    Unshare(Harness),
+    Repair(Harness),
+    Take(Harness),
+    Restore,
+}
+
 #[derive(Debug, Clone)]
 pub enum Modal {
     Choice {
@@ -298,6 +328,13 @@ pub enum Modal {
     Models {
         title: String,
         body: Vec<String>,
+        offset: usize,
+    },
+    /// A Markdown file to read, scrolled by `offset` lines.
+    Doc {
+        title: String,
+        note: String,
+        text: String,
         offset: usize,
     },
 }
@@ -369,6 +406,10 @@ pub struct Derived {
     pub newer: Option<String>,
     /// The shells on this machine and the agents each one wraps.
     pub shells: Vec<crate::shell::Status>,
+    /// The shared instruction file and who reads it.
+    pub instructions: crate::instructions::Status,
+    /// The main instruction file's text.
+    pub instructions_text: Option<String>,
 }
 
 pub struct App {
@@ -388,12 +429,15 @@ pub struct App {
     pub page: Page,
     pub focus: Focus,
     /// Selected row per page.
-    pub sel: [usize; 12],
+    pub sel: [usize; Page::ALL.len()],
     /// The page `?` was pressed on, to go back to with a second `?`.
     pub before_help: Page,
     /// How wide and how tall the Help page's text was when last drawn, so
     /// the keys scroll it no further than its end.
     pub help_view: (usize, usize),
+    /// The open Markdown reader: how many rows its text wraps to, and how
+    /// many it shows at once. The draw step sets it.
+    pub doc_view: (usize, usize),
     pub settings_tab: usize,
     /// Where the herdr integration stands, read when its page is opened.
     pub integration: crate::integration::State,
@@ -467,9 +511,10 @@ impl App {
             derived: Derived::default(),
             page: Page::Overview,
             focus: Focus::Nav,
-            sel: [0; 12],
+            sel: [0; Page::ALL.len()],
             before_help: Page::Overview,
             help_view: (0, 0),
+            doc_view: (0, 0),
             settings_tab: 0,
             update: UpdateCheck::default(),
             integration: crate::integration::State::NotInstalled,
@@ -528,6 +573,9 @@ impl App {
             d.bins.insert(h, manage::find_bin(h, &self.hs[&h]).ok());
         }
         d.checks = health::run(&self.all, &self.live);
+        let _ = crate::instructions::refresh_backup();
+        d.instructions = crate::instructions::status(&self.all);
+        d.instructions_text = crate::instructions::read_main();
         d.shells = crate::shell::all(&self.settings, &self.hs);
         // What the last check stored. The check itself runs on its own thread.
         d.newer = crate::update::enabled(&self.settings)
@@ -635,6 +683,7 @@ impl App {
             Page::Root => self.root_keys().len(),
             Page::Sessions => self.sessions.len(),
             Page::Sync => self.sync_keys().len(),
+            Page::Instructions => pages::instructions::rows(self).len(),
             Page::Resets => pages::resets::rows(self).len(),
             Page::Health => self.derived.checks.len(),
             Page::Integrations => crate::integration::ALL.len(),
@@ -969,6 +1018,7 @@ impl App {
         self.spot = None;
         match page {
             Page::Sync => self.check_sync(),
+            Page::Instructions => self.load_instructions(),
             Page::Analytics => self.load_history(),
             Page::Health => self.reload(),
             Page::Integrations => self.integration = crate::integration::state(),
@@ -976,6 +1026,13 @@ impl App {
             _ => {}
         }
         self.clamp();
+    }
+
+    /// Read the instruction files again; cheaper than a whole reload.
+    fn load_instructions(&mut self) {
+        let _ = crate::instructions::refresh_backup();
+        self.derived.instructions = crate::instructions::status(&self.all);
+        self.derived.instructions_text = crate::instructions::read_main();
     }
 
     fn move_row(&mut self, delta: i64) {
@@ -1006,7 +1063,7 @@ impl App {
         match key.code {
             KeyCode::Esc => self.dispatch(Action::Back),
             KeyCode::Char('?') => self.dispatch(Action::Help),
-            KeyCode::Char(c @ ('0'..='9' | 'i')) => {
+            KeyCode::Char(c @ ('0'..='9' | 'i' | 'I')) => {
                 if let Some(page) = Page::ALL.into_iter().find(|p| p.hotkey() == c) {
                     self.go(page);
                     self.focus = Focus::Main;
@@ -1057,6 +1114,13 @@ impl App {
         match (c, key) {
             ('s', _) if self.page == Page::Sync => self.dispatch(Action::SyncAll),
             ('R', Some(k)) if self.page == Page::Sync => self.dispatch(Action::Repair(k)),
+            ('R', _) if self.page == Page::Instructions => {
+                if let Some(pages::instructions::Row::Agent(h)) =
+                    pages::instructions::rows(self).get(self.row())
+                {
+                    self.dispatch(Action::InstructionsAsk(InstrOp::Repair(*h)));
+                }
+            }
             ('o', Some(k)) if on_account => self.dispatch(Action::Launch(k)),
             ('d', Some(k)) if on_account => self.dispatch(Action::SetDefault(k)),
             ('l', Some(k)) if on_account => self.dispatch(Action::Login(k)),
@@ -1118,6 +1182,11 @@ impl App {
             }
             Some(Modal::Ticks { items, sel, .. }) => Some((items.len(), sel)),
             Some(Modal::Models { body, offset, .. }) => Some((body.len(), offset)),
+            // The last offset is the one that shows the last row at the bottom.
+            Some(Modal::Doc { offset, .. }) => {
+                let (rows, shown) = self.doc_view;
+                Some((rows.saturating_sub(shown) + 1, offset))
+            }
             _ => None,
         };
         if let Some((n, sel)) = list {
@@ -1133,6 +1202,16 @@ impl App {
         let Some(modal) = &mut self.modal else { return };
         match modal {
             Modal::Info { .. } => self.modal = None,
+            Modal::Doc { .. } => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.modal = None,
+                KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char(' ') => self.scroll(1),
+                KeyCode::PageUp => self.scroll(-20),
+                KeyCode::PageDown => self.scroll(20),
+                KeyCode::Home | KeyCode::Char('g') => self.scroll(-100_000),
+                KeyCode::End | KeyCode::Char('G') => self.scroll(100_000),
+                _ => {}
+            },
             Modal::Models { .. } => match key.code {
                 KeyCode::Esc | KeyCode::Enter => self.modal = None,
                 KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
@@ -1409,6 +1488,7 @@ impl App {
                         self.dispatch(Action::SyncOne(k));
                     }
                 }
+                Page::Instructions => self.dispatch(Action::InstructionsOpen),
                 Page::Settings => self.dispatch(Action::SettingChange(0)),
                 Page::Health => {
                     let fix = self.derived.checks.get(self.row()).and_then(|c| c.fix.clone());
@@ -1416,6 +1496,11 @@ impl App {
                         // The repair reads the account's latest sync report.
                         self.check_sync();
                         self.dispatch(Action::Repair(key));
+                    } else if let Some(crate::health::Fix::Instructions(h)) = fix {
+                        self.load_instructions();
+                        self.dispatch(Action::InstructionsMenu(h));
+                    } else if let Some(crate::health::Fix::InstructionsRestore) = fix {
+                        self.dispatch(Action::InstructionsAsk(InstrOp::Restore));
                     } else if let Some(c) = self.derived.checks.get(self.row()) {
                         let mut body = vec![c.title.clone()];
                         if !c.detail.is_empty() {
@@ -1695,6 +1780,13 @@ impl App {
                         Action::DoRepair(key),
                     );
                 }
+            }
+            Action::InstructionsOpen => self.instructions_open(),
+            Action::InstructionsMenu(h) => self.instructions_menu(h),
+            Action::InstructionsAsk(op) => self.instructions_ask(op),
+            Action::InstructionsDo(op) => {
+                self.modal = None;
+                self.instructions_do(op);
             }
             Action::DoRepair(key) => {
                 self.modal = None;
@@ -2115,6 +2207,322 @@ impl App {
             items,
             sel: 0,
         });
+    }
+
+    // ---------------------------------------------------------- instructions
+
+    fn instructions_open(&mut self) {
+        use crate::instructions::State;
+        use pages::instructions::Row;
+        self.load_instructions();
+        match pages::instructions::rows(self).get(self.row()).cloned() {
+            Some(Row::Main) => match &self.derived.instructions_text {
+                Some(text) => {
+                    let main = &self.derived.instructions.main;
+                    let mut note = main
+                        .as_ref()
+                        .map(|m| crate::instructions::size(m.size))
+                        .unwrap_or_default();
+                    if let Some(t) = main.as_ref().and_then(|m| m.modified) {
+                        note.push_str(&format!(
+                            " · changed {}",
+                            crate::model::ago(t.into(), Utc::now())
+                        ));
+                    }
+                    self.modal = Some(Modal::Doc {
+                        title: crate::paths::tilde(&crate::instructions::main_file()),
+                        note,
+                        text: text.clone(),
+                        offset: 0,
+                    });
+                }
+                None if self.derived.instructions.in_use() => {
+                    self.dispatch(Action::InstructionsAsk(InstrOp::Restore))
+                }
+                None => self.dispatch(Action::InstructionsAsk(InstrOp::Setup)),
+            },
+            Some(Row::Agent(h)) => self.instructions_menu(h),
+            Some(Row::Account(key)) => {
+                let s = &self.derived.instructions;
+                let Some(acc) = s.accounts.iter().find(|a| a.key == key) else {
+                    return;
+                };
+                let agent_reads = s
+                    .agent(acc.harness)
+                    .is_some_and(|a| a.state == State::Linked);
+                if acc.state == State::Linked {
+                    self.say(
+                        Tone::Info,
+                        format!(
+                            "{key} reads the main file through {}'s own file.",
+                            acc.harness.name()
+                        ),
+                    );
+                } else if !agent_reads {
+                    self.say(
+                        Tone::Info,
+                        format!(
+                            "{key} follows {}'s file, which does not read the main file. Share it with the agent first.",
+                            acc.harness.name()
+                        ),
+                    );
+                } else if acc.state == State::Missing {
+                    self.dispatch(Action::SyncOne(key));
+                } else {
+                    // A file of its own where sync's link belongs.
+                    self.check_sync();
+                    self.dispatch(Action::Repair(key));
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn instructions_menu(&mut self, h: Harness) {
+        use crate::instructions::State;
+        let s = &self.derived.instructions;
+        if s.main.is_none() {
+            let op = if s.in_use() {
+                InstrOp::Restore
+            } else {
+                InstrOp::Setup
+            };
+            self.dispatch(Action::InstructionsAsk(op));
+            return;
+        }
+        let Some(a) = s.agent(h).cloned() else { return };
+        match a.state {
+            State::NoAgent => {
+                self.say(
+                    Tone::Info,
+                    format!(
+                        "{} is not set up here: {} does not exist.",
+                        h.name(),
+                        crate::paths::tilde(&h.native_dir())
+                    ),
+                );
+                return;
+            }
+            State::FollowsClaude => {
+                self.say(
+                    Tone::Info,
+                    format!(
+                        "{} has no instruction file of its own: it reads Claude Code's.",
+                        h.name()
+                    ),
+                );
+                return;
+            }
+            _ => {}
+        }
+        let item = |label: &str, detail: &str, op: InstrOp| ChoiceItem {
+            heading: None,
+            label: label.to_string(),
+            detail: detail.to_string(),
+            enabled: true,
+            key: None,
+            action: Action::InstructionsAsk(op),
+        };
+        let mut items = Vec::new();
+        if !a.share {
+            items.push(item(
+                "Share the main file",
+                "its own file moves to ~/.cswap/parked/instructions/ first",
+                InstrOp::Share(h),
+            ));
+        } else if a.state == State::Linked {
+            items.push(item(
+                "Stop sharing",
+                "it keeps a copy of today's text; later changes do not reach it",
+                InstrOp::Unshare(h),
+            ));
+        } else {
+            items.push(item(
+                "Put the link back",
+                "its file moves to ~/.cswap/parked/instructions/ first",
+                InstrOp::Repair(h),
+            ));
+            if matches!(a.state, State::Copy { .. }) {
+                items.push(item(
+                    "Use its copy as the main file",
+                    "the main file moves to ~/.cswap/parked/instructions/ first",
+                    InstrOp::Take(h),
+                ));
+            }
+            items.push(item(
+                "Stop sharing",
+                "it keeps the file it has now",
+                InstrOp::Unshare(h),
+            ));
+        }
+        let path = a
+            .path
+            .as_deref()
+            .map(crate::paths::tilde)
+            .unwrap_or_default();
+        self.modal = Some(Modal::Choice {
+            title: format!("{} · {path}", h.name()),
+            hint: a.state.word().to_string(),
+            items,
+            sel: 0,
+        });
+    }
+
+    fn instructions_ask(&mut self, op: InstrOp) {
+        use crate::instructions::{self as ins, State};
+        use crate::paths::tilde;
+        let main = tilde(&ins::main_file());
+        let parked = "~/.cswap/parked/instructions/";
+        let agent = |h: Harness| {
+            self.derived
+                .instructions
+                .agent(h)
+                .cloned()
+                .map(|a| (a.path.as_deref().map(tilde).unwrap_or_default(), a))
+        };
+        let (title, body, yes) = match op {
+            InstrOp::Setup => {
+                let Some(from) = ins::default_source() else {
+                    self.say(
+                        Tone::Warn,
+                        "No agent has an instruction file to start from. Run: cswap instructions setup --from <file>",
+                    );
+                    return;
+                };
+                let files: Vec<String> = ins::AGENTS
+                    .into_iter()
+                    .filter(|h| h.native_dir().is_dir())
+                    .filter_map(ins::agent_file)
+                    .map(|p| format!("  {}", tilde(&p)))
+                    .collect();
+                let mut body = vec![
+                    format!("Copy {} to {main},", tilde(&from)),
+                    "with a backup copy beside it. Then link these files to it:".to_string(),
+                ];
+                body.extend(files);
+                body.push(String::new());
+                body.push(format!(
+                    "Files in the way move to {parked}. Nothing is deleted."
+                ));
+                body.push("Grok reads Claude Code's file, so it follows.".to_string());
+                ("Share one instruction file", body, "Set up")
+            }
+            InstrOp::Share(h) => {
+                let Some((path, _)) = agent(h) else { return };
+                (
+                    "Share the main file",
+                    vec![
+                        format!("{path} becomes a link to {main}."),
+                        format!("The file there now moves to {parked} first."),
+                    ],
+                    "Share",
+                )
+            }
+            InstrOp::Unshare(h) => {
+                let Some((path, a)) = agent(h) else { return };
+                let first = if a.state == State::Linked {
+                    format!("{path} becomes a plain copy of today's main file.")
+                } else {
+                    format!("{path} stays as it is.")
+                };
+                (
+                    "Stop sharing",
+                    vec![
+                        first,
+                        format!("Later changes to {main} no longer reach {}.", h.name()),
+                    ],
+                    "Stop sharing",
+                )
+            }
+            InstrOp::Repair(h) => {
+                let Some((path, a)) = agent(h) else { return };
+                if !a.drifted() {
+                    self.say(
+                        Tone::Info,
+                        format!("{} reads the main file. Nothing to repair.", h.name()),
+                    );
+                    return;
+                }
+                let mut body = vec![
+                    format!("{path} is {}.", a.state.word()),
+                    format!("It moves to {parked} and becomes a link to {main} again."),
+                ];
+                if matches!(a.state, State::Copy { newer: true, .. }) {
+                    body.push(String::new());
+                    body.push(
+                        "Its copy is newer than the main file. To keep that text, use its copy as the main file instead."
+                            .to_string(),
+                    );
+                }
+                ("Put the link back", body, "Move aside and relink")
+            }
+            InstrOp::Take(h) => {
+                let Some((path, _)) = agent(h) else { return };
+                (
+                    "Use its copy as the main file",
+                    vec![
+                        format!("The text of {path} becomes {main},"),
+                        "and the backup copy follows it.".to_string(),
+                        format!("The main file as it is now moves to {parked} first."),
+                        format!("Then {path} is a link to the main file again."),
+                    ],
+                    "Use its copy",
+                )
+            }
+            InstrOp::Restore => (
+                "Restore the main file",
+                vec![
+                    format!("Copy {} back to {main}.", tilde(&ins::backup_file())),
+                    "The agents that share it read it again at once.".to_string(),
+                ],
+                "Restore",
+            ),
+        };
+        self.confirm(title, body, yes, false, Action::InstructionsDo(op));
+    }
+
+    fn instructions_do(&mut self, op: InstrOp) {
+        use crate::instructions as ins;
+        use crate::paths::tilde;
+        use anyhow::Context as _;
+        let kept = |d: &ins::Done| {
+            d.park_dir()
+                .map(|p| format!(" · the old files are in {}", tilde(p)))
+                .unwrap_or_default()
+        };
+        let result: anyhow::Result<String> = match op {
+            InstrOp::Setup => ins::default_source()
+                .context("no agent has an instruction file to start from")
+                .and_then(|from| ins::setup(&from))
+                .map(|d| {
+                    format!(
+                        "{} agents read {} now{}",
+                        d.linked.len(),
+                        tilde(&ins::main_file()),
+                        kept(&d)
+                    )
+                }),
+            InstrOp::Share(h) => {
+                ins::share(h).map(|d| format!("{} reads the main file now{}", h.name(), kept(&d)))
+            }
+            InstrOp::Unshare(h) => {
+                ins::unshare(h).map(|_| format!("{} keeps a copy of its own now.", h.name()))
+            }
+            InstrOp::Repair(h) => ins::repair(Some(h))
+                .map(|d| format!("{} reads the main file again{}", h.name(), kept(&d))),
+            InstrOp::Take(h) => ins::take(h)
+                .map(|d| format!("{}'s copy is the main file now{}", h.name(), kept(&d))),
+            InstrOp::Restore => {
+                ins::restore().map(|_| "Restored the main file from its backup.".to_string())
+            }
+        };
+        match result {
+            Ok(text) => {
+                self.reload();
+                self.say(Tone::Good, text);
+            }
+            Err(e) => self.fail(e),
+        }
     }
 
     fn quota_models(&mut self, key: &str) {

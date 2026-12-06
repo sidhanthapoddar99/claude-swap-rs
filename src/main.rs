@@ -20,6 +20,7 @@ mod herdr_path;
 mod herdr_saved;
 mod history;
 mod http;
+mod instructions;
 mod integration;
 mod manage;
 mod migrate;
@@ -50,6 +51,39 @@ use text::Paint;
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum InstructionsCmd {
+    /// Make the main file from an agent's file and link every agent to it
+    Setup {
+        /// The file to start from; the first of ~/.claude/CLAUDE.md,
+        /// ~/.codex/AGENTS.md and ~/.gemini/AGENTS.md that exists by default
+        #[arg(long)]
+        from: Option<std::path::PathBuf>,
+    },
+    /// Link an agent's instruction file to the main file
+    Share {
+        /// claude, codex or agy
+        agent: String,
+    },
+    /// Give an agent a copy of its own instead of the link
+    Unshare {
+        /// claude, codex or agy
+        agent: String,
+    },
+    /// Put back the links of sharing agents whose file is a copy now
+    Repair {
+        /// One agent; every sharing one when left out
+        agent: Option<String>,
+    },
+    /// Make an agent's own copy the main file, then link it back
+    Take {
+        /// claude, codex or agy
+        agent: String,
+    },
+    /// Bring the main file back from its backup copy
+    Restore,
 }
 
 #[derive(Subcommand)]
@@ -325,6 +359,15 @@ enum Cmd {
         check: bool,
     },
 
+    /// One instruction file for every agent
+    #[command(
+        after_help = "Examples:\n  cswap instructions                 the main file and who reads it\n  cswap instructions setup           copy ~/.claude/CLAUDE.md to ~/.cswap/instructions.md and link the agents to it\n  cswap instructions unshare codex   Codex keeps a copy of its own\n  cswap instructions share codex     Codex reads the main file again\n  cswap instructions repair          put back links that a tool saved over\n  cswap instructions take claude     make Claude's own copy the main file\n  cswap instructions restore         bring the main file back from its backup\n\nThe main file is ~/.cswap/instructions.md. Each agent that shares it reads it\nthrough a link: ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/AGENTS.md.\nGrok reads Claude's. A file in the way is moved to ~/.cswap/parked/instructions/,\nnever deleted. ~/.cswap/instructions.backup.md follows the main file."
+    )]
+    Instructions {
+        #[command(subcommand)]
+        what: Option<InstructionsCmd>,
+    },
+
     /// Check for problems
     Doctor,
 
@@ -455,6 +498,10 @@ fn help(p: &Paint) -> String {
                 (
                     "sync [account]",
                     "bring shared links up to date (--check, --repair)",
+                ),
+                (
+                    "instructions",
+                    "one instruction file for every agent (setup, share, repair)",
                 ),
                 ("doctor", "check for problems"),
                 ("migrate", "move the profiles of cswap 0.6 into ~/.cswap"),
@@ -689,6 +736,15 @@ fn run() -> Result<ExitCode> {
             repair,
             check,
         } => cli::sync_cmd(account.as_deref(), repair, check)?,
+        Cmd::Instructions { what } => match what {
+            None => cli::instructions_status()?,
+            Some(InstructionsCmd::Setup { from }) => cli::instructions_setup(from.as_deref())?,
+            Some(InstructionsCmd::Share { agent }) => cli::instructions_share(&agent)?,
+            Some(InstructionsCmd::Unshare { agent }) => cli::instructions_unshare(&agent)?,
+            Some(InstructionsCmd::Repair { agent }) => cli::instructions_repair(agent.as_deref())?,
+            Some(InstructionsCmd::Take { agent }) => cli::instructions_take(&agent)?,
+            Some(InstructionsCmd::Restore) => cli::instructions_restore()?,
+        },
         Cmd::Doctor => ok = cli::doctor()?,
         Cmd::Migrate => migrate::run()?,
         Cmd::ShellInit { shell } => cli::shell_init(&shell)?,

@@ -42,6 +42,10 @@ pub struct Check {
 pub enum Fix {
     /// Move an account's own copies aside and relink them (`cswap sync --repair`).
     SyncRepair(String),
+    /// An agent that shares the main instruction file reads a copy instead.
+    Instructions(Harness),
+    /// The main instruction file is gone; bring it back from its backup.
+    InstructionsRestore,
 }
 
 fn check(level: Level, area: &str, title: impl Into<String>, detail: impl Into<String>) -> Check {
@@ -218,6 +222,8 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
         }
     }
 
+    instruction_checks(reg, &mut out);
+
     // ---- each harness
     for h in Harness::ALL {
         for key in reg.unreadable_keys(h) {
@@ -365,6 +371,88 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
         }
     }
     out
+}
+
+/// The shared instruction file: lost, saved over, or too long for Codex.
+fn instruction_checks(reg: &Registry, out: &mut Vec<Check>) {
+    use crate::instructions::{self, State};
+    let s = instructions::status(reg);
+    if !s.in_use() {
+        return;
+    }
+    let area = "instructions";
+    let main = paths::tilde(&instructions::main_file());
+    let Some(m) = &s.main else {
+        let mut c = check(
+            Level::Bad,
+            area,
+            format!("{main} is gone"),
+            if s.backup {
+                "The agents that share it read nothing. Press Enter to restore it from instructions.backup.md, or run: cswap instructions restore"
+            } else {
+                "The agents that share it read nothing, and there is no backup copy. Put a file back at that path."
+            },
+        );
+        if s.backup {
+            c.fix = Some(Fix::InstructionsRestore);
+        }
+        out.push(c);
+        return;
+    };
+    let mut fine = true;
+    for a in s.agents.iter().filter(|a| a.drifted()) {
+        fine = false;
+        let path = a.path.as_deref().map(paths::tilde).unwrap_or_default();
+        let detail = match a.state {
+            State::Copy { newer: true, .. } => format!(
+                "Something saved over the link, and its copy is newer. Press Enter to choose: make it the main file, or put the link back. Or run: cswap instructions take {} / repair {}",
+                a.harness.id(),
+                a.harness.id()
+            ),
+            _ => format!(
+                "Press Enter to put the link back, or run: cswap instructions repair {}",
+                a.harness.id()
+            ),
+        };
+        let mut c = check(
+            Level::Warn,
+            area,
+            format!(
+                "{}: {path} is {}, not the main file",
+                a.harness.name(),
+                a.state.word()
+            ),
+            detail,
+        );
+        c.fix = Some(Fix::Instructions(a.harness));
+        out.push(c);
+    }
+    let codex_reads = s
+        .agent(Harness::Codex)
+        .is_some_and(|a| a.share && a.state == State::Linked);
+    let (near, budget) = instructions::codex_budget(m.size);
+    if codex_reads && near {
+        fine = false;
+        out.push(check(
+            Level::Warn,
+            area,
+            format!("{main} is {}", instructions::size(m.size)),
+            budget,
+        ));
+    }
+    if fine {
+        let n = s
+            .agents
+            .iter()
+            .filter(|a| a.share && a.state == State::Linked)
+            .count();
+        out.push(check(
+            Level::Ok,
+            area,
+            format!("{n} agent{} read {main}", if n == 1 { "" } else { "s" }),
+            "",
+        ));
+    }
 }
 
 /// The worst level in a list, for a one-glance summary.

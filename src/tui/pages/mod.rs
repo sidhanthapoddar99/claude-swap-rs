@@ -17,6 +17,7 @@ pub mod analytics;
 mod boxes;
 pub mod health;
 pub mod help;
+pub mod instructions;
 pub mod integrations;
 pub mod overview;
 pub mod resets;

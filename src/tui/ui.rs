@@ -20,7 +20,7 @@ const NAV_W: u16 = 25;
 /// A gap is left in the menu before each of these pages. First come the
 /// pages about accounts, then the ones about what runs and how it is set up,
 /// then the app itself.
-const NAV_SPLITS: [usize; 2] = [5, 8];
+const NAV_SPLITS: [usize; 2] = [5, 9];
 pub const MIN_W: u16 = 84;
 pub const MIN_H: u16 = 22;
 
@@ -64,6 +64,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         main.width.saturating_sub(6) as usize,
         main.height.saturating_sub(4) as usize,
     );
+    if let Some(Modal::Doc { text, .. }) = &app.modal {
+        let (_, body) = doc_layout(area);
+        let rows = super::markdown::wrap(
+            super::markdown::render(text, &app.theme),
+            body.width as usize,
+        );
+        app.doc_view = (rows.len(), body.height as usize);
+    }
     header(f, head, app);
     sidebar(f, nav, app, &mut hits);
     page(f, main, app, &mut hits);
@@ -200,6 +208,10 @@ fn sidebar(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                 let n = app.sessions.len();
                 (n > 0).then(|| (n.to_string(), t.ok()))
             }
+            Page::Instructions => {
+                let n = pages::instructions::attention(app);
+                (n > 0).then(|| (n.to_string(), t.warn()))
+            }
             Page::Sync => {
                 let n: usize = app
                     .reg
@@ -303,6 +315,7 @@ fn page(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     match app.page {
         Page::Overview => pages::overview::draw(f, content, app, hits),
         Page::Sync => pages::sync::draw(f, content, app, hits),
+        Page::Instructions => pages::instructions::draw(f, content, app, hits),
         Page::Usage => pages::usage::draw(f, content, app, hits),
         Page::Accounts => pages::accounts::draw(f, content, app, hits),
         Page::Root => pages::root::draw(f, content, app, hits),
@@ -450,6 +463,34 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                 action: Action::Repair(k.clone()),
             });
         }
+    } else if app.page == Page::Instructions {
+        let row = pages::instructions::rows(app).get(app.row()).cloned();
+        let label = match &row {
+            Some(pages::instructions::Row::Main) if app.derived.instructions.main.is_some() => {
+                "read"
+            }
+            Some(pages::instructions::Row::Main) => "set up",
+            _ => "actions",
+        };
+        chips.push(Chip {
+            key: "⏎",
+            label,
+            action: Action::Activate,
+        });
+        if let Some(pages::instructions::Row::Agent(h)) = row {
+            if app
+                .derived
+                .instructions
+                .agent(h)
+                .is_some_and(|a| a.drifted())
+            {
+                chips.push(Chip {
+                    key: "R",
+                    label: "repair",
+                    action: Action::InstructionsAsk(crate::tui::app::InstrOp::Repair(h)),
+                });
+            }
+        }
     } else if app.page == Page::Settings {
         chips.push(Chip {
             key: "t",
@@ -545,6 +586,28 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
 }
 
 /// A dialog box centred on the screen.
+/// Where the Markdown reader sits: nearly the whole screen, and the rows
+/// inside it that hold the text.
+fn doc_layout(screen: Rect) -> (Rect, Rect) {
+    let w = screen.width.saturating_sub(6).min(112);
+    let h = screen.height.saturating_sub(4);
+    let rect = Rect::new(
+        screen.x + (screen.width - w) / 2,
+        screen.y + (screen.height - h) / 2,
+        w,
+        h,
+    );
+    // Inside the border and padding, one more cell each side, a blank row
+    // at the top and room for the footer at the bottom.
+    let body = Rect::new(
+        rect.x + 3,
+        rect.y + 2,
+        rect.width.saturating_sub(6),
+        rect.height.saturating_sub(5),
+    );
+    (rect, body)
+}
+
 fn dialog(f: &mut Frame, screen: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(screen.width.saturating_sub(4));
     let h = h.min(screen.height.saturating_sub(2));
@@ -1051,6 +1114,42 @@ fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
                 ],
                 hits,
                 t,
+            );
+        }
+        Modal::Doc {
+            title,
+            note,
+            text,
+            offset,
+        } => {
+            let (rect, body) = doc_layout(screen);
+            f.render_widget(Clear, rect);
+            let inner = card(f, rect, title, t, Some(t.accent()));
+            widgets::card_note(
+                f,
+                rect,
+                Line::from(Span::styled(note.clone(), t.s_dim())),
+                t,
+            );
+            let rows = super::markdown::wrap(super::markdown::render(text, t), body.width as usize);
+            let total = rows.len();
+            let shown: Vec<Line> = rows
+                .into_iter()
+                .skip(*offset)
+                .take(body.height as usize)
+                .collect();
+            f.render_widget(Paragraph::new(shown), body);
+            let last = (*offset + body.height as usize).min(total);
+            let footer = format!(
+                "rows {}–{last} of {total} · ↑↓ pgup pgdn g G scroll · esc close · edit it in your own editor",
+                (*offset + 1).min(last.max(1))
+            );
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    widgets::truncate(&footer, inner.width as usize),
+                    t.s_faint(),
+                )),
+                Rect::new(inner.x, rect.y + rect.height - 2, inner.width, 1),
             );
         }
         Modal::Info { title, body } | Modal::Models { title, body, .. } => {
