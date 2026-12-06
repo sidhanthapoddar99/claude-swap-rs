@@ -7,7 +7,8 @@
 //! agent invents is shared without a code change.
 //!
 //! Rules that do not bend:
-//! - cswap never writes into a native dir.
+//! - cswap never writes into a native dir. The one exception is the agent's
+//!   instruction file, when you share it (see `instructions`).
 //! - A real file in the way of a link is never deleted. If it is identical to
 //!   the native one it is replaced by the link; otherwise it is reported, and
 //!   `repair` moves it to `~/.cswap/parked/` before linking.

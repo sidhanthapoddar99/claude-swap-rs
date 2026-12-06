@@ -17,7 +17,9 @@ use crate::store::{Account, HarnessSettings, Registry, Settings};
 use crate::sync::{self, State};
 use crate::text::{fit, fit_right, Paint};
 use crate::view::{self, Kind};
-use crate::{manage, model, paths, picker, refresh, shell, suggest, wrap};
+use crate::{instructions, manage, model, paths, picker, refresh, shell, suggest, wrap};
+use std::fs;
+use std::path::Path;
 
 /// Everything a command needs, read once.
 pub struct Ctx {
@@ -1318,6 +1320,222 @@ pub fn uninstall(yes: bool) -> Result<()> {
     println!(
         "{}",
         p.dim("Open terminals keep the wrappers until they are closed. The agents' own folders were never changed.")
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------- instructions
+
+fn instruction_agent(text: &str) -> Result<Harness> {
+    let h = harness(text)?;
+    if instructions::file_name(h).is_none() {
+        bail!(
+            "{} has no instruction file of its own: it reads Claude Code's ~/.claude/CLAUDE.md.",
+            h.name()
+        );
+    }
+    Ok(h)
+}
+
+fn instructions_done(done: &instructions::Done) {
+    let p = Paint::stdout();
+    for h in &done.linked {
+        if let Some(path) = instructions::agent_file(*h) {
+            println!(
+                "{} {} reads the main file: {} → {}",
+                p.ok("✓"),
+                h.name(),
+                paths::tilde(&path),
+                paths::tilde(&instructions::main_file())
+            );
+        }
+    }
+    for (from, to) in &done.parked {
+        println!("  kept {} as {}", paths::tilde(from), paths::tilde(to));
+    }
+}
+
+/// The main file and who reads it. Brings the backup copy up to date.
+pub fn instructions_status() -> Result<()> {
+    let reg = Registry::load()?;
+    instructions::refresh_backup()?;
+    let s = instructions::status(&reg);
+    let p = Paint::stdout();
+    let main = instructions::main_file();
+    let Some(m) = &s.main else {
+        println!("No main instructions file yet. Each agent reads its own:");
+        for a in &s.agents {
+            let Some(path) = &a.path else { continue };
+            let what = match fs::symlink_metadata(path) {
+                Ok(md) if md.file_type().is_symlink() => fs::read_link(path)
+                    .map(|t| format!("→ {}", paths::tilde(&t)))
+                    .unwrap_or_default(),
+                Ok(md) => instructions::size(md.len()),
+                Err(_) => "none".to_string(),
+            };
+            println!(
+                "  {} {}  {}",
+                fit(a.harness.name(), 12),
+                paths::tilde(path),
+                p.dim(&what)
+            );
+        }
+        match instructions::default_source() {
+            Some(from) => println!(
+                "\nSet up with: cswap instructions setup   (starts from {})",
+                paths::tilde(&from)
+            ),
+            None => println!("\nSet up with: cswap instructions setup --from <file>"),
+        }
+        return Ok(());
+    };
+    let changed = m
+        .modified
+        .map(|t| format!(" · changed {}", model::ago(t.into(), Utc::now())))
+        .unwrap_or_default();
+    println!(
+        "{} {}  {}{changed}",
+        p.bold("Main instructions"),
+        paths::tilde(&main),
+        instructions::size(m.size)
+    );
+    let (near, budget) = instructions::codex_budget(m.size);
+    println!(
+        "  {}",
+        if near {
+            p.warn(&budget)
+        } else {
+            p.dim(&budget)
+        }
+    );
+    if s.backup {
+        println!(
+            "  {}",
+            p.dim(&format!(
+                "backup copy {}",
+                paths::tilde(&instructions::backup_file())
+            ))
+        );
+    }
+    println!();
+    for a in &s.agents {
+        let (mark, note) = match (a.state, a.share) {
+            (instructions::State::FollowsClaude, _) => (p.dim("·"), String::new()),
+            (instructions::State::NoAgent, _) => (p.dim("·"), String::new()),
+            (instructions::State::Linked, true) => (p.ok("✓"), String::new()),
+            (_, false) => (p.dim("○"), p.dim("  keeps its own (share with: cswap instructions share ") + &p.dim(&format!("{})", a.harness.id()))),
+            (instructions::State::Copy { newer: true, .. }, true) => (
+                p.warn("▲"),
+                format!(
+                    "  newer than the main file: cswap instructions take {} keeps it, repair puts the link back",
+                    a.harness.id()
+                ),
+            ),
+            (_, true) => (
+                p.warn("▲"),
+                format!("  cswap instructions repair {}", a.harness.id()),
+            ),
+        };
+        let path = a.path.as_deref().map(paths::tilde).unwrap_or_default();
+        println!(
+            "{mark} {} {}  {}{note}",
+            fit(a.harness.name(), 12),
+            fit(&path, 22),
+            a.state.word()
+        );
+    }
+    let linked = s
+        .accounts
+        .iter()
+        .filter(|a| a.state == instructions::State::Linked)
+        .count();
+    if !s.accounts.is_empty() {
+        println!(
+            "\n{} of {} accounts read it through their agent's file.",
+            linked,
+            s.accounts.len()
+        );
+        for a in s
+            .accounts
+            .iter()
+            .filter(|a| a.state != instructions::State::Linked)
+        {
+            println!(
+                "  {} {} {}: {}  (cswap sync {} --repair)",
+                p.warn("▲"),
+                fit(&a.key, 10),
+                a.title,
+                a.state.word(),
+                a.key
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn instructions_setup(from: Option<&Path>) -> Result<()> {
+    let from = match from {
+        Some(f) => f.to_path_buf(),
+        None => instructions::default_source().context(
+            "no agent has an instruction file to start from. Name one: cswap instructions setup --from <file>",
+        )?,
+    };
+    let done = instructions::setup(&from)?;
+    println!(
+        "Made {} from {}, with a backup copy beside it.",
+        paths::tilde(&instructions::main_file()),
+        paths::tilde(&from)
+    );
+    instructions_done(&done);
+    Ok(())
+}
+
+pub fn instructions_share(agent: &str) -> Result<()> {
+    let done = instructions::share(instruction_agent(agent)?)?;
+    instructions_done(&done);
+    Ok(())
+}
+
+pub fn instructions_unshare(agent: &str) -> Result<()> {
+    let h = instruction_agent(agent)?;
+    instructions::unshare(h)?;
+    if let Some(path) = instructions::agent_file(h) {
+        println!(
+            "{} keeps a copy of its own now: {}. Changes to the main file no longer reach it.",
+            h.name(),
+            paths::tilde(&path)
+        );
+    }
+    Ok(())
+}
+
+pub fn instructions_repair(agent: Option<&str>) -> Result<()> {
+    let only = agent.map(instruction_agent).transpose()?;
+    let done = instructions::repair(only)?;
+    if done.linked.is_empty() {
+        println!("Every sharing agent reads the main file. Nothing to repair.");
+    }
+    instructions_done(&done);
+    Ok(())
+}
+
+pub fn instructions_take(agent: &str) -> Result<()> {
+    let h = instruction_agent(agent)?;
+    let done = instructions::take(h)?;
+    println!(
+        "{}'s copy is the main file now. The old main file is kept.",
+        h.name()
+    );
+    instructions_done(&done);
+    Ok(())
+}
+
+pub fn instructions_restore() -> Result<()> {
+    instructions::restore()?;
+    println!(
+        "Restored {} from {}.",
+        paths::tilde(&instructions::main_file()),
+        paths::tilde(&instructions::backup_file())
     );
     Ok(())
 }

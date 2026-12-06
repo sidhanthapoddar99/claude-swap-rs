@@ -3,6 +3,26 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.8.0
+
+### One instruction file for every agent
+
+- `cswap instructions setup` makes `~/.cswap/instructions.md` from your `~/.claude/CLAUDE.md` (or `--from <file>`). Then `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/AGENTS.md` become links to it. Grok Build reads Claude Code's file, so it follows. Accounts follow their agent's file through sync.
+- Nothing is deleted. Each file that was in the way moves to `~/.cswap/parked/instructions/` first.
+- A backup copy, `~/.cswap/instructions.backup.md`, follows the main file. If the main file is lost, `cswap instructions restore` brings it back.
+- Sharing is set per agent. `cswap instructions unshare codex` gives Codex a plain copy, and `share codex` links it again.
+- Some editors save over a link with a plain file. When that happens, `cswap instructions repair` puts the link back and parks the copy. `cswap instructions take <agent>` makes that copy the main file instead, and parks the old one.
+
+### An Instructions page
+
+- A new dashboard page after Sync, on the `I` key. It shows the main file in colour: headings, lists, code and tables. It also shows the file's size, when it changed, and how much of Codex's 32 KiB budget is left.
+- Below the file come each agent and its accounts, and whether each one reads the main file. Enter on the file opens all of it in a reader that scrolls.
+- Enter on an agent lists what you can do: share, stop sharing, put the link back, or use its copy as the main file. Each choice asks you to confirm first. `R` puts a link back.
+- The page is view only. Edit the file in your own editor.
+- Health warns when a sharing agent reads a copy instead of the link, when the main file is gone, and when the file comes near Codex's budget. Press Enter on the warning to fix it.
+
+This is the one place cswap writes into an agent's own folder, and only into the instruction file of an agent you share it with.
+
 ## 1.7.1
 
 ### Clearer permission pickers

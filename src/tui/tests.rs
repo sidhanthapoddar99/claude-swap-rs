@@ -232,7 +232,7 @@ fn every_page_draws_at_both_sizes_and_shows_its_content() {
     let sb = Sandbox::new();
     sb.demo();
     let (mut app, _rx) = app();
-    let expect: [(Page, &[&str]); 12] = [
+    let expect: [(Page, &[&str]); 13] = [
         (
             Page::Overview,
             &[
@@ -301,6 +301,10 @@ fn every_page_draws_at_both_sizes_and_shows_its_content() {
             ],
         ),
         (Page::Sync, &["work", "linked", "private", "settings.json"]),
+        (
+            Page::Instructions,
+            &["Main file", "not set up", "Claude Code", "No main file yet"],
+        ),
         (Page::Analytics, &["Burn rate", "PER DAY", "AT RESET"]),
         (Page::Health, &["Checks"]),
         (
@@ -789,10 +793,12 @@ fn keys_move_between_the_menu_and_the_page() {
     assert_eq!(app.row(), 1);
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.focus, Focus::Nav);
-    // The pages in the order of the menu: 1 to 9, i for Integrations, 0 for
-    // Settings and ? for Help.
+    // The pages in the order of the menu: 1 to 9, I for Instructions, i for
+    // Integrations, 0 for Settings and ? for Help.
     let keys: String = Page::ALL.iter().map(|p| p.hotkey()).collect();
-    assert_eq!(keys, "123456789i0?");
+    assert_eq!(keys, "123456I789i0?");
+    key(&mut app, KeyCode::Char('I'));
+    assert_eq!(app.page, Page::Instructions);
     key(&mut app, KeyCode::Char('3'));
     assert_eq!(app.page, Page::Resets);
     key(&mut app, KeyCode::Char('5'));
@@ -2343,4 +2349,140 @@ fn enter_on_a_health_sync_warning_offers_the_repair() {
         "{:?}",
         app.modal.as_ref().map(|_| "another dialog")
     );
+}
+
+#[test]
+fn the_instructions_page_shows_who_reads_the_main_file_and_repairs_a_saved_over_link() {
+    let sb = Sandbox::new();
+    let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+    let codex = sb.native(Harness::Codex).join("AGENTS.md");
+    std::fs::write(
+        &claude,
+        "# Hard limits\n\n- Use **plain** words.\n\n| Agent | File |\n|---|---|\n| Codex | `AGENTS.md` |\n",
+    )
+    .unwrap();
+    let work = crate::manage::create(Harness::Claude, "work").unwrap();
+    crate::instructions::setup(&claude).unwrap();
+    crate::sync::apply(Harness::Claude, &work.config_dir(), &[]).unwrap();
+
+    let (mut app, _rx) = app();
+    key(&mut app, KeyCode::Char('I'));
+    assert_eq!((app.page, app.focus), (Page::Instructions, Focus::Main));
+    let text = screen(&mut app, 132, 36);
+    show("instructions", &text);
+    for word in [
+        "Main file",
+        "Claude Code",
+        "Codex",
+        "linked",
+        "work",
+        "follows Claude",
+        "Read by Claude Code, Codex",
+        "Hard limits",
+        "Use plain words.",
+        "Codex │ AGENTS.md",
+    ] {
+        assert!(text.contains(word), "missing '{word}'\n{text}");
+    }
+    // The whole file opens in a viewer that scrolls.
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::Doc { .. })));
+    let text = screen(&mut app, 100, 30);
+    show("instructions viewer", &text);
+    assert!(
+        text.contains("~/.cswap/instructions.md") && text.contains("esc close"),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+
+    // An editor saves over Codex's link: the page and the menu badge say so,
+    // and R puts the link back after asking.
+    crate::platform::remove_link(&codex).unwrap();
+    std::fs::write(&codex, "# Rules, edited\n").unwrap();
+    app.reload();
+    assert_eq!(super::pages::instructions::attention(&app), 1);
+    assert!(app
+        .derived
+        .checks
+        .iter()
+        .any(|c| c.fix == Some(crate::health::Fix::Instructions(Harness::Codex))));
+    let rows = super::pages::instructions::rows(&app);
+    let codex_row = rows
+        .iter()
+        .position(|r| *r == super::pages::instructions::Row::Agent(Harness::Codex))
+        .unwrap();
+    app.dispatch(Action::Row(codex_row));
+    let text = screen(&mut app, 132, 36);
+    show("instructions drift", &text);
+    assert!(
+        text.contains("own copy, newer") && text.contains("its own copy"),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Char('R'));
+    assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+    key(&mut app, KeyCode::Char('y'));
+    assert!(app.modal.is_none());
+    assert_eq!(
+        std::fs::read_link(&codex).unwrap(),
+        crate::instructions::main_file()
+    );
+    assert_eq!(super::pages::instructions::attention(&app), 0);
+    // The edited copy was kept, not deleted.
+    let parked = crate::paths::parked_dir("instructions");
+    let kept: Vec<_> = walk(&parked)
+        .into_iter()
+        .filter(|p| p.ends_with("codex-AGENTS.md"))
+        .collect();
+    assert!(
+        kept.iter()
+            .any(|p| std::fs::read_to_string(p).unwrap() == "# Rules, edited\n"),
+        "{kept:?}"
+    );
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_markdown_reader_scrolls_to_its_last_row_and_no_further() {
+    let _sb = Sandbox::new();
+    let (mut app, _rx) = app();
+    let text: String = (1..=120)
+        .map(|i| format!("- item {i} with enough words in it to wrap onto a second row of the reader, which is narrow here\n"))
+        .collect();
+    app.modal = Some(Modal::Doc {
+        title: "~/.cswap/instructions.md".to_string(),
+        note: String::new(),
+        text,
+        offset: 0,
+    });
+    screen(&mut app, 84, 30);
+    let (rows, shown) = app.doc_view;
+    assert!(rows > 120, "the long items wrap: {rows}");
+    key(&mut app, KeyCode::Char('G'));
+    let text = screen(&mut app, 84, 30);
+    show("reader end", &text);
+    assert!(text.contains("item 120"), "{text}");
+    assert!(text.contains(&format!("of {rows}")), "{text}");
+    let Some(Modal::Doc { offset, .. }) = &app.modal else {
+        panic!("the reader closed")
+    };
+    assert_eq!(*offset, rows - shown);
+    // One more row down changes nothing.
+    key(&mut app, KeyCode::Down);
+    let Some(Modal::Doc { offset: after, .. }) = &app.modal else {
+        panic!("the reader closed")
+    };
+    assert_eq!(*after, rows - shown);
 }

@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 pub mod app;
+mod markdown;
 mod pages;
 mod theme;
 mod ui;
