@@ -2334,7 +2334,7 @@ fn enter_on_a_health_sync_warning_offers_the_repair() {
         .derived
         .checks
         .iter()
-        .position(|c| c.fix.is_some())
+        .position(|c| matches!(c.fix, Some(crate::health::Fix::SyncRepair(_))))
         .unwrap_or_else(|| {
             let titles: Vec<_> = app.derived.checks.iter().map(|c| c.title.clone()).collect();
             panic!("no sync warning with a fix: {titles:?}")
@@ -2439,6 +2439,175 @@ fn the_instructions_page_shows_who_reads_the_main_file_and_repairs_a_saved_over_
             .any(|p| std::fs::read_to_string(p).unwrap() == "# Rules, edited\n"),
         "{kept:?}"
     );
+}
+
+/// Say whether `h` is installed here, whatever the machine has on PATH.
+fn installed(sb: &Sandbox, h: Harness, yes: bool) {
+    let bin = sb.root().join("bin").join(h.id());
+    if yes {
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "").unwrap();
+    }
+    std::env::set_var(format!("CSWAP_{}_BIN", h.id().to_uppercase()), &bin);
+}
+
+/// Go to Health and put the selection on the first check with this fix.
+fn health_row(app: &mut App, fix: crate::health::Fix) {
+    app.dispatch(Action::Go(Page::Health));
+    let row = app
+        .derived
+        .checks
+        .iter()
+        .position(|c| c.fix.as_ref() == Some(&fix))
+        .unwrap_or_else(|| {
+            let titles: Vec<_> = app.derived.checks.iter().map(|c| c.title.clone()).collect();
+            panic!("no check with {fix:?}: {titles:?}")
+        });
+    key(app, KeyCode::Home);
+    while app.row() < row {
+        key(app, KeyCode::Down);
+    }
+}
+
+#[test]
+fn s_on_the_instructions_page_links_every_agent_and_makes_a_missing_folder() {
+    use crate::health::{Fix, Level};
+    use crate::instructions as ins;
+    let sb = Sandbox::new();
+    let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+    std::fs::write(&claude, "# Rules\n").unwrap();
+    // Codex is installed but has not run yet; Antigravity is not installed.
+    installed(&sb, Harness::Codex, true);
+    installed(&sb, Harness::Agy, false);
+    let codex = ins::agent_file(Harness::Codex).unwrap();
+
+    let (mut app, _rx) = app();
+    // Health offers it before anything is set up, as a note, not a warning.
+    let note = app
+        .derived
+        .checks
+        .iter()
+        .find(|c| c.fix == Some(Fix::InstructionsSync))
+        .expect("a note that offers to share one file");
+    assert_eq!(note.level, Level::Info);
+
+    key(&mut app, KeyCode::Char('I'));
+    let text = screen(&mut app, 132, 36);
+    show("instructions, nothing set up", &text);
+    for word in ["no folder yet", "not installed", "s sync all"] {
+        assert!(text.contains(word), "missing '{word}'\n{text}");
+    }
+    key(&mut app, KeyCode::Char('s'));
+    assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+    let text = screen(&mut app, 132, 36);
+    show("instructions, sync all", &text);
+    for word in [
+        "Share one instruction file",
+        "with a backup copy beside it.",
+        "Codex: make ",
+        "Nothing is deleted.",
+    ] {
+        assert!(text.contains(word), "missing '{word}'\n{text}");
+    }
+    key(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert_eq!(ins::read_main().as_deref(), Some("# Rules\n"));
+    for p in [&claude, &codex] {
+        assert_eq!(std::fs::read_link(p).unwrap(), ins::main_file());
+    }
+    assert!(!Harness::Agy.native_dir().exists());
+    let text = screen(&mut app, 132, 36);
+    show("instructions, all linked", &text);
+    assert!(text.contains("Read by Claude Code, Codex."), "{text}");
+    assert!(!text.contains("sync all"), "{text}");
+    assert!(app
+        .derived
+        .checks
+        .iter()
+        .any(|c| c.level == Level::Ok && c.title.starts_with("2 agents read")));
+
+    // Codex goes back to a file of its own: Health notes it, and Enter there
+    // asks to share again in one step.
+    ins::unshare(Harness::Codex).unwrap();
+    app.reload();
+    health_row(&mut app, Fix::Instructions(Harness::Codex));
+    let check = app.derived.checks[app.row()].clone();
+    assert_eq!(check.level, Level::Info, "{}", check.title);
+    assert!(screen(&mut app, 100, 30).contains("⏎ link"));
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.modal, Some(Modal::Confirm { title, .. }) if title == "Share the main file"),
+    );
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(std::fs::read_link(&codex).unwrap(), ins::main_file());
+}
+
+#[test]
+fn health_links_every_agent_at_once_and_makes_an_installed_agents_folder() {
+    use crate::health::{Fix, Level};
+    use crate::instructions as ins;
+    let sb = Sandbox::new();
+    let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+    let codex = sb.native(Harness::Codex).join("AGENTS.md");
+    std::fs::write(&claude, "# Rules\n").unwrap();
+    std::fs::write(&codex, "# Codex rules\n").unwrap();
+    installed(&sb, Harness::Agy, false);
+    ins::setup(&claude).unwrap();
+    ins::unshare(Harness::Codex).unwrap();
+    // Antigravity gets installed afterwards, and has not run yet.
+    installed(&sb, Harness::Agy, true);
+    let agy = ins::agent_file(Harness::Agy).unwrap();
+
+    let (mut app, _rx) = app();
+    let folder = app
+        .derived
+        .checks
+        .iter()
+        .find(|c| c.fix == Some(Fix::Instructions(Harness::Agy)))
+        .expect("a note about the missing folder");
+    assert_eq!(folder.level, Level::Info);
+    assert!(
+        folder.title.contains("does not exist yet"),
+        "{}",
+        folder.title
+    );
+
+    // Enter on that note asks to make the folder, and nothing else.
+    health_row(&mut app, Fix::Instructions(Harness::Agy));
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.modal, Some(Modal::Confirm { title, .. }) if title.starts_with("Make its folder")),
+    );
+    key(&mut app, KeyCode::Esc);
+    assert!(!Harness::Agy.native_dir().exists());
+
+    // Two agents are out, so one line links them both.
+    health_row(&mut app, Fix::InstructionsSync);
+    assert!(app.derived.checks[app.row()]
+        .title
+        .starts_with("2 agents do not read"));
+    key(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 132, 36);
+    show("health, link every agent", &text);
+    for word in [
+        "Link every agent to the main file",
+        "Codex: ",
+        "moves aside, then is linked.",
+        "Antigravity: make ",
+    ] {
+        assert!(text.contains(word), "missing '{word}'\n{text}");
+    }
+    key(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    for p in [&claude, &codex, &agy] {
+        assert_eq!(std::fs::read_link(p).unwrap(), ins::main_file());
+    }
+    assert!(app.derived.instructions.gaps().is_empty());
+    assert!(app
+        .derived
+        .checks
+        .iter()
+        .all(|c| c.area != "instructions" || c.level == Level::Ok));
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

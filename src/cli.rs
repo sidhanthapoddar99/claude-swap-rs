@@ -1339,6 +1339,9 @@ fn instruction_agent(text: &str) -> Result<Harness> {
 
 fn instructions_done(done: &instructions::Done) {
     let p = Paint::stdout();
+    for dir in &done.created {
+        println!("  made {}", paths::tilde(dir));
+    }
     for h in &done.linked {
         if let Some(path) = instructions::agent_file(*h) {
             println!(
@@ -1353,6 +1356,45 @@ fn instructions_done(done: &instructions::Done) {
     for (from, to) in &done.parked {
         println!("  kept {} as {}", paths::tilde(from), paths::tilde(to));
     }
+    for h in &done.skipped {
+        println!(
+            "{} {} is left as it is: its own copy is newer than the main file. Keep that text with `cswap instructions take {}`, or drop it with `cswap instructions repair {}`.",
+            p.warn("▲"),
+            h.name(),
+            h.id(),
+            h.id()
+        );
+    }
+    if done.accounts > 0 {
+        println!(
+            "  synced {} account{}",
+            done.accounts,
+            if done.accounts == 1 { "" } else { "s" }
+        );
+    }
+}
+
+/// Link every agent in one go: the main file, missing folders and links.
+pub fn instructions_sync() -> Result<()> {
+    let done = instructions::sync_all()?;
+    match &done.made {
+        Some(instructions::Source::Backup) => println!(
+            "Restored {} from {}.",
+            paths::tilde(&instructions::main_file()),
+            paths::tilde(&instructions::backup_file())
+        ),
+        Some(instructions::Source::Agent(from)) => println!(
+            "Made {} from {}, with a backup copy beside it.",
+            paths::tilde(&instructions::main_file()),
+            paths::tilde(from)
+        ),
+        None => {}
+    }
+    if done.made.is_none() && done.linked.is_empty() && done.skipped.is_empty() {
+        println!("Every agent reads the main file. Nothing to do.");
+    }
+    instructions_done(&done);
+    Ok(())
 }
 
 /// The main file and who reads it. Brings the backup copy up to date.
@@ -1382,7 +1424,7 @@ pub fn instructions_status() -> Result<()> {
         }
         match instructions::default_source() {
             Some(from) => println!(
-                "\nSet up with: cswap instructions setup   (starts from {})",
+                "\nSet up with: cswap instructions sync   (starts from {}, and links every agent)",
                 paths::tilde(&from)
             ),
             None => println!("\nSet up with: cswap instructions setup --from <file>"),
@@ -1422,6 +1464,13 @@ pub fn instructions_status() -> Result<()> {
         let (mark, note) = match (a.state, a.share) {
             (instructions::State::FollowsClaude, _) => (p.dim("·"), String::new()),
             (instructions::State::NoAgent, _) => (p.dim("·"), String::new()),
+            (instructions::State::NoFolder, _) => (
+                p.dim("○"),
+                p.dim(&format!(
+                    "  make its folder and link it: cswap instructions share {} --create",
+                    a.harness.id()
+                )),
+            ),
             (instructions::State::Linked, true) => (p.ok("✓"), String::new()),
             (_, false) => (p.dim("○"), p.dim("  keeps its own (share with: cswap instructions share ") + &p.dim(&format!("{})", a.harness.id()))),
             (instructions::State::Copy { newer: true, .. }, true) => (
@@ -1470,6 +1519,17 @@ pub fn instructions_status() -> Result<()> {
             );
         }
     }
+    let n = s.sync_count();
+    if n > 0 {
+        println!(
+            "\nLink {} at once with: cswap instructions sync",
+            if n == 1 {
+                "the one agent that does not read it".to_string()
+            } else {
+                format!("the {n} agents that do not read it")
+            }
+        );
+    }
     Ok(())
 }
 
@@ -1490,8 +1550,8 @@ pub fn instructions_setup(from: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-pub fn instructions_share(agent: &str) -> Result<()> {
-    let done = instructions::share(instruction_agent(agent)?)?;
+pub fn instructions_share(agent: &str, create: bool) -> Result<()> {
+    let done = instructions::share(instruction_agent(agent)?, create)?;
     instructions_done(&done);
     Ok(())
 }

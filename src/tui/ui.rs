@@ -477,6 +477,13 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             label,
             action: Action::Activate,
         });
+        if pages::instructions::can_sync(app) {
+            chips.push(Chip {
+                key: "s",
+                label: "sync all",
+                action: Action::InstructionsAsk(crate::tui::app::InstrOp::SyncAll),
+            });
+        }
         if let Some(pages::instructions::Row::Agent(h)) = row {
             if app
                 .derived
@@ -512,9 +519,19 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             .checks
             .get(app.row())
             .is_some_and(|c| c.fix.is_some());
+        // A warning is repaired; a note with a fix only offers to link.
+        let warn = app
+            .derived
+            .checks
+            .get(app.row())
+            .is_some_and(|c| c.level >= crate::health::Level::Warn);
         chips.push(Chip {
             key: "⏎",
-            label: if fix { "repair" } else { "details" },
+            label: match (fix, warn) {
+                (true, true) => "repair",
+                (true, false) => "link",
+                _ => "details",
+            },
             action: Action::Activate,
         });
     } else if app.page == Page::Resets {

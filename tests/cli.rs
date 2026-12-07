@@ -2455,3 +2455,35 @@ fn uninstall_undoes_what_cswap_wrote_outside_its_folder() {
     let out = env.ok(&["uninstall", "-y"]);
     assert!(!out.contains("~/.bashrc"), "{out}");
 }
+
+#[test]
+fn instructions_sync_links_every_installed_agent_and_makes_a_missing_folder() {
+    let env = Env::new();
+    // Codex is installed and has a folder; Antigravity is installed and has
+    // never run, so it has none; Grok is not installed.
+    let agy = env.home().join("bin/agy");
+    fs::write(&agy, FAKE_AGENT).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+    let gemini = env.home().join(".gemini");
+    assert!(!gemini.exists());
+
+    let out = env.ok(&["instructions"]);
+    assert!(out.contains("cswap instructions sync"), "{out}");
+
+    let out = env.ok(&["instructions", "sync"]);
+    assert!(out.contains("Made ~/.cswap/instructions.md"), "{out}");
+    assert!(out.contains("made ~/.gemini"), "{out}");
+    let main = env.cswap_home().join("instructions.md");
+    for file in [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/AGENTS.md"] {
+        assert_eq!(
+            fs::read_link(env.home().join(file)).unwrap(),
+            main,
+            "{file}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&main).unwrap(), "# rules\n");
+    assert!(!env.home().join(".grok").exists());
+
+    let out = env.ok(&["instructions", "sync"]);
+    assert!(out.contains("Nothing to do"), "{out}");
+}

@@ -97,6 +97,10 @@ fn keys() -> Vec<Section> {
                     "read the main file · an agent's choices: share, stop, repair",
                 ),
                 (
+                    "s",
+                    "link every agent in one go, making the main file and folders that are missing",
+                ),
+                (
                     "R",
                     "put back the link of an agent whose file is a copy now",
                 ),

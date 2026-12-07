@@ -205,21 +205,24 @@ Each agent has a short built-in list of names that stay private (logins, identit
 Claude Code reads `~/.claude/CLAUDE.md`, Codex reads `~/.codex/AGENTS.md` and Antigravity reads `~/.gemini/AGENTS.md`. To keep one set of instructions for all of them:
 
 ```bash
-cswap instructions setup
+cswap instructions sync
 ```
 
-This copies the first of those files that exists (or `--from <file>`) to `~/.cswap/instructions.md`, the **main file**, with a backup copy beside it at `~/.cswap/instructions.backup.md`. Then each agent's file becomes a link to the main file. Grok Build has no file of its own: it reads Claude Code's `CLAUDE.md` through its Claude support, so it follows. Accounts follow too, because sync links their instruction file to the agent's.
+This copies the first of those files that exists (or `--from <file>` with `setup`) to `~/.cswap/instructions.md`, the **main file**, with a backup copy beside it at `~/.cswap/instructions.backup.md`. Then each agent's file becomes a link to the main file. Run it again whenever something is out of step: it links every agent that does not read the main file, in one go. In the dashboard, press `s` on the Instructions page, or Enter on the Health line that offers it. Grok Build has no file of its own: it reads Claude Code's `CLAUDE.md` through its Claude support, so it follows. Accounts follow too, because sync links their instruction file to the agent's.
 
 - **Nothing is deleted.** A real file in the way moves to `~/.cswap/parked/instructions/<time>/` first, even when its text is the same.
 - **Edit the main file with any editor.** cswap shows it but never edits its text. The backup copy follows the main file whenever cswap looks at it: in the dashboard, and in `cswap instructions`.
 - **An editor that saves over a link.** Some editors replace a link with a plain file when they save. Then that agent reads its own copy. The Health page and the Instructions page say so, and you choose: put the link back (`cswap instructions repair`, the copy is parked) or make that copy the main file (`cswap instructions take <agent>`, the old main file is parked).
 - **Per agent.** `cswap instructions unshare codex` gives Codex a plain copy of today's text, and `share codex` links it again.
+- **An agent with no folder yet.** An agent that is installed but has never run has no `~/.codex` or `~/.gemini` yet, so it would start without your instructions. `sync` makes the folder and links the file; for one agent, `cswap instructions share agy --create`. cswap makes no folder for an agent that is not installed, because a folder is how it knows an agent has a login.
+- **Left alone on purpose.** When an agent's own copy is newer than the main file, `sync` does not pick a side. It names the agent, and you choose with `take` or `repair`.
 - **Codex's budget.** Codex has a 32 KiB instruction budget (`project_doc_max_bytes`). This file counts against it, and a project's `AGENTS.md` files get what is left; Codex cuts those to fit. cswap shows what is left and warns from 28 KiB.
 
 ```
 cswap instructions                 the main file and who reads it
+cswap instructions sync            link every agent in one go, making what is missing
 cswap instructions setup           make the main file and link the agents to it   (--from <file>)
-cswap instructions share <agent>   link an agent's file to the main file
+cswap instructions share <agent>   link an agent's file to the main file   (--create makes its folder)
 cswap instructions unshare <agent> the agent keeps a copy of its own
 cswap instructions repair [agent]  put back links that were saved over
 cswap instructions take <agent>    make an agent's own copy the main file
@@ -298,10 +301,10 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | **Accounts** | Add, sign in, rename, set aliases, remove. The accounts are listed in a box per agent. For the selected account: its facts a line each, then every limit it has with its credits, then the spare resets it holds, then the details that explain them. Enter opens its actions in groups; `d` makes it the default of its agent. |
 | **Root** | Each agent's own login and its usage, which account holds the same login, `c` to make an account from it, and `d` to make it the default again. |
 | **Sync** | Per account: what is linked, what is private, what is shadowed, and when it was last synced. Enter syncs the selected account, `s` syncs all, and `R` repairs shadowed files: it moves them to `~/.cswap/parked/` and relinks. |
-| **Instructions** | The main instruction file in colour, with its size, when it changed and how much of Codex's budget is left; then each agent and its accounts, and whether each reads the main file. Enter on the file reads it all. Enter on an agent shares it, stops sharing, puts its link back or makes its copy the main file, each after you confirm; `R` puts a link back. View only: edit the file in your own editor. |
+| **Instructions** | The main instruction file in colour, with its size, when it changed and how much of Codex's budget is left; then each agent and its accounts, and whether each reads the main file. Enter on the file reads it all. Enter on an agent shares it, stops sharing, puts its link back or makes its copy the main file, each after you confirm; `R` puts a link back, and `s` links every agent at once, making the main file and missing folders. View only: edit the file in your own editor. |
 | **Sessions** | The agents running right now: which account each is on, since when, and in which folder. |
 | **Analytics** | Burn rate per account over the last week and where it lands at the reset. More is planned. |
-| **Health** | Anything that needs attention: signed-out accounts, two accounts on one login, shadowed files (press Enter on one to repair it), an agent whose instruction file is a copy instead of the link (Enter to choose), a missing shell integration. The checks are grouped: cswap, the shells, the PATH shims, then each agent with its accounts, and a group's title says how many of its checks need a look. |
+| **Health** | Anything that needs attention: signed-out accounts, two accounts on one login, shadowed files (press Enter on one to repair it), an agent whose instruction file is a copy instead of the link (Enter to choose), agents that do not read the shared instruction file or have no folder yet (Enter links them, all at once or one by one), a missing shell integration. The checks are grouped: cswap, the shells, the PATH shims, then each agent with its accounts, and a group's title says how many of its checks need a look. |
 | **Integrations** | cswap inside other programs. One so far: the [herdr](#herdr) layout, with what it adds, whether it is installed, and Enter to install or show it. The files are fetched from GitHub only when you install. |
 | **Settings** | Use `t` and `T` to move between four tabs. General covers theme, refresh and updates. Harness lists account options by agent. Permissions holds folder trust, start mode and sandbox options. Shell shows which agents each shell wraps and lets you change them. |
 | **Help** | How to start an agent on an account with every flag, what cswap's words mean, and every key. |
@@ -435,7 +438,7 @@ remove <account>           delete an account's login          (--yes)
 
 refresh [account]          fetch usage now
 sync [account]             bring links up to date             (--check, --repair)
-instructions [what]        one instruction file for every agent: setup, share, unshare, repair, take, restore
+instructions [what]        one instruction file for every agent: sync, setup, share, unshare, repair, take, restore
 doctor                     check for problems
 migrate                    move cswap 0.6 profiles into ~/.cswap
 shell-init <shell>         print shell integration

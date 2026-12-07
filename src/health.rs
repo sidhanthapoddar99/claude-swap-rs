@@ -46,6 +46,8 @@ pub enum Fix {
     Instructions(Harness),
     /// The main instruction file is gone; bring it back from its backup.
     InstructionsRestore,
+    /// Link every agent to the main instruction file in one go.
+    InstructionsSync,
 }
 
 fn check(level: Level, area: &str, title: impl Into<String>, detail: impl Into<String>) -> Check {
@@ -373,15 +375,30 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
     out
 }
 
-/// The shared instruction file: lost, saved over, or too long for Codex.
+/// The shared instruction file: lost, saved over, not linked by an agent
+/// that could read it, or too long for Codex.
 fn instruction_checks(reg: &Registry, out: &mut Vec<Check>) {
-    use crate::instructions::{self, State};
+    use crate::instructions::{self, Gap, State};
     let s = instructions::status(reg);
-    if !s.in_use() {
-        return;
-    }
     let area = "instructions";
     let main = paths::tilde(&instructions::main_file());
+    if !s.in_use() && s.main.is_none() {
+        // Never set up. Worth a line only when there is something to share.
+        if let (Some(instructions::Source::Agent(from)), true) = (s.source(), s.sync_count() > 0) {
+            let mut c = check(
+                Level::Info,
+                area,
+                "each agent reads its own instruction file",
+                format!(
+                    "Press Enter to make {main} from {} and link every agent to it, so one edit reaches them all. Or run: cswap instructions sync",
+                    paths::tilde(&from)
+                ),
+            );
+            c.fix = Some(Fix::InstructionsSync);
+            out.push(c);
+        }
+        return;
+    }
     let Some(m) = &s.main else {
         let mut c = check(
             Level::Bad,
@@ -400,30 +417,61 @@ fn instruction_checks(reg: &Registry, out: &mut Vec<Check>) {
         return;
     };
     let mut fine = true;
-    for a in s.agents.iter().filter(|a| a.drifted()) {
-        fine = false;
+    // One line to link them all, when more than one agent is out.
+    let n = s.sync_count();
+    if n > 1 {
+        let mut c = check(
+            Level::Info,
+            area,
+            format!("{n} agents do not read {main}"),
+            "Press Enter to link them all in one go: missing folders are made, and files in the way move to ~/.cswap/parked/instructions/. Or run: cswap instructions sync",
+        );
+        c.fix = Some(Fix::InstructionsSync);
+        out.push(c);
+    }
+    for (a, gap) in s.gaps() {
+        let (name, id) = (a.harness.name(), a.harness.id());
         let path = a.path.as_deref().map(paths::tilde).unwrap_or_default();
-        let detail = match a.state {
-            State::Copy { newer: true, .. } => format!(
-                "Something saved over the link, and its copy is newer. Press Enter to choose: make it the main file, or put the link back. Or run: cswap instructions take {} / repair {}",
-                a.harness.id(),
-                a.harness.id()
+        let (level, title, detail) = match (gap, a.state) {
+            (Gap::Drifted, State::Copy { newer: true, .. }) => (
+                Level::Warn,
+                format!("{name}: {path} is {}, not the main file", a.state.word()),
+                format!(
+                    "Something saved over the link, and its copy is newer. Press Enter to choose: make it the main file, or put the link back. Or run: cswap instructions take {id} / repair {id}"
+                ),
             ),
-            _ => format!(
-                "Press Enter to put the link back, or run: cswap instructions repair {}",
-                a.harness.id()
+            (Gap::Drifted, _) => (
+                Level::Warn,
+                format!("{name}: {path} is {}, not the main file", a.state.word()),
+                format!("Press Enter to put the link back, or run: cswap instructions repair {id}"),
+            ),
+            (Gap::NoFolder, _) => (
+                Level::Info,
+                format!(
+                    "{name}: {} does not exist yet",
+                    paths::tilde(&a.harness.native_dir())
+                ),
+                format!(
+                    "{name} is installed but has no folder, so it would start without your instructions. Press Enter to make the folder and link {path} to the main file, or run: cswap instructions share {id} --create"
+                ),
+            ),
+            (Gap::NotShared, State::Missing) => (
+                Level::Info,
+                format!("{name}: {path} does not exist"),
+                format!(
+                    "{name} starts without your instructions. Press Enter to link it to the main file, or run: cswap instructions share {id}"
+                ),
+            ),
+            (Gap::NotShared, _) => (
+                Level::Info,
+                format!("{name} keeps an instruction file of its own"),
+                format!(
+                    "Changes to {main} do not reach {path}. Press Enter to share the main file with {name}, or run: cswap instructions share {id}"
+                ),
             ),
         };
-        let mut c = check(
-            Level::Warn,
-            area,
-            format!(
-                "{}: {path} is {}, not the main file",
-                a.harness.name(),
-                a.state.word()
-            ),
-            detail,
-        );
+        fine &= level < Level::Warn;
+        let mut c = check(level, area, title, detail);
         c.fix = Some(Fix::Instructions(a.harness));
         out.push(c);
     }
@@ -440,12 +488,12 @@ fn instruction_checks(reg: &Registry, out: &mut Vec<Check>) {
             budget,
         ));
     }
-    if fine {
-        let n = s
-            .agents
-            .iter()
-            .filter(|a| a.share && a.state == State::Linked)
-            .count();
+    let n = s
+        .agents
+        .iter()
+        .filter(|a| a.share && a.state == State::Linked)
+        .count();
+    if fine && n > 0 {
         out.push(check(
             Level::Ok,
             area,
