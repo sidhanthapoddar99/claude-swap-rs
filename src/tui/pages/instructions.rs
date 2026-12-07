@@ -56,10 +56,18 @@ pub fn attention(app: &App) -> usize {
     s.agents.iter().filter(|a| a.drifted()).count()
 }
 
+/// `s` has something to do: an agent could read the main file and does
+/// not, and it is not one that is left alone for its newer copy.
+pub fn can_sync(app: &App) -> bool {
+    let s = &app.derived.instructions;
+    s.sync_count() > 0 && (s.main.is_some() || s.source().is_some())
+}
+
 /// The glyph, colour and words for an agent or account file.
 fn state_look(t: &Theme, state: State, share: bool) -> (&'static str, ratatui::style::Color) {
     match state {
         State::NoAgent | State::FollowsClaude => (DOT, t.faint()),
+        State::NoFolder => (RING, t.dim()),
         State::Linked if share => (CHECK, t.ok()),
         _ if !share => (RING, t.dim()),
         _ => (WARN, t.warn()),
@@ -118,7 +126,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             Row::Agent(h) => {
                 let Some(a) = s.agent(*h) else { continue };
                 let state = match (has_main, a.path.as_deref()) {
-                    (false, Some(p)) if a.state != State::NoAgent => plain_file(p),
+                    (false, Some(p)) if !matches!(a.state, State::NoAgent | State::NoFolder) => {
+                        plain_file(p)
+                    }
                     _ => a.state.short().to_string(),
                 };
                 let (glyph, color) = if has_main {
@@ -211,10 +221,9 @@ fn main_pane(f: &mut Frame, area: Rect, app: &App) {
             for text in [
                 "No main file yet. Each agent reads its own instructions.".to_string(),
                 String::new(),
-                format!("Enter sets it up: {from} is copied here, with a backup copy beside it,"),
-                "and Claude Code, Codex and Antigravity read it through a link at their own"
-                    .to_string(),
-                "file. Grok reads Claude Code's file, so it follows.".to_string(),
+                format!("Enter or s sets it up: {from} is copied here, with a backup copy beside it, and Claude Code, Codex and Antigravity read it through a link at their own file. Grok reads Claude Code's file, so it follows."),
+                String::new(),
+                "An agent that is installed but has no folder yet gets one, so it reads the file from its first run.".to_string(),
                 String::new(),
                 "A file in the way moves to ~/.cswap/parked/instructions/. Nothing is deleted."
                     .to_string(),
@@ -264,8 +273,30 @@ fn main_pane(f: &mut Frame, area: Rect, app: &App) {
             },
             t.s_faint(),
         )),
-        Line::from(Span::styled("─".repeat(inner.width as usize), t.s_faint())),
     ];
+    // Who could read it and does not, and the one key that links them.
+    let out: Vec<&str> = s
+        .gaps()
+        .iter()
+        .filter(|(a, _)| !s.left_alone(a))
+        .map(|(a, _)| a.harness.name())
+        .collect();
+    if !out.is_empty() {
+        let warn = s.agents.iter().any(|a| a.drifted());
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} {} not read it. s links {}.",
+                out.join(", "),
+                if out.len() == 1 { "does" } else { "do" },
+                if out.len() == 1 { "it" } else { "them all" },
+            ),
+            if warn { t.s(t.warn()) } else { t.s_text() },
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner.width as usize),
+        t.s_faint(),
+    )));
     if app.derived.instructions_text.is_none() {
         lines.push(Line::from(Span::styled("Cannot read it.", t.s(t.bad()))));
     }
@@ -314,10 +345,27 @@ fn agent_pane(f: &mut Frame, area: Rect, app: &App, a: &Agent) {
         }
         State::NoAgent => {
             lines.push(text(format!(
-                "{} does not exist: {} is not set up here.",
+                "{} is not installed here, and {} does not exist.",
+                h.name(),
                 tilde(&h.native_dir()),
-                h.name()
             )));
+            lines.push(faint(
+                "cswap makes an agent's folder only once the agent is installed.".to_string(),
+            ));
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            return;
+        }
+        State::NoFolder => {
+            lines.push(text(format!(
+                "{} is installed, but {} does not exist yet, so it would start without your instructions.",
+                h.name(),
+                tilde(&h.native_dir()),
+            )));
+            lines.push(faint(if s.main.is_some() {
+                format!("⏎ make the folder and link {path} to the main file")
+            } else {
+                "Set up the main file first: Enter on the Main file row, or s.".to_string()
+            }));
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
             return;
         }

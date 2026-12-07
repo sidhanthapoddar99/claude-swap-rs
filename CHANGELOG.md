@@ -3,6 +3,28 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.9.0
+
+### Link every agent in one go
+
+- `cswap instructions sync` brings everything in step at once. It makes the main file if there is none, from an agent's file or from the backup copy. It makes the folder of an installed agent that has none, links every agent that does not read the main file, and syncs their accounts.
+- In the dashboard, press `s` on the Instructions page. It shows what it will do, line by line, and asks first.
+- Files in the way move to `~/.cswap/parked/instructions/` as before. Nothing is deleted.
+- An agent whose own copy is newer than the main file is left alone, because which text to keep is your choice. Choose on its row, or with `take` or `repair`.
+
+### Agents with no folder yet
+
+- An agent that is installed but has never run has no `~/.codex` or `~/.gemini`, so it would start without your instructions. The Instructions page shows it as "no folder yet", and Enter makes the folder and links the file.
+- `cswap instructions share <agent> --create` does the same for one agent.
+- cswap makes no folder for an agent that is not installed: an empty folder would list a root login that cannot start. Those show as "not installed".
+
+### Health
+
+- When more than one agent does not read the main file, one line offers to link them all. Press Enter on it.
+- An agent that keeps a file of its own, has no instruction file, or has no folder gets a note of its own. Enter links it after you confirm.
+- Before anything is set up, a note offers to share one file across the agents.
+- These are notes, not warnings. Health still warns, as before, when a sharing agent's link was saved over or the main file is gone.
+
 ## 1.8.0
 
 ### One instruction file for every agent

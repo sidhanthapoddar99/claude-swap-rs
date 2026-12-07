@@ -62,10 +62,15 @@ enum InstructionsCmd {
         #[arg(long)]
         from: Option<std::path::PathBuf>,
     },
+    /// Link every agent to the main file in one go, making what is missing
+    Sync,
     /// Link an agent's instruction file to the main file
     Share {
         /// claude, codex or agy
         agent: String,
+        /// Make the agent's folder first, when it is installed but has none
+        #[arg(long)]
+        create: bool,
     },
     /// Give an agent a copy of its own instead of the link
     Unshare {
@@ -361,7 +366,7 @@ enum Cmd {
 
     /// One instruction file for every agent
     #[command(
-        after_help = "Examples:\n  cswap instructions                 the main file and who reads it\n  cswap instructions setup           copy ~/.claude/CLAUDE.md to ~/.cswap/instructions.md and link the agents to it\n  cswap instructions unshare codex   Codex keeps a copy of its own\n  cswap instructions share codex     Codex reads the main file again\n  cswap instructions repair          put back links that a tool saved over\n  cswap instructions take claude     make Claude's own copy the main file\n  cswap instructions restore         bring the main file back from its backup\n\nThe main file is ~/.cswap/instructions.md. Each agent that shares it reads it\nthrough a link: ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/AGENTS.md.\nGrok reads Claude's. A file in the way is moved to ~/.cswap/parked/instructions/,\nnever deleted. ~/.cswap/instructions.backup.md follows the main file."
+        after_help = "Examples:\n  cswap instructions                 the main file and who reads it\n  cswap instructions setup           copy ~/.claude/CLAUDE.md to ~/.cswap/instructions.md and link the agents to it\n  cswap instructions sync            link every agent in one go, making what is missing\n  cswap instructions unshare codex   Codex keeps a copy of its own\n  cswap instructions share codex     Codex reads the main file again\n  cswap instructions share agy --create   make ~/.gemini first, when Antigravity has not run yet\n  cswap instructions repair          put back links that a tool saved over\n  cswap instructions take claude     make Claude's own copy the main file\n  cswap instructions restore         bring the main file back from its backup\n\nThe main file is ~/.cswap/instructions.md. Each agent that shares it reads it\nthrough a link: ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/AGENTS.md.\nGrok reads Claude's. A file in the way is moved to ~/.cswap/parked/instructions/,\nnever deleted. ~/.cswap/instructions.backup.md follows the main file.\nAn agent's folder is made only for an agent that is installed."
     )]
     Instructions {
         #[command(subcommand)]
@@ -739,7 +744,10 @@ fn run() -> Result<ExitCode> {
         Cmd::Instructions { what } => match what {
             None => cli::instructions_status()?,
             Some(InstructionsCmd::Setup { from }) => cli::instructions_setup(from.as_deref())?,
-            Some(InstructionsCmd::Share { agent }) => cli::instructions_share(&agent)?,
+            Some(InstructionsCmd::Sync) => cli::instructions_sync()?,
+            Some(InstructionsCmd::Share { agent, create }) => {
+                cli::instructions_share(&agent, create)?
+            }
             Some(InstructionsCmd::Unshare { agent }) => cli::instructions_unshare(&agent)?,
             Some(InstructionsCmd::Repair { agent }) => cli::instructions_repair(agent.as_deref())?,
             Some(InstructionsCmd::Take { agent }) => cli::instructions_take(&agent)?,

@@ -16,6 +16,9 @@
 //!   Each of those first parks the main file it replaces.
 //! - A second copy, `instructions.backup.md`, follows the main file, so the
 //!   agents can be given their instructions back if the main file is lost.
+//! - An agent's folder is made only for an agent that is installed. An empty
+//!   folder is how cswap knows an agent has a root login, so one for an agent
+//!   that is not installed would list a login that cannot start.
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -75,8 +78,11 @@ pub enum State {
     Missing,
     /// A link to the main file, but the main file is gone.
     Broken,
-    /// The agent's folder does not exist: it is not set up here.
+    /// The agent is not installed here, and it has no folder.
     NoAgent,
+    /// The agent is installed, but its folder does not exist yet: it has
+    /// not run, or the folder was removed.
+    NoFolder,
     /// Grok: it reads Claude's file.
     FollowsClaude,
 }
@@ -103,7 +109,8 @@ impl State {
             State::Copy { .. } => "own copy, differs",
             State::Missing => "missing",
             State::Broken => "broken link",
-            State::NoAgent => "not set up",
+            State::NoAgent => "not installed",
+            State::NoFolder => "no folder yet",
             State::FollowsClaude => "reads Claude's file",
         }
     }
@@ -118,13 +125,47 @@ pub struct Agent {
     pub share: bool,
 }
 
+/// Why an agent that could read the main file does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    /// It shares the main file, but its file is a copy, missing or a broken
+    /// link. Something changed it; this one needs a look.
+    Drifted,
+    /// It keeps a file of its own: it was never linked, or sharing was
+    /// turned off.
+    NotShared,
+    /// It is installed, but its folder is not there to hold a link.
+    NoFolder,
+}
+
 impl Agent {
     /// It shares the main file but does not read it.
     pub fn drifted(&self) -> bool {
+        self.gap() == Some(Gap::Drifted)
+    }
+
+    /// Why it does not read the main file, when it could.
+    pub fn gap(&self) -> Option<Gap> {
+        match self.state {
+            State::FollowsClaude | State::NoAgent => None,
+            State::NoFolder => Some(Gap::NoFolder),
+            State::Linked if self.share => None,
+            _ if self.share => Some(Gap::Drifted),
+            _ => Some(Gap::NotShared),
+        }
+    }
+
+    /// It shares the main file, and something saved newer text over its
+    /// link. Linking everything at once leaves it alone: which text to keep
+    /// is a choice, made on the agent's own row.
+    pub fn newer_copy(&self) -> bool {
         self.share
-            && !matches!(
+            && matches!(
                 self.state,
-                State::Linked | State::NoAgent | State::FollowsClaude
+                State::Copy {
+                    same: false,
+                    newer: true
+                }
             )
     }
 }
@@ -160,6 +201,103 @@ impl Status {
     pub fn in_use(&self) -> bool {
         self.agents.iter().any(|a| a.share)
     }
+
+    /// The agents that could read the main file and do not.
+    pub fn gaps(&self) -> Vec<(&Agent, Gap)> {
+        self.agents
+            .iter()
+            .filter_map(|a| a.gap().map(|g| (a, g)))
+            .collect()
+    }
+
+    /// Where a missing main file would come from.
+    pub fn source(&self) -> Option<Source> {
+        if self.main.is_some() {
+            return None;
+        }
+        // Agents that shared it hold only links now, so the backup is the
+        // text they had. Otherwise start from an agent's own file.
+        let backup = self.backup.then_some(Source::Backup);
+        let own = default_source().map(Source::Agent);
+        if self.in_use() {
+            backup.or(own)
+        } else {
+            own.or(backup)
+        }
+    }
+
+    /// What `sync_all` would do, a line for each step, in plain words.
+    /// `Err` says why it cannot run. Empty when everything is linked.
+    pub fn sync_plan(&self) -> Result<Vec<String>, String> {
+        let main = paths::tilde(&main_file());
+        let mut out = Vec::new();
+        let gaps = self.gaps();
+        if self.main.is_none() {
+            match self.source() {
+                Some(Source::Backup) => out.push(format!(
+                    "Copy {} back to {main}.",
+                    paths::tilde(&backup_file())
+                )),
+                Some(Source::Agent(from)) => {
+                    out.push(format!("Copy {} to {main},", paths::tilde(&from)));
+                    out.push("with a backup copy beside it.".to_string());
+                }
+                None => {
+                    return Err(
+                        "No agent has an instruction file to start from. Run: cswap instructions setup --from <file>"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+        for (a, gap) in gaps {
+            let name = a.harness.name();
+            let path = a.path.as_deref().map(paths::tilde).unwrap_or_default();
+            let real = a.path.as_deref().is_some_and(|p| {
+                fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())
+            });
+            // Short lines: the dashboard shows them in a dialog as they are.
+            if self.left_alone(a) {
+                out.push(format!(
+                    "{name}: left as it is. Its copy is newer than the main file."
+                ));
+                out.push("  Choose on its row which text to keep.".to_string());
+            } else if gap == Gap::NoFolder {
+                out.push(format!(
+                    "{name}: make {}, then link {path}.",
+                    paths::tilde(&a.harness.native_dir())
+                ));
+            } else if real {
+                out.push(format!("{name}: {path} moves aside, then is linked."));
+            } else {
+                out.push(format!("{name}: link {path}."));
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many agents `sync_all` would link.
+    pub fn sync_count(&self) -> usize {
+        self.gaps()
+            .iter()
+            .filter(|(a, _)| !self.left_alone(a))
+            .count()
+    }
+
+    /// `sync_all` does not touch this agent: its own copy is newer than a
+    /// main file that exists.
+    pub fn left_alone(&self, a: &Agent) -> bool {
+        self.main.is_some() && a.newer_copy()
+    }
+}
+
+/// Where the main file's text comes from when it has to be made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// `instructions.backup.md`.
+    Backup,
+    /// An agent's own instruction file.
+    Agent(PathBuf),
 }
 
 /// `20.0 KiB`, `812 B`.
@@ -263,7 +401,13 @@ fn agent_status(h: Harness) -> Agent {
     let path = agent_file(h);
     let state = match &path {
         None => State::FollowsClaude,
-        Some(_) if !h.native_dir().is_dir() => State::NoAgent,
+        Some(_) if !h.native_dir().is_dir() => {
+            if crate::manage::installed(h) {
+                State::NoFolder
+            } else {
+                State::NoAgent
+            }
+        }
         Some(p) => agent_state(p),
     };
     Agent {
@@ -357,6 +501,14 @@ pub struct Done {
     pub linked: Vec<Harness>,
     /// Files moved aside, and where to.
     pub parked: Vec<(PathBuf, PathBuf)>,
+    /// Agent folders that were made.
+    pub created: Vec<PathBuf>,
+    /// Agents left alone: their own copy is newer than the main file.
+    pub skipped: Vec<Harness>,
+    /// The main file was made, and from what.
+    pub made: Option<Source>,
+    /// Accounts whose links were brought up to date.
+    pub accounts: usize,
 }
 
 impl Done {
@@ -377,7 +529,7 @@ fn link_agent(h: Harness, stamp: &str, done: &mut Done) -> Result<()> {
     }
     match agent_state(&path) {
         State::Linked => {}
-        State::NoAgent | State::FollowsClaude => return Ok(()),
+        State::NoAgent | State::NoFolder | State::FollowsClaude => return Ok(()),
         _ => {
             let real = fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink());
             if real {
@@ -438,8 +590,44 @@ pub fn setup(from: &Path) -> Result<Done> {
     })
 }
 
-/// Share the main file with one agent: park its own file and link it.
-pub fn share(h: Harness) -> Result<Done> {
+/// Make an installed agent's folder, so it can hold a link. Returns whether
+/// it made one. Refuses for an agent that is not installed: a folder is how
+/// cswap knows an agent has a root login.
+fn make_folder(h: Harness, done: &mut Done) -> Result<bool> {
+    let dir = h.native_dir();
+    if dir.is_dir() {
+        return Ok(false);
+    }
+    if !crate::manage::installed(h) {
+        bail!(
+            "{} is not installed here, so {} is not made. Install it first.",
+            h.name(),
+            paths::tilde(&dir)
+        );
+    }
+    fsx::private_dir(&dir)?;
+    done.created.push(dir);
+    Ok(true)
+}
+
+/// Bring the links of every account of these agents up to date, so each
+/// reaches its agent's new link. Like `cswap sync`: nothing is moved aside.
+fn sync_accounts(agents: &[Harness], done: &mut Done) -> Result<()> {
+    let mut reg = Registry::load()?;
+    for acc in reg.accounts.iter_mut() {
+        if acc.is_native() || !agents.contains(&acc.harness) {
+            continue;
+        }
+        let hs = HarnessSettings::load(acc.harness)?;
+        crate::sync::sync_account(acc, &hs)?;
+        done.accounts += 1;
+    }
+    Ok(())
+}
+
+/// Share the main file with one agent: park its own file and link it. With
+/// `create`, an installed agent's missing folder is made first.
+pub fn share(h: Harness, create: bool) -> Result<Done> {
     fsx::with_lock(&paths::root(), || {
         need_main()?;
         if agent_file(h).is_none() {
@@ -448,16 +636,65 @@ pub fn share(h: Harness) -> Result<Done> {
                 h.name()
             );
         }
-        if !h.native_dir().is_dir() {
-            bail!(
-                "{} is not set up here: {} does not exist.",
-                h.name(),
-                paths::tilde(&h.native_dir())
-            );
-        }
         let mut done = Done::default();
+        if !h.native_dir().is_dir() {
+            if !create {
+                bail!(
+                    "{} does not exist. To make it and link it: cswap instructions share {} --create",
+                    paths::tilde(&h.native_dir()),
+                    h.id()
+                );
+            }
+            make_folder(h, &mut done)?;
+        }
         link_agent(h, &stamp(), &mut done)?;
         set_share(h, true)?;
+        sync_accounts(&[h], &mut done)?;
+        Ok(done)
+    })
+}
+
+/// Make every agent read the main file, in one go: make the main file if it
+/// is not there, make the folder of an installed agent that has none, and
+/// link each agent. Files in the way are parked. An agent whose own copy is
+/// newer than the main file is left alone and named in `skipped`.
+pub fn sync_all() -> Result<Done> {
+    fsx::with_lock(&paths::root(), || {
+        let reg = Registry::load()?;
+        let mut now = status(&reg);
+        let mut done = Done::default();
+        let main = main_file();
+        if now.main.is_none() {
+            let text = match now.source() {
+                Some(Source::Backup) => fs::read(backup_file())?,
+                Some(Source::Agent(from)) => {
+                    fs::read(&from).with_context(|| format!("cannot read {}", from.display()))?
+                }
+                None => bail!(
+                    "no agent has an instruction file to start from. Name one: cswap instructions setup --from <file>"
+                ),
+            };
+            fsx::write_private(&main, &text)?;
+            fsx::write_private(&backup_file(), &text)?;
+            done.made = now.source();
+            // Compare every agent's file with the main file there is now.
+            now = status(&reg);
+        }
+        let stamp = stamp();
+        for (a, gap) in now.gaps() {
+            let h = a.harness;
+            if now.left_alone(a) {
+                done.skipped.push(h);
+                continue;
+            }
+            if gap == Gap::NoFolder {
+                make_folder(h, &mut done)?;
+            }
+            link_agent(h, &stamp, &mut done)?;
+            set_share(h, true)?;
+        }
+        let linked = done.linked.clone();
+        sync_accounts(&linked, &mut done)?;
         Ok(done)
     })
 }
@@ -666,6 +903,135 @@ mod tests {
         restore().unwrap();
         assert_eq!(agent_state(&claude), State::Linked);
         assert_eq!(fs::read_to_string(&claude).unwrap(), "rules\n");
+    }
+
+    /// Say whether `h` is installed here, whatever the machine has on PATH.
+    fn installed(sb: &Sandbox, h: Harness, yes: bool) {
+        let bin = sb.root().join("bin").join(h.id());
+        if yes {
+            write(&bin, "");
+        }
+        std::env::set_var(format!("CSWAP_{}_BIN", h.id().to_uppercase()), &bin);
+        assert_eq!(crate::manage::installed(h), yes);
+    }
+
+    #[test]
+    fn sync_all_sets_up_makes_a_folder_for_an_installed_agent_and_links_everyone() {
+        let sb = Sandbox::new();
+        let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+        write(&claude, "# Rules\n");
+        // Codex is installed but has not run; Antigravity is not installed.
+        installed(&sb, Harness::Codex, true);
+        installed(&sb, Harness::Agy, false);
+        let codex = agent_file(Harness::Codex).unwrap();
+        let work = crate::manage::create(Harness::Claude, "work").unwrap();
+
+        let before = status(&Registry::load().unwrap());
+        assert_eq!(before.agent(Harness::Codex).unwrap().state, State::NoFolder);
+        assert_eq!(before.agent(Harness::Agy).unwrap().state, State::NoAgent);
+        assert_eq!(before.sync_count(), 2);
+        let plan = before.sync_plan().unwrap().join("\n");
+        assert!(plan.contains("with a backup copy beside it"), "{plan}");
+        assert!(plan.contains("Codex: make "), "{plan}");
+        assert!(!plan.contains("Antigravity"), "{plan}");
+
+        let done = sync_all().unwrap();
+        assert_eq!(done.linked, vec![Harness::Claude, Harness::Codex]);
+        assert_eq!(done.created, vec![Harness::Codex.native_dir()]);
+        assert!(matches!(done.made, Some(Source::Agent(_))));
+        assert_eq!(read_main().as_deref(), Some("# Rules\n"));
+        assert_eq!(fs::read_to_string(backup_file()).unwrap(), "# Rules\n");
+        for p in [&claude, &codex] {
+            assert_eq!(fs::read_link(p).unwrap(), main_file());
+        }
+        // No folder for an agent that is not installed: an empty one would
+        // list a root login that cannot start.
+        assert!(!Harness::Agy.native_dir().exists());
+        // The account was synced too, so it reaches the main file.
+        assert_eq!(done.accounts, 1);
+        let after = status(&Registry::load().unwrap());
+        let acc = after.accounts.iter().find(|a| a.key == work.key()).unwrap();
+        assert_eq!(acc.state, State::Linked);
+        assert!(after.gaps().is_empty(), "{:?}", after.gaps());
+        assert!(after.sync_plan().unwrap().is_empty());
+        // A second run has nothing to do.
+        assert!(sync_all().unwrap().linked.is_empty());
+    }
+
+    #[test]
+    fn sync_all_leaves_a_newer_copy_alone_and_links_the_rest() {
+        let sb = Sandbox::new();
+        let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+        let codex = sb.native(Harness::Codex).join("AGENTS.md");
+        installed(&sb, Harness::Agy, false);
+        write(&claude, "v1\n");
+        setup(&claude).unwrap();
+        unshare(Harness::Codex).unwrap();
+        // An editor saves newer text over Claude's link.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        platform::remove_link(&claude).unwrap();
+        write(&claude, "v2\n");
+
+        let before = status(&Registry::load().unwrap());
+        assert_eq!(before.gaps().len(), 2);
+        assert_eq!(before.sync_count(), 1);
+        let plan = before.sync_plan().unwrap().join("\n");
+        assert!(plan.contains("Claude Code: left as it is"), "{plan}");
+        assert!(plan.contains("moves aside, then is linked"), "{plan}");
+
+        let done = sync_all().unwrap();
+        assert_eq!(done.skipped, vec![Harness::Claude]);
+        assert_eq!(done.linked, vec![Harness::Codex]);
+        assert_eq!(fs::read_to_string(&claude).unwrap(), "v2\n");
+        assert!(!is_link(&claude));
+        assert_eq!(fs::read_link(&codex).unwrap(), main_file());
+        assert_eq!(read_main().as_deref(), Some("v1\n"));
+        // Codex's own copy was kept.
+        assert_eq!(done.parked.len(), 1);
+    }
+
+    #[test]
+    fn a_lost_main_file_comes_back_from_the_backup_when_everything_is_linked_at_once() {
+        let sb = Sandbox::new();
+        let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+        installed(&sb, Harness::Codex, false);
+        installed(&sb, Harness::Agy, false);
+        write(&claude, "rules\n");
+        setup(&claude).unwrap();
+        fs::remove_file(main_file()).unwrap();
+        let before = status(&Registry::load().unwrap());
+        assert_eq!(before.source(), Some(Source::Backup));
+        let done = sync_all().unwrap();
+        assert_eq!(done.made, Some(Source::Backup));
+        // Claude's link was never broken off, so it reads the file again
+        // without being linked anew.
+        assert!(done.linked.is_empty());
+        assert_eq!(fs::read_to_string(&claude).unwrap(), "rules\n");
+        assert!(status(&Registry::load().unwrap()).gaps().is_empty());
+    }
+
+    #[test]
+    fn share_makes_a_folder_only_when_asked_and_only_for_an_installed_agent() {
+        let sb = Sandbox::new();
+        let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+        write(&claude, "rules\n");
+        installed(&sb, Harness::Codex, true);
+        installed(&sb, Harness::Agy, false);
+        setup(&claude).unwrap();
+
+        let err = share(Harness::Codex, false).unwrap_err().to_string();
+        assert!(err.contains("--create"), "{err}");
+        assert!(!Harness::Codex.native_dir().exists());
+        let done = share(Harness::Codex, true).unwrap();
+        assert_eq!(done.created, vec![Harness::Codex.native_dir()]);
+        assert_eq!(
+            fs::read_link(agent_file(Harness::Codex).unwrap()).unwrap(),
+            main_file()
+        );
+
+        let err = share(Harness::Agy, true).unwrap_err().to_string();
+        assert!(err.contains("not installed"), "{err}");
+        assert!(!Harness::Agy.native_dir().exists());
     }
 
     #[test]

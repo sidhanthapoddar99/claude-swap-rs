@@ -274,7 +274,9 @@ pub enum Ticks {
 /// A change to the shared instruction file or an agent's link to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstrOp {
-    Setup,
+    /// Link every agent in one go: the main file, missing folders, links.
+    SyncAll,
+    /// Link one agent; its folder is made first when it has none.
     Share(Harness),
     Unshare(Harness),
     Repair(Harness),
@@ -1114,6 +1116,9 @@ impl App {
         match (c, key) {
             ('s', _) if self.page == Page::Sync => self.dispatch(Action::SyncAll),
             ('R', Some(k)) if self.page == Page::Sync => self.dispatch(Action::Repair(k)),
+            ('s', _) if self.page == Page::Instructions => {
+                self.dispatch(Action::InstructionsAsk(InstrOp::SyncAll))
+            }
             ('R', _) if self.page == Page::Instructions => {
                 if let Some(pages::instructions::Row::Agent(h)) =
                     pages::instructions::rows(self).get(self.row())
@@ -1498,7 +1503,20 @@ impl App {
                         self.dispatch(Action::Repair(key));
                     } else if let Some(crate::health::Fix::Instructions(h)) = fix {
                         self.load_instructions();
-                        self.dispatch(Action::InstructionsMenu(h));
+                        // One thing to do: ask about it. A drifted file has
+                        // more than one answer, so that opens the choices.
+                        let drifted = self
+                            .derived
+                            .instructions
+                            .agent(h)
+                            .is_some_and(|a| a.drifted());
+                        self.dispatch(if drifted {
+                            Action::InstructionsMenu(h)
+                        } else {
+                            Action::InstructionsAsk(InstrOp::Share(h))
+                        });
+                    } else if let Some(crate::health::Fix::InstructionsSync) = fix {
+                        self.dispatch(Action::InstructionsAsk(InstrOp::SyncAll));
                     } else if let Some(crate::health::Fix::InstructionsRestore) = fix {
                         self.dispatch(Action::InstructionsAsk(InstrOp::Restore));
                     } else if let Some(c) = self.derived.checks.get(self.row()) {
@@ -2239,7 +2257,7 @@ impl App {
                 None if self.derived.instructions.in_use() => {
                     self.dispatch(Action::InstructionsAsk(InstrOp::Restore))
                 }
-                None => self.dispatch(Action::InstructionsAsk(InstrOp::Setup)),
+                None => self.dispatch(Action::InstructionsAsk(InstrOp::SyncAll)),
             },
             Some(Row::Agent(h)) => self.instructions_menu(h),
             Some(Row::Account(key)) => {
@@ -2285,7 +2303,7 @@ impl App {
             let op = if s.in_use() {
                 InstrOp::Restore
             } else {
-                InstrOp::Setup
+                InstrOp::SyncAll
             };
             self.dispatch(Action::InstructionsAsk(op));
             return;
@@ -2296,11 +2314,16 @@ impl App {
                 self.say(
                     Tone::Info,
                     format!(
-                        "{} is not set up here: {} does not exist.",
+                        "{} is not installed here, so cswap does not make {}. Install it first.",
                         h.name(),
                         crate::paths::tilde(&h.native_dir())
                     ),
                 );
+                return;
+            }
+            State::NoFolder => {
+                // One thing to do, so ask about it straight away.
+                self.dispatch(Action::InstructionsAsk(InstrOp::Share(h)));
                 return;
             }
             State::FollowsClaude => {
@@ -2381,42 +2404,68 @@ impl App {
                 .map(|a| (a.path.as_deref().map(tilde).unwrap_or_default(), a))
         };
         let (title, body, yes) = match op {
-            InstrOp::Setup => {
-                let Some(from) = ins::default_source() else {
-                    self.say(
-                        Tone::Warn,
-                        "No agent has an instruction file to start from. Run: cswap instructions setup --from <file>",
-                    );
-                    return;
+            InstrOp::SyncAll => {
+                self.load_instructions();
+                let s = &self.derived.instructions;
+                let first = s.main.is_none();
+                let mut body = match s.sync_plan() {
+                    Ok(plan) if plan.is_empty() => {
+                        self.say(
+                            Tone::Info,
+                            "Every agent reads the main file. Nothing to link.",
+                        );
+                        return;
+                    }
+                    Ok(plan) => plan,
+                    Err(why) => {
+                        self.say(Tone::Warn, why);
+                        return;
+                    }
                 };
-                let files: Vec<String> = ins::AGENTS
-                    .into_iter()
-                    .filter(|h| h.native_dir().is_dir())
-                    .filter_map(ins::agent_file)
-                    .map(|p| format!("  {}", tilde(&p)))
-                    .collect();
-                let mut body = vec![
-                    format!("Copy {} to {main},", tilde(&from)),
-                    "with a backup copy beside it. Then link these files to it:".to_string(),
-                ];
-                body.extend(files);
                 body.push(String::new());
                 body.push(format!(
                     "Files in the way move to {parked}. Nothing is deleted."
                 ));
-                body.push("Grok reads Claude Code's file, so it follows.".to_string());
-                ("Share one instruction file", body, "Set up")
+                if first {
+                    body.push("Grok reads Claude Code's file, so it follows.".to_string());
+                    ("Share one instruction file", body, "Set up")
+                } else {
+                    ("Link every agent to the main file", body, "Link all")
+                }
             }
             InstrOp::Share(h) => {
-                let Some((path, _)) = agent(h) else { return };
-                (
-                    "Share the main file",
-                    vec![
-                        format!("{path} becomes a link to {main}."),
-                        format!("The file there now moves to {parked} first."),
-                    ],
-                    "Share",
-                )
+                let Some((path, a)) = agent(h) else { return };
+                if a.state == State::NoAgent {
+                    self.say(
+                        Tone::Info,
+                        format!("{} is not installed here. Install it first.", h.name()),
+                    );
+                    return;
+                }
+                if a.state == State::NoFolder {
+                    (
+                        "Make its folder and share the main file",
+                        vec![
+                            format!(
+                                "{} is installed, but {} does not exist yet.",
+                                h.name(),
+                                tilde(&h.native_dir())
+                            ),
+                            "The folder is made, and".to_string(),
+                            format!("{path} becomes a link to {main}."),
+                        ],
+                        "Make and link",
+                    )
+                } else {
+                    (
+                        "Share the main file",
+                        vec![
+                            format!("{path} becomes a link to {main}."),
+                            format!("A file there now moves to {parked} first."),
+                        ],
+                        "Share",
+                    )
+                }
             }
             InstrOp::Unshare(h) => {
                 let Some((path, a)) = agent(h) else { return };
@@ -2484,27 +2533,38 @@ impl App {
     fn instructions_do(&mut self, op: InstrOp) {
         use crate::instructions as ins;
         use crate::paths::tilde;
-        use anyhow::Context as _;
         let kept = |d: &ins::Done| {
             d.park_dir()
                 .map(|p| format!(" · the old files are in {}", tilde(p)))
                 .unwrap_or_default()
         };
         let result: anyhow::Result<String> = match op {
-            InstrOp::Setup => ins::default_source()
-                .context("no agent has an instruction file to start from")
-                .and_then(|from| ins::setup(&from))
-                .map(|d| {
-                    format!(
-                        "{} agents read {} now{}",
-                        d.linked.len(),
-                        tilde(&ins::main_file()),
-                        kept(&d)
-                    )
-                }),
-            InstrOp::Share(h) => {
-                ins::share(h).map(|d| format!("{} reads the main file now{}", h.name(), kept(&d)))
-            }
+            InstrOp::SyncAll => ins::sync_all().map(|d| {
+                // One line at the foot of the screen, so few words.
+                let mut parts = Vec::new();
+                match &d.made {
+                    Some(ins::Source::Backup) => {
+                        parts.push("Restored the main file from its backup".to_string())
+                    }
+                    Some(ins::Source::Agent(_)) => parts.push("Set up the main file".to_string()),
+                    None => {}
+                }
+                let n = d.linked.len();
+                if n > 0 {
+                    parts.push(format!("{n} agent{} linked", if n == 1 { "" } else { "s" }));
+                }
+                if !d.created.is_empty() {
+                    let made: Vec<_> = d.created.iter().map(|p| tilde(p)).collect();
+                    parts.push(format!("made {}", made.join(", ")));
+                }
+                if !d.skipped.is_empty() {
+                    let left: Vec<_> = d.skipped.iter().map(|h| h.name()).collect();
+                    parts.push(format!("{} left alone: a newer copy", left.join(", ")));
+                }
+                parts.join(" · ") + &kept(&d)
+            }),
+            InstrOp::Share(h) => ins::share(h, true)
+                .map(|d| format!("{} reads the main file now{}", h.name(), kept(&d))),
             InstrOp::Unshare(h) => {
                 ins::unshare(h).map(|_| format!("{} keeps a copy of its own now.", h.name()))
             }
