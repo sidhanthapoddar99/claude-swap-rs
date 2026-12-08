@@ -334,16 +334,14 @@ fn chart(
                 }
             }
         }
+        // Wide bars carry their totals; the picked day's total is in the
+        // card beside the chart, so a narrow bar gets only the ▲.
         let is_pick = i == picked;
-        if is_pick || (every && total > 0) {
+        if every && total > 0 {
             let label = fmt::tokens(total);
             let lw = widgets::width(&label) as u16;
             let painted = h8.div_ceil(8) as u16;
-            let ly = if every {
-                floor - 1 - painted.min(bars_h)
-            } else {
-                area.y
-            };
+            let ly = floor - 1 - painted.min(bars_h);
             let lx = (x + bw / 2 + 1)
                 .saturating_sub(lw.div_ceil(2))
                 .clamp(area.x + AXIS, (area.x + area.width).saturating_sub(lw));
@@ -510,34 +508,75 @@ fn side_panel(
     if area.height < 3 {
         return;
     }
-    let inner = card(f, area, &pick_title(days), t, Some(t.accent()));
-    let w = inner.width as usize;
-    let (sum, head_spans) = pick_sum(app, groups);
+    let mut sum = Sum::default();
+    for (_, s) in groups {
+        sum.merge(s);
+    }
+    // The day's total is in the title: the date, then its tokens when
+    // they fit.
+    let date = pick_title(days);
+    let n = fmt::tokens(sum.tokens);
+    let title = [format!("{date} · {n} tokens"), format!("{date} · {n}")]
+        .into_iter()
+        .find(|t| sum.tokens > 0 && widgets::width(t) + 5 <= area.width as usize)
+        .unwrap_or_else(|| date.clone());
+    let inner = card(f, area, &title, t, Some(t.accent()));
     if sum.tokens == 0 {
-        let text = format!("Nothing used on {}.", pick_title(days));
+        let text = format!("Nothing used on {date}.");
         f.render_widget(Paragraph::new(Span::styled(text, t.s_dim())), inner);
         return;
     }
-    let mut lines = vec![Line::from(head_spans), Line::default()];
-    let (tok, usd) = (6, 8);
+    let money = match sum.dollars() {
+        Some(v) => Span::styled(
+            fmt::dollars(Some(v)),
+            t.s_accent().add_modifier(Modifier::BOLD),
+        ),
+        None => Span::styled("?", t.s(t.warn()).add_modifier(Modifier::BOLD)),
+    };
+    let w = inner.width as usize;
+    let note = [" at API list prices", " at list prices", ""]
+        .into_iter()
+        .find(|n| widgets::width(&money.content) + widgets::width(n) <= w)
+        .unwrap_or("");
+    let mut lines = vec![
+        Line::from(vec![money, Span::styled(note, t.s_dim())]),
+        Line::default(),
+    ];
+    // The token column as wide as its widest number, so names get the rest.
+    let tok = groups
+        .iter()
+        .map(|(_, s)| widgets::width(&fmt::tokens(s.tokens)))
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let usd = 7;
+    // One line a group: the name cut to fit. A very narrow card gives the
+    // name its own line.
+    let one_line = w >= 24;
     let w = w.max(tok + 1 + usd + 4);
     let group = app.analytics.group;
     let names: Vec<String> = groups
         .iter()
         .map(|(k, _)| fmt::label(app, group, k))
         .collect();
-    let one_line_w = w.saturating_sub(2 + tok + 1 + usd);
-    let one_line = names.iter().all(|n| widgets::width(n) <= one_line_w);
+    let one_line_w = w.saturating_sub(2 + 1 + tok + 1 + usd);
+    let names = if one_line {
+        drop_shared_start(names, one_line_w)
+    } else {
+        names
+    };
     let numbers = |s: &Sum| {
         vec![
+            Span::raw(" "),
             fmt::tokens_cell(t, s.tokens, tok),
             Span::raw(" "),
             fmt::money(t, s, usd),
         ]
     };
     lines.push(Line::from(vec![
-        head(t, &group.word().to_uppercase(), w - tok - 1 - usd),
-        head(t, &fit_right("TOKENS", tok), tok + 1),
+        // TOKENS ends where the numbers end, reaching into the name column.
+        head(t, &group.word().to_uppercase(), w - 6 - 1 - usd),
+        head(t, "TOKENS", 7),
         head(t, &fit_right("VALUE", usd), usd),
     ]));
     let per = if one_line { 1 } else { 2 };
@@ -561,7 +600,7 @@ fn side_panel(
                 dot,
                 Span::styled(widgets::truncate(name, w - 2), t.s_text()),
             ]));
-            let mut spans = vec![Span::raw(" ".repeat(w - tok - 1 - usd))];
+            let mut spans = vec![Span::raw(" ".repeat(w - 1 - tok - 1 - usd))];
             spans.extend(numbers(s));
             lines.push(Line::from(spans));
         }
@@ -576,6 +615,30 @@ fn side_panel(
         lines.push(line);
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Names cut to `w` cells all read alike when they share a long start,
+/// like `claude-opus-4-5` and `claude-sonnet-4-5`. When some name is too
+/// long, drop the start they all share, up to a `-`, so the part that
+/// tells them apart stays.
+fn drop_shared_start(names: Vec<String>, w: usize) -> Vec<String> {
+    if names.len() < 2 || names.iter().all(|n| widgets::width(n) <= w) {
+        return names;
+    }
+    let first = &names[0];
+    let mut cut = 0;
+    for (i, c) in first.char_indices() {
+        if names.iter().any(|n| n.get(..=i) != first.get(..=i)) {
+            break;
+        }
+        if c == '-' {
+            cut = i + 1;
+        }
+    }
+    if cut == 0 || names.iter().any(|n| n.len() == cut) {
+        return names;
+    }
+    names.into_iter().map(|n| n[cut..].to_string()).collect()
 }
 
 /// The width of one group in the strip under a narrow chart.
@@ -649,6 +712,18 @@ fn under_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_starts_give_way_to_what_differs() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let out = drop_shared_start(names(&["claude-opus-4-5", "claude-sonnet-4-5"]), 8);
+        assert_eq!(out, names(&["opus-4-5", "sonnet-4-5"]));
+        // Nothing shared, or everything fits: left alone.
+        let mixed = names(&["claude-opus-4-5", "gpt-5.1-codex"]);
+        assert_eq!(drop_shared_start(mixed.clone(), 8), mixed);
+        let short = names(&["claude-a", "claude-b"]);
+        assert_eq!(drop_shared_start(short.clone(), 8), short);
+    }
 
     #[test]
     fn the_axis_tops_out_at_a_round_number() {

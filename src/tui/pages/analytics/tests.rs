@@ -282,7 +282,7 @@ fn analytics_tokens_stacks_days_and_the_arrows_pick_one() {
     for (w, h) in SIZES {
         let text = screen(&mut app, w, h);
         show(&format!("analytics tokens {w}x{h}"), &text);
-        for word in ["7d", "30d", "90d", "model", "tokens", "▲", "claude-opus"] {
+        for word in ["7d", "30d", "90d", "model", "tokens", "▲", "claude-op"] {
             assert!(text.contains(word), "{w}x{h} lacks {word}\n{text}");
         }
         // The picked day's split sits beside the chart when there is room.
@@ -361,6 +361,25 @@ fn analytics_activity_draws_a_year_with_streaks() {
         }
         assert_tidy(&text, "activity");
     }
+    // A card wide enough for two cells a week puts a gap between weeks.
+    let text = screen(&mut app, 160, 40);
+    show("analytics activity 160x40", &text);
+    let monday = text
+        .lines()
+        .find(|l| l.contains(" Mo "))
+        .unwrap_or_default();
+    assert!(monday.contains("■ ■ ■ ■"), "{text}");
+}
+
+#[test]
+fn analytics_overview_stays_at_the_top_of_a_tall_screen() {
+    let (_sb, mut app) = demo(false);
+    let text = screen(&mut app, 120, 60);
+    show("analytics overview 120x60", &text);
+    let row = |word: &str| text.lines().position(|l| l.contains(word)).unwrap_or(99);
+    // The cards follow the tab strip with no gap opened above them.
+    assert!(row("╭ This computer") < 8, "{text}");
+    assert_eq!(row("╭ Accounts"), row("╭ This computer") + 5, "{text}");
 }
 
 #[test]

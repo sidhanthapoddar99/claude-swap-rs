@@ -310,8 +310,8 @@ fn chart(f: &mut Frame, area: Rect, app: &App, rows: &[Row]) {
     if area.height < 5 || area.width < 20 {
         return;
     }
-    const AXIS: u16 = 5;
-    let plot_w = area.width - AXIS;
+    // No y axis: each bar carries its own percent.
+    let plot_w = area.width - 2;
     let bars_h = area.height - 3;
     // As many of the newest as fit at seven cells each; wider when few.
     let fit_n = (plot_w / 7) as usize;
@@ -320,21 +320,12 @@ fn chart(f: &mut Frame, area: Rect, app: &App, rows: &[Row]) {
     let slot = (plot_w / shown.len().max(1) as u16).clamp(7, 12);
     let bar_w = slot - 3;
     let floor = area.y + 1 + bars_h;
-    for (dy, text) in [(0, "100%"), (bars_h / 2, " 50%")] {
-        f.render_widget(
-            Paragraph::new(Span::styled(text, t.s_faint())),
-            Rect::new(area.x, area.y + 1 + dy, 4, 1),
-        );
-    }
+    // The bars sit in the middle of the floor.
+    let left = area.x + 1 + plot_w.saturating_sub(slot * shown.len() as u16) / 2;
     let buf = f.buffer_mut();
-    buf.set_string(
-        area.x + AXIS,
-        floor,
-        "─".repeat(plot_w as usize),
-        t.s_faint(),
-    );
+    buf.set_string(area.x + 1, floor, "─".repeat(plot_w as usize), t.s_faint());
     for (i, row) in shown.iter().enumerate() {
-        let x0 = area.x + AXIS + i as u16 * slot + 1;
+        let x0 = left + i as u16 * slot + 1;
         let now_row = matches!(row.kind, Kind::Now(_));
         let used = row.used.unwrap_or(0.0).clamp(0.0, 100.0);
         let color = if now_row { t.dim() } else { t.severity(used) };
