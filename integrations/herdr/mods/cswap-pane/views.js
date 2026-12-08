@@ -22,6 +22,7 @@ export const MODES = ["side", "center", "full"];
 
 const STALE = 10000;
 const LOG_MAX = 20;
+const ARRANGED_VER = 2;
 
 const zoom = () => Number(settings()?.zoom) || 1;
 
@@ -307,6 +308,7 @@ function saveViews(change) {
     sideRect: v.sideRect ?? null,
   };
   change(next);
+  next.arranged = next.arranged.filter(e => e?.v >= ARRANGED_VER);
   // Nothing outlives its terminal.
   const live = new Set(terminals().filter(k => k.state === "live").map(k => k.address));
   if (live.size) {

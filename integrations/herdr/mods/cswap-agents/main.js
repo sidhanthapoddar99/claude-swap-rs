@@ -92,6 +92,7 @@ const WAKING = "cswap.waking";
 const MODES = ["side", "center", "full"];
 const MODE_LABELS = { side: "Side peek", center: "Center peek", full: "Full page" };
 const LOG_MAX = 20;
+const ARRANGED_VER = 2;
 const PLACE_TIMEOUT = 8000;
 const WAKE_MAX_MS = 20000;
 
@@ -126,6 +127,7 @@ function saveViews(change) {
     sideRect: v.sideRect ?? null,
   };
   change(next);
+  next.arranged = next.arranged.filter((e) => e?.v >= ARRANGED_VER);
   const live = new Set(terminals().filter((k) => k.state === "live").map((k) => k.address));
   if (live.size) {
     for (const a of Object.keys(next.modes)) if (!live.has(a)) delete next.modes[a];
@@ -147,7 +149,7 @@ function arrangedFor(address, ps = panes()) {
   const log = shared(VIEWS)?.arranged ?? [];
   for (let i = log.length - 1; i >= 0; i--) {
     const e = log[i];
-    if (e.placed !== address) continue;
+    if (!(e?.v >= ARRANGED_VER) || e.placed !== address) continue;
     if (e.zone === "center") return null;
     const beside = ps.find((p) => p.terminal === e.beside);
     return beside ? { pane: beside.pane, beside: beside.terminal, zone: e.zone } : null;
@@ -392,7 +394,10 @@ export default class Agents extends View {
     if (!checking()) {
       cx.spawn(async (cx) => {
         const cur = shared(VIEWS);
-        if (cur?.side || cur?.sideOverlay || cur?.sideRect) saveViews((v) => { v.side = null; v.sideOverlay = null; v.sideRect = null; });
+        const staleArranged = (cur?.arranged ?? []).some((e) => !(e?.v >= ARRANGED_VER));
+        if (cur?.side || cur?.sideOverlay || cur?.sideRect || staleArranged) {
+          saveViews((v) => { v.side = null; v.sideOverlay = null; v.sideRect = null; });
+        }
         if (shared(WAKING)?.length) setShared(WAKING, []);
         const sb = find(layout(), "sidebar");
         const curPx = sb?.size?.px;
@@ -1617,6 +1622,7 @@ export default class Agents extends View {
     const tabTerms = panes().filter((p) => p.tab === liveTarget.tab && p.terminal).map((p) => p.terminal);
     saveViews((v) => {
       v.arranged.push({
+        v: ARRANGED_VER,
         tab: liveTarget.tab,
         terminals: tabTerms,
         placed: job.terminal,
