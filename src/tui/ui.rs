@@ -470,6 +470,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                 "read"
             }
             Some(pages::instructions::Row::Main) => "set up",
+            Some(pages::instructions::Row::Section) => "switch",
             _ => "actions",
         };
         chips.push(Chip {

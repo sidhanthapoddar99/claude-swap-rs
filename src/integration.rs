@@ -92,6 +92,11 @@ pub fn herdr_home() -> PathBuf {
     }
 }
 
+/// Is herdr on this machine: its folder, or its `hc` on PATH?
+pub fn herdr_found() -> bool {
+    herdr_home().is_dir() || crate::fsx::which("hc", None).is_some()
+}
+
 /// May an install write this file? Only the layout's own files and the mods
 /// named after cswap, and nothing that climbs out of herdr's folder.
 fn allowed(path: &str) -> bool {

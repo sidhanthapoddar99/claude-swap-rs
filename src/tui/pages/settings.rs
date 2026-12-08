@@ -71,6 +71,8 @@ pub enum Id {
     SyncEnabled(Harness),
     Exclude(Harness),
     Binary(Harness),
+    /// Install the agent with its vendor's installer, or update it.
+    InstallAgent(Harness),
     CliIdentity(Harness),
     /// The agents a shell wraps: an index into the shells found.
     Shell(usize),
@@ -245,6 +247,7 @@ fn harness(app: &App) -> Vec<Row> {
             )
             .under(h.name(), Some(h)),
         );
+        out.push(install_row(app, h));
         out.push(note(
             "Its own config dir",
             paths::tilde(&h.native_dir()),
@@ -288,6 +291,34 @@ fn harness(app: &App) -> Vec<Row> {
         }
     }
     out
+}
+
+/// Installed or not, with the version, and what Enter runs.
+fn install_row(app: &App, h: Harness) -> Row {
+    use crate::agent_install::{self as ai, Plan};
+    let installed = app.derived.bins.get(&h).is_some_and(|b| b.is_some());
+    let plan = if installed {
+        Plan::Update
+    } else {
+        Plan::Install
+    };
+    let value = match (installed, app.versions.get(&h)) {
+        (false, _) => "not installed · install".to_string(),
+        (true, None) => "checking… · update".to_string(),
+        (true, Some(None)) => "no version given · update".to_string(),
+        (true, Some(Some(v))) => format!("{v} · update"),
+    };
+    button(
+        Id::InstallAgent(h),
+        "Installed",
+        value,
+        &format!(
+            "Enter shows the exact command and asks first. It runs in this terminal while the dashboard steps aside, then cswap checks `{} --version`. The command: {} · from {}",
+            h.spec().bins[0],
+            ai::command_text(h, &plan),
+            ai::installer(h).source
+        ),
+    )
 }
 
 /// What a shell's row means, and what enter does to it.
@@ -528,6 +559,12 @@ pub fn change(app: &mut App, dir: i32) {
         Id::Shims => {
             if dir == 0 {
                 app.shims_menu();
+            }
+            return;
+        }
+        Id::InstallAgent(h) => {
+            if dir == 0 {
+                app.install_agent_ask(h);
             }
             return;
         }

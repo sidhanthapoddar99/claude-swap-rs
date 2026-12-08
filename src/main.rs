@@ -11,6 +11,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::process::ExitCode;
 
 mod agent_info;
+mod agent_install;
 mod cli;
 mod fsx;
 mod harness;
@@ -30,8 +31,10 @@ mod picker;
 mod platform;
 mod refresh;
 mod sessions;
+mod setup;
 mod shell;
 mod shim;
+mod skill;
 mod store;
 mod suggest;
 mod sync;
@@ -89,6 +92,36 @@ enum InstructionsCmd {
     },
     /// Bring the main file back from its backup copy
     Restore,
+    /// cswap's own short section in the main file: on, off or update
+    #[command(
+        after_help = "Examples:\n  cswap instructions section           where it stands, and the text it adds\n  cswap instructions section on        add it at the end of the main file\n  cswap instructions section update    bring it up to date after a cswap update\n  cswap instructions section off       take it out again\n\nThe section tells agents what cswap is and how to use it. It sits between\n<!-- cswap:begin … --> and <!-- cswap:end -->, and it is the only text cswap\never writes into the main file. Off until you turn it on. The main file is\nkept in ~/.cswap/parked/instructions/ before each change."
+    )]
+    Section {
+        #[command(subcommand)]
+        what: Option<SectionCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SectionCmd {
+    /// Add the section, or bring it up to date
+    On,
+    /// Take the section out
+    Off,
+    /// Bring the section up to date, when it is on
+    Update,
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Link the skill into each installed agent's skills folder
+    Install {
+        /// Do not ask first
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Remove the links cswap made
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -366,7 +399,7 @@ enum Cmd {
 
     /// One instruction file for every agent
     #[command(
-        after_help = "Examples:\n  cswap instructions                 the main file and who reads it\n  cswap instructions setup           copy ~/.claude/CLAUDE.md to ~/.cswap/instructions.md and link the agents to it\n  cswap instructions sync            link every agent in one go, making what is missing\n  cswap instructions unshare codex   Codex keeps a copy of its own\n  cswap instructions share codex     Codex reads the main file again\n  cswap instructions share agy --create   make ~/.gemini first, when Antigravity has not run yet\n  cswap instructions repair          put back links that a tool saved over\n  cswap instructions take claude     make Claude's own copy the main file\n  cswap instructions restore         bring the main file back from its backup\n\nThe main file is ~/.cswap/instructions.md. Each agent that shares it reads it\nthrough a link: ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/AGENTS.md.\nGrok reads Claude's. A file in the way is moved to ~/.cswap/parked/instructions/,\nnever deleted. ~/.cswap/instructions.backup.md follows the main file.\nAn agent's folder is made only for an agent that is installed."
+        after_help = "Examples:\n  cswap instructions                 the main file and who reads it\n  cswap instructions setup           copy ~/.claude/CLAUDE.md to ~/.cswap/instructions.md and link the agents to it\n  cswap instructions sync            link every agent in one go, making what is missing\n  cswap instructions unshare codex   Codex keeps a copy of its own\n  cswap instructions share codex     Codex reads the main file again\n  cswap instructions share agy --create   make ~/.gemini first, when Antigravity has not run yet\n  cswap instructions repair          put back links that a tool saved over\n  cswap instructions take claude     make Claude's own copy the main file\n  cswap instructions restore         bring the main file back from its backup\n  cswap instructions section on      add cswap's own short section to it\n\nThe main file is ~/.cswap/instructions.md. Each agent that shares it reads it\nthrough a link: ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/AGENTS.md.\nGrok reads Claude's. A file in the way is moved to ~/.cswap/parked/instructions/,\nnever deleted. ~/.cswap/instructions.backup.md follows the main file.\nAn agent's folder is made only for an agent that is installed. cswap never\nedits the text, except its own marked section when you turn it on."
     )]
     Instructions {
         #[command(subcommand)]
@@ -397,14 +430,57 @@ enum Cmd {
         what: Option<ShimsCmd>,
     },
 
-    /// Undo what cswap wrote outside ~/.cswap: shims and shell lines
+    /// Undo what cswap wrote outside ~/.cswap: shims, shell lines, skill links
     #[command(
-        after_help = "Removes the PATH shims with their lines in your login files, and the cswap\nline in your shells' rc files. It then prints the two commands that delete\nthe binary and ~/.cswap. It does not run them: that folder holds your logins."
+        after_help = "Removes the PATH shims with their lines in your login files, the cswap\nline in your shells' rc files and the links to the cswap skill. It then prints\nthe two commands that delete the binary and ~/.cswap. It does not run them: that folder holds your logins."
     )]
     Uninstall {
         /// Do not ask first
         #[arg(short, long)]
         yes: bool,
+    },
+
+    /// The guided part of an install: shells, agents, shims, the skill
+    #[command(
+        after_help = "Examples:\n  cswap setup                    ask about each step\n  cswap setup --yes              take every recommended answer\n  cswap setup --server           the same, for a machine with no screen\n  cswap setup --yes --agents claude,codex   also install these agents\n\nThe installers run it after they put the binary in place. It wires your\nshells (one line in each rc file), offers the missing agents with their\nvendors' own installers, offers PATH shims (recommended when herdr is here)\nand links the cswap skill for your agents. It ends with what changed.\n`cswap uninstall` undoes all of it except the agents it installed.\nSafe to run again: what is done already is left alone."
+    )]
+    Setup {
+        /// Take every recommended answer without asking
+        #[arg(short, long)]
+        yes: bool,
+        /// --yes for a headless machine: no dashboard hints
+        #[arg(long)]
+        server: bool,
+        /// Leave the shells' rc files alone
+        #[arg(long)]
+        no_shell: bool,
+        /// Install these agents when missing: claude,codex,agy,grok
+        #[arg(long, value_name = "LIST")]
+        agents: Vec<String>,
+        /// PowerShell's profile; the Windows installer passes it
+        #[arg(long, hide = true)]
+        profile: Option<std::path::PathBuf>,
+    },
+
+    /// Install or update an agent with its vendor's own installer
+    #[command(
+        after_help = "Examples:\n  cswap install-agent            each agent, installed or not, with its version\n  cswap install-agent claude     install Claude Code, or update it\n  cswap install-agent codex -y   without asking\n\nIt shows the exact command and asks first. A missing agent gets its vendor's\ninstaller (Claude Code: curl -fsSL https://claude.ai/install.sh | bash).\nAn installed one gets its own update command, such as `claude update`.\nThe command runs in this terminal, then cswap checks `<agent> --version`."
+    )]
+    InstallAgent {
+        /// claude, codex, agy or grok; every agent's state when left out
+        agent: Option<String>,
+        /// Do not ask first
+        #[arg(short, long)]
+        yes: bool,
+    },
+
+    /// The cswap skill for your agents: where it is linked
+    #[command(
+        after_help = "Examples:\n  cswap skill              where it is linked\n  cswap skill install      link it for every installed agent, after asking\n  cswap skill remove       remove the links again\n\nThe skill teaches an agent when and how to use cswap, and how to install it.\ncswap keeps it in ~/.cswap/skills/cswap; each agent gets a link to that folder:\n~/.claude/skills/cswap (Claude Code), ~/.agents/skills/cswap (Codex, Grok)\nand ~/.gemini/config/skills/cswap (Antigravity). Anything else already\ncalled cswap there is left alone."
+    )]
+    Skill {
+        #[command(subcommand)]
+        what: Option<SkillCmd>,
     },
 
     /// Install the latest release
@@ -506,7 +582,7 @@ fn help(p: &Paint) -> String {
                 ),
                 (
                     "instructions",
-                    "one instruction file for every agent (setup, share, repair)",
+                    "one instruction file for every agent (setup, share, section)",
                 ),
                 ("doctor", "check for problems"),
                 ("migrate", "move the profiles of cswap 0.6 into ~/.cswap"),
@@ -515,6 +591,15 @@ fn help(p: &Paint) -> String {
         (
             "SETUP",
             &[
+                (
+                    "setup [--yes|--server]",
+                    "guided setup: shells, agents, shims, the skill",
+                ),
+                (
+                    "install-agent [agent]",
+                    "install or update an agent with its vendor's installer",
+                ),
+                ("skill [install|remove]", "the cswap skill for your agents"),
                 (
                     "shell-init <shell>",
                     "print shell integration: bash, zsh, fish, powershell",
@@ -526,7 +611,7 @@ fn help(p: &Paint) -> String {
                 ),
                 (
                     "uninstall",
-                    "undo the shims and the lines in your shell files",
+                    "undo the shims, the shell lines and the skill links",
                 ),
                 (
                     "herdr switch <t> <acct>",
@@ -650,6 +735,7 @@ fn run() -> Result<ExitCode> {
             | Cmd::Start { .. }
             | Cmd::Dashboard { .. }
             | Cmd::Update { .. }
+            | Cmd::Setup { .. }
             | Cmd::Ps { json: true }
             | Cmd::List { json: true }
             | Cmd::Root { json: true }
@@ -752,7 +838,38 @@ fn run() -> Result<ExitCode> {
             Some(InstructionsCmd::Repair { agent }) => cli::instructions_repair(agent.as_deref())?,
             Some(InstructionsCmd::Take { agent }) => cli::instructions_take(&agent)?,
             Some(InstructionsCmd::Restore) => cli::instructions_restore()?,
+            Some(InstructionsCmd::Section { what }) => match what {
+                None => cli::instructions_section_status()?,
+                Some(SectionCmd::On) => cli::instructions_section(true, false)?,
+                Some(SectionCmd::Off) => cli::instructions_section(false, false)?,
+                Some(SectionCmd::Update) => cli::instructions_section(true, true)?,
+            },
         },
+        Cmd::Setup {
+            yes,
+            server,
+            no_shell,
+            agents,
+            profile,
+        } => setup::run(setup::Options {
+            yes,
+            server,
+            no_shell,
+            agents,
+            profile,
+        })?,
+        Cmd::InstallAgent { agent: None, .. } => agent_install::list_cmd()?,
+        Cmd::InstallAgent {
+            agent: Some(agent),
+            yes,
+        } => agent_install::install_cmd(&agent, yes, cli::confirm)?,
+        Cmd::Skill { what: None } => skill::status_cmd()?,
+        Cmd::Skill {
+            what: Some(SkillCmd::Install { yes }),
+        } => skill::install_cmd(yes, cli::confirm)?,
+        Cmd::Skill {
+            what: Some(SkillCmd::Remove),
+        } => skill::remove_cmd()?,
         Cmd::Doctor => ok = cli::doctor()?,
         Cmd::Migrate => migrate::run()?,
         Cmd::ShellInit { shell } => cli::shell_init(&shell)?,

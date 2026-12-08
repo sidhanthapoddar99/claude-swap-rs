@@ -3,7 +3,8 @@
 //! The main file is `~/.cswap/instructions.md`. Each agent that shares it
 //! reads it through a link at its own instruction file; accounts follow
 //! their agent's file through sync. The page shows the file and who reads
-//! it. It never edits the text.
+//! it. It never edits the text, except cswap's own marked section, which a
+//! switch on the page turns on and off.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -23,6 +24,8 @@ use crate::tui::widgets::{card, card_note, fit, truncate, width, Hits};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     Main,
+    /// cswap's own section in the main file: the switch.
+    Section,
     Agent(Harness),
     /// An account, by key, under its agent.
     Account(String),
@@ -32,6 +35,9 @@ pub enum Row {
 pub fn rows(app: &App) -> Vec<Row> {
     let s = &app.derived.instructions;
     let mut out = vec![Row::Main];
+    if s.main.is_some() {
+        out.push(Row::Section);
+    }
     for a in &s.agents {
         out.push(Row::Agent(a.harness));
         if s.main.is_some() {
@@ -123,6 +129,20 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                     "not set up".to_string(),
                 ),
             },
+            Row::Section => {
+                let (glyph, color, state) = match section(app) {
+                    Ok(ins::Section::On { current: true }) => (DOT, t.ok(), "on"),
+                    Ok(ins::Section::On { current: false }) => (WARN, t.warn(), "out of date"),
+                    Ok(ins::Section::Off) => (RING, t.faint(), "off"),
+                    Err(_) => (WARN, t.bad(), "broken markers"),
+                };
+                (
+                    " cswap section".to_string(),
+                    glyph,
+                    color,
+                    state.to_string(),
+                )
+            }
             Row::Agent(h) => {
                 let Some(a) = s.agent(*h) else { continue };
                 let state = match (has_main, a.path.as_deref()) {
@@ -174,6 +194,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
 
     match &rows[sel] {
         Row::Main => main_pane(f, right, app),
+        Row::Section => section_pane(f, right, app),
         Row::Agent(h) => {
             if let Some(a) = s.agent(*h) {
                 agent_pane(f, right, app, a);
@@ -315,6 +336,41 @@ fn main_pane(f: &mut Frame, area: Rect, app: &App) {
         )),
         foot,
     );
+}
+
+/// Where cswap's own block stands in the main file.
+fn section(app: &App) -> anyhow::Result<ins::Section> {
+    ins::section_state(app.derived.instructions_text.as_deref().unwrap_or(""))
+}
+
+fn section_pane(f: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
+    let inner = card(f, area, "cswap section", t, None);
+    let text = |s: &str| Line::from(Span::styled(s.to_string(), t.s_text()));
+    let mut lines = vec![
+        text("A short block that tells your agents what cswap is and how to use it."),
+        text("It sits between <!-- cswap:begin … --> and <!-- cswap:end --> in the main file. It is the only text cswap writes there, and only while it is on."),
+        Line::default(),
+    ];
+    let (state, hint) = match section(app) {
+        Ok(ins::Section::Off) => ("Off.", "⏎ add it at the end of the main file"),
+        Ok(ins::Section::On { current: true }) => ("On.", "⏎ take it out"),
+        Ok(ins::Section::On { current: false }) => (
+            "On, from another cswap version.",
+            "⏎ bring it up to date, or take it out",
+        ),
+        Err(_) => (
+            "Its markers are broken, so cswap cannot tell which text is its own.",
+            "Fix them by hand in your editor.",
+        ),
+    };
+    lines.push(text(state));
+    lines.push(Line::from(Span::styled(hint.to_string(), t.s_faint())));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner.width as usize),
+        t.s_faint(),
+    )));
+    with_preview(f, inner, app, lines, &ins::section_text());
 }
 
 fn agent_pane(f: &mut Frame, area: Rect, app: &App, a: &Agent) {

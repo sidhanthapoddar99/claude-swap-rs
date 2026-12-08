@@ -61,8 +61,9 @@ pub fn rc_file(shell: &str) -> Option<PathBuf> {
                 .join("fish")
                 .join("config.fish"),
         ),
-        // PowerShell's profile moves with its version and the host program.
-        _ => None,
+        // PowerShell's profile moves with its version and the host program,
+        // so it is known only when the Windows installer told cswap.
+        _ => Settings::load().ok()?.powershell_profile,
     }
 }
 
@@ -83,6 +84,10 @@ pub fn line(shell: &str) -> String {
 fn guarded_line(shell: &str) -> String {
     match canon(shell) {
         Some("fish") => format!("type -q cswap; and {}", line(shell)),
+        Some("powershell") => format!(
+            "if (Get-Command cswap -ErrorAction SilentlyContinue) {{ {} }}",
+            line(shell)
+        ),
         _ => format!("command -v cswap >/dev/null 2>&1 && {}", line(shell)),
     }
 }
@@ -197,16 +202,25 @@ pub fn set_chosen(shell: &str, agents: &[Harness]) -> Result<Saved> {
     Settings::update(|s| {
         s.shells.insert(name.to_string(), ids);
     })?;
-    let mut saved = Saved::default();
     if agents.is_empty() {
-        return Ok(saved);
+        return Ok(Saved::default());
     }
+    wire(name)
+}
+
+/// Make sure the shell's rc file loads cswap, without touching which agents
+/// it wraps: a shell with no list of its own wraps every installed agent.
+pub fn wire(shell: &str) -> Result<Saved> {
+    let name = canon(shell).with_context(|| {
+        format!("'{shell}' is not a shell cswap knows. Use bash, zsh, fish or powershell")
+    })?;
+    let mut saved = Saved::default();
     match rc_file(name) {
         None => saved.by_hand = Some(line(name)),
         Some(rc) if loaded(name) != Some(true) => {
             add_line(&rc, name).with_context(|| {
                 format!(
-                    "the list is saved, but {} could not be written. Add this line to it by hand: {}",
+                    "cannot write {}. Add this line to it by hand: {}",
                     paths::tilde(&rc),
                     line(name)
                 )

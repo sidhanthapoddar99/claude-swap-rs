@@ -12,8 +12,12 @@
 //!   `~/.cswap/parked/instructions/<time>/`, even when its text is the same
 //!   as the main file's, so the original is always kept.
 //! - cswap writes the main file only when it is set up, when you make an
-//!   agent's copy the main one, and when it is restored from the backup.
-//!   Each of those first parks the main file it replaces.
+//!   agent's copy the main one, when it is restored from the backup, and
+//!   when you turn its own section on or off. Each of those first parks the
+//!   main file it replaces.
+//! - That section is the only text cswap writes into the main file: a block
+//!   between `<!-- cswap:begin … -->` and `<!-- cswap:end -->`, off until you
+//!   turn it on. Everything outside the markers is left as it is.
 //! - A second copy, `instructions.backup.md`, follows the main file, so the
 //!   agents can be given their instructions back if the main file is lost.
 //! - An agent's folder is made only for an agent that is installed. An empty
@@ -734,6 +738,17 @@ pub fn unshare(h: Harness) -> Result<()> {
     })
 }
 
+/// Keep a copy of the main file as it is now, before cswap writes it.
+fn park_main(stamp: &str, done: &mut Done) -> Result<()> {
+    let main = main_file();
+    let dir = park_dir(stamp);
+    fsx::private_dir(&dir)?;
+    let kept = dir.join("instructions.md");
+    fs::copy(&main, &kept).with_context(|| format!("cannot keep a copy of {}", main.display()))?;
+    done.parked.push((main, kept));
+    Ok(())
+}
+
 /// Make an agent's own copy the main file, then link it back. The old main
 /// file is parked first.
 pub fn take(h: Harness) -> Result<Done> {
@@ -751,16 +766,147 @@ pub fn take(h: Harness) -> Result<Done> {
         let stamp = stamp();
         let mut done = Done::default();
         let main = main_file();
-        let dir = park_dir(&stamp);
-        fsx::private_dir(&dir)?;
-        let kept = dir.join("instructions.md");
-        fs::copy(&main, &kept)?;
-        done.parked.push((main.clone(), kept));
+        park_main(&stamp, &mut done)?;
         fsx::write_private(&main, &text)?;
         fsx::write_private(&backup_file(), &text)?;
         link_agent(h, &stamp, &mut done)?;
         set_share(h, true)?;
         Ok(done)
+    })
+}
+
+// ------------------------------------------------------- the cswap section
+
+/// The first words of the line that opens cswap's own block in the main
+/// file. The rest of that line is a note for whoever reads the file.
+pub const SECTION_BEGIN: &str = "<!-- cswap:begin";
+pub const SECTION_END: &str = "<!-- cswap:end -->";
+
+/// The block cswap writes, markers included. It is the only text cswap ever
+/// puts into the main file, and only when it is turned on.
+pub fn section_text() -> String {
+    format!(
+        "{SECTION_BEGIN} (managed by cswap; `cswap instructions section off` removes it) -->
+## cswap
+
+- cswap keeps several logins (\"accounts\") for each coding agent: claude, codex, agy and grok.
+- Before you use it, run `cswap agent-info`: a short guide written for agents.
+- Start another agent as `cswap <agent>`, such as `cswap claude \"<task>\"`, not by its bare name.
+- Pick the account with `--cswap=<name>`, or `--cswap=auto` for the one with the most room.
+- `echo \"$CSWAP_ACCOUNT\"` names the account you run on; `cswap list --json` lists them all.
+- In herdr, put cswap in front: `hc run --bg --name w1 cswap claude \"<task>\"`.
+- Leave changes to the user: add, login, remove, rename, use, shims, update, uninstall.
+- Never read or print files under `~/.cswap/accounts/`: they hold logins.
+{SECTION_END}
+"
+    )
+}
+
+/// Where cswap's block stands in a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Section {
+    Off,
+    /// The block is there. `current`: it holds this cswap's text.
+    On {
+        current: bool,
+    },
+}
+
+/// The lines the block spans, begin and end marker included.
+fn section_span(text: &str) -> Result<Option<(usize, usize)>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let begins: Vec<usize> = (0..lines.len())
+        .filter(|i| lines[*i].trim_start().starts_with(SECTION_BEGIN))
+        .collect();
+    let ends: Vec<usize> = (0..lines.len())
+        .filter(|i| lines[*i].trim() == SECTION_END)
+        .collect();
+    match (begins.as_slice(), ends.as_slice()) {
+        ([], []) => Ok(None),
+        ([b], [e]) if b < e => Ok(Some((*b, *e))),
+        _ => bail!(
+            "the cswap markers in the main file are not one begin line followed by one end line, so cswap cannot tell which text is its own. Fix them by hand: {SECTION_BEGIN} … {SECTION_END}"
+        ),
+    }
+}
+
+/// Where the block stands in `text`. An error when its markers are broken.
+pub fn section_state(text: &str) -> Result<Section> {
+    let Some((b, e)) = section_span(text)? else {
+        return Ok(Section::Off);
+    };
+    let block: Vec<&str> = text.lines().skip(b).take(e - b + 1).collect();
+    let ours: Vec<String> = section_text().lines().map(str::to_string).collect();
+    Ok(Section::On {
+        current: block.iter().map(|l| l.to_string()).collect::<Vec<_>>() == ours,
+    })
+}
+
+/// `text` with the block put in (`on`) or taken out. A block already there
+/// is replaced where it is; a new one goes at the end, after a blank line.
+fn with_section(text: &str, on: bool) -> Result<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let block = section_text();
+    let mut out: Vec<String> = Vec::new();
+    match section_span(text)? {
+        Some((b, e)) => {
+            out.extend(lines[..b].iter().map(|l| l.to_string()));
+            if on {
+                out.extend(block.lines().map(str::to_string));
+            } else if out.last().is_some_and(|l| l.trim().is_empty()) {
+                // The blank line cswap put in front of it.
+                out.pop();
+            }
+            out.extend(lines[e + 1..].iter().map(|l| l.to_string()));
+        }
+        None if on => {
+            out.extend(lines.iter().map(|l| l.to_string()));
+            if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
+            out.extend(block.lines().map(str::to_string));
+        }
+        None => return Ok(text.to_string()),
+    }
+    let mut joined = out.join("\n");
+    if !joined.is_empty() {
+        joined.push('\n');
+    }
+    Ok(joined)
+}
+
+/// What a change to the block did.
+#[derive(Debug, Default)]
+pub struct SectionDone {
+    /// The file was already as asked; nothing was written.
+    pub unchanged: bool,
+    /// Where the main file as it was is kept.
+    pub parked: Option<PathBuf>,
+}
+
+/// Turn the block on (or bring it up to date), or take it out. The main file
+/// is parked first, as for every write cswap makes to it.
+pub fn set_section(on: bool) -> Result<SectionDone> {
+    fsx::with_lock(&paths::root(), || {
+        need_main()?;
+        let main = main_file();
+        let text = fs::read_to_string(&main)
+            .with_context(|| format!("cannot read {} as text", main.display()))?;
+        let next = with_section(&text, on)?;
+        if next == text {
+            return Ok(SectionDone {
+                unchanged: true,
+                parked: None,
+            });
+        }
+        let mut done = Done::default();
+        park_main(&stamp(), &mut done)?;
+        fsx::write_private(&main, next.as_bytes())?;
+        fsx::write_private(&backup_file(), next.as_bytes())?;
+        Ok(SectionDone {
+            unchanged: false,
+            parked: done.parked.into_iter().next().map(|(_, to)| to),
+        })
     })
 }
 
@@ -1032,6 +1178,49 @@ mod tests {
         let err = share(Harness::Agy, true).unwrap_err().to_string();
         assert!(err.contains("not installed"), "{err}");
         assert!(!Harness::Agy.native_dir().exists());
+    }
+
+    #[test]
+    fn the_cswap_section_goes_in_and_out_between_its_markers_only() {
+        let sb = Sandbox::new();
+        let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+        write(&claude, "# Mine\nkeep this\n");
+        assert!(set_section(true).is_err(), "no main file yet");
+        setup(&claude).unwrap();
+
+        let done = set_section(true).unwrap();
+        let text = read_main().unwrap();
+        assert!(
+            text.starts_with("# Mine\nkeep this\n\n<!-- cswap:begin"),
+            "{text}"
+        );
+        assert!(text.ends_with("<!-- cswap:end -->\n"), "{text}");
+        assert_eq!(section_state(&text).unwrap(), Section::On { current: true });
+        // The file as it was is kept, and the backup follows.
+        let kept = done.parked.unwrap();
+        assert_eq!(fs::read_to_string(kept).unwrap(), "# Mine\nkeep this\n");
+        assert_eq!(fs::read_to_string(backup_file()).unwrap(), text);
+        assert!(set_section(true).unwrap().unchanged);
+
+        // An old block is replaced in place; the user's text after it stays.
+        let old = text.replace("agent-info", "old-info") + "after\n";
+        fs::write(main_file(), &old).unwrap();
+        assert_eq!(section_state(&old).unwrap(), Section::On { current: false });
+        set_section(true).unwrap();
+        let text = read_main().unwrap();
+        assert!(
+            text.contains("agent-info") && text.ends_with("-->\nafter\n"),
+            "{text}"
+        );
+
+        set_section(false).unwrap();
+        assert_eq!(read_main().unwrap(), "# Mine\nkeep this\nafter\n");
+
+        // Markers cswap cannot be sure of are an error, and nothing changes.
+        let broken = format!("{SECTION_BEGIN} -->\nno end\n");
+        fs::write(main_file(), &broken).unwrap();
+        assert!(set_section(false).is_err());
+        assert_eq!(read_main().unwrap(), broken);
     }
 
     #[test]

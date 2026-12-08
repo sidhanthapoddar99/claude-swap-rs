@@ -2487,3 +2487,86 @@ fn instructions_sync_links_every_installed_agent_and_makes_a_missing_folder() {
     let out = env.ok(&["instructions", "sync"]);
     assert!(out.contains("Nothing to do"), "{out}");
 }
+
+// ---------------------------------------------------------- setup and skill
+
+#[test]
+fn setup_yes_wires_the_shell_links_the_skill_and_uninstall_undoes_it() {
+    let env = Env::new();
+    // No herdr here, so shims are offered but not recommended.
+    let out = env.ok(&["setup", "--yes"]);
+    let rc = env.home().join(".bashrc");
+    let text = fs::read_to_string(&rc).unwrap();
+    assert!(text.contains("cswap shell-init bash"), "{text}");
+    assert!(!env.cswap_home().join("shims").exists(), "{out}");
+    let claude = env.home().join(".claude/skills/cswap");
+    let agents = env.home().join(".agents/skills/cswap");
+    for link in [&claude, &agents] {
+        assert_eq!(
+            fs::read_link(link).unwrap(),
+            env.cswap_home().join("skills/cswap"),
+            "{out}"
+        );
+    }
+    assert!(claude.join("SKILL.md").is_file());
+    // Antigravity and Grok are missing and were offered, not installed.
+    assert!(out.contains("antigravity.google/cli/install.sh"), "{out}");
+    assert!(out.contains("cswap uninstall"), "{out}");
+    assert!(
+        out.contains("cswap                   open the dashboard"),
+        "{out}"
+    );
+
+    // A second run has nothing to change.
+    let again = env.ok(&["setup", "--server"]);
+    assert!(again.contains("Nothing needed changing"), "{again}");
+    assert!(!again.contains("open the dashboard"), "{again}");
+
+    env.ok(&["uninstall", "-y"]);
+    assert!(!fs::read_to_string(&rc).unwrap().contains("cswap"));
+    assert!(fs::symlink_metadata(&claude).is_err());
+    assert!(fs::symlink_metadata(&agents).is_err());
+    // Without a terminal and without --yes, setup changes nothing.
+    assert!(env.fails(&["setup"]).contains("--yes"));
+}
+
+#[test]
+fn install_agent_runs_the_installer_shown_and_checks_the_version() {
+    let env = Env::new();
+    // A stand-in for xAI's installer: it drops a `grok` that knows its version.
+    let grok = env.home().join("bin/grok");
+    let installer = format!(
+        "printf '#!/bin/sh\\necho \"grok 9.9.9\"\\n' > {g} && chmod +x {g}",
+        g = grok.display()
+    );
+    let listed = env.ok(&["install-agent"]);
+    assert!(listed.contains("x.ai/cli/unified/install.sh"), "{listed}");
+
+    // Asked without a terminal and without -y: nothing runs.
+    let out = env
+        .cmd(&["install-agent", "grok"])
+        .env("CSWAP_INSTALL_GROK", &installer)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!grok.exists());
+
+    let out = env
+        .cmd(&["install-agent", "grok", "--yes"])
+        .env("CSWAP_INSTALL_GROK", &installer)
+        .output()
+        .unwrap();
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(
+        stdout.contains(&installer),
+        "the command is shown: {stdout}"
+    );
+    assert!(
+        stdout.contains("Grok Build is ready: grok 9.9.9"),
+        "{stdout}"
+    );
+
+    // Installed now, so the plan is its own update command.
+    assert!(env.ok(&["install-agent"]).contains("grok update"));
+}

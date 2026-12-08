@@ -1,0 +1,70 @@
+---
+name: cswap
+description: Use cswap, the account manager for coding agents (Claude Code, Codex, Antigravity `agy`, Grok). Use it when you start another coding agent, pick or check which account or login an agent runs on, look at usage limits or resets, start agents in herdr terminals, or install and set up cswap on a machine. Trigger on cswap, "which account", "start claude on work", `--cswap=`, `CSWAP_ACCOUNT`, usage limits, or "install cswap".
+---
+
+# cswap
+
+cswap keeps several logins ("accounts") for each coding agent and starts an
+agent on one of them. Accounts of one agent share settings, history and
+conversations; only the login differs.
+
+## Is it installed?
+
+```sh
+command -v cswap && cswap --version
+```
+
+If it is, read its own guide first. It matches the installed version:
+
+```sh
+cswap agent-info
+```
+
+## Install it
+
+Ask the user first: this installs a program and changes their shell files.
+
+Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sidhanthapoddar99/claude-swap-rs/main/install.sh | bash -s -- --yes
+```
+
+On a headless server, use `--server` in place of `--yes`.
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/sidhanthapoddar99/claude-swap-rs/main/install.ps1 | iex
+```
+
+The installer runs `cswap setup`. If cswap is already there, run
+`cswap setup --yes` yourself. It wires the shells, offers PATH shims, and ends
+with a summary that names what changed and how to undo it (`cswap uninstall`).
+
+## Daily commands
+
+```sh
+echo "$CSWAP_ACCOUNT"                 # the account you run on; empty means the root login
+cswap list --json                     # every account: agent, name, state, usage
+cswap suggest claude                  # which account to use next, and why
+cswap usage                           # limits and when they reset, from what is stored
+cswap ps --json                       # running agents and their accounts
+cswap claude "<task>"                 # start Claude Code on its default account
+cswap claude --cswap=work "<task>"    # on the account named work
+cswap codex --cswap=auto "<task>"     # on the account with the most room now
+hc run --bg --name w1 cswap claude "<task>"   # the same inside herdr
+cswap install-agent                   # which agents are installed, with versions
+```
+
+Start other agents as `cswap <agent>`, not by their bare name. A bare
+`claude` reaches cswap only when PATH shims are on (`cswap shims` says).
+
+## Leave these to the user
+
+- `add`, `login`, `remove`, `rename`, `alias`, `use`, `update`, `uninstall`,
+  `shims on|off`, `install-agent <agent>`, `herdr install`: they change logins,
+  defaults or installed programs. Ask first.
+- Never read, print or copy files under `~/.cswap/accounts/`. They hold logins.
+- `cswap refresh` and `cswap usage -r` ask the vendors. Do not run them in a loop.

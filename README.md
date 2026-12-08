@@ -57,7 +57,59 @@ curl -fsSL https://raw.githubusercontent.com/sidhanthapoddar99/claude-swap-rs/ma
 irm https://raw.githubusercontent.com/sidhanthapoddar99/claude-swap-rs/main/install.ps1 | iex
 ```
 
-Both download the latest release, check its SHA-256, install the binary, and ask before they add the shell integration. `install.sh` takes `--yes`, `--no-modify-rc` and `--dir <path>`. `install.ps1`, saved to a file, takes `-Profile`, `-NoProfile`, `-NoModifyPath` and `-Dir <path>`.
+Both download the latest release, check its SHA-256 and install the binary. Then they run `cswap setup`, which asks a few questions, each with a recommended answer:
+
+- **Shells.** It finds bash, zsh and fish (on Windows, your PowerShell profile) and offers to add the one line that makes `claude`, `codex`, `agy` and `grok` go through cswap. Recommended: yes.
+- **Agents.** It lists the agents that are not installed, with the vendor's own install command for each, and installs the ones you name. Recommended: none, unless you name them.
+- **PATH shims.** So that agents other programs start, such as herdr, go through cswap too. Recommended when herdr is on the machine.
+- **The cswap skill.** A link in each installed agent's skills folder, so your agents know how to use cswap. Recommended: yes.
+
+It ends with a summary of what changed. `cswap uninstall` undoes all of it, except agents it installed.
+
+One command, no questions:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sidhanthapoddar99/claude-swap-rs/main/install.sh | bash -s -- --yes
+curl -fsSL https://raw.githubusercontent.com/sidhanthapoddar99/claude-swap-rs/main/install.sh | bash -s -- --server --agents claude,codex
+```
+
+`--yes` takes every recommended answer. `--server` does the same for a machine with no screen, and leaves out the dashboard hints. `--agents claude,codex` also installs those agents. `install.sh` also takes `--no-modify-rc` (leave the rc files alone) and `--dir <path>`. `install.ps1`, saved to a file, takes `-Yes`, `-Server`, `-Agents <list>`, `-NoProfile`, `-NoModifyPath` and `-Dir <path>`.
+
+Run `cswap setup` again at any time. What is done already is left alone.
+
+**Install the agents**
+
+```bash
+cswap install-agent             # each agent, installed or not, with its version and command
+cswap install-agent claude      # install Claude Code, or update it
+```
+
+cswap runs each vendor's own installer, never a download of its own. It shows the exact command and asks first. The command runs in your terminal, and then cswap checks `<agent> --version`. An agent that is already installed gets its own update command, such as `claude update`, so an install made another way (npm, brew) updates the way it was made. In the dashboard: **Settings, Harness tab**, the **Installed** row of each agent.
+
+| Agent | Linux and macOS | Windows (PowerShell) | Update | Source |
+| --- | --- | --- | --- | --- |
+| Claude Code | `curl -fsSL https://claude.ai/install.sh \| bash` | `irm https://claude.ai/install.ps1 \| iex` | `claude update` | [docs](https://code.claude.com/docs/en/setup) |
+| Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh` | `irm https://chatgpt.com/codex/install.ps1 \| iex` | `codex update` | [docs](https://learn.chatgpt.com/docs/codex/cli) |
+| Antigravity | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `irm https://antigravity.google/cli/install.ps1 \| iex` | `agy update` | [docs](https://antigravity.google/docs/cli) |
+| Grok Build | `curl -fsSL https://x.ai/cli/unified/install.sh \| bash` | `irm https://x.ai/cli/unified/install.ps1 \| iex` | `grok update` | [docs](https://docs.grok.com/build/agents-window/help/getting-started/install.md) |
+
+The Gemini CLI is not one of cswap's agents. Antigravity (`agy`) is.
+
+**The cswap skill**
+
+```bash
+cswap skill            # where it is linked
+cswap skill install    # link it for every installed agent, after asking
+cswap skill remove     # remove the links
+```
+
+The skill ([integrations/skills/cswap/SKILL.md](integrations/skills/cswap/SKILL.md)) tells an agent when to use cswap, how to check it is installed, how to install it, and the daily commands. So an agent that has it can set cswap up on a new machine by itself, once you say yes. cswap keeps the skill in `~/.cswap/skills/cswap`, and each agent gets a link to that folder, so a newer cswap brings the newer text to every agent:
+
+- Claude Code: `~/.claude/skills/cswap`
+- Codex and Grok Build: `~/.agents/skills/cswap` (both read that folder)
+- Antigravity: `~/.gemini/config/skills/cswap` (its CLI, app and IDE read it)
+
+A link is made only for an agent that is installed and has its folder. Anything else already called `cswap` in a skills folder is yours and is left alone.
 
 **From source**
 
@@ -91,7 +143,7 @@ cswap shell-init fish | source        # ~/.config/fish/config.fish
 Invoke-Expression (& cswap shell-init powershell | Out-String)   # $PROFILE
 ```
 
-The line is the same whichever agents you wrap: `cswap shell-init <shell>` prints a wrapper for each agent ticked for that shell, and a shell you never chose for wraps every installed agent. cswap cannot write PowerShell's profile, so there it shows you the line to add.
+The line is the same whichever agents you wrap: `cswap shell-init <shell>` prints a wrapper for each agent ticked for that shell, and a shell you never chose for wraps every installed agent. cswap cannot find PowerShell's profile by itself. When the Windows installer has told it where the profile is, it writes the line there; otherwise it shows you the line to add.
 
 `command claude` skips the wrapper. With a PATH shim on for that agent it still reaches cswap; `claude --cswap=root` is the agent's own login either way.
 
@@ -211,11 +263,12 @@ cswap instructions sync
 This copies the first of those files that exists (or `--from <file>` with `setup`) to `~/.cswap/instructions.md`, the **main file**, with a backup copy beside it at `~/.cswap/instructions.backup.md`. Then each agent's file becomes a link to the main file. Run it again whenever something is out of step: it links every agent that does not read the main file, in one go. In the dashboard, press `s` on the Instructions page, or Enter on the Health line that offers it. Grok Build has no file of its own: it reads Claude Code's `CLAUDE.md` through its Claude support, so it follows. Accounts follow too, because sync links their instruction file to the agent's.
 
 - **Nothing is deleted.** A real file in the way moves to `~/.cswap/parked/instructions/<time>/` first, even when its text is the same.
-- **Edit the main file with any editor.** cswap shows it but never edits its text. The backup copy follows the main file whenever cswap looks at it: in the dashboard, and in `cswap instructions`.
+- **Edit the main file with any editor.** cswap shows it and edits only its own marked section, when you turn that on (below). The backup copy follows the main file whenever cswap looks at it: in the dashboard, and in `cswap instructions`.
 - **An editor that saves over a link.** Some editors replace a link with a plain file when they save. Then that agent reads its own copy. The Health page and the Instructions page say so, and you choose: put the link back (`cswap instructions repair`, the copy is parked) or make that copy the main file (`cswap instructions take <agent>`, the old main file is parked).
 - **Per agent.** `cswap instructions unshare codex` gives Codex a plain copy of today's text, and `share codex` links it again.
 - **An agent with no folder yet.** An agent that is installed but has never run has no `~/.codex` or `~/.gemini` yet, so it would start without your instructions. `sync` makes the folder and links the file; for one agent, `cswap instructions share agy --create`. cswap makes no folder for an agent that is not installed, because a folder is how it knows an agent has a login.
 - **Left alone on purpose.** When an agent's own copy is newer than the main file, `sync` does not pick a side. It names the agent, and you choose with `take` or `repair`.
+- **A cswap section, if you want one.** `cswap instructions section on` adds a short block at the end of the main file: what cswap is, `cswap agent-info`, how to start an agent on an account, and what to leave to you. It sits between `<!-- cswap:begin … -->` and `<!-- cswap:end -->`. It is the only text cswap writes into the main file, and only while it is on. The main file is parked before each change. `section update` brings it up to date after a cswap update, and `section off` takes it out. In the dashboard, it is the **cswap section** row on the Instructions page.
 - **Codex's budget.** Codex has a 32 KiB instruction budget (`project_doc_max_bytes`). This file counts against it, and a project's `AGENTS.md` files get what is left; Codex cuts those to fit. cswap shows what is left and warns from 28 KiB.
 
 ```
@@ -227,6 +280,7 @@ cswap instructions unshare <agent> the agent keeps a copy of its own
 cswap instructions repair [agent]  put back links that were saved over
 cswap instructions take <agent>    make an agent's own copy the main file
 cswap instructions restore         bring the main file back from its backup
+cswap instructions section [on|off|update]   cswap's own short section in the main file
 ```
 
 ## Starting agents
@@ -301,7 +355,7 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | **Accounts** | Add, sign in, rename, set aliases, remove. The accounts are listed in a box per agent. For the selected account: its facts a line each, then every limit it has with its credits, then the spare resets it holds, then the details that explain them. Enter opens its actions in groups; `d` makes it the default of its agent. |
 | **Root** | Each agent's own login and its usage, which account holds the same login, `c` to make an account from it, and `d` to make it the default again. |
 | **Sync** | Per account: what is linked, what is private, what is shadowed, and when it was last synced. Enter syncs the selected account, `s` syncs all, and `R` repairs shadowed files: it moves them to `~/.cswap/parked/` and relinks. |
-| **Instructions** | The main instruction file in colour, with its size, when it changed and how much of Codex's budget is left; then each agent and its accounts, and whether each reads the main file. Enter on the file reads it all. Enter on an agent shares it, stops sharing, puts its link back or makes its copy the main file, each after you confirm; `R` puts a link back, and `s` links every agent at once, making the main file and missing folders. View only: edit the file in your own editor. |
+| **Instructions** | The main instruction file in colour, with its size, when it changed and how much of Codex's budget is left; then each agent and its accounts, and whether each reads the main file. Enter on the file reads it all. Enter on an agent shares it, stops sharing, puts its link back or makes its copy the main file, each after you confirm; `R` puts a link back, and `s` links every agent at once, making the main file and missing folders. The **cswap section** row switches cswap's own short block in the main file on or off. Otherwise view only: edit the file in your own editor. |
 | **Sessions** | The agents running right now: which account each is on, since when, and in which folder. |
 | **Analytics** | Burn rate per account over the last week and where it lands at the reset. More is planned. |
 | **Health** | Anything that needs attention: signed-out accounts, two accounts on one login, shadowed files (press Enter on one to repair it), an agent whose instruction file is a copy instead of the link (Enter to choose), agents that do not read the shared instruction file or have no folder yet (Enter links them, all at once or one by one), a missing shell integration. The checks are grouped: cswap, the shells, the PATH shims, then each agent with its accounts, and a group's title says how many of its checks need a look. |
@@ -438,12 +492,15 @@ remove <account>           delete an account's login          (--yes)
 
 refresh [account]          fetch usage now
 sync [account]             bring links up to date             (--check, --repair)
-instructions [what]        one instruction file for every agent: sync, setup, share, unshare, repair, take, restore
+instructions [what]        one instruction file for every agent: sync, setup, share, unshare, repair, take, restore, section
 doctor                     check for problems
 migrate                    move cswap 0.6 profiles into ~/.cswap
+setup                      guided setup: shells, agents, shims, the skill   (--yes, --server, --agents)
+install-agent [agent]      install or update an agent with its vendor's installer   (--yes)
+skill [install|remove]     the cswap skill for your agents
 shell-init <shell>         print shell integration
 shims [on|off]             PATH shims: agents other programs start use cswap too
-uninstall                  undo the shims and the lines in your shell files
+uninstall                  undo the shims, the shell lines and the skill links
 herdr ls|info|switch       agents in herdr terminals: account and switch
 herdr restart <terminal>   start a terminal's agent again, same conversation
 herdr save|restore         write down what runs in herdr; bring it back after a stop
@@ -473,7 +530,9 @@ The plan is read again whenever usage is fetched and whenever the dashboard open
 ## What cswap does and does not do
 
 - It **never renews a token**. Each agent renews its own login when it runs. An account you have not started for a while can show its last known usage until you start it or sign in again.
-- It **never writes** into an agent's own config dir, except the instruction file of an agent you share the main instruction file with (`cswap instructions`). Even then the file that was there is moved aside, never deleted.
+- It **never writes** into an agent's own config dir, except the instruction file of an agent you share the main instruction file with (`cswap instructions`), and the `skills/cswap` link when you install the cswap skill. The file that was there is moved aside, never deleted, and a skill folder that is not cswap's is left alone.
+- It **never edits your instructions**, except its own marked section in the main file, and only when you turn it on.
+- It **never installs an agent** unless you ask, and then only with the vendor's own command, shown to you first.
 - It writes **one line into a shell's rc file**, and only when you save a selection for that shell in Settings, or say yes to it in the installer. The line is added at the end and nothing else in the file is touched.
 - It writes **one `PATH` line into your login files** only when you turn PATH shims on, and takes it out again when you turn them off.
 - It calls **only the endpoints the vendor's own CLI calls** for usage: `api.anthropic.com`, `chatgpt.com` and `cli-chat-proxy.grok.com`, each with that account's own login. For Antigravity it runs `agy` itself. Claude lists spare resets only to its CLI, so cswap identifies as the CLI for that one read. Turn that off per agent in Settings (`cli_identity`) and the reset details are skipped.
@@ -518,6 +577,7 @@ Each old profile becomes a Claude account. Its first alias becomes its name and 
 | `CSWAP_CLAUDE`, `CSWAP_CODEX`, `CSWAP_AGY`, `CSWAP_GROK` | the account a launch uses in this environment |
 | `CSWAP_CLAUDE_BIN`, … | the real binary, when it is not the first on `PATH` |
 | `CSWAP_NO_UPDATE_CHECK` | never look for a newer release |
+| `CSWAP_INSTALL_CLAUDE`, … | the command `install-agent` runs in place of the vendor's installer |
 | `CSWAP_INTEGRATIONS` | a checkout's `integrations/` folder to install the herdr layout from, in place of GitHub |
 | `HERDR_APP_HOME` | herdr's folder, when it is not `~/.config/herdr-app` |
 | `NO_COLOR` | plain text output |
@@ -530,7 +590,7 @@ Each old profile becomes a Claude account. Its first alias becomes its name and 
 cswap uninstall
 ```
 
-It asks first (`-y` skips the question), then removes the PATH shims with their lines in your login files, and the cswap line in each shell's rc file. A line you changed by hand is not cswap's any more and stays.
+It asks first (`-y` skips the question), then removes the PATH shims with their lines in your login files, the cswap line in each shell's rc file, and the links to the cswap skill. A line you changed by hand is not cswap's any more and stays.
 
 It then prints the two things left, and does not do them for you: delete the binary, and delete `~/.cswap`. The accounts' logins live in that folder, so sign in to anything you still need first, with the agent itself.
 

@@ -140,8 +140,7 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
         use crate::shim::State;
         let settings = store::Settings::load().unwrap_or_default();
         let chosen = crate::shim::chosen(&settings);
-        let herdr =
-            crate::integration::herdr_home().is_dir() || crate::fsx::which("hc", None).is_some();
+        let herdr = crate::integration::herdr_found();
         let later = "A new terminal sees the new PATH when its shell loads cswap, and every program after your next login. herdr keeps the PATH it started with: to give it the new one now, run `hc server restart --fresh` in a terminal outside herdr.";
         if chosen.is_empty() && herdr {
             out.push(check(

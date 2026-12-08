@@ -56,6 +56,9 @@ pub struct Settings {
     /// Login files cswap made itself to hold the shims' `PATH` line, so
     /// turning shims off can remove them again.
     pub shim_files_made: Vec<std::path::PathBuf>,
+    /// PowerShell's profile, as the Windows installer found it. cswap cannot
+    /// name it by itself: it moves with the version and the host program.
+    pub powershell_profile: Option<std::path::PathBuf>,
 }
 
 impl Default for Settings {
@@ -76,6 +79,7 @@ impl Default for Settings {
             herdr_fix_path: true,
             shims: Vec::new(),
             shim_files_made: Vec::new(),
+            powershell_profile: None,
         }
     }
 }

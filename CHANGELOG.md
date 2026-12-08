@@ -3,6 +3,48 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.10.0
+
+### Guided setup
+
+- A new command, `cswap setup`, does the guided part of an install. `install.sh` and `install.ps1` run it once the binary is in place, so both installers share one set of steps.
+- It finds bash, zsh and fish, says which rc file it would change, and asks once whether to wire them. On Windows it writes your PowerShell profile, which the installer now passes along.
+- It lists the agents that are not installed, with the vendor's own install command for each, and installs the ones you name.
+- It offers PATH shims. They are recommended when herdr is on the machine, because herdr starts agents by their bare names.
+- It offers to link the cswap skill for your agents (below).
+- It ends with what changed, and the one command that undoes it: `cswap uninstall`.
+- `--yes` takes every recommended answer. `--server` does the same for a machine with no screen and leaves out the dashboard hints. `--agents claude,codex` installs those agents too. So one line installs everything: `curl … | bash -s -- --server --agents claude,codex`.
+- Without a terminal and without `--yes`, it changes nothing and says how to run it.
+- Run it again at any time. What is done already is left alone.
+
+### Install the agents from cswap
+
+- `cswap install-agent` lists each agent, whether it is installed, its version and the command cswap would run.
+- `cswap install-agent <agent>` shows the vendor's official install command, asks, runs it in your terminal, and then checks `<agent> --version`. An agent that is already installed gets its own update command instead, such as `claude update`.
+- The commands come from each vendor's docs: Claude Code, Codex, Antigravity and Grok Build all have a native installer for Linux, macOS and Windows. The README lists them with their sources.
+- In the dashboard, Settings › Harness has an **Installed** row for each agent, with its version. Enter shows the exact command and asks. The dashboard steps aside while it runs, the way it does for a sign-in.
+
+### A cswap section in your instructions
+
+- `cswap instructions section on` adds a short block at the end of `~/.cswap/instructions.md`: what cswap is, `cswap agent-info`, how to start an agent on an account, and what to leave to you.
+- It sits between `<!-- cswap:begin … -->` and `<!-- cswap:end -->` markers. `section update` brings it up to date, and `section off` takes it out. Nothing outside the markers changes.
+- It is off until you turn it on. It is the only text cswap writes into the main file. Before each change the main file is parked in `~/.cswap/parked/instructions/`, as for every other write.
+- When the markers are broken, cswap cannot tell which text is its own, so it changes nothing and says so.
+- The Instructions page has a **cswap section** row that switches it.
+- This changes the 1.8 rule "cswap never edits the text" to "cswap edits only its own marked block, and only when you turn it on".
+
+### A cswap skill for your agents
+
+- The skill, `integrations/skills/cswap/SKILL.md`, tells an agent when to use cswap, how to check that it is installed, how to install it, and the daily commands.
+- `cswap skill install` links it for each installed agent, after asking: `~/.claude/skills/cswap` for Claude Code, `~/.agents/skills/cswap` for Codex and Grok Build, and `~/.gemini/config/skills/cswap` for Antigravity. These are the folders each vendor's docs name.
+- Each link points at cswap's own copy in `~/.cswap/skills/cswap`, so a newer cswap brings the newer text to every agent.
+- Anything else already called `cswap` in a skills folder is left alone. `cswap skill remove` and `cswap uninstall` remove only the links cswap made.
+
+### Smaller changes
+
+- `install.ps1`'s `-Profile` switch no longer hides PowerShell's own `$PROFILE`. It is now an alias of `-AddProfile` and means the same as `-Yes`.
+- `cswap agent-info` lists the new commands among those to leave to the user.
+
 ## 1.9.0
 
 ### Link every agent in one go
