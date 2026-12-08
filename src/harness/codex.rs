@@ -270,14 +270,29 @@ fn window_label(kind: WindowKind, secs: i64) -> String {
     }
 }
 
-/// Both windows of one `rate_limit` object. Which one is the weekly window
-/// differs by plan, so each is classified by its own length. `name` marks a
-/// limit that covers one model or feature rather than the whole account.
+pub(crate) fn quota_window(pct: f64, secs: i64, reset: Option<i64>, name: Option<&str>) -> Window {
+    let base = WindowKind::from_secs(secs);
+    let (kind, label) = match name {
+        None => (base, window_label(base, secs)),
+        Some(n) if base == WindowKind::Weekly => (WindowKind::WeeklyScoped, n.to_string()),
+        Some(n) => (
+            WindowKind::Other,
+            format!("{n} {}", window_label(base, secs)),
+        ),
+    };
+    Window {
+        kind,
+        label,
+        used_pct: pct,
+        resets_at: reset.and_then(unix),
+        window_secs: (secs > 0).then_some(secs),
+    }
+}
+
+/// Both windows of one `rate_limit` object. Which one is weekly differs by plan.
 fn push_pair(out: &mut Vec<Window>, rl: &Value, name: Option<&str>) {
     for key in ["primary_window", "secondary_window"] {
-        let Some(w) = rl.get(key).filter(|w| w.is_object()) else {
-            continue;
-        };
+        let Some(w) = rl.get(key) else { continue };
         let Some(pct) = w.get("used_percent").and_then(Value::as_f64) else {
             continue;
         };
@@ -285,22 +300,12 @@ fn push_pair(out: &mut Vec<Window>, rl: &Value, name: Option<&str>) {
             .get("limit_window_seconds")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let base = WindowKind::from_secs(secs);
-        let (kind, label) = match name {
-            None => (base, window_label(base, secs)),
-            Some(n) if base == WindowKind::Weekly => (WindowKind::WeeklyScoped, n.to_string()),
-            Some(n) => (
-                WindowKind::Other,
-                format!("{n} {}", window_label(base, secs)),
-            ),
-        };
-        out.push(Window {
-            kind,
-            label,
-            used_pct: pct,
-            resets_at: w.get("reset_at").and_then(Value::as_i64).and_then(unix),
-            window_secs: (secs > 0).then_some(secs),
-        });
+        out.push(quota_window(
+            pct,
+            secs,
+            w.get("reset_at").and_then(Value::as_i64),
+            name,
+        ));
     }
 }
 
@@ -331,30 +336,30 @@ pub(crate) fn parse(body: &Value) -> Snapshot {
         )
     });
 
-    let credits = body.get("credits").and_then(|c| {
-        let has = c
-            .get("has_credits")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let unlimited = c.get("unlimited").and_then(Value::as_bool).unwrap_or(false);
-        // The balance is a decimal in a string.
-        let balance = c.get("balance").and_then(|b| match b {
-            Value::String(s) => s.parse::<f64>().ok(),
-            other => other.as_f64(),
-        });
-        (has || unlimited || balance.is_some_and(|b| b > 0.0)).then(|| Credits {
-            enabled: has || unlimited,
-            used: None,
-            limit: None,
-            balance,
-            unit: "credits".to_string(),
-            resets_at: None,
-        })
-    });
-
     let mut snapshot = Snapshot::new(windows);
-    snapshot.credits = credits;
+    snapshot.credits = body.get("credits").and_then(quota_credits);
     snapshot
+}
+
+pub(crate) fn quota_credits(c: &Value) -> Option<Credits> {
+    let has = c
+        .get("has_credits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unlimited = c.get("unlimited").and_then(Value::as_bool).unwrap_or(false);
+    // The balance is a decimal in a string.
+    let balance = c.get("balance").and_then(|b| match b {
+        Value::String(s) => s.parse::<f64>().ok().filter(|n| n.is_finite()),
+        other => other.as_f64(),
+    });
+    (has || unlimited || balance.is_some_and(|b| b > 0.0)).then(|| Credits {
+        enabled: has || unlimited,
+        used: None,
+        limit: None,
+        balance,
+        unit: "credits".to_string(),
+        resets_at: None,
+    })
 }
 
 /// The available reset credits, grouped by expiry so two grants that run out

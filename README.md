@@ -63,6 +63,7 @@ Both download the latest release, check its SHA-256 and install the binary. Then
 - **Agents.** It lists the agents that are not installed, with the vendor's own install command for each, and installs the ones you name. Recommended: none, unless you name them.
 - **PATH shims.** So that agents other programs start, such as herdr, go through cswap too. Recommended when herdr is on the machine.
 - **The cswap skill.** A link in each installed agent's skills folder, so your agents know how to use cswap. Recommended: yes.
+- **Background usage.** A scheduler that collects quota samples while the dashboard is closed. Recommended: yes.
 
 It ends with a summary of what changed. `cswap uninstall` undoes all of it, except agents it installed.
 
@@ -357,7 +358,7 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | **Sync** | Per account: what is linked, what is private, what is shadowed, and when it was last synced. Enter syncs the selected account, `s` syncs all, and `R` repairs shadowed files: it moves them to `~/.cswap/parked/` and relinks. |
 | **Instructions** | The main instruction file in colour, with its size, when it changed and how much of Codex's budget is left; then each agent and its accounts, and whether each reads the main file. Enter on the file reads it all. Enter on an agent shares it, stops sharing, puts its link back or makes its copy the main file, each after you confirm; `R` puts a link back, and `s` links every agent at once, making the main file and missing folders. The **cswap section** row switches cswap's own short block in the main file on or off. Otherwise view only: edit the file in your own editor. |
 | **Sessions** | The agents running right now: which account each is on, since when, and in which folder. |
-| **Analytics** | Burn rate per account over the last week and where it lands at the reset. More is planned. |
+| **Analytics** | Five tabs. **Overview**: this computer's tokens and API list value for 7 and 30 days, then each account's week, pace, last four cycles and this computer's share of the week. **Resets**: every weekly cycle of one account, what was used before each reset, early resets, and what 1% bought. **Tokens**: daily stacked bars over 7, 30 or 90 days, by model, account, agent or herdr space. **Spaces**: tokens and value by herdr space and project folder. **Activity**: a 12-month heatmap with streaks. Week percentages are the account's, from every computer on it; tokens and value are this computer's. A value with an unpriced model shows `?`, never a guess. Keys: Tab or `t` for the next tab, `r` for the range, `g` for the grouping, `R` to read the logs again. |
 | **Health** | Anything that needs attention: signed-out accounts, two accounts on one login, shadowed files (press Enter on one to repair it), an agent whose instruction file is a copy instead of the link (Enter to choose), agents that do not read the shared instruction file or have no folder yet (Enter links them, all at once or one by one), a missing shell integration. The checks are grouped: cswap, the shells, the PATH shims, then each agent with its accounts, and a group's title says how many of its checks need a look. |
 | **Integrations** | cswap inside other programs. One so far: the [herdr](#herdr) layout, with what it adds, whether it is installed, and Enter to install or show it. The files are fetched from GitHub only when you install. |
 | **Settings** | Use `t` and `T` to move between four tabs. General covers theme, refresh and updates. Harness lists account options by agent. Permissions holds folder trust, start mode and sandbox options. Shell shows which agents each shell wraps and lets you change them. |
@@ -380,6 +381,24 @@ Settings → General → Theme steps through six: `violet` (the one in the pictu
 ### Resets are view only
 
 cswap shows the resets an account holds and when they expire. It cannot spend one, and it never calls a vendor route that does. Spend a reset in the agent or on the vendor's site.
+
+### Background usage and reset history
+
+```sh
+cswap usage sample [--quiet] [--json]
+cswap usage service on
+cswap usage service off
+cswap usage service status
+cswap usage resets [account] [--json]
+```
+
+`usage sample` checks which signed-in accounts are due and fetches those accounts in one round. The dashboard and manual refreshes also save a sample whenever a fetch succeeds. Each sample holds the vendor's account-wide usage percentage, reset deadlines and credits where reported. It keeps every reported window, including model or feature limits.
+
+Settings → General → Usage sets the normal interval (15, 30 or 60 minutes, default 30), the near-reset interval (5, 10 or 15 minutes, default 10), and how far ahead of a weekly reset to use it (3, 6, 12 or 24 hours, default 6). The corresponding settings are `usage_sample_minutes`, `usage_near_reset_minutes` and `usage_near_reset_hours`. `history_days` defaults to 365. Samples live in `~/.cswap/usage/samples/`, and old history files are still read. The sampler also imports new rate-limit observations from Codex rollout logs when it can identify which account owns the session directory. It reports shared directories it skipped.
+
+`usage service on` starts a five-minute scheduler using a systemd user timer on Linux, a launchd agent on macOS, or a scheduled task on Windows. If the Linux user manager is unavailable, cswap prints a line for `crontab -e`. The Settings service row shows its state. Enter switches it on or off. `usage service status` also shows the last background sample.
+
+`usage resets` shows the time bounds for each detected reset and how much quota was used beforehand. It also shows each observed cycle's peak, last reading and sample count. A long gap makes a cycle incomplete. If a whole cycle passes between samples, its usage is unknown.
 
 ### Which account to use next
 
@@ -499,6 +518,9 @@ list                       every account and its state        (--json)
 root                       the agents' own logins             (--json)
 ps                         which agents are running, on which account
 usage [account]            usage limits and when they reset   (--refresh)
+usage sample               fetch due quota samples            (--quiet, --json)
+usage service on|off|status  manage background usage sampling
+usage resets [account]     observed quota resets and cycles   (--json)
 resets                     spare resets and what resets when
 suggest [agent]            which account to use next, and why
 
@@ -514,12 +536,12 @@ sync [account]             bring links up to date             (--check, --repair
 instructions [what]        one instruction file for every agent: sync, setup, share, unshare, repair, take, restore, section
 doctor                     check for problems
 migrate                    move cswap 0.6 profiles into ~/.cswap
-setup                      guided setup: shells, agents, shims, the skill   (--yes, --server, --agents)
+setup                      guided setup: shells, agents, shims, the skill, sampling
 install-agent [agent]      install or update an agent with its vendor's installer   (--yes)
 skill [install|remove]     the cswap skill for your agents
 shell-init <shell>         print shell integration
 shims [on|off]             PATH shims: agents other programs start use cswap too
-uninstall                  undo the shims, the shell lines and the skill links
+uninstall                  remove the usage service, shims, shell lines and skill links
 herdr ls|info|switch       agents in herdr terminals: account and switch
 herdr restart <terminal>   start a terminal's agent again, same conversation
 herdr sleep|wake <t>       stop an idle agent to free memory; wake it where it was
@@ -532,6 +554,37 @@ update                     install the latest release         (--check)
 
 `cswap -h` prints this with examples. `cswap <command> -h` explains one command.
 
+## Local tokens and API list value
+
+```bash
+cswap usage report
+cswap usage report --days 90 --by account
+cswap usage report --since 2026-12-01 --by space --json
+cswap usage scan
+cswap usage prices update
+```
+
+The report reads this computer's Claude Code, Codex, Antigravity and Grok
+Build logs. It shows token counts and the estimated value at API list prices.
+The estimate is separate from subscription limits and bills. The default
+range is 30 local calendar days, including today. Group by model, account, agent, space,
+project or day. JSON includes the days with usage, 365 activity days, streaks
+and the busiest day. Today's streak can still continue from yesterday.
+
+Some agents share their logs between accounts. cswap shows an unknown account
+when it lacks evidence of the login used. `cswap herdr save` records the
+conversation's space and tab. A conversation with no recorded space shows
+`—`. Usage that cannot be priced still counts toward token totals. The report
+lists the models with unpriced usage and shows what it could price. The
+report shows a skipped-record count if it finds broken lines in the logs.
+
+The report updates its private ledger in `~/.cswap/usage/`. `cswap usage scan`
+rebuilds it from the available logs. The report starts a weekly price refresh
+in the background. `cswap usage prices update` fetches prices on demand. The
+request downloads LiteLLM's public catalog without sending session or account
+data. `CSWAP_NO_UPDATE_CHECK=1` disables automatic refresh. `CSWAP_OFFLINE=1`
+disables network requests.
+
 ## What each agent reports
 
 | | Limits | Spare resets | Plan | Renewal date |
@@ -541,7 +594,7 @@ update                     install the latest release         (--check)
 | Grok Build | monthly credits | not reported | yes | not reported |
 | Antigravity | week and five hours per model group, through `agy /usage` | not reported | when reported by agy | not reported |
 
-Antigravity's fullest week is the headline bar. Auto-pick and suggestions use Gemini's weekly and five-hour limits when agy reports them. If agy only reports other groups, cswap uses the first group it lists. Gemini stays available when the Claude & GPT group reaches its limit. Analytics uses the same weekly quota as auto-pick and charts samples from that group.
+Antigravity's fullest week is the headline bar. Auto-pick and suggestions use Gemini's weekly and five-hour limits when agy reports them. If agy only reports other groups, cswap uses the first group it lists. Gemini stays available when the Claude & GPT group reaches its limit. Analytics uses the same weekly quota as auto-pick, and its Overview and Resets tabs chart samples from that group.
 
 Where the vendor does not report a renewal date or a reset, you can note it by hand on the Accounts page.
 
@@ -555,7 +608,7 @@ The plan is read again whenever usage is fetched and whenever the dashboard open
 - It **never installs an agent** unless you ask, and then only with the vendor's own command, shown to you first.
 - It writes **one line into a shell's rc file**, and only when you save a selection for that shell in Settings, or say yes to it in the installer. The line is added at the end and nothing else in the file is touched.
 - It writes **one `PATH` line into your login files** only when you turn PATH shims on, and takes it out again when you turn them off.
-- It calls **only the endpoints the vendor's own CLI calls** for usage: `api.anthropic.com`, `chatgpt.com` and `cli-chat-proxy.grok.com`, each with that account's own login. For Antigravity it runs `agy` itself. Claude lists spare resets only to its CLI, so cswap identifies as the CLI for that one read. Turn that off per agent in Settings (`cli_identity`) and the reset details are skipped.
+- It calls **only the endpoints the vendor's own CLI calls** for account limits: `api.anthropic.com`, `chatgpt.com` and `cli-chat-proxy.grok.com`, each with that account's own login. For Antigravity it runs `agy` itself. Claude lists spare resets only to its CLI, so cswap identifies as the CLI for that one read. Turn that off per agent in Settings (`cli_identity`) and the reset details are skipped.
 - It contacts `api.github.com` once a day to look for a new release, unless you turn that off.
 - No telemetry.
 
@@ -610,7 +663,7 @@ Each old profile becomes a Claude account. Its first alias becomes its name and 
 cswap uninstall
 ```
 
-It asks first (`-y` skips the question), then removes the PATH shims with their lines in your login files, the cswap line in each shell's rc file, and the links to the cswap skill. A line you changed by hand is not cswap's any more and stays.
+It asks first (`-y` skips the question), then removes the background usage service, the PATH shims with their lines in your login files, the cswap line in each shell's rc file, and the links to the cswap skill. A line you changed by hand is not cswap's any more and stays.
 
 It then prints the two things left, and does not do them for you: delete the binary, and delete `~/.cswap`. The accounts' logins live in that folder, so sign in to anything you still need first, with the agent itself.
 

@@ -3,6 +3,48 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.11.0
+
+### Analytics
+
+- Keep quota observations for every reported window and read older usage history. The default retention is one year.
+- Use `cswap usage sample` to fetch due accounts and import attributable Codex quota observations. Use `cswap usage service` or Settings → General → Usage to run it in the background.
+- Use `cswap usage resets` to see when quota reset, usage before the reset and how complete each cycle's measurements are.
+- `cswap usage report` shows this computer's tokens and API list value for
+  Claude Code, Codex, Antigravity and Grok Build. Group by model, account,
+  agent, project, herdr space or day. JSON includes daily usage, a year of
+  activity and streaks.
+- `cswap usage scan` rebuilds the local ledger. `cswap usage prices update`
+  updates list prices. `cswap herdr save` records where each conversation ran.
+- The dashboard's Analytics page is rebuilt with five tabs: Overview,
+  Resets, Tokens, Spaces and Activity. It shows how much of each account's
+  week went before the reset, and this computer's tokens and API list value
+  by model, account, agent, herdr space and project folder, with a 12-month
+  heatmap. It reads the logs in the background. Unpriced models show `?`.
+
+
+### The herdr layout: fixes after 1.10.0
+
+- Side peek opens the agent as a pane beside its parent, and the parent
+  narrows to make room. Its header has center peek, full page and close;
+  close puts it away and the parent widens back.
+- Dragging in the list reorders agents in a space and moves them to another
+  space. Escape cancels. A drag only starts after a real move, so a click
+  never drops an agent somewhere by accident.
+- Agent names stay when a tab closes or an agent moves.
+- ✕ puts an agent away without greying or renaming its row.
+- A woken agent keeps its place in the list. Sleeping agents and agents put
+  away have their own fold arrow, which folds without waking them. Folds
+  are remembered.
+- Pinned and priority rows lead with the agent's name, then its space.
+- Tree lines start under the parent's icon and run unbroken. Rows, groups
+  and spaces follow one spacing grid, and sub-agents use the same text size
+  as agents.
+- The badge on space headers is gone, and pane gaps are back to 8 px.
+- Settings: "Agents open in" and "Sub-agents open in", with one-word
+  choices that fit on one line.
+- The sidebar keeps its width across restarts.
+
 ## 1.10.0
 
 ### The herdr layout: one sidebar list

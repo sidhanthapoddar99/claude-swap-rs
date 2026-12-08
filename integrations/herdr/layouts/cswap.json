@@ -9,7 +9,7 @@
     "space_marks": {
       "kind": "choice",
       "label": "Space marks",
-      "description": "How spaces are marked in the agents list and the Spaces popup.",
+      "description": "How the Spaces popup marks each space.",
       "default": "letter",
       "choices": [
         {
@@ -24,41 +24,41 @@
     },
     "agents_open_as": {
       "kind": "choice",
-      "label": "Agents open as",
-      "description": "How an agent without a pane opens from the agents list. One in a split always opens in its split.",
+      "label": "Agents open in",
+      "description": "When you click an agent in the list. Side opens it beside the pane you are in.",
       "default": "full",
       "choices": [
         {
           "value": "side",
-          "label": "Side peek"
+          "label": "Side"
         },
         {
           "value": "center",
-          "label": "Center peek"
+          "label": "Center"
         },
         {
           "value": "full",
-          "label": "Full page"
+          "label": "Full"
         }
       ]
     },
     "subagents_open_as": {
       "kind": "choice",
-      "label": "Sub-agents open as",
-      "description": "How a sub-agent opens from the agents list. One in a split always opens in its split.",
+      "label": "Sub-agents open in",
+      "description": "When you click a sub-agent in the list. Side opens it beside its parent.",
       "default": "center",
       "choices": [
         {
           "value": "side",
-          "label": "Side peek"
+          "label": "Side"
         },
         {
           "value": "center",
-          "label": "Center peek"
+          "label": "Center"
         },
         {
           "value": "full",
-          "label": "Full page"
+          "label": "Full"
         }
       ]
     }
@@ -161,7 +161,7 @@
                     "color": "input"
                   },
                   "radius": 10,
-                  "gap": 6,
+                  "gap": 8,
                   "lone": true
                 }
               }
@@ -200,8 +200,8 @@
               "hidden": true
             }
           ],
-          "padding": 6,
-          "gap": 6
+          "padding": 8,
+          "gap": 8
         },
         {
           "id": "status",

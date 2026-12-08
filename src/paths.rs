@@ -11,7 +11,8 @@
 //!     config_dir/                    what the harness is pointed at: this
 //!                                    account's credentials, and links to the
 //!                                    native config dir for everything else
-//!   history/<harness>-<id>.jsonl     usage samples over time
+//!   history/<harness>-<id>.jsonl     legacy usage observations
+//!   usage/                          quota samples and log cursors
 //!   parked/                          files that shadowed a link, moved aside
 //! ```
 //!
@@ -51,6 +52,11 @@ pub fn account_dir(key: &str) -> PathBuf {
     accounts_dir().join(key)
 }
 
+pub fn usage_dir() -> PathBuf {
+    root().join("usage")
+}
+
+/// `key` is `<harness>-<id>`, such as `claude-2`.
 pub fn history_file(key: &str) -> PathBuf {
     root().join("history").join(format!("{key}.jsonl"))
 }

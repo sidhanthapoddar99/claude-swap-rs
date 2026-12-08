@@ -111,6 +111,7 @@ pub(crate) struct Terminal {
     pub(crate) inner_working: Vec<String>,
     /// Does it carry the label that marks a sleeping agent?
     pub(crate) asleep_label: bool,
+    pub(crate) where_label: Option<String>,
 }
 
 impl Terminal {
@@ -169,6 +170,7 @@ impl Terminal {
             front_argv: words(&v["foreground"]["argv"]),
             inner_working,
             asleep_label: v["labels"][crate::herdr_sleep::LABEL].is_string(),
+            where_label: text(&v["labels"]["where"]),
         }
     }
 

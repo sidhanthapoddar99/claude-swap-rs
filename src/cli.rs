@@ -300,22 +300,87 @@ pub fn root(as_json: bool) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------- usage
+// ------------------------------------------------------------------ local usage
 
-fn fetch(keys: &[String]) -> Vec<(String, Option<String>)> {
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = keys
-            .iter()
-            .map(|key| s.spawn(move || (key.clone(), refresh::fetch(key, None).err())))
-            .collect();
-        jobs.into_iter()
-            .map(|j| {
-                j.join()
-                    .unwrap_or_else(|_| (String::new(), Some("the fetch crashed".into())))
-            })
-            .collect()
-    })
+pub fn usage_report(
+    range: crate::usage::ledger::Range,
+    by: crate::usage::ledger::Group,
+    json: bool,
+) -> Result<()> {
+    use crate::usage::ledger::Totals;
+    let dir = paths::usage_dir();
+    let registry = Registry::load()?;
+    let report = crate::usage::ledger::report(&dir, &registry, Utc::now(), range, by)?;
+    crate::usage::prices::maybe_update(&dir);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let cost = |totals: &Totals| match totals.dollars {
+        Some(dollars) => format!("${dollars:.2}"),
+        None if totals.priced_dollars > 0.0 => format!("${:.2} priced", totals.priced_dollars),
+        None => "—".to_owned(),
+    };
+    announce_usage_gaps(report.skipped_records);
+    let totals = &report.totals;
+    let t = totals.tokens;
+    println!("Local usage, {} through {}", report.since, report.through);
+    println!(
+        "{} tokens · {} API list value",
+        totals.total_tokens,
+        cost(totals)
+    );
+    println!(
+        "{} input · {} output ({} reasoning) · {} cache read",
+        t.input, t.output, t.reasoning, t.cache_read
+    );
+    println!(
+        "Cache writes  {} (5m) · {} (1h) · {} (30m) · {} (12h) · {} (TTL unknown)",
+        t.cache_write_5m,
+        t.cache_write_1h,
+        t.cache_write_30m,
+        t.cache_write_12h,
+        t.cache_write_unspecified
+    );
+    if !totals.unpriced_models.is_empty() {
+        println!("Unpriced usage for {}", totals.unpriced_models.join(", "));
+    }
+    for row in &report.rows {
+        println!(
+            "{:>13} tokens   {:>14}   {}",
+            row.totals.total_tokens,
+            cost(&row.totals),
+            row.label
+        );
+    }
+    println!(
+        "Activity streak  {} current / {} longest",
+        report.streaks.current, report.streaks.longest
+    );
+    if let Some(day) = report.busiest_day {
+        println!("Busiest day  {} · {} tokens", day.day, day.tokens);
+    }
+    Ok(())
 }
+
+fn announce_usage_gaps(skipped: u64) {
+    if skipped != 0 {
+        eprintln!("cswap: skipped {skipped} malformed usage records. Totals may be incomplete.");
+    }
+}
+
+pub fn usage_scan() -> Result<()> {
+    let scan = crate::usage::ledger::scan(&paths::usage_dir(), &Registry::load()?, true)?;
+    println!(
+        "Scanned {} files into {} daily rows.",
+        scan.files_read, scan.daily_rows
+    );
+    announce_usage_gaps(scan.skipped_records);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------- usage
 
 /// The keys to act on: one named account, or every signed-in login once. A
 /// root login that an account also holds is answered by that account's fetch.
@@ -340,7 +405,7 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
         println!("No signed-in account to refresh.");
         return Ok(());
     }
-    let results = fetch(&keys);
+    let results = refresh::fetch_many(&keys, None, crate::usage::samples::SampleSource::Refresh);
     let c = Ctx::load()?;
     let p = &c.p;
     let mut failed = 0;
@@ -348,8 +413,8 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
         let Some(acc) = c.reg.get(&key) else { continue };
         let name = format!("{} {}", fit(&key, 10), fit(&acc.title(), 18));
         match error {
-            None => println!("{} {name} {}", p.ok("✓"), usage_cell(&c, acc)),
-            Some(e) => {
+            Ok(_) => println!("{} {name} {}", p.ok("✓"), usage_cell(&c, acc)),
+            Err(e) => {
                 failed += 1;
                 println!("{} {name} {}", p.bad("✗"), p.warn(&e));
             }
@@ -364,7 +429,11 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
 pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
     if refresh_first {
         let c = Ctx::load()?;
-        fetch(&targets(&c, account)?);
+        refresh::fetch_many(
+            &targets(&c, account)?,
+            None,
+            crate::usage::samples::SampleSource::Refresh,
+        );
     }
     let c = Ctx::load()?;
     let p = &c.p;
@@ -1268,11 +1337,19 @@ pub fn shims_off() -> Result<()> {
 pub fn uninstall(yes: bool) -> Result<()> {
     let p = Paint::stdout();
     if !yes
-        && !confirm("Remove cswap's PATH shims, the cswap lines in your shell and login files, and the cswap skill links?")?
+        && !confirm("Remove the background usage service, cswap's PATH shims, shell and login lines, and skill links?")?
     {
         println!("Nothing was changed.");
         return Ok(());
     }
+    let service_error = match crate::usage::service::off() {
+        Ok(true) => {
+            println!("Background usage service: removed.");
+            None
+        }
+        Ok(false) => None,
+        Err(e) => Some(e),
+    };
     if crate::shim::supported() {
         let saved = crate::shim::set(&[])?;
         println!("PATH shims: removed.");
@@ -1324,6 +1401,9 @@ pub fn uninstall(yes: bool) -> Result<()> {
         "{}",
         p.dim("Open terminals keep the wrappers until they are closed. The agents' own folders were never changed.")
     );
+    if let Some(error) = service_error {
+        return Err(error.context("could not fully remove the background usage service"));
+    }
     Ok(())
 }
 

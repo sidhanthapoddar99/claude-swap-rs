@@ -358,6 +358,46 @@ impl Theme {
         })
     }
 
+    /// The colours of a chart's series, in order: six hues that carry no
+    /// meaning of their own and stay apart from each other. Past the sixth,
+    /// the faint text colour stands for "everything else".
+    pub fn series(&self, i: usize) -> Color {
+        const HUES: [Rgb; 6] = [
+            (122, 162, 247),
+            (115, 201, 145),
+            (224, 175, 104),
+            (187, 154, 247),
+            (125, 207, 255),
+            (247, 118, 142),
+        ];
+        match HUES.get(i) {
+            Some(rgb) => self.fixed(*rgb),
+            None => self.faint(),
+        }
+    }
+
+    /// One step of a heatmap, 0 (nothing) to 4 (the busiest): the accent
+    /// colour faded into the panel.
+    pub fn heat(&self, level: usize) -> Color {
+        if self.scheme == Scheme::Terminal {
+            return [
+                Color::DarkGray,
+                Color::Blue,
+                Color::Cyan,
+                Color::LightCyan,
+                Color::White,
+            ][level.min(4)];
+        }
+        let p = self.palette();
+        if level == 0 {
+            return self.rgb(p.track);
+        }
+        let k = [0.0, 0.3, 0.5, 0.75, 1.0][level.min(4)];
+        let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * k).round() as u8;
+        let (a, b) = (p.panel, p.accent);
+        self.rgb((mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2)))
+    }
+
     /// A colour that is the same in every theme except the terminal's own
     /// and greyscale ones.
     fn fixed(&self, (r, g, b): Rgb) -> Color {

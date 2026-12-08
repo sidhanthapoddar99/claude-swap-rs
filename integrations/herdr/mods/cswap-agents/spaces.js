@@ -169,19 +169,27 @@ export function spacesMenu(view, t) {
         div().absolute().left(0).right(0).h(2).bg(t.accent)
           .when(from < at, (line) => line.bottom(0))
           .when(from > at, (line) => line.top(0))))
-      .on_mouse_down("left", () => { view.pressed = s.id; view.over = s.id; })
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); view.pressed = s.id; view.over = s.id; cx.notify(); })
       .on_mouse_move((_e, cx) => {
+        if (view.pressed === null) return;
         const source = sp.find((x) => x.id === view.pressed);
         // A space moves only among its machine's spaces.
         const over = source && (source.machine ?? null) === (s.machine ?? null) ? s.id : null;
-        if (view.pressed !== null && view.over !== over) { view.over = over; cx.notify(); }
+        if (view.over !== over) { view.over = over; cx.notify(); }
       })
       .on_mouse_up("left", (_e, cx) => {
-        const from = view.pressed, over = view.over;
+        cx.stop_propagation();
+        const from = view.pressed;
         view.pressed = null;
         view.over = null;
-        if (from !== null && over === s.id && from !== s.id) run("space.move", { id: from, index: at + 1 });
-        else if (from === s.id) pick(s);
+        const live = spaces();
+        const source = live.find((x) => x.id === from);
+        const targetAt = live.findIndex((x) => x.id === s.id);
+        if (from !== null && from !== s.id && source && (source.machine ?? null) === (s.machine ?? null) && targetAt !== -1) {
+          run("space.move", { id: from, index: targetAt + 1 });
+        } else if (from === s.id) {
+          pick(s);
+        }
         cx.notify();
       })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); close(); openSpaceMenu(s.id); })
@@ -212,8 +220,8 @@ export function spacesMenu(view, t) {
       cx.stop_propagation();
       cx.notify();
     })
-    .on_window_mouse_move((e, cx) => { if (e.pressed_button !== "left") cancelDrag(cx); })
-    .on_window_mouse_up("left", (_e, cx) => { if (view.pressed !== null) cx.spawn((cx) => cancelDrag(cx)); })
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_window_mouse_move((e, cx) => { if (view.pressed !== null && e.pressed_button !== "left") cancelDrag(cx); })
     .on_mouse_up("left", (_e, cx) => cancelDrag(cx))
     .child(h_flex().h(28).px(8).gap(8).flex_none().items_center().text_size(11).text_color(t.dim)
       .child(div().flex_1().child("Spaces"))

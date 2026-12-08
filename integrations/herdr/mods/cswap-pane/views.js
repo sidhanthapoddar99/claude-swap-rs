@@ -3,24 +3,24 @@
 // (the sidebar list, which lives for the whole session).
 //
 // Every copy of cswap-pane shares this module: the pane headers, the drop
-// overlay the agents list opens while you drag, and the side peek's bar.
+// overlay the agents list opens while you drag, and the docked side-peek bar.
 
-import { panes, terminals, spaces, focused, layout, layoutOptions, settings, shared, setShared, run, notify, openOverlay, closeOverlay } from "herdr";
+import { panes, terminals, spaces, focused, layout, layoutOptions, settings, shared, setShared } from "herdr";
 
-// { modes: { address: "side" | "center" | "full" }, arranged: [entry], side: address | null, sideOverlay: id | null }.
+// { modes: { address: "side" | "center" | "full" }, arranged: [entry], peeks: { address: { pane, tab, parent } } }.
 export const VIEWS = "cswap.views";
-// The agents list asks a mounted pane header to open a side peek: { terminal, id }.
-export const OPEN = "cswap.views.open";
-// Park / placement jobs handled by cswap-agents (long-lived):
+// Park / placement / side-peek / keep-as-tab jobs handled by cswap-agents (long-lived):
 //   { id, kind: "place", terminal, target, beside, zone }
-//   { id, kind: "park", terminal }
+//   { id, kind: "park", terminal, peek? }
+//   { id, kind: "sidePeek", terminal }
+//   { id, kind: "tab", terminal }
 export const PLACE = "cswap.place";
 export const ASLEEP = "cswap.asleep";
 export const WAKING = "cswap.waking";
 export const MODES = ["side", "center", "full"];
 
-const STALE = 10000;
 const LOG_MAX = 20;
+const ARRANGED_VER = 2;
 
 const zoom = () => Number(settings()?.zoom) || 1;
 
@@ -84,9 +84,10 @@ export function noteRect(pane, e) {
   const w = b?.width;
   const h = b?.height ?? 30 * zoom();
   if (!(w > 0)) return;
+  const at = Date.now();
   const r = RECTS.get(pane);
-  if (r && r.x === x && r.y === y && r.w === w && r.h === h) return;
-  RECTS.set(pane, { x, y, w, h });
+  if (r && r.x === x && r.y === y && r.w === w && r.h === h) { r.at = at; return; }
+  RECTS.set(pane, { x, y, w, h, at });
 }
 
 // If a header's laid-out width changed without a pointer move (e.g. keyboard
@@ -135,8 +136,11 @@ function paneGap(root = layout()) {
 
 // Each shown pane's box: for top headers, down to the next header below or
 // areaBottom; for bottom headers, up to the next header above or areaTop.
-export function paneBoxes(height, ps = panes()) {
-  const list = shownPanes(ps).map(p => ({ p, r: RECTS.get(p.pane) })).filter(x => x.r);
+// When minAt > 0, only headers measured at or after minAt (this drag) count.
+export function paneBoxes(height, ps = panes(), minAt = 0) {
+  const list = shownPanes(ps)
+    .map(p => ({ p, r: RECTS.get(p.pane) }))
+    .filter(x => x.r && (!minAt || x.r.at >= minAt));
   if (!list.length) return [];
   const root = layout();
   const gap = paneGap(root);
@@ -162,6 +166,25 @@ export function paneBoxes(height, ps = panes()) {
   });
 }
 
+// The live panes area from the layout tree alone (excludes sidebar, top bar,
+// right panel, status bar and work-body padding). Used to fence drop zones so
+// a pointer over chrome or the sidebar never maps onto a pane.
+export function layoutArea(vp = viewport(), root = layout()) {
+  if (!vp || !(vp.width > 0) || !(vp.height > 0)) return null;
+  const z = zoom();
+  const sidebar = find(root, "sidebar");
+  const tabs = find(root, "tabs");
+  const body = find(root, "work-body");
+  const panel = find(root, "panel");
+  const pad = padOf(body);
+  const x = ((shownNode(sidebar) ? (sidebar.size?.px ?? 0) + (root?.divider?.width ?? 0) : 0) + pad) * z;
+  const y = ((shownNode(tabs) ? tabs.size?.px ?? 0 : 0) + pad) * z;
+  const right = vp.width - (pad + (shownNode(panel) ? (panel.size?.px ?? 0) + (body?.gap ?? 0) : 0)) * z;
+  const bottom = areaBottom(vp.height, root);
+  if (right <= x || bottom <= y) return null;
+  return { x, y, w: right - x, h: bottom - y };
+}
+
 // The terminal area in window px, or null when it cannot be told. From the
 // measured panes when there are any, else from the layout's own sizes.
 export function areaRect(ps = panes()) {
@@ -177,17 +200,7 @@ export function areaRect(ps = panes()) {
     const end = Math.max(bottom, ...boxes.map(b => b.y + b.h));
     if (right > x && end > y) return { x, y, w: right - x, h: end - y };
   }
-  const z = zoom();
-  const sidebar = find(root, "sidebar");
-  const tabs = find(root, "tabs");
-  const body = find(root, "work-body");
-  const panel = find(root, "panel");
-  const pad = padOf(body);
-  const x = ((shownNode(sidebar) ? (sidebar.size?.px ?? 0) + (root?.divider?.width ?? 0) : 0) + pad) * z;
-  const y = ((shownNode(tabs) ? tabs.size?.px ?? 0 : 0) + pad) * z;
-  const right = vp.width - (pad + (shownNode(panel) ? (panel.size?.px ?? 0) + (body?.gap ?? 0) : 0)) * z;
-  if (right <= x || bottom <= y) return null;
-  return { x, y, w: right - x, h: bottom - y };
+  return layoutArea(vp, root);
 }
 
 // ---- Drop zones (9.1, 9.2) -------------------------------------------------
@@ -227,13 +240,24 @@ export function hasLiveDescendants(address, all = terminals()) {
   return false;
 }
 
+const inRect = (pt, r) => Boolean(r && pt.x >= r.x && pt.x < r.x + r.w && pt.y >= r.y && pt.y < r.y + r.h);
+
 // Where a drop at `pt` (window px) would put `terminal`: the pane under the
 // pointer, the side (an edge splits, the center replaces) and the box it will
-// take. Null outside the panes, and over the pane that shows it already.
-export function zoneAt(pt, height, terminal) {
+// take. Null outside the panes area, while an overlay terminal (center peek) is
+// focused over the panes, when no pane header was measured in this drag
+// (`minAt`), and over the pane that shows it already.
+export function zoneAt(pt, height, terminal, minAt = 0) {
+  const vp = viewport();
+  const h = height > 0 ? height : (vp?.height ?? 0);
+  if (!(h > 0)) return null;
+  const area = layoutArea(vp ? { width: vp.width, height: h } : null);
+  if (!area || !inRect(pt, area)) return null;
+  // A center peek or other overlay terminal focused over the panes blocks drops.
+  const f = focused();
+  if (f && f.pane == null && f.terminal) return null;
   const ps = panes();
-  const h = height > 0 ? height : (viewport()?.height ?? 0);
-  const box = paneBoxes(h, ps).find(b => pt.x >= b.x && pt.x < b.x + b.w && pt.y >= b.y && pt.y < b.y + b.h);
+  const box = paneBoxes(h, ps, minAt).find(b => inRect(pt, b));
   if (!box || box.w < 1 || box.h < 1) return null;
   if (box.pane.terminal === terminal) return null;
   const fx = (pt.x - box.x) / box.w;
@@ -276,16 +300,16 @@ function saveViews(change) {
   const next = {
     modes: { ...(v.modes ?? {}) },
     arranged: [...(v.arranged ?? [])],
-    side: v.side ?? null,
-    sideOverlay: v.sideOverlay ?? null,
+    peeks: { ...(v.peeks ?? {}) },
   };
   change(next);
+  next.arranged = next.arranged.filter(e => e?.v >= ARRANGED_VER);
   // Nothing outlives its terminal.
   const live = new Set(terminals().filter(k => k.state === "live").map(k => k.address));
   if (live.size) {
     for (const a of Object.keys(next.modes)) if (!live.has(a)) delete next.modes[a];
+    for (const a of Object.keys(next.peeks)) if (!live.has(a)) delete next.peeks[a];
     next.arranged = next.arranged.filter(e => live.has(e.placed));
-    if (next.side && !live.has(next.side)) { next.side = null; next.sideOverlay = null; }
   }
   next.arranged = next.arranged.slice(-LOG_MAX);
   setShared(VIEWS, next);
@@ -318,99 +342,19 @@ export function requestPlace(terminal, target, beside, zone) {
   setShared(PLACE, { id: nextId(shared(PLACE)), kind: "place", terminal, target, beside, zone });
 }
 
-// A pane-less terminal as a tab of its own: in the space it was last shown
-// in, else the shown one, on its own machine.
+// Hand a docked side-peek open request to cswap-agents (long-lived).
+export function requestSidePeek(address) {
+  setShared(PLACE, { id: nextId(shared(PLACE)), kind: "sidePeek", terminal: address });
+}
+
+// Hand a "full page / new tab" request to cswap-agents (long-lived) so the
+// terminal's name travels to the new tab after terminal.keep finishes.
 export function keepAsTab(address) {
-  if (SIDE?.terminal === address || shared(VIEWS)?.side === address) closeSide();
-  const k = terminals().find(x => x.address === address);
-  const machine = address.includes("/") ? address.split("/")[0] : null;
-  const all = spaces().filter(s => (s.machine ?? null) === machine);
-  if (!all.length) {
-    notify({ title: `No space on ${machine ?? "this computer"}`, body: `Open a space on ${machine ?? "this computer"} first to give ${address} a tab.`, level: "warning", timeout: 5000 });
-    return;
-  }
-  const where = (k?.labels?.where ?? "").split(" / ")[0];
-  const space = (where && all.find(s => s.name === where)) || all.find(s => s.active) || all[0];
-  if (space && !space.active) run("space.select", { id: space.id });
-  run("terminal.keep", { terminal: address, place: "tab" });
+  setShared(PLACE, { id: nextId(shared(PLACE)), kind: "tab", terminal: address });
 }
 
-// ---- Side peek ---------------------------------------------------------------
-
-// One side peek at a time: a window over the right of the terminal area, with
-// a bar (this mod, props.peekBar) over the terminal. SIDE tracks only a live
-// window in this session; never trust a persisted shared `.side` without one.
-let SIDE = null;
-
-export function noteSide(terminal, overlay) {
-  SIDE = { overlay, terminal };
-}
-
-export function closeSide(overlay) {
-  const cur = shared(VIEWS);
-  const target = overlay ?? SIDE?.overlay ?? cur?.sideOverlay;
-  if (target) closeOverlay(target);
-  if (!overlay || SIDE?.overlay === overlay) SIDE = null;
-  if (cur?.side || cur?.sideOverlay) {
-    if (!overlay || cur.sideOverlay === overlay) {
-      saveViews(v => { v.side = null; v.sideOverlay = null; });
-    }
-  }
-}
-
-// Called when a side-peek bar unmounts (terminal exit, layout switch, close).
-export function forgetSide(terminal, overlay) {
-  if (SIDE && (SIDE.overlay === overlay || SIDE.terminal === terminal)) SIDE = null;
-  const cur = shared(VIEWS);
-  if (cur?.side === terminal || (overlay && cur?.sideOverlay === overlay)) {
-    saveViews(v => { v.side = null; v.sideOverlay = null; });
-  }
-}
-
-export function openSide(terminal) {
-  // Only focus in place if this session actually has an open side-peek window for it.
-  if (SIDE?.terminal === terminal) {
-    run("pane.focus", { terminal });
-    return;
-  }
-  const area = areaRect();
-  // Nowhere to put it beside: over the panes instead.
-  if (!area) { run("terminal.peek", { terminal }); return; }
-  closeSide();
-  const z = zoom();
-  const w = Math.min(area.w, Math.max(420 * z, area.w * 0.42));
-  const overlay = openOverlay({
-    kind: "window",
-    at: { x: Math.round(area.x + area.w - w), y: Math.round(area.y) },
-    width: Math.round(w / z),
-    height: Math.round(area.h / z),
-    layout: {
-      type: "column",
-      children: [
-        { type: "block", size: { px: 30 }, content: { mod: "cswap-pane", props: { peekBar: terminal } } },
-        { type: "block", content: { terminal } },
-      ],
-    },
-  });
-  SIDE = { overlay, terminal };
-  saveViews(v => { v.side = terminal; v.sideOverlay = overlay; });
-  // A window overlay does not take keyboard focus on its own; focus its terminal.
-  run("pane.focus", { terminal });
-}
-
-// ---- Side-peek open requests from cswap-agents ------------------------------
-
-let TAKEN_OPEN = 0;
-
-// Called from pane headers' render; only checks the job id and spawns the
-// work outside render. If no header is mounted, cswap-agents handles it itself
-// after 300 ms.
-export function takeSideOpen(cx) {
-  const job = shared(OPEN);
-  if (!job?.terminal || !(job.id > TAKEN_OPEN)) return;
-  TAKEN_OPEN = job.id;
-  cx.spawn(async () => {
-    if (shared(OPEN)?.id === job.id) setShared(OPEN, null);
-    if (Date.now() - job.id <= STALE) openSide(job.terminal);
-  });
+export function isSidePeekPane(p, split) {
+  if (!split || !p?.terminal) return false;
+  const peek = shared(VIEWS)?.peeks?.[p.terminal];
+  return Boolean(peek && peek.tab === p.tab);
 }
