@@ -4,21 +4,40 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/sidhanthapoddar99/claude-swap-rs/main/install.sh | bash
 #
+# After the binary is in place it runs `cswap setup`, which asks about the
+# shells, missing agents, PATH shims and the cswap skill.
+#
+#   curl -fsSL …/install.sh | bash -s -- --yes      every recommended answer
+#   curl -fsSL …/install.sh | bash -s -- --server   the same, for a headless box
+#
 # Flags:
-#   --yes            assume yes for the shell-rc prompt (scripted installs)
-#   --no-modify-rc   never touch rc files, just print instructions
-#   --dir <path>     install directory (default ~/.local/bin)
+#   --yes              take every recommended answer, ask nothing
+#   --server           --yes for a machine with no screen
+#   --agents <list>    also install these agents: claude,codex,agy,grok
+#   --no-modify-rc     never touch shell rc files
+#   --dir <path>       install directory (default ~/.local/bin)
 set -euo pipefail
 
 REPO="sidhanthapoddar99/claude-swap-rs"
 INSTALL_DIR="${CSWAP_INSTALL_DIR:-$HOME/.local/bin}"
-MODIFY_RC="ask"
+ASSUME="ask"
+SETUP_ARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --yes) MODIFY_RC="yes" ;;
-    --no-modify-rc) MODIFY_RC="no" ;;
-    --dir) shift; INSTALL_DIR="$1" ;;
+    --yes) ASSUME="yes" ;;
+    --server) ASSUME="server" ;;
+    --agents)
+      if [ $# -lt 2 ]; then echo "--agents needs a value (such as: claude,codex)" >&2; exit 1; fi
+      shift; SETUP_ARGS+=(--agents "$1")
+      ;;
+    --agents=*) SETUP_ARGS+=(--agents "${1#*=}") ;;
+    --no-modify-rc) SETUP_ARGS+=(--no-shell) ;;
+    --dir)
+      if [ $# -lt 2 ]; then echo "--dir needs a path" >&2; exit 1; fi
+      shift; INSTALL_DIR="$1"
+      ;;
+    --dir=*) INSTALL_DIR="${1#*=}" ;;
     *) echo "unknown flag: $1" >&2; exit 1 ;;
   esac
   shift
@@ -68,75 +87,33 @@ case ":$PATH:" in
   *) echo "NOTE: $INSTALL_DIR is not on your PATH. Add it in your shell's rc file." ;;
 esac
 
-# --- shell integration (ask, then append; safe to run twice) ---------------
-MARKER="# >>> cswap shell integration >>>"
-
-append_block() { # $1 = rc file, $2 = shell name
-  if [ -f "$1" ] && grep -qF "cswap shell-init" "$1"; then
-    echo "  $1: already set up, skipping."
-    return
-  fi
-  mkdir -p "$(dirname "$1")"
-  {
-    printf '\n%s\n' "$MARKER"
-    if [ "$2" = "fish" ]; then
-      printf 'cswap shell-init fish | source\n'
-    else
-      printf 'eval "$(cswap shell-init %s)"\n' "$2"
-    fi
-    printf '# <<< cswap shell integration <<<\n'
-  } >> "$1"
-  echo "  $1: added."
-}
-
-# A shell gets an offer when its rc file exists, or when it is your $SHELL.
-candidates=""
-offer() { # $1 = shell name, $2 = rc file
-  if [ -f "$2" ] || [ "$(basename "${SHELL:-}")" = "$1" ]; then
-    candidates="$candidates $1:$2"
-  fi
-}
-offer zsh "$HOME/.zshrc"
-offer bash "$HOME/.bashrc"
-offer fish "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
-
-if [ -z "$candidates" ]; then
-  MODIFY_RC="no"
-fi
-
-if [ "$MODIFY_RC" = "ask" ]; then
-  # Under `curl | bash` stdin is the pipe, so ask on the terminal itself.
-  if [ -r /dev/tty ]; then
-    echo "Shell integration makes 'claude', 'codex', 'agy' and 'grok' run through cswap."
-    printf 'Add it to:%s? [Y/n] ' "$(echo "$candidates" | sed 's/[a-z]*:/ /g')"
-    read -r reply < /dev/tty || reply=""
-    case "$reply" in [Nn]*) MODIFY_RC="no" ;; *) MODIFY_RC="yes" ;; esac
-  else
-    MODIFY_RC="no"
-  fi
-fi
-
-if [ "$MODIFY_RC" = "yes" ]; then
-  echo "Setting up shell integration:"
-  for entry in $candidates; do
-    shell="${entry%%:*}"; rc="${entry#*:}"
-    append_block "$rc" "$shell"
-  done
-  echo "Open a new terminal to pick it up."
-else
+# --- guided setup ----------------------------------------------------------
+# `cswap setup` does the rest, so both installers share one set of steps:
+# shells, missing agents, PATH shims and the cswap skill. It ends with what
+# changed and how to undo it.
+cswap_bin="$INSTALL_DIR/cswap"
+if ! "$cswap_bin" setup --help >/dev/null 2>&1; then
   echo
-  echo "Shell integration was not installed. Without it, start agents with"
-  echo "'cswap claude', 'cswap codex' and so on. To make the plain commands go"
-  echo "through cswap, add one line to your shell's rc file:"
-  echo '  eval "$(cswap shell-init zsh)"        # zsh; use bash for bash'
-  echo '  cswap shell-init fish | source        # fish'
+  echo "This release has no guided setup yet. Start agents with 'cswap claude',"
+  echo "'cswap codex' and so on, or add the shell line from 'cswap shell-init -h'."
+  exit 0
 fi
 
-echo
-echo "Next:"
-echo "  cswap                   open the dashboard"
-echo "  cswap add claude work   add a second Claude account named work"
-echo "  cswap -h                every command"
+if [ "$ASSUME" = "ask" ]; then
+  # Under `curl | bash` stdin is the pipe, so the questions go to the
+  # terminal itself. Without one, nothing is changed.
+  if (exec </dev/tty) 2>/dev/null; then
+    "$cswap_bin" setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} </dev/tty
+  else
+    echo
+    echo "No terminal to ask in, so nothing else was set up. Run one of these:"
+    echo "  cswap setup          answer a few questions"
+    echo "  cswap setup --yes    take every recommended answer"
+  fi
+else
+  "$cswap_bin" setup "--$ASSUME" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} </dev/null
+fi
+
 if [ -d "$HOME/.local/share/cswap/profiles" ]; then
   echo "  cswap migrate           bring your cswap 0.6 profiles over"
 fi

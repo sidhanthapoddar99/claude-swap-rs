@@ -51,11 +51,20 @@ pub struct Settings {
     /// The layout puts herdr right by itself when herdr's core started
     /// without the shims first on its `PATH`. Off: it only says so.
     pub herdr_fix_path: bool,
+    /// Minutes an agent in herdr sits idle before the cswap layout puts it
+    /// to sleep. 0: never on its own.
+    pub herdr_sleep_minutes: u64,
+    /// After a stop of herdr, the saved agents come back asleep, so nothing
+    /// loads until it is woken.
+    pub herdr_restore_asleep: bool,
     /// The agents that have a PATH shim, by id. Empty: the feature is off.
     pub shims: Vec<String>,
     /// Login files cswap made itself to hold the shims' `PATH` line, so
     /// turning shims off can remove them again.
     pub shim_files_made: Vec<std::path::PathBuf>,
+    /// PowerShell's profile, as the Windows installer found it. cswap cannot
+    /// name it by itself: it moves with the version and the host program.
+    pub powershell_profile: Option<std::path::PathBuf>,
 }
 
 impl Default for Settings {
@@ -74,8 +83,11 @@ impl Default for Settings {
             shells: BTreeMap::new(),
             herdr_save_minutes: 10,
             herdr_fix_path: true,
+            herdr_sleep_minutes: 30,
+            herdr_restore_asleep: true,
             shims: Vec::new(),
             shim_files_made: Vec::new(),
+            powershell_profile: None,
         }
     }
 }

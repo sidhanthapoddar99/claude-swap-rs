@@ -54,6 +54,9 @@ pub(crate) fn recorded_options(h: Harness, pid: u32) -> Result<Vec<String>> {
         return Ok(options);
     }
     let old_args = sessions::command_line(pid);
+    if old_args.is_empty() {
+        bail!("cannot read the command line of process {pid}");
+    }
     launch::legacy_options(h, old_args.get(1..).unwrap_or_default())
 }
 
@@ -82,7 +85,7 @@ pub(crate) struct Terminal {
     pub(crate) address: String,
     pub(crate) live: bool,
     /// `working`, `idle`, `blocked`, `done`; none for a plain program.
-    status: Option<String>,
+    pub(crate) status: Option<String>,
     /// The program in front, which is the agent while one runs.
     pub(crate) front: Option<u32>,
     /// Is the program in front a shell, waiting at its prompt?
@@ -101,12 +104,24 @@ pub(crate) struct Terminal {
     pub(crate) outlive: bool,
     /// Are notes about it typed into its parent?
     pub(crate) notify: bool,
+    /// The command line of the program in front, when herdr says.
+    pub(crate) front_argv: Vec<String>,
+    /// The agent's own helpers inside its process (herdr's `records`) that
+    /// are in a turn, by their title.
+    pub(crate) inner_working: Vec<String>,
+    /// Does it carry the label that marks a sleeping agent?
+    pub(crate) asleep_label: bool,
 }
 
 impl Terminal {
     pub(crate) fn get(t: &str) -> Result<Terminal> {
         let v: Value = serde_json::from_str(&hc(&["get", t, "--json"])?)
             .context("hc get did not print JSON")?;
+        Ok(Terminal::from_json(&v, t))
+    }
+
+    /// The terminal as `hc get --json` describes it.
+    fn from_json(v: &Value, t: &str) -> Terminal {
         let name = |path: &str| {
             Path::new(path)
                 .file_name()
@@ -117,7 +132,26 @@ impl Terminal {
         let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
         let program = name(v["argv"][0].as_str().unwrap_or_default());
         let front = name(v["foreground"]["name"].as_str().unwrap_or_default());
-        Ok(Terminal {
+        let words = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|w| w.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut inner_working: Vec<String> = v["records"]
+            .as_object()
+            .map(|all| {
+                all.iter()
+                    .filter(|(_, r)| r["state"].as_str().is_some_and(|s| BUSY.contains(&s)))
+                    .map(|(id, r)| r["title"].as_str().unwrap_or(id).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        inner_working.sort();
+        Terminal {
             address: v["address"].as_str().unwrap_or(t).to_string(),
             live: v["state"] == "live",
             status: v["status"]["state"].as_str().map(str::to_string),
@@ -132,23 +166,26 @@ impl Terminal {
             parent: text(&v["parent"]),
             outlive: v["die_with_parent"] == false,
             notify: v["notify"] != false,
-        })
+            front_argv: words(&v["foreground"]["argv"]),
+            inner_working,
+            asleep_label: v["labels"][crate::herdr_sleep::LABEL].is_string(),
+        }
     }
 
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.status.as_deref().is_some_and(|s| BUSY.contains(&s))
     }
 }
 
 /// The agent in a terminal: its account and its conversation.
-struct Running<'a> {
-    terminal: Terminal,
-    acc: &'a Account,
-    pid: u32,
-    talk: Talk,
+pub(crate) struct Running<'a> {
+    pub(crate) terminal: Terminal,
+    pub(crate) acc: &'a Account,
+    pub(crate) pid: u32,
+    pub(crate) talk: Talk,
     /// The terminals under this one, at any depth, whose agent is in the
     /// middle of a turn: they report to this agent when they are done.
-    working_under: Vec<String>,
+    pub(crate) working_under: Vec<String>,
 }
 
 /// One terminal as `hc ls` lists it: its address, the terminal it was
@@ -211,11 +248,14 @@ fn agent_in<'a>(reg: &'a Registry, live: &Live, pid: u32) -> Option<(&'a Account
     None
 }
 
-fn running<'a>(c: &'a Ctx, t: &str) -> Result<Running<'a>> {
+pub(crate) fn running<'a>(c: &'a Ctx, t: &str) -> Result<Running<'a>> {
     let terminal = Terminal::get(t)?;
     let name = terminal.address.clone();
     if !terminal.live {
         bail!("{name} has ended");
+    }
+    if crate::herdr_sleep::sleeper_entry(&terminal.front_argv).is_some() {
+        bail!("{name} is asleep. Wake it first: cswap herdr wake {name}");
     }
     let (acc, pid) = terminal
         .front
@@ -233,7 +273,7 @@ fn running<'a>(c: &'a Ctx, t: &str) -> Result<Running<'a>> {
 }
 
 /// Why this agent cannot be moved now, if it cannot.
-fn why_not(r: &Running) -> Option<String> {
+pub(crate) fn why_not(r: &Running) -> Option<String> {
     let t = &r.terminal.address;
     if r.terminal.busy() {
         Some(format!(
@@ -382,7 +422,11 @@ fn replace_with_shell(term: &Terminal, pid: u32) -> Result<()> {
 }
 
 /// Wait until `seen` says yes about the terminal, for at most `wait`.
-fn wait_for(t: &str, wait: Duration, seen: impl Fn(&Terminal) -> Result<bool>) -> Result<bool> {
+pub(crate) fn wait_for(
+    t: &str,
+    wait: Duration,
+    seen: impl Fn(&Terminal) -> Result<bool>,
+) -> Result<bool> {
     let until = Instant::now() + wait;
     loop {
         if seen(&Terminal::get(t)?)? {
@@ -442,7 +486,7 @@ pub fn restart(c: &Ctx, t: &str, allow: Allow) -> Result<Switched> {
 }
 
 /// Why an agent with sub-agents at work is left alone.
-fn children_note(t: &str, working: &[String]) -> String {
+pub(crate) fn children_note(t: &str, working: &[String]) -> String {
     format!(
         "{t} has {} still working: {}. A report one of them sends while {t} is stopped \
          is typed into its shell and lost.",
@@ -464,6 +508,21 @@ fn children_note(t: &str, working: &[String]) -> String {
 /// A new shell is not cleared at first: a Ctrl+C would stop it reading its
 /// own rc file. False when the agent is not seen running in the end.
 pub(crate) fn launch(c: &Ctx, t: &str, line: &str, key: &str, clear: bool) -> Result<bool> {
+    launch_until(t, line, clear, |term| {
+        let live = sessions::scan(&c.reg);
+        term.front
+            .is_some_and(|pid| live.get(key).is_some_and(|pids| pids.contains(&pid)))
+    })
+}
+
+/// Type `line` at the shell in `t`, as `launch` does, and wait until `runs`
+/// says yes about the terminal.
+pub(crate) fn launch_until(
+    t: &str,
+    line: &str,
+    clear: bool,
+    runs: impl Fn(&Terminal) -> bool,
+) -> Result<bool> {
     // How long a shell may stay in front after the line before the line
     // counts as not run. A shell that was there runs it at once; one that
     // herdr has just started may still be loading.
@@ -476,12 +535,9 @@ pub(crate) fn launch(c: &Ctx, t: &str, line: &str, key: &str, clear: bool) -> Re
         let typed = Instant::now();
         let not_run = std::cell::Cell::new(false);
         let started = wait_for(t, Duration::from_secs(8), |term| {
-            let live = sessions::scan(&c.reg);
-            let runs = term
-                .front
-                .is_some_and(|pid| live.get(key).is_some_and(|pids| pids.contains(&pid)));
-            not_run.set(!runs && term.front_shell && typed.elapsed() >= settle);
-            Ok(runs || not_run.get())
+            let ran = runs(term);
+            not_run.set(!ran && term.front_shell && typed.elapsed() >= settle);
+            Ok(ran || not_run.get())
         })?;
         if started && !not_run.get() {
             return Ok(true);
@@ -493,6 +549,32 @@ pub(crate) fn launch(c: &Ctx, t: &str, line: &str, key: &str, clear: bool) -> Re
         }
     }
     Ok(false)
+}
+
+/// Stop the agent `r` and wait for a shell in its place. `line` is what
+/// starts it again by hand, said when something goes wrong half way.
+pub(crate) fn stop_to_shell(r: &Running, line: &str) -> Result<()> {
+    let t = &r.terminal.address;
+    // A shell takes the front; herdr notices a moment later.
+    let old = r.pid;
+    let back = if r.terminal.shell {
+        stop(t, old)?;
+        wait_for(t, Duration::from_secs(4), |term| {
+            if !term.live {
+                bail!("{t} ended with its agent. Start it again with: {line}");
+            }
+            Ok(term.front != Some(old))
+        })?
+    } else {
+        replace_with_shell(&r.terminal, old)?;
+        wait_for(t, Duration::from_secs(6), |term| {
+            Ok(term.live && term.shell && term.front != Some(old))
+        })?
+    };
+    if !back {
+        bail!("the agent in {t} stopped but no shell came back. Start it again with: {line}");
+    }
+    Ok(())
 }
 
 /// Stop the agent `r` and start it on `target` with its conversation.
@@ -525,26 +607,7 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
         ),
     };
     let line = launch_line(target, &recorded_options(h, r.pid)?, &resume);
-
-    // A shell takes the front; herdr notices a moment later.
-    let old = r.pid;
-    let back = if r.terminal.shell {
-        stop(&t, old)?;
-        wait_for(&t, Duration::from_secs(4), |term| {
-            if !term.live {
-                bail!("{t} ended with its agent. Start it again with: {line}");
-            }
-            Ok(term.front != Some(old))
-        })?
-    } else {
-        replace_with_shell(&r.terminal, old)?;
-        wait_for(&t, Duration::from_secs(6), |term| {
-            Ok(term.live && term.shell && term.front != Some(old))
-        })?
-    };
-    if !back {
-        bail!("the agent in {t} stopped but no shell came back. Start it again with: {line}");
-    }
+    stop_to_shell(&r, &line)?;
     let started = launch(c, &t, &line, &target.key(), r.terminal.shell)?;
     Ok(Switched {
         terminal: t,
@@ -616,27 +679,46 @@ pub(crate) fn in_terminals(c: &Ctx) -> Vec<(String, u32, &Account)> {
     outer
 }
 
-/// `cswap herdr ls`: which account each herdr terminal's agent runs on.
+/// `cswap herdr ls`: which account each herdr terminal's agent runs on, and
+/// the agents asleep in their terminals.
 pub fn ls_cmd(as_json: bool) -> Result<()> {
     let c = Ctx::load()?;
     let rows = in_terminals(&c);
+    let asleep = crate::herdr_sleep::sleepers();
+    // The account's title now, or the one the sleeper was given.
+    let title = |e: &crate::herdr_saved::Entry| {
+        c.reg
+            .get(&e.account)
+            .map_or_else(|| e.account_name.clone(), Account::title)
+    };
     if as_json {
-        let all: Vec<Value> = rows
-            .iter()
-            .map(|(terminal, pid, acc)| {
-                json!({
-                    "terminal": terminal,
-                    "agent": acc.harness.id(),
-                    "account": acc.key(),
-                    "name": acc.title(),
-                    "pid": pid,
-                })
+        let awake = rows.iter().map(|(terminal, pid, acc)| {
+            json!({
+                "terminal": terminal,
+                "agent": acc.harness.id(),
+                "account": acc.key(),
+                "name": acc.title(),
+                "pid": pid,
+                "asleep": false,
             })
-            .collect();
+        });
+        let sleeping = asleep.iter().map(|(terminal, pid, e)| {
+            json!({
+                "terminal": terminal,
+                "agent": e.agent,
+                "account": e.account,
+                "name": title(e),
+                // The sleeper's.
+                "pid": pid,
+                "asleep": true,
+                "session": e.session,
+            })
+        });
+        let all: Vec<Value> = awake.chain(sleeping).collect();
         println!("{}", serde_json::to_string_pretty(&all)?);
         return Ok(());
     }
-    if rows.is_empty() {
+    if rows.is_empty() && asleep.is_empty() {
         println!("No agent is running in a herdr terminal.");
         return Ok(());
     }
@@ -646,6 +728,15 @@ pub fn ls_cmd(as_json: bool) -> Result<()> {
             c.p.bold(&format!("{terminal:<6}")),
             acc.harness.name(),
             c.p.bold(&acc.title())
+        );
+    }
+    for (terminal, _, e) in &asleep {
+        let agent = Harness::from_id(&e.agent).map_or(e.agent.as_str(), |h| h.name());
+        println!(
+            "{}  {agent} on {} {}",
+            c.p.bold(&format!("{terminal:<6}")),
+            c.p.bold(&title(e)),
+            c.p.dim("· asleep")
         );
     }
     Ok(())
@@ -866,6 +957,32 @@ mod tests {
         assert_eq!(working_under(&all, "t2"), ["t4"]);
         assert!(working_under(&all, "t3").is_empty());
         assert_eq!(working_under(&all, "t9"), ["t6"]);
+    }
+
+    /// What sleep checks besides the status: the agent's own helpers, the
+    /// program in front, and the sleep label.
+    #[test]
+    fn a_terminal_says_its_helpers_its_program_and_its_label() {
+        let v = json!({
+            "address": "t7z", "state": "live", "argv": ["/usr/bin/zsh"],
+            "foreground": {"pid": 42, "name": "cswap",
+                "argv": ["/home/me/.local/bin/cswap", "herdr", "sleeper", "{}"]},
+            "labels": {"cswap.asleep": "1796707788", "where": "x / y"},
+            "records": {
+                "a1": {"app": "claude-code", "state": "working", "title": "Build the track"},
+                "a2": {"app": "claude-code", "state": "done", "title": "Old"},
+                "a3": {"app": "claude-code", "state": "blocked"},
+            },
+            "status": {"app": "claude-code", "state": "idle"},
+        });
+        let t = Terminal::from_json(&v, "t7z");
+        assert_eq!(t.inner_working, ["Build the track", "a3"]);
+        assert_eq!(t.front_argv[1..3], ["herdr", "sleeper"]);
+        assert!(t.asleep_label);
+        assert!(t.shell && !t.front_shell && !t.busy());
+        // Herdr says less of a plain terminal.
+        let bare = Terminal::from_json(&json!({"address": "t1", "state": "live"}), "t1");
+        assert!(bare.inner_working.is_empty() && bare.front_argv.is_empty() && !bare.asleep_label);
     }
 
     #[test]

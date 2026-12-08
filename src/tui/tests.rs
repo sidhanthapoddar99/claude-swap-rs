@@ -949,6 +949,47 @@ fn settings_change_on_disk() {
     assert!(text.contains("GROK BUILD"), "{text}");
 }
 
+/// Sleep in herdr: the timer steps through its choices and goes round on
+/// Enter; coming back asleep is a switch. Both sit with the herdr save.
+#[test]
+fn herdr_sleep_settings_sit_with_the_herdr_save() {
+    use crate::tui::pages::settings::{rows, Id};
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, _rx) = app();
+    key(&mut app, KeyCode::Char('0'));
+    while crate::tui::pages::settings::tab(app.settings_tab)
+        != crate::tui::pages::settings::Tab::Shell
+    {
+        key(&mut app, KeyCode::Char('t'));
+    }
+    let labels: Vec<String> = rows(&app).into_iter().map(|r| r.label).collect();
+    let save = labels.iter().position(|l| l == "herdr save every").unwrap();
+    assert_eq!(labels[save + 1], "herdr sleep after");
+    assert_eq!(labels[save + 2], "herdr restores asleep");
+    let minutes = || crate::store::Settings::load().unwrap().herdr_sleep_minutes;
+    assert_eq!(minutes(), 30);
+    let text = screen(&mut app, 132, 60);
+    assert!(text.contains("30 min idle"), "{text}");
+
+    let row = |app: &App, id: Id| rows(app).iter().position(|r| r.id == Some(id)).unwrap();
+    app.sel[Page::Settings.index()] = row(&app, Id::HerdrSleep);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(minutes(), 60);
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(minutes(), 120);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(minutes(), 0);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(minutes(), 15);
+
+    app.sel[Page::Settings.index()] = row(&app, Id::HerdrRestoreAsleep);
+    assert!(crate::store::Settings::load().unwrap().herdr_restore_asleep);
+    key(&mut app, KeyCode::Enter);
+    assert!(!crate::store::Settings::load().unwrap().herdr_restore_asleep);
+}
+
 fn permission_row(app: &mut App, id: crate::tui::pages::settings::Id) {
     app.sel[Page::Settings.index()] = crate::tui::pages::settings::rows(app)
         .iter()
@@ -2654,4 +2695,54 @@ fn the_markdown_reader_scrolls_to_its_last_row_and_no_further() {
         panic!("the reader closed")
     };
     assert_eq!(*after, rows - shown);
+}
+
+#[test]
+fn the_cswap_section_switch_and_an_agents_install_row_ask_first() {
+    let sb = Sandbox::new();
+    sb.fake_agents();
+    let claude = sb.native(Harness::Claude).join("CLAUDE.md");
+    std::fs::write(&claude, "# Mine\n").unwrap();
+    crate::instructions::setup(&claude).unwrap();
+    let (mut app, _rx) = app();
+
+    // The switch is the row under the main file. It asks, then writes.
+    app.dispatch(Action::Go(Page::Instructions));
+    app.focus = Focus::Main;
+    app.dispatch(Action::Row(1));
+    let text = screen(&mut app, 132, 36);
+    show("instructions section", &text);
+    assert!(
+        text.contains("cswap section") && text.contains("off"),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+    key(&mut app, KeyCode::Char('y'));
+    let main = crate::instructions::read_main().unwrap();
+    assert!(main.starts_with("# Mine\n\n<!-- cswap:begin"), "{main}");
+
+    // Settings › Harness: the install row shows the command and asks; only
+    // a yes hands the terminal over.
+    app.dispatch(Action::Go(Page::Settings));
+    app.dispatch(Action::SettingsTab(1));
+    let row = super::pages::settings::rows(&app)
+        .iter()
+        .position(|r| r.id == Some(super::pages::settings::Id::InstallAgent(Harness::Codex)))
+        .unwrap();
+    app.dispatch(Action::Row(row));
+    app.dispatch(Action::SettingChange(0));
+    let Some(Modal::Confirm { body, .. }) = &app.modal else {
+        panic!("no question was asked");
+    };
+    assert!(body.iter().any(|l| l.contains("codex update")), "{body:?}");
+    assert!(app.suspend.is_none());
+    key(&mut app, KeyCode::Char('y'));
+    assert!(matches!(
+        app.suspend,
+        Some(Suspend::Install(
+            Harness::Codex,
+            crate::agent_install::Plan::Update
+        ))
+    ));
 }

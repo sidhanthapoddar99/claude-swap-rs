@@ -709,7 +709,7 @@ pub fn ps(as_json: bool) -> Result<()> {
 
 // ------------------------------------------------------------------- accounts
 
-fn confirm(question: &str) -> Result<bool> {
+pub fn confirm(question: &str) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
         bail!("this needs a yes: add -y to go ahead without asking");
     }
@@ -1268,7 +1268,7 @@ pub fn shims_off() -> Result<()> {
 pub fn uninstall(yes: bool) -> Result<()> {
     let p = Paint::stdout();
     if !yes
-        && !confirm("Remove cswap's PATH shims and the cswap lines in your shell and login files?")?
+        && !confirm("Remove cswap's PATH shims, the cswap lines in your shell and login files, and the cswap skill links?")?
     {
         println!("Nothing was changed.");
         return Ok(());
@@ -1291,6 +1291,9 @@ pub fn uninstall(yes: bool) -> Result<()> {
         }
     }
     Settings::update(|s| s.shells.clear())?;
+    for link in crate::skill::remove()? {
+        println!("cswap skill: removed the link {}", paths::tilde(&link));
+    }
 
     println!();
     println!(
@@ -1587,6 +1590,53 @@ pub fn instructions_take(agent: &str) -> Result<()> {
         h.name()
     );
     instructions_done(&done);
+    Ok(())
+}
+
+/// `cswap instructions section`: where cswap's own block stands.
+pub fn instructions_section_status() -> Result<()> {
+    let Some(text) = instructions::try_read_main()? else {
+        println!(
+            "There is no main instructions file yet. Set it up first: cswap instructions sync"
+        );
+        return Ok(());
+    };
+    match instructions::section_state(&text)? {
+        instructions::Section::Off => {
+            println!("The cswap section is off: cswap writes nothing into the main file.");
+            println!("Turning it on adds this block at the end of the main file:\n");
+            print!("{}", instructions::section_text());
+            println!("\nTurn it on with: cswap instructions section on");
+        }
+        instructions::Section::On { current: true } => {
+            println!("The cswap section is on and up to date.");
+            println!("Take it out with: cswap instructions section off");
+        }
+        instructions::Section::On { current: false } => {
+            println!("The cswap section is on, from another cswap version.");
+            println!("Bring it up to date with: cswap instructions section update");
+        }
+    }
+    Ok(())
+}
+
+/// `cswap instructions section on|off|update`.
+pub fn instructions_section(on: bool, update_only: bool) -> Result<()> {
+    let done = if update_only {
+        instructions::update_section()?
+    } else {
+        instructions::set_section(on)?
+    };
+    let main = paths::tilde(&instructions::main_file());
+    match (done.unchanged, on) {
+        (true, true) => println!("The cswap section in {main} is up to date. Nothing to do."),
+        (true, false) => println!("{main} has no cswap section. Nothing to do."),
+        (false, true) => println!("The cswap section is in {main}, between its markers."),
+        (false, false) => println!("Took the cswap section out of {main}."),
+    }
+    if let Some(kept) = done.parked {
+        println!("  kept the file as it was in {}", paths::tilde(&kept));
+    }
     Ok(())
 }
 

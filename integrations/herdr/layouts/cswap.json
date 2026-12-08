@@ -5,6 +5,64 @@
     "version": "0.1.12"
   },
   "type": "row",
+  "options": {
+    "space_marks": {
+      "kind": "choice",
+      "label": "Space marks",
+      "description": "How spaces are marked in the agents list and the Spaces popup.",
+      "default": "letter",
+      "choices": [
+        {
+          "value": "letter",
+          "label": "Letter"
+        },
+        {
+          "value": "color",
+          "label": "Color"
+        }
+      ]
+    },
+    "agents_open_as": {
+      "kind": "choice",
+      "label": "Agents open as",
+      "description": "How an agent without a pane opens from the agents list. One in a split always opens in its split.",
+      "default": "full",
+      "choices": [
+        {
+          "value": "side",
+          "label": "Side peek"
+        },
+        {
+          "value": "center",
+          "label": "Center peek"
+        },
+        {
+          "value": "full",
+          "label": "Full page"
+        }
+      ]
+    },
+    "subagents_open_as": {
+      "kind": "choice",
+      "label": "Sub-agents open as",
+      "description": "How a sub-agent opens from the agents list. One in a split always opens in its split.",
+      "default": "center",
+      "choices": [
+        {
+          "value": "side",
+          "label": "Side peek"
+        },
+        {
+          "value": "center",
+          "label": "Center peek"
+        },
+        {
+          "value": "full",
+          "label": "Full page"
+        }
+      ]
+    }
+  },
   "children": [
     {
       "id": "sidebar",
@@ -25,17 +83,6 @@
           "id": "sidebar-lists",
           "type": "column",
           "children": [
-            {
-              "id": "spaces",
-              "type": "block",
-              "content": {
-                "mod": "spaces"
-              },
-              "size": {
-                "weight": 1
-              },
-              "min": 90
-            },
             {
               "id": "agents",
               "type": "block",
@@ -59,7 +106,7 @@
             }
           },
           "size": {
-            "px": 129
+            "px": 157
           }
         }
       ],
@@ -111,10 +158,10 @@
                   },
                   "focus": {
                     "width": 1,
-                    "color": "accent"
+                    "color": "input"
                   },
                   "radius": 10,
-                  "gap": 8,
+                  "gap": 6,
                   "lone": true
                 }
               }
@@ -153,8 +200,8 @@
               "hidden": true
             }
           ],
-          "padding": 8,
-          "gap": 8
+          "padding": 6,
+          "gap": 6
         },
         {
           "id": "status",

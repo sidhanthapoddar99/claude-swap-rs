@@ -2,15 +2,25 @@
 #
 #   irm https://raw.githubusercontent.com/sidhanthapoddar99/claude-swap-rs/main/install.ps1 | iex
 #
+# After the binary is in place it runs `cswap setup`, which asks about the
+# PowerShell profile, missing agents and the cswap skill.
+#
 # Saved to a file, it takes switches:
 #   -Dir <path>       install directory (default %LOCALAPPDATA%\Programs\cswap)
 #   -NoModifyPath     do not add the directory to your user PATH
-#   -Profile          add the shell integration to your PowerShell profile without asking
-#   -NoProfile        never touch the profile, just print the line
+#   -Yes              take every recommended answer, ask nothing
+#   -Server           -Yes for a machine with no screen
+#   -Agents <list>    also install these agents: claude,codex,agy,grok
+#   -Profile          the same as -Yes (kept from older versions)
+#   -NoProfile        never touch the PowerShell profile
 param(
     [string]$Dir = $(if ($env:CSWAP_INSTALL_DIR) { $env:CSWAP_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\cswap' }),
     [switch]$NoModifyPath,
-    [switch]$Profile,
+    [switch]$Yes,
+    [switch]$Server,
+    [string]$Agents,
+    # Not named $Profile: that would hide PowerShell's own $PROFILE.
+    [Alias('Profile')][switch]$AddProfile,
     [switch]$NoProfile
 )
 
@@ -71,36 +81,29 @@ if (-not $onPath) {
     }
 }
 
-# --- shell integration --------------------------------------------------------
-$line = 'Invoke-Expression (& cswap shell-init powershell | Out-String)'
-$profilePath = $PROFILE.CurrentUserAllHosts
-$has = (Test-Path $profilePath) -and (Select-String -Path $profilePath -SimpleMatch 'cswap shell-init' -Quiet)
-if ($has) {
-    Write-Host "Shell integration is already in $profilePath."
+# --- guided setup -------------------------------------------------------------
+# `cswap setup` does the rest, the same steps as on Linux and macOS: the
+# PowerShell profile, missing agents and the cswap skill. It ends with what
+# changed and how to undo it. cswap cannot find the profile by itself, so it
+# is passed along.
+$setupArgs = @('setup')
+if ($PROFILE -and $PROFILE.CurrentUserAllHosts) { $setupArgs += @('--profile', $PROFILE.CurrentUserAllHosts) }
+if ($Server) { $setupArgs += '--server' }
+elseif ($Yes -or $AddProfile) { $setupArgs += '--yes' }
+if ($NoProfile) { $setupArgs += '--no-shell' }
+if ($Agents) { $setupArgs += @('--agents', $Agents) }
+& $exe setup --help *> $null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ''
+    Write-Host "This release has no guided setup yet. Start agents with 'cswap claude',"
+    Write-Host "'cswap codex' and so on. To make the plain commands go through cswap, add"
+    Write-Host 'this line to your PowerShell profile:'
+    Write-Host '  Invoke-Expression (& cswap shell-init powershell | Out-String)'
+}
+elseif (-not ($Server -or $Yes -or $AddProfile) -and -not [Environment]::UserInteractive) {
+    Write-Host ''
+    Write-Host 'No terminal to ask in, so nothing else was set up. Run: cswap setup'
 }
 else {
-    $add = [bool]$Profile
-    if (-not $Profile -and -not $NoProfile -and [Environment]::UserInteractive) {
-        Write-Host "Shell integration makes 'claude', 'codex', 'agy' and 'grok' run through cswap."
-        $reply = Read-Host "Add it to $profilePath? [Y/n]"
-        $add = $reply -notmatch '^[Nn]'
-    }
-    if ($add) {
-        New-Item -ItemType Directory -Force -Path (Split-Path $profilePath) | Out-Null
-        Add-Content -Path $profilePath -Value "`n# >>> cswap shell integration >>>`n$line`n# <<< cswap shell integration <<<"
-        Write-Host "Added to $profilePath. Open a new terminal to pick it up."
-    }
-    else {
-        Write-Host ''
-        Write-Host "Shell integration was not installed. Without it, start agents with"
-        Write-Host "'cswap claude', 'cswap codex' and so on. To make the plain commands go"
-        Write-Host 'through cswap, add this line to your PowerShell profile:'
-        Write-Host "  $line"
-    }
+    & $exe @setupArgs
 }
-
-Write-Host ''
-Write-Host 'Next:'
-Write-Host '  cswap                   open the dashboard'
-Write-Host '  cswap add claude work   add a second Claude account named work'
-Write-Host '  cswap -h                every command'

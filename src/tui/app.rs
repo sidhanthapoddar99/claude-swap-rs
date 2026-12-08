@@ -199,6 +199,10 @@ pub enum Action {
     ShowHerdr,
     /// Restart herdr's core with cswap's shims first on its PATH.
     FixHerdrPath,
+    /// Run an agent's installer or update command, in the terminal the
+    /// dashboard steps away from. Carries the confirmed plan so what runs
+    /// matches what was shown.
+    InstallAgent(Harness, crate::agent_install::Plan),
     /// One step back: from the page to the menu, from the menu out.
     Back,
 }
@@ -282,6 +286,9 @@ pub enum InstrOp {
     Repair(Harness),
     Take(Harness),
     Restore,
+    /// Put cswap's own section into the main file (or bring it up to
+    /// date), or take it out.
+    Section(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +371,8 @@ pub enum Msg {
     UpdateChecked(Result<Option<String>, String>),
     /// How installing the herdr layout went.
     Integrated(Result<crate::integration::Installed, String>),
+    /// Each agent's `--version`, or `None` when it does not answer.
+    Versions(HashMap<Harness, Option<String>>),
 }
 
 /// Where the check for a newer cswap asked for in Settings stands.
@@ -379,7 +388,12 @@ pub enum UpdateCheck {
 
 /// Work that needs the real terminal back: the agent's own sign-in.
 pub enum Suspend {
-    Login { key: String, created: bool },
+    Login {
+        key: String,
+        created: bool,
+    },
+    /// An agent's own installer or update command, with the confirmed plan.
+    Install(Harness, crate::agent_install::Plan),
 }
 
 /// What to do after the dashboard closes.
@@ -412,6 +426,8 @@ pub struct Derived {
     pub instructions: crate::instructions::Status,
     /// The main instruction file's text.
     pub instructions_text: Option<String>,
+    /// Why the main instruction file could not be read as text, if reading failed.
+    pub instructions_error: Option<String>,
 }
 
 pub struct App {
@@ -445,6 +461,12 @@ pub struct App {
     pub integration: crate::integration::State,
     /// An install is running on its thread.
     pub installing: bool,
+    /// Each agent's version, read when the Harness tab of Settings is shown.
+    /// Empty until then.
+    pub versions: HashMap<Harness, Option<String>>,
+    /// The versions were asked for, and are not to be asked for again until
+    /// an agent is installed or updated.
+    versions_asked: bool,
     /// The account the Resets page is narrowed to: every other account's
     /// rows are faded there. Enter or a second click on a row sets it.
     pub spot: Option<String>,
@@ -521,6 +543,8 @@ impl App {
             update: UpdateCheck::default(),
             integration: crate::integration::State::NotInstalled,
             installing: false,
+            versions: HashMap::new(),
+            versions_asked: false,
             spot: None,
             modal: None,
             toast: None,
@@ -544,6 +568,8 @@ impl App {
             let _ = refresh::refresh_local(acc);
             history::prune(&acc.key(), app.settings.history_days);
         }
+        // Every agent the skill is linked for reads this cswap's text.
+        let _ = crate::skill::refresh_copy();
         app.reload();
         Ok(app)
     }
@@ -577,7 +603,16 @@ impl App {
         d.checks = health::run(&self.all, &self.live);
         let _ = crate::instructions::refresh_backup();
         d.instructions = crate::instructions::status(&self.all);
-        d.instructions_text = crate::instructions::read_main();
+        match crate::instructions::try_read_main() {
+            Ok(text) => {
+                d.instructions_text = text;
+                d.instructions_error = None;
+            }
+            Err(err) => {
+                d.instructions_text = None;
+                d.instructions_error = Some(format!("{err:#}"));
+            }
+        }
         d.shells = crate::shell::all(&self.settings, &self.hs);
         // What the last check stored. The check itself runs on its own thread.
         d.newer = crate::update::enabled(&self.settings)
@@ -746,7 +781,7 @@ impl App {
         });
     }
 
-    fn fail(&mut self, e: anyhow::Error) {
+    pub fn fail(&mut self, e: anyhow::Error) {
         self.say(Tone::Bad, format!("{e:#}"));
     }
 
@@ -806,6 +841,7 @@ impl App {
             self.scan_sessions();
             self.clamp();
         }
+        self.ask_versions();
         if now.duration_since(self.last_due_check) < Duration::from_secs(2) {
             return;
         }
@@ -876,6 +912,7 @@ impl App {
                     Err(e) => self.say(Tone::Warn, e),
                 }
             }
+            Msg::Versions(found) => self.versions = found,
             Msg::UpdateChecked(found) => {
                 let have = crate::update::CURRENT;
                 match found {
@@ -916,6 +953,74 @@ impl App {
             let found = crate::update::check_now().map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::UpdateChecked(found));
         }));
+    }
+
+    /// Read each agent's version on a thread, the first time the Harness tab
+    /// of Settings is shown: `--version` starts every agent once.
+    fn ask_versions(&mut self) {
+        use pages::settings::{tab, Tab};
+        if self.versions_asked
+            || self.page != Page::Settings
+            || tab(self.settings_tab) != Tab::Harness
+        {
+            return;
+        }
+        self.versions_asked = true;
+        let tx = self.tx.clone();
+        self.workers.retain(|w| !w.is_finished());
+        self.workers.push(std::thread::spawn(move || {
+            let found = std::thread::scope(|s| {
+                let jobs: Vec<_> = Harness::ALL
+                    .into_iter()
+                    .map(|h| s.spawn(move || (h, crate::agent_install::version(h))))
+                    .collect();
+                jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+            });
+            let _ = tx.send(Msg::Versions(found));
+        }));
+    }
+
+    /// Show the exact command that installs or updates an agent, and ask.
+    pub fn install_agent_ask(&mut self, h: Harness) {
+        use crate::agent_install::{self as ai, Plan};
+        let plan = ai::plan(h);
+        let command = ai::command_text(h, &plan);
+        let (title, first, yes) = match plan {
+            Plan::Install => (
+                format!("Install {}", h.name()),
+                format!("{} is not installed. Its official installer:", h.name()),
+                "Install",
+            ),
+            Plan::Update => (
+                format!("Update {}", h.name()),
+                format!("{}'s own update command:", h.name()),
+                "Update",
+            ),
+        };
+        let body = vec![
+            first,
+            String::new(),
+            format!("  {command}"),
+            String::new(),
+            "The dashboard steps aside while it runs in this terminal,".to_string(),
+            "and comes back when it ends.".to_string(),
+            format!("Source: {}", ai::installer(h).source),
+        ];
+        self.confirm(&title, body, yes, false, Action::InstallAgent(h, plan));
+    }
+
+    /// The installer has ended and the dashboard is back.
+    pub fn after_install(&mut self, h: Harness, outcome: crate::agent_install::Outcome) {
+        use crate::agent_install::Outcome;
+        self.versions_asked = false;
+        self.versions.clear();
+        self.reload();
+        let tone = match outcome {
+            Outcome::Ready(_) => Tone::Good,
+            Outcome::NotOnPath => Tone::Warn,
+            Outcome::Failed(_) => Tone::Bad,
+        };
+        self.say(tone, crate::agent_install::outcome_text(h, &outcome));
     }
 
     /// Fetch and install the herdr layout on a thread of its own: the files
@@ -1034,7 +1139,16 @@ impl App {
     fn load_instructions(&mut self) {
         let _ = crate::instructions::refresh_backup();
         self.derived.instructions = crate::instructions::status(&self.all);
-        self.derived.instructions_text = crate::instructions::read_main();
+        match crate::instructions::try_read_main() {
+            Ok(text) => {
+                self.derived.instructions_text = text;
+                self.derived.instructions_error = None;
+            }
+            Err(err) => {
+                self.derived.instructions_text = None;
+                self.derived.instructions_error = Some(format!("{err:#}"));
+            }
+        }
     }
 
     fn move_row(&mut self, delta: i64) {
@@ -1799,6 +1913,10 @@ impl App {
                     );
                 }
             }
+            Action::InstallAgent(h, plan) => {
+                self.modal = None;
+                self.suspend = Some(Suspend::Install(h, plan));
+            }
             Action::InstructionsOpen => self.instructions_open(),
             Action::InstructionsMenu(h) => self.instructions_menu(h),
             Action::InstructionsAsk(op) => self.instructions_ask(op),
@@ -2260,6 +2378,7 @@ impl App {
                 None => self.dispatch(Action::InstructionsAsk(InstrOp::SyncAll)),
             },
             Some(Row::Agent(h)) => self.instructions_menu(h),
+            Some(Row::Section) => self.section_menu(),
             Some(Row::Account(key)) => {
                 let s = &self.derived.instructions;
                 let Some(acc) = s.accounts.iter().find(|a| a.key == key) else {
@@ -2293,6 +2412,46 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Enter on the cswap section's row: the switch, or both choices when
+    /// the block there is from another cswap.
+    fn section_menu(&mut self) {
+        use crate::instructions::{self as ins, Section};
+        if let Some(err) = self.derived.instructions_error.clone() {
+            self.say(Tone::Bad, err);
+            return;
+        }
+        let Some(text) = self.derived.instructions_text.clone() else {
+            self.say(Tone::Bad, "There is no main instructions file yet.");
+            return;
+        };
+        match ins::section_state(&text) {
+            Ok(Section::Off) => self.dispatch(Action::InstructionsAsk(InstrOp::Section(true))),
+            Ok(Section::On { current: true }) => {
+                self.dispatch(Action::InstructionsAsk(InstrOp::Section(false)))
+            }
+            Ok(Section::On { current: false }) => {
+                let item = |label: &str, detail: &str, on: bool| ChoiceItem {
+                    heading: None,
+                    label: label.to_string(),
+                    detail: detail.to_string(),
+                    enabled: true,
+                    key: None,
+                    action: Action::InstructionsAsk(InstrOp::Section(on)),
+                };
+                self.modal = Some(Modal::Choice {
+                    title: "The cswap section".to_string(),
+                    hint: "from another cswap version".to_string(),
+                    items: vec![
+                        item("Bring it up to date", "this cswap's text replaces it", true),
+                        item("Take it out", "the block between the markers goes", false),
+                    ],
+                    sel: 0,
+                });
+            }
+            Err(e) => self.fail(e),
         }
     }
 
@@ -2518,6 +2677,25 @@ impl App {
                     "Use its copy",
                 )
             }
+            InstrOp::Section(true) => {
+                let mut body = vec![
+                    format!("This block goes at the end of {main}, or replaces"),
+                    "the one there now. Nothing outside its markers changes.".to_string(),
+                    format!("The file as it is now is kept in {parked} first."),
+                    String::new(),
+                ];
+                body.extend(ins::section_text().lines().map(str::to_string));
+                ("Add the cswap section", body, "Add it")
+            }
+            InstrOp::Section(false) => (
+                "Take the cswap section out",
+                vec![
+                    format!("The block between the cswap markers leaves {main}."),
+                    "Nothing outside the markers changes.".to_string(),
+                    format!("The file as it is now is kept in {parked} first."),
+                ],
+                "Take it out",
+            ),
             InstrOp::Restore => (
                 "Restore the main file",
                 vec![
@@ -2575,6 +2753,11 @@ impl App {
             InstrOp::Restore => {
                 ins::restore().map(|_| "Restored the main file from its backup.".to_string())
             }
+            InstrOp::Section(on) => ins::set_section(on).map(|d| match (d.unchanged, on) {
+                (true, _) => "Nothing to change.".to_string(),
+                (false, true) => "The cswap section is in the main file.".to_string(),
+                (false, false) => "Took the cswap section out of the main file.".to_string(),
+            }),
         };
         match result {
             Ok(text) => {

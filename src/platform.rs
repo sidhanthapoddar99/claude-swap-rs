@@ -71,6 +71,28 @@ pub fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Link directory `link` to `target`. On Windows, creates an NTFS directory
+/// junction (which needs no Administrator privileges or Developer Mode),
+/// falling back to a directory symlink if `mklink /J` fails.
+pub fn dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output();
+        if out.as_ref().is_ok_and(|o| o.status.success()) {
+            return Ok(());
+        }
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+}
+
 /// Remove a link, whatever it points at.
 pub fn remove_link(link: &Path) -> std::io::Result<()> {
     #[cfg(windows)]

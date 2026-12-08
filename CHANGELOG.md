@@ -3,6 +3,108 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.10.0
+
+### The herdr layout: one sidebar list
+
+- The Spaces block is gone. Every space is a header in the agents list, empty ones too, with "empty · + new tab". Right-click a header for herdr's space menu.
+- A **Spaces** row in the footer opens every space, grouped by machine, with its agent count and status. A click jumps the list to that space. Drag to reorder.
+- With more than one machine, the agents list is grouped by machine, with a divider between them. A machine that cannot be reached stays, greyed, marked offline.
+- The accounts view keeps each agent's status. Rows end in fixed columns, so nothing shifts when a status changes, and the time moves to the tooltip.
+- A sub-agent you opened directly is listed once, under its parent. It was also listed on its own.
+- Settings › Look › Space marks: letters or colours.
+
+### The herdr layout: drag, split and peek
+
+- Drag an agent from the list onto the panes. A preview shows where it lands: the edge of a pane splits it, the middle replaces the agent there, which keeps running.
+- An agent in a split opens in that split, whichever of its rows you click.
+- The pane header's buttons are now side peek, center peek, full page and close. The choice sticks to the agent.
+- Settings › Look sets how agents open from the list: **Agents open as** (full page) and **Sub-agents open as** (center peek).
+- A quieter frame: the focused pane has a soft border instead of the accent colour, and the gaps are narrower.
+
+### The herdr layout: faster
+
+- The agents list reads herdr's lists once per draw instead of dozens of times, and keeps its rows until something changes.
+- Its timers stop while herdr's window is off screen. The save check slows to every 10 minutes then, instead of stopping, so a restore after a crash stays recent.
+
+### Guided setup
+
+- A new command, `cswap setup`, does the guided part of an install. `install.sh` and `install.ps1` run it once the binary is in place, so both installers share one set of steps.
+- It finds bash, zsh and fish, says which rc file it would change, and asks once whether to wire them. On Windows it writes your PowerShell profile, which the installer now passes along.
+- It lists the agents that are not installed, with the vendor's own install command for each, and installs the ones you name.
+- It offers PATH shims. They are recommended when herdr is on the machine, because herdr starts agents by their bare names.
+- It offers to link the cswap skill for your agents (below).
+- It ends with what changed, and the one command that undoes it: `cswap uninstall`.
+- `--yes` takes every recommended answer. `--server` does the same for a machine with no screen and leaves out the dashboard hints. `--agents claude,codex` installs those agents too. So one line installs everything: `curl … | bash -s -- --server --agents claude,codex`.
+- Without a terminal and without `--yes`, it changes nothing and says how to run it.
+- Run it again at any time. What is done already is left alone.
+
+### Install the agents from cswap
+
+- `cswap install-agent` lists each agent, whether it is installed, its version and the command cswap would run.
+- `cswap install-agent <agent>` shows the vendor's official install command, asks, runs it in your terminal, and then checks `<agent> --version`. An agent that is already installed gets its own update command instead, such as `claude update`.
+- The commands come from each vendor's docs: Claude Code, Codex, Antigravity and Grok Build all have a native installer for Linux, macOS and Windows. The README lists them with their sources.
+- In the dashboard, Settings › Harness has an **Installed** row for each agent, with its version. Enter shows the exact command and asks. The dashboard steps aside while it runs, the way it does for a sign-in.
+
+### A cswap section in your instructions
+
+- `cswap instructions section on` adds a short block at the end of `~/.cswap/instructions.md`: what cswap is, `cswap agent-info`, how to start an agent on an account, and what to leave to you.
+- It sits between `<!-- cswap:begin … -->` and `<!-- cswap:end -->` markers. `section update` brings it up to date, and `section off` takes it out. Nothing outside the markers changes.
+- It is off until you turn it on. It is the only text cswap writes into the main file. Before each change the main file is parked in `~/.cswap/parked/instructions/`, as for every other write.
+- When the markers are broken, cswap cannot tell which text is its own, so it changes nothing and says so.
+- The Instructions page has a **cswap section** row that switches it.
+- This changes the 1.8 rule "cswap never edits the text" to "cswap edits only its own marked block, and only when you turn it on".
+
+### A cswap skill for your agents
+
+- The skill, `integrations/skills/cswap/SKILL.md`, tells an agent when to use cswap, how to check that it is installed, how to install it, and the daily commands.
+- `cswap skill install` links it for each installed agent, after asking: `~/.claude/skills/cswap` for Claude Code, `~/.agents/skills/cswap` for Codex and Grok Build, and `~/.gemini/config/skills/cswap` for Antigravity. These are the folders each vendor's docs name.
+- Each link points at cswap's own copy in `~/.cswap/skills/cswap`, so a newer cswap brings the newer text to every agent.
+- Anything else already called `cswap` in a skills folder is left alone. `cswap skill remove` and `cswap uninstall` remove only the links cswap made.
+
+### Smaller changes
+
+- `install.ps1`'s `-Profile` switch no longer hides PowerShell's own `$PROFILE`. It is now an alias of `-AddProfile` and means the same as `-Yes`.
+- `cswap agent-info` lists the new commands among those to leave to the user.
+
+### Sleep: idle agents in herdr that use no memory
+
+- `cswap herdr sleep <terminal>` stops an idle agent the way a restart does, and leaves a small sleeper in its terminal. The terminal keeps its tab, its place and its sub-agents. An idle Claude Code holds about 300 MB and its MCP servers about 200 MB more; the sleeper holds about 6 MB.
+- The sleeper shows "💤 <name> is asleep · press Enter to wake". Enter wakes the agent in the same terminal, on the same account, in the same conversation. The sleeper's process becomes the agent, so nothing of it stays behind.
+- A message wakes it too. Text typed or pasted into the sleeper, which is how `hc send` delivers a message, goes to the agent as its first prompt. A message sent to a sleeping agent is not lost.
+- `cswap herdr wake <terminal>` wakes it from outside. Ctrl+C in the sleeper leaves it stopped and prints the line that starts it by hand.
+- Sleep refuses an agent in a turn, one waiting for your answer, one with sub-agents or helpers at work, and one whose conversation cswap cannot tell. It says why.
+- A sleeping terminal carries the herdr label `cswap.asleep`, set to the time it fell asleep.
+- `cswap herdr ls` lists sleeping agents, with `"asleep": true` in its JSON. `info`, `switch` and `restart` on a sleeping agent say to wake it first.
+
+### Sleep in the herdr layout
+
+- A sleeping agent keeps its row, dimmed, with 💤 and how long it has slept. A click wakes it and shows it.
+- The agent menu has **Sleep** or **Wake** after Restart agent. Sleep is off, with the reason, while the agent is in a turn, needs you, or has sub-agents at work.
+- The layout puts idle agents to sleep after the timer in Settings, one at a time. It never picks the focused agent, one shown on screen, or a sub-agent.
+- After herdr was stopped, the saved agents come back asleep when the setting says so. The restore dialog has a **Back asleep** switch.
+
+### Save and restore know about sleep
+
+- A save writes sleeping agents down as asleep, and a restore brings them back asleep.
+- `cswap herdr restore --asleep` brings every saved agent back asleep, so nothing loads until it is woken.
+- An automatic save counts a sleeping agent as back, so saving goes on after a restore that brought agents back asleep.
+
+### Settings
+
+- **herdr sleep after**: how long an agent may sit idle before the cswap layout puts it to sleep. Off, 15 or 30 minutes, 1 or 2 hours. 30 minutes unless changed.
+- **herdr restores asleep**: after a stop of herdr, the saved agents come back asleep. On unless changed.
+- Both sit with **herdr save every** on the Settings page, under Shell. `cswap herdr sleep-policy --json` prints them, and `cswap herdr save --json` carries them as `sleep`, for the layout to read.
+
+### Also in this release
+
+- The agent menu has **Open as**: side peek, center peek or full page, for that agent.
+- ✕ on a sleeping or waking agent hides it, as it does for an awake one. ✕ on a shell with sub-agents running closes nothing and says why.
+- Nothing moves the last pane of a space, or an agent to another machine.
+- Sleep works on Linux only for now. On other systems `sleep` and `restore --asleep` say so.
+- An install or update that fails now says so, instead of showing the old version as a success.
+- `cswap setup --agents` asks before each install, unless `--yes` or `--server` is given.
+
 ## 1.9.0
 
 ### Link every agent in one go

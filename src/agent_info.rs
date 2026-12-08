@@ -99,8 +99,9 @@ number within the agent (2) and its email. `root` is the agent's own login.
 ## Leave these to the user
 
   add, login, remove, rename, alias, use, migrate, update, sync --repair,
-  herdr install, shims on, shims off, uninstall
-      They change the user's logins, defaults or setup. Ask first.
+  herdr install, shims on, shims off, uninstall, setup, install-agent,
+  skill install, instructions section on|off
+      They change the user's logins, defaults, programs or setup. Ask first.
   Files under ~/.cswap/accounts/*/config_dir hold tokens. Do not read, print
   or copy them.
   cswap shows spare resets and cannot spend one. Do not try to either.

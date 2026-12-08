@@ -101,9 +101,16 @@ fn main_loop(
             app.on_msg(msg);
         }
         app.tick();
-        if let Some(Suspend::Login { key, created }) = app.suspend.take() {
-            let result = hand_off(term, mouse, &key);
-            app.after_login(&key, created, result);
+        match app.suspend.take() {
+            Some(Suspend::Login { key, created }) => {
+                let result = hand_off(term, mouse, || sign_in(&key)).and_then(|r| r);
+                app.after_login(&key, created, result);
+            }
+            Some(Suspend::Install(h, plan)) => match hand_off(term, mouse, || install(h, &plan)) {
+                Ok(outcome) => app.after_install(h, outcome),
+                Err(e) => app.fail(e),
+            },
+            None => {}
         }
         if app.quit {
             return Ok(());
@@ -111,8 +118,13 @@ fn main_loop(
     }
 }
 
-/// Give the terminal to the agent's own sign-in, then take it back.
-fn hand_off(term: &mut DefaultTerminal, mouse: &mut bool, key: &str) -> Result<bool> {
+/// Give the terminal to a program of the agent's own (its sign-in, its
+/// installer), then take it back.
+fn hand_off<T>(
+    term: &mut DefaultTerminal,
+    mouse: &mut bool,
+    work: impl FnOnce() -> T,
+) -> Result<T> {
     if *mouse {
         execute!(stdout(), DisableMouseCapture)?;
         *mouse = false;
@@ -121,12 +133,44 @@ fn hand_off(term: &mut DefaultTerminal, mouse: &mut bool, key: &str) -> Result<b
     execute!(stdout(), LeaveAlternateScreen)?;
     let _ = term.show_cursor();
 
-    let result = sign_in(key);
+    let result = work();
 
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
     term.clear()?;
-    result
+    Ok(result)
+}
+
+/// Run an agent's installer or update command, check that the agent
+/// answers, and leave what it printed on screen until it has been read.
+fn install(
+    h: crate::harness::Harness,
+    plan: &crate::agent_install::Plan,
+) -> crate::agent_install::Outcome {
+    use crate::agent_install as ai;
+    let mut out = stdout();
+    let _ = writeln!(
+        out,
+        "\ncswap · running {}'s own {}:\n  {}\n  Ctrl-C stops it.\n",
+        h.name(),
+        if *plan == ai::Plan::Install {
+            "installer"
+        } else {
+            "update"
+        },
+        ai::command_text(h, plan)
+    );
+    let _ = out.flush();
+    let outcome = ai::check(h, ai::run(h, plan));
+    let _ = writeln!(
+        out,
+        "\ncswap · {}\nPress Enter to go back.",
+        ai::outcome_text(h, &outcome)
+    );
+    let _ = out.flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    outcome
 }
 
 fn sign_in(key: &str) -> Result<bool> {

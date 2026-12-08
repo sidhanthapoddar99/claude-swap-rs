@@ -61,6 +61,10 @@ pub enum Id {
     HerdrSave,
     /// The layout restarts herdr's core when it started without the shims.
     HerdrFixPath,
+    /// Minutes idle before the layout puts an agent in herdr to sleep.
+    HerdrSleep,
+    /// After a stop of herdr, the saved agents come back asleep.
+    HerdrRestoreAsleep,
     /// Ask GitHub now whether a newer cswap is out.
     CheckNow,
     AutoPick(Harness),
@@ -71,6 +75,8 @@ pub enum Id {
     SyncEnabled(Harness),
     Exclude(Harness),
     Binary(Harness),
+    /// Install the agent with its vendor's installer, or update it.
+    InstallAgent(Harness),
     CliIdentity(Harness),
     /// The agents a shell wraps: an index into the shells found.
     Shell(usize),
@@ -245,6 +251,7 @@ fn harness(app: &App) -> Vec<Row> {
             )
             .under(h.name(), Some(h)),
         );
+        out.push(install_row(app, h));
         out.push(note(
             "Its own config dir",
             paths::tilde(&h.native_dir()),
@@ -288,6 +295,34 @@ fn harness(app: &App) -> Vec<Row> {
         }
     }
     out
+}
+
+/// Installed or not, with the version, and what Enter runs.
+fn install_row(app: &App, h: Harness) -> Row {
+    use crate::agent_install::{self as ai, Plan};
+    let installed = app.derived.bins.get(&h).is_some_and(|b| b.is_some());
+    let plan = if installed {
+        Plan::Update
+    } else {
+        Plan::Install
+    };
+    let value = match (installed, app.versions.get(&h)) {
+        (false, _) => "not installed · install".to_string(),
+        (true, None) => "checking… · update".to_string(),
+        (true, Some(None)) => "no version given · update".to_string(),
+        (true, Some(Some(v))) => format!("{v} · update"),
+    };
+    button(
+        Id::InstallAgent(h),
+        "Installed",
+        value,
+        &format!(
+            "Enter shows the exact command and asks first. It runs in this terminal while the dashboard steps aside, then cswap checks `{} --version`. The command: {} · from {}",
+            h.spec().bins[0],
+            ai::command_text(h, &plan),
+            ai::installer(h).source
+        ),
+    )
 }
 
 /// What a shell's row means, and what enter does to it.
@@ -384,6 +419,22 @@ fn shells(app: &App) -> Vec<Row> {
             n => format!("{n} min"),
         },
         "How often the cswap layout in herdr writes down which agent, account and conversation is in which terminal, so `cswap herdr restore` can bring them back after herdr was stopped or the machine restarted. An agent started after the last save is not in it. Off: only when you press Save in herdr or run `cswap herdr save`.",
+    ));
+    out.push(value(
+        Id::HerdrSleep,
+        "herdr sleep after",
+        match app.settings.herdr_sleep_minutes {
+            0 => "off".to_string(),
+            n if n % 60 == 0 => format!("{} h idle", n / 60),
+            n => format!("{n} min idle"),
+        },
+        "An idle agent holds a few hundred MB, and its MCP servers more. After this long idle, the cswap layout in herdr stops it and leaves a sleeper in its terminal: same place, same conversation, same account. Enter in the terminal, a click on its row or a message sent to it wakes it. An agent in a turn, waiting for you, with sub-agents at work or in the pane you are on is never put to sleep. Off: only `cswap herdr sleep` does it.",
+    ));
+    out.push(toggle(
+        Id::HerdrRestoreAsleep,
+        "herdr restores asleep",
+        app.settings.herdr_restore_asleep,
+        "When herdr starts again after a stop or a reboot, the saved agents come back asleep, as `cswap herdr restore --asleep` does, so nothing loads until you wake it. Off: they come back running.",
     ));
     out.push(toggle(
         Id::HerdrFixPath,
@@ -493,6 +544,19 @@ pub fn change(app: &mut App, dir: i32) {
         })
         .map(|_| ()),
         Id::HerdrFixPath => Settings::update(|s| s.herdr_fix_path = !s.herdr_fix_path).map(|_| ()),
+        Id::HerdrSleep => Settings::update(|s| {
+            let options = [0, 15, 30, 60, 120];
+            s.herdr_sleep_minutes = match dir {
+                // Enter goes round.
+                0 if s.herdr_sleep_minutes >= 120 => 0,
+                0 => step(&options, s.herdr_sleep_minutes, 1),
+                _ => step(&options, s.herdr_sleep_minutes, dir),
+            }
+        })
+        .map(|_| ()),
+        Id::HerdrRestoreAsleep => {
+            Settings::update(|s| s.herdr_restore_asleep = !s.herdr_restore_asleep).map(|_| ())
+        }
         Id::HistoryDays => Settings::update(|s| {
             s.history_days = step(&[14, 30, 60, 90, 180, 365], s.history_days as u64, dir) as u32
         })
@@ -528,6 +592,12 @@ pub fn change(app: &mut App, dir: i32) {
         Id::Shims => {
             if dir == 0 {
                 app.shims_menu();
+            }
+            return;
+        }
+        Id::InstallAgent(h) => {
+            if dir == 0 {
+                app.install_agent_ask(h);
             }
             return;
         }

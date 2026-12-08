@@ -61,8 +61,9 @@ pub fn rc_file(shell: &str) -> Option<PathBuf> {
                 .join("fish")
                 .join("config.fish"),
         ),
-        // PowerShell's profile moves with its version and the host program.
-        _ => None,
+        // PowerShell's profile moves with its version and the host program,
+        // so it is known only when the Windows installer told cswap.
+        _ => Settings::load().ok()?.powershell_profile,
     }
 }
 
@@ -83,6 +84,10 @@ pub fn line(shell: &str) -> String {
 fn guarded_line(shell: &str) -> String {
     match canon(shell) {
         Some("fish") => format!("type -q cswap; and {}", line(shell)),
+        Some("powershell") => format!(
+            "if (Get-Command cswap -ErrorAction SilentlyContinue) {{ {} }}",
+            line(shell)
+        ),
         _ => format!("command -v cswap >/dev/null 2>&1 && {}", line(shell)),
     }
 }
@@ -197,16 +202,25 @@ pub fn set_chosen(shell: &str, agents: &[Harness]) -> Result<Saved> {
     Settings::update(|s| {
         s.shells.insert(name.to_string(), ids);
     })?;
-    let mut saved = Saved::default();
     if agents.is_empty() {
-        return Ok(saved);
+        return Ok(Saved::default());
     }
+    wire(name)
+}
+
+/// Make sure the shell's rc file loads cswap, without touching which agents
+/// it wraps: a shell with no list of its own wraps every installed agent.
+pub fn wire(shell: &str) -> Result<Saved> {
+    let name = canon(shell).with_context(|| {
+        format!("'{shell}' is not a shell cswap knows. Use bash, zsh, fish or powershell")
+    })?;
+    let mut saved = Saved::default();
     match rc_file(name) {
         None => saved.by_hand = Some(line(name)),
         Some(rc) if loaded(name) != Some(true) => {
             add_line(&rc, name).with_context(|| {
                 format!(
-                    "the list is saved, but {} could not be written. Add this line to it by hand: {}",
+                    "cannot write {}. Add this line to it by hand: {}",
                     paths::tilde(&rc),
                     line(name)
                 )
@@ -216,6 +230,11 @@ pub fn set_chosen(shell: &str, agents: &[Harness]) -> Result<Saved> {
         Some(_) => {}
     }
     Ok(saved)
+}
+
+/// Does `bytes` look like UTF-16 (LE/BE BOM or embedded NULs)?
+fn is_utf16(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || bytes.contains(&0)
 }
 
 /// Append the cswap line to an rc file. It is added to the end and nothing
@@ -229,6 +248,13 @@ fn add_line(rc: &Path, shell: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
+    if is_utf16(&before) {
+        bail!(
+            "{} is encoded as UTF-16, which cswap does not edit. Save it as UTF-8, or add this line by hand: {}",
+            paths::tilde(rc),
+            line(shell)
+        );
+    }
     let mut text = String::new();
     if !before.is_empty() {
         if !before.ends_with(b"\n") {
@@ -256,7 +282,18 @@ pub fn remove_line(shell: &str) -> Result<bool> {
     let Some(rc) = rc_file(shell) else {
         return Ok(false);
     };
-    let Ok(before) = fs::read_to_string(&rc) else {
+    let bytes = match fs::read(&rc) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", rc.display())),
+    };
+    if is_utf16(&bytes) {
+        bail!(
+            "{} is encoded as UTF-16, so cswap cannot edit it. Remove the `cswap shell-init` line by hand.",
+            paths::tilde(&rc)
+        );
+    }
+    let Ok(before) = String::from_utf8(bytes) else {
         return Ok(false);
     };
     let ours = [line(shell), guarded_line(shell)];
@@ -410,6 +447,20 @@ mod tests {
             "{text}"
         );
         assert_eq!(loaded("fish"), Some(true));
+    }
+
+    #[test]
+    fn utf16_rc_files_are_refused_without_being_corrupted() {
+        let _sb = Sandbox::new();
+        let rc = rc_file("bash").unwrap();
+        let utf16 = [0xFFu8, 0xFE, b'#', 0, b'\n', 0];
+        fs::write(&rc, utf16).unwrap();
+        let err = add_line(&rc, "bash").unwrap_err();
+        assert!(err.to_string().contains("UTF-16"), "{err:#}");
+        assert_eq!(fs::read(&rc).unwrap(), utf16);
+        let err = remove_line("bash").unwrap_err();
+        assert!(err.to_string().contains("UTF-16"), "{err:#}");
+        assert_eq!(fs::read(&rc).unwrap(), utf16);
     }
 
     #[test]
