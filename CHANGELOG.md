@@ -96,6 +96,15 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
 - **herdr restores asleep**: after a stop of herdr, the saved agents come back asleep. On unless changed.
 - Both sit with **herdr save every** on the Settings page, under Shell. `cswap herdr sleep-policy --json` prints them, and `cswap herdr save --json` carries them as `sleep`, for the layout to read.
 
+### Also in this release
+
+- The agent menu has **Open as**: side peek, center peek or full page, for that agent.
+- ✕ on a sleeping or waking agent hides it, as it does for an awake one. ✕ on a shell with sub-agents running closes nothing and says why.
+- Nothing moves the last pane of a space, or an agent to another machine.
+- Sleep works on Linux only for now. On other systems `sleep` and `restore --asleep` say so.
+- An install or update that fails now says so, instead of showing the old version as a success.
+- `cswap setup --agents` asks before each install, unless `--yes` or `--server` is given.
+
 ## 1.9.0
 
 ### Link every agent in one go
