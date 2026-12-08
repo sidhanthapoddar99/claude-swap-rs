@@ -9,7 +9,7 @@
     "space_marks": {
       "kind": "choice",
       "label": "Space marks",
-      "description": "How spaces are marked in the agents list and the Spaces popup.",
+      "description": "How spaces are marked in the Spaces popup.",
       "default": "letter",
       "choices": [
         {
@@ -161,7 +161,7 @@
                     "color": "input"
                   },
                   "radius": 10,
-                  "gap": 6,
+                  "gap": 8,
                   "lone": true
                 }
               }
@@ -200,8 +200,8 @@
               "hidden": true
             }
           ],
-          "padding": 6,
-          "gap": 6
+          "padding": 8,
+          "gap": 8
         },
         {
           "id": "status",

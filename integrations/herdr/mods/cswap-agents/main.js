@@ -10,7 +10,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, checking, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, settings, hc, notify, exec, home, nextCommand } from "herdr";
-import { GOTO, spaceMark, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight } from "./spaces.js";
+import { GOTO, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight } from "./spaces.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
 const SPAWN = "cswap.spawn";
@@ -2199,10 +2199,9 @@ export default class Agents extends View {
           open ? this.folded.add(g.id) : this.folded.delete(g.id);
           cx.notify();
         })
-        // A space's header: its mark, and herdr's space menu on a right-click (rename, worktrees, close).
+        // A space's header: herdr's space menu on a right-click (rename, worktrees, close).
         .when(Boolean(g.info), (el) => el
-          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openSpaceMenu(g.space); })
-          .child(spaceMark(t, g.info, 16)))
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openSpaceMenu(g.space); }))
         .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(total))))
         .child(div().flex_1())
