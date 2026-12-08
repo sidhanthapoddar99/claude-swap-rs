@@ -2986,18 +2986,23 @@ const TREE_COL = TREE_ELBOW + TREE_GAP + 7;
 // the last column bends into this row's icon.
 function treeLines(t, lines) {
   const last = lines.length - 1;
+  const W = 1.5;
   return lines.map((l, i) => {
-    // "│" and "├" run the whole row, so the line is unbroken down a list of
-    // siblings; "└" stops at the middle. "├" and "└" bend into the icon.
-    const through = l === "\u2502" || l === "\u251c";
-    const bend = l === "\u2514" || l === "\u251c";
-    return div().relative().self_start().mt(-4).flex_none()
-      .h(through ? SUB_H : 17)
+    // Every stroke is a child placed from the column's left edge, so the
+    // through line and each joint share one x. "│" and "├" run the whole
+    // row, so the line is unbroken down a list of siblings; "└" stops at the
+    // middle with a rounded bend; "├" adds a straight tick into the icon.
+    const col = div().relative().self_start().mt(-4).flex_none()
+      .h(SUB_H)
       .w(i === last ? TREE_ELBOW : TREE_COL)
-      .when(i === last, (el) => el.mr(TREE_GAP))
-      .when(through, (el) => el.border_l(1.5).border_color(t.input))
-      .when(bend, (el) => el.child(div().absolute().top(0).left(0).w_full().h(17)
-        .border_l(1.5).border_b(1.5).when(!through, (e) => e.rounded_bl(6)).border_color(t.input)));
+      .when(i === last, (el) => el.mr(TREE_GAP));
+    if (l === "\u2502") return col.child(div().absolute().top(0).left(0).w(W).h_full().bg(t.input));
+    if (l === "\u251c") return col
+      .child(div().absolute().top(0).left(0).w(W).h_full().bg(t.input))
+      .child(div().absolute().top(17 - W).left(0).w_full().h(W).bg(t.input));
+    if (l === "\u2514") return col.child(div().absolute().top(0).left(0).w_full().h(17)
+      .border_l(W).border_b(W).rounded_bl(6).border_color(t.input));
+    return col;
   });
 }
 
