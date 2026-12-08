@@ -1922,7 +1922,7 @@ export default class Agents extends View {
   // wakes it and shows it; a right-click opens the agent menu with Wake in
   // it. `lines`: a sub-agent's tree lines, for a sub-agent row. `label`: its
   // tab's name. `where`: its space, in views with no space header.
-  sleepRow(t, k, { lines = null, label = null, where = null, dragMeta = null, sp = null } = {}) {
+  sleepRow(t, k, { lines = null, label = null, where = null, dragMeta = null, sp = null, subs = [] } = {}) {
     const address = k.address;
     const sub = Boolean(lines);
     const prog = this.sleeperProgram(this.lsAsleep?.get(address)?.agent ?? this.wakingAgent?.get(address));
@@ -1966,6 +1966,7 @@ export default class Agents extends View {
       .child(h_flex().flex_1().min_w(0).gap(5).items_center()
         .child(div().min_w(0).truncate().text_color(t.muted).child(where ? `${where} · ${name}` : name))
         .when(waking, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child("waking…"))))
+      .when(!sub && subs.length > 0, el => el.child(this.foldButton(t, address, subs)))
       // The same fixed columns as the agent and sub-agent rows.
       .when(this.showAccounts, el => el.child(this.accountLabel(t, address).when(sub, el => el.ml(9))))
       .when(!sub && !this.showAccounts, el => el.child(h_flex().w(26).flex_none().items_center().justify_end()
@@ -2024,7 +2025,7 @@ export default class Agents extends View {
   // A closed-from-view agent: looks like any other off-screen agent row
   // (normal text, icon, time and status dot — not greyed). A click opens it by
   // its view mode; the agent menu unhides it or shows it beside a pane.
-  hiddenRow(t, k, named, sp, now) {
+  hiddenRow(t, k, named, sp, now, subs = []) {
     const where = named ? spaceOf(k, sp)?.name : null;
     if (this.asleep.has(k.address)) return this.sleepRow(t, k, { where });
     const pic = icon(k.program, 16, t.foreground);
@@ -2057,6 +2058,7 @@ export default class Agents extends View {
         .child(div().min_w(0).max_w(secondary ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
         .when(Boolean(secondary), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${secondary}`)))
         .when(this.switching.has(k.address), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(this.switching.get(k.address)))))
+      .when(subs.length > 0, el => el.child(this.foldButton(t, k.address, subs)))
       .child(this.showAccounts ? this.accountLabel(t, k.address)
         : h_flex().w(26).flex_none().items_center().justify_end()
           .when(!picked && Boolean(when), el => el.child(div().text_size(11).text_color(t.dim).child(duration(now - when)))))
@@ -2064,6 +2066,34 @@ export default class Agents extends View {
         ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
         : this.statusCell(t, st, picked));
   }
+
+  // The fold arrow of an agent with sub-agents. It only folds: it never opens,
+  // wakes or focuses the agent.
+  foldButton(t, address, subs) {
+    const sts = subs.map((s) => kidStatus(s.t, this.listed));
+    const top = sts.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
+    const open = !this.folded.has(address);
+    return div()
+      .id(`fold-${address}`)
+      .h(18)
+      .px(3)
+      .gap(3)
+      .flex()
+      .items_center()
+      .rounded(4)
+      .text_size(11)
+      .text_color(open ? t.dim : (t[top] ?? t.dim))
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        open ? this.folded.add(address) : this.folded.delete(address);
+        cx.notify();
+      })
+      .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
+      .when(!open, (el) => el.child(String(subs.length)));
+  };
 
   subRow(t, s, shown, compact, dragMeta = null) {
     if (this.asleep.has(s.t.address)) return this.sleepRow(t, s.t, { lines: s.lines, dragMeta });
@@ -2576,31 +2606,7 @@ export default class Agents extends View {
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
-    const fold = (a, subs) => {
-      const sts = subs.map((s) => kidStatus(s.t, this.listed));
-      const top = sts.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
-      const open = !this.folded.has(a.address);
-      return div()
-        .id(`fold-${a.address}`)
-        .h(18)
-        .px(3)
-        .gap(3)
-        .flex()
-        .items_center()
-        .rounded(4)
-        .text_size(11)
-        .text_color(open ? t.dim : (t[top] ?? t.dim))
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => {
-          cx.stop_propagation();
-          open ? this.folded.add(a.address) : this.folded.delete(a.address);
-          cx.notify();
-        })
-        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
-        .when(!open, (el) => el.child(String(subs.length)));
-    };
+    const fold = (a, subs) => this.foldButton(t, a.address, subs);
 
     const label = (a) => m.labelOf.get(a.address) ?? "";
     const detail = m.detail;
@@ -2785,14 +2791,20 @@ export default class Agents extends View {
     };
     // A group's rows; sleeping agents draw their sub-agent trees too.
     // A space with no rows gets a placeholder.
+    // Where each tab sits in its space, so a row keeps its place whether its
+    // agent is awake, asleep or closed from view. Waking must not move a row.
+    const tabAt = new Map((data.sp ?? []).flatMap((sp) => (sp.tabs ?? []).map((tb, i) => [tb.id, i])));
+    const at = (tab) => tabAt.get(tab) ?? Infinity;
+    const kidsOf = (address) => this.folded.has(address) ? [] : m.treeOf(address).map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address)));
     const body = (g) => {
-      const items = [
-        ...g.members.flatMap(withKids),
-        ...(g.sleepers ?? []).flatMap((e) => [
+      const entries = [
+        ...g.members.map((a, i) => ({ at: at(a.tab), rows: () => withKids(a, i) })),
+        ...(g.sleepers ?? []).map((e) => ({ at: at(e.tab.id), rows: () => [
           this.sleepRow(t, e.k, {
             label: e.label,
             where: byPriority ? e.space.name : null,
             sp: data.sp,
+            subs: m.treeOf(e.k.address),
             dragMeta: {
               tab: e.tab.id,
               space: e.space.id,
@@ -2803,14 +2815,17 @@ export default class Agents extends View {
               listEnabled: listReorderOn,
             },
           }),
-          ...m.treeOf(e.k.address).map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address))),
-        ]),
-        ...(g.tabs ?? []).map((p) => this.tabRow(t, p, byPriority)),
-        ...(g.hidden ?? []).flatMap((k) => [
-          this.hiddenRow(t, k, byPriority, data.sp, now),
-          ...m.treeOf(k.address).map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address))),
-        ]),
+          ...kidsOf(e.k.address),
+        ] })),
+        ...(g.tabs ?? []).map((p) => ({ at: at(p.tab.id), rows: () => [this.tabRow(t, p, byPriority)] })),
+        ...(g.hidden ?? []).map((k) => ({ at: Infinity, rows: () => [
+          this.hiddenRow(t, k, byPriority, data.sp, now, m.treeOf(k.address)),
+          ...kidsOf(k.address),
+        ] })),
       ];
+      // The priority view orders by urgency; a space orders by its tabs.
+      if (!byPriority) entries.sort((x, y) => x.at - y.at);
+      const items = entries.flatMap((e) => e.rows());
       return items.length || !g.info ? items : [this.emptyRow(t, g, data.sp)];
     };
     // One box per group (header and rows), so the Spaces popup can bring a whole space into view.
@@ -2961,17 +2976,29 @@ const GROUP_GAP = 4;
 const SPACE_GAP = 16;
 // Tree lines start under the centre of the agent's 16 px icon (row padding 8).
 const TREE_X = 16;
-// A level is as wide as the step from one icon's centre to the next one's.
-const TREE_COL = 15;
-const TREE_ELBOW = 8;
+// A level is as wide as the step from one icon's centre to the next one's:
+// the elbow, a 2 px gap, and half the 14 px sub-agent icon.
+const TREE_ELBOW = 7;
+const TREE_GAP = 2;
+const TREE_COL = TREE_ELBOW + TREE_GAP + 7;
 
 // One column per level: each vertical sits under the icon one level up, and
 // the last column bends into this row's icon.
 function treeLines(t, lines) {
-  return lines.map((l, i) => div().self_start().mt(-4).h(17).flex_none()
-    .w(i === lines.length - 1 ? TREE_ELBOW : TREE_COL)
-    .when(Boolean(l), (el) => el.border_l(1.5).border_color(t.input))
-    .when(l === "\u2514" || l === "\u251c", (el) => el.border_b(1.5).rounded_bl(6)));
+  const last = lines.length - 1;
+  return lines.map((l, i) => {
+    // "│" and "├" run the whole row, so the line is unbroken down a list of
+    // siblings; "└" stops at the middle. "├" and "└" bend into the icon.
+    const through = l === "\u2502" || l === "\u251c";
+    const bend = l === "\u2514" || l === "\u251c";
+    return div().relative().self_start().mt(-4).flex_none()
+      .h(through ? SUB_H : 17)
+      .w(i === last ? TREE_ELBOW : TREE_COL)
+      .when(i === last, (el) => el.mr(TREE_GAP))
+      .when(through, (el) => el.border_l(1.5).border_color(t.input))
+      .when(bend, (el) => el.child(div().absolute().top(0).left(0).w_full().h(17)
+        .border_l(1.5).border_b(1.5).when(!through, (e) => e.rounded_bl(6)).border_color(t.input)));
+  });
 }
 
 // ---- cswap views (drag to reorder / move between spaces / split pane) ------
