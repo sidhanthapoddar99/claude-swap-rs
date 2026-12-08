@@ -25,7 +25,7 @@
     "agents_open_as": {
       "kind": "choice",
       "label": "Agents open in",
-      "description": "When you click an agent in the list.",
+      "description": "When you click an agent in the list. Side opens it beside the pane you are in.",
       "default": "full",
       "choices": [
         {
@@ -45,7 +45,7 @@
     "subagents_open_as": {
       "kind": "choice",
       "label": "Sub-agents open in",
-      "description": "When you click a sub-agent in the list.",
+      "description": "When you click a sub-agent in the list. Side opens it beside its parent.",
       "default": "center",
       "choices": [
         {
