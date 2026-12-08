@@ -4,7 +4,6 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use crate::store::Registry;
-use crate::usage::spaces::Locations;
 use crate::usage::tokens::{GrokCall, Kind, Tokens, Turn};
 
 use super::scan::FileState;
@@ -40,6 +39,14 @@ impl<'a> Evidence<'a> {
                     .entry(id)
                     .or_default()
                     .insert(account.key());
+            }
+        }
+        // An account-scoped rollout identifies a vendor account. With a
+        // single saved profile for that identity, use the profile even if
+        // the native login is a second alias for it.
+        for accounts in evidence.codex_accounts.values_mut() {
+            if accounts.len() > 1 {
+                accounts.remove("codex-0");
             }
         }
         for file in files {
@@ -116,7 +123,16 @@ impl<'a> Evidence<'a> {
         )
     }
 
-    pub fn for_turn(&self, file: &'a FileState, turn: &Turn, spaces: &Locations) -> Resolved {
+    pub fn for_turn(
+        &self,
+        file: &'a FileState,
+        turn: &Turn,
+        history: &sightings::History<'_>,
+    ) -> Resolved {
+        if file.kind == Kind::Claude {
+            return claude::resolve(history, file, turn);
+        }
+        let spaces = history.locations;
         let mut account = turn.account.as_deref().or_else(|| file.source.account());
         let mut cwd = turn.cwd.as_deref();
         let mut requests = None;
@@ -146,7 +162,7 @@ impl<'a> Evidence<'a> {
         let time = turn.time.timestamp();
         // A direct per-request record takes precedence over sightings.
         // Otherwise recorded herdr sightings can establish the account.
-        let account = account.or_else(|| spaces.account(&turn.agent, &turn.session_id, time));
+        let account = account.or_else(|| history.account(&turn.agent, &turn.session_id, time));
         let space = spaces.space(&turn.agent, &turn.session_id, time);
         Resolved {
             account: account.map(str::to_owned),
@@ -163,3 +179,53 @@ pub(super) struct Resolved {
     pub space: Option<String>,
     pub requests: Option<Vec<Tokens>>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        harness::Harness,
+        store::{Account, AccountMeta},
+    };
+
+    fn codex(id: u32, identity: &str) -> Account {
+        let mut meta = AccountMeta {
+            id,
+            ..AccountMeta::default()
+        };
+        meta.identity.account_id = Some(identity.into());
+        Account {
+            harness: Harness::Codex,
+            meta,
+        }
+    }
+
+    #[test]
+    fn a_root_alias_does_not_make_an_account_scoped_rollout_unknown() {
+        let mut registry = Registry::from_accounts(vec![
+            codex(0, "business"),
+            codex(1, "business"),
+            codex(2, "personal"),
+        ]);
+        let evidence = Evidence::collect(&registry, &[]).unwrap();
+        assert_eq!(
+            unique(
+                &evidence.codex_accounts["business"]
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            ),
+            Some("codex-1")
+        );
+        assert_eq!(
+            evidence.codex_accounts["personal"],
+            BTreeSet::from(["codex-2".to_string()])
+        );
+
+        registry.accounts.push(codex(3, "business"));
+        let evidence = Evidence::collect(&registry, &[]).unwrap();
+        assert_eq!(evidence.codex_accounts["business"].len(), 2);
+    }
+}
+pub(super) mod claude;
+pub(super) mod sightings;

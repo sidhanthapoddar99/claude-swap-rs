@@ -1,9 +1,13 @@
-//! Analytics: how much of each account's week went, and what this computer
-//! got out of it in tokens and list-price dollars. Five tabs, each in its own
-//! module:
+//! Analytics: how much of each account's period went, and what this
+//! computer got out of it in tokens and list-price dollars.
 //!
-//! 1. Overview: headline numbers, then one row per account.
-//! 2. Resets: one account's weekly cycles, newest first, with a chart.
+//! Two blocks. The top one picks what to look at: "Overview" for every
+//! account together, or one account (see `selector`). The tabs under it
+//! show that pick, each in its own module:
+//!
+//! 1. Summary: this computer's headline numbers; an account's limits.
+//! 2. % usage: one account's percent over time as a chart, and its cycles;
+//!    or every account's as sparklines.
 //! 3. Tokens: daily stacked bars and the picked day's split.
 //! 4. Spaces: herdr spaces and project folders by value.
 //! 5. Activity: a year of days as a heatmap, with streaks.
@@ -20,28 +24,34 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use crate::store::Account;
 use crate::tui::app::{Action, App};
 use crate::tui::widgets::{width, Hits};
+use crate::usage::ledger::Entry;
 
 mod activity;
+mod chart;
 pub mod data;
 mod fmt;
-mod overview;
-mod resets;
+mod percent;
+mod selector;
 mod spaces;
+mod summary;
 #[cfg(test)]
 mod tests;
 mod tokens;
 
 pub use data::{GroupBy, Range};
-pub use resets::rows_len as cycles_len;
+pub use percent::rows_len as cycles_len;
+pub use percent::Period;
+pub use selector::account as picked_account;
 pub use spaces::folders_len;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
-    Overview,
-    Resets,
+    Summary,
+    Usage,
     Tokens,
     Spaces,
     Activity,
@@ -49,8 +59,8 @@ pub enum Tab {
 
 impl Tab {
     pub const ALL: [Tab; 5] = [
-        Tab::Overview,
-        Tab::Resets,
+        Tab::Summary,
+        Tab::Usage,
         Tab::Tokens,
         Tab::Spaces,
         Tab::Activity,
@@ -58,8 +68,8 @@ impl Tab {
 
     pub fn title(self) -> &'static str {
         match self {
-            Tab::Overview => "Overview",
-            Tab::Resets => "Resets",
+            Tab::Summary => "Summary",
+            Tab::Usage => "% usage",
             Tab::Tokens => "Tokens",
             Tab::Spaces => "Spaces",
             Tab::Activity => "Activity",
@@ -76,14 +86,9 @@ impl Tab {
         Tab::ALL[(self.index() as i64 + dir).rem_euclid(n) as usize]
     }
 
-    /// Does the tab show one account, picked with the arrows?
-    pub fn has_account(self) -> bool {
-        matches!(self, Tab::Overview | Tab::Resets)
-    }
-
     /// Does `r` change the range here instead of refreshing usage?
     pub fn has_range(self) -> bool {
-        matches!(self, Tab::Tokens | Tab::Spaces)
+        matches!(self, Tab::Usage | Tab::Tokens | Tab::Spaces)
     }
 }
 
@@ -100,8 +105,26 @@ pub struct State {
     pub pick: usize,
     /// The first folder shown on the Spaces tab.
     pub scroll: usize,
-    /// The first cycle shown on the Resets tab.
+    /// The first cycle, or account, shown on the % usage tab.
     pub cycles: usize,
+    /// How far back the % usage chart looks.
+    pub period: Period,
+    /// The chart's crosshair, in cells back from now; `None` shows the
+    /// latest reading.
+    pub cursor: Option<u16>,
+    /// How many cells the last chart drew left of now, so the crosshair
+    /// stops at its left edge.
+    pub reach: std::cell::Cell<u16>,
+}
+
+/// The groupings the Tokens tab offers: one account's tokens split by
+/// account or by agent would be one bar of one colour.
+pub fn groupings(scoped: bool) -> &'static [GroupBy] {
+    if scoped {
+        &[GroupBy::Model, GroupBy::Space]
+    } else {
+        &GroupBy::ALL
+    }
 }
 
 impl State {
@@ -109,6 +132,45 @@ impl State {
     pub fn move_pick(&mut self, dir: i64) {
         let last = self.range.slots() as i64 - 1;
         self.pick = (self.pick as i64 - dir).clamp(0, last) as usize;
+    }
+
+    /// The grouping in use: the one chosen, or by model when the chosen
+    /// one is not offered for the pick.
+    pub fn group_for(&self, scoped: bool) -> GroupBy {
+        if groupings(scoped).contains(&self.group) {
+            self.group
+        } else {
+            GroupBy::Model
+        }
+    }
+
+    /// The next grouping of those offered.
+    pub fn next_group(&mut self, scoped: bool) {
+        let list = groupings(scoped);
+        let at = list.iter().position(|g| *g == self.group_for(scoped));
+        self.group = list[at.map_or(0, |i| (i + 1) % list.len())];
+    }
+
+    /// The scrolled lists start again from the top, for a new pick.
+    pub fn picked(&mut self) {
+        self.scroll = 0;
+        self.cycles = 0;
+        self.cursor = None;
+    }
+
+    /// Move the crosshair: positive is newer. It appears at now.
+    pub fn move_cursor(&mut self, dir: i64) {
+        let back = self.cursor.map_or(0, i64::from) - dir;
+        self.cursor = Some(back.clamp(0, i64::from(self.reach.get())) as u16);
+    }
+
+    /// Another range for the % usage chart; the crosshair starts again.
+    pub fn set_period(&mut self, period: Period) {
+        if period != self.period {
+            self.period = period;
+            self.cursor = None;
+            self.cycles = 0;
+        }
     }
 
     /// The next range; the pick goes back to the newest bar.
@@ -119,22 +181,59 @@ impl State {
     }
 }
 
+/// Whose usage the tabs show: every account's, or the picked one's.
+pub(super) struct Scope<'a> {
+    pub acc: Option<&'a Account>,
+    key: Option<String>,
+}
+
+impl<'a> Scope<'a> {
+    pub fn of(app: &'a App) -> Scope<'a> {
+        let acc = selector::account(app, app.row());
+        Scope {
+            acc,
+            key: acc.map(Account::key),
+        }
+    }
+
+    /// Is this ledger row the picked account's?
+    pub fn keeps(&self, e: &Entry) -> bool {
+        self.key.as_deref().is_none_or(|k| e.account == k)
+    }
+
+    pub fn is_account(&self) -> bool {
+        self.acc.is_some()
+    }
+}
+
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     if app.reg.accounts.is_empty() {
         super::no_accounts(f, area, app);
         return;
     }
-    if area.height < 4 {
+    if area.height < 8 {
         return;
     }
-    strip(f, area, app, hits);
-    let body = Rect::new(area.x, area.y + 2, area.width, area.height - 2);
+    let top_h = selector::height(app, area.height);
+    selector::draw(f, Rect::new(area.x, area.y, area.width, top_h), app, hits);
+    let strip_y = area.y + top_h;
+    strip(f, Rect::new(area.x, strip_y, area.width, 1), app, hits);
+    // A blank row under the strip, when the page can spare it.
+    let gap = u16::from(area.height - top_h >= 16);
+    let body_y = strip_y + 1 + gap;
+    let body = Rect::new(
+        area.x,
+        body_y,
+        area.width,
+        (area.y + area.height).saturating_sub(body_y),
+    );
+    let scope = Scope::of(app);
     match app.analytics.tab {
-        Tab::Overview => overview::draw(f, body, app, hits),
-        Tab::Resets => resets::draw(f, body, app, hits),
-        Tab::Tokens => tokens::draw(f, body, app, hits),
-        Tab::Spaces => spaces::draw(f, body, app, hits),
-        Tab::Activity => activity::draw(f, body, app),
+        Tab::Summary => summary::draw(f, body, app, &scope),
+        Tab::Usage => percent::draw(f, body, app, hits, &scope),
+        Tab::Tokens => tokens::draw(f, body, app, hits, &scope),
+        Tab::Spaces => spaces::draw(f, body, app, hits, &scope),
+        Tab::Activity => activity::draw(f, body, app, &scope),
     }
 }
 
@@ -191,12 +290,31 @@ fn strip(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
 }
 
-/// This computer's usage when it is loaded. Otherwise say why not, in the
-/// middle of `area`, and return `None`.
-pub(super) fn usage_or_say<'a>(f: &mut Frame, area: Rect, app: &'a App) -> Option<&'a data::Usage> {
+/// This computer's usage when it is loaded and the pick has some.
+/// Otherwise say why not, in the middle of `area`, and return `None`.
+pub(super) fn usage_or_say<'a>(
+    f: &mut Frame,
+    area: Rect,
+    app: &'a App,
+    scope: &Scope,
+) -> Option<&'a data::Usage> {
     let state = &app.analytics;
     match state.data.as_ref().map(|d| &d.usage) {
-        Some(Ok(u)) if !u.entries.is_empty() => Some(u),
+        Some(Ok(u)) if u.entries.iter().any(|e| scope.keeps(e)) => Some(u),
+        Some(Ok(u)) if !u.entries.is_empty() => {
+            let name = scope.acc.map(Account::title).unwrap_or_default();
+            super::empty(
+                f,
+                area,
+                app,
+                &format!("No token usage on {name} from this computer"),
+                &[
+                    "Its percentages come from every computer; the tokens only from this one.",
+                    "Pick Overview above for every account's usage here.",
+                ],
+            );
+            None
+        }
         Some(Ok(_)) => {
             super::empty(
                 f,

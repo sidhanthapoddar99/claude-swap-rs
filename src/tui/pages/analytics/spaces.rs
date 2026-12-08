@@ -8,7 +8,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::data::{self, Group, Range, Sum, NONE};
-use super::fmt;
+use super::{fmt, Scope};
 use crate::tui::app::{Action, App};
 use crate::tui::pages::{head, range_note};
 use crate::tui::widgets::{self, card, fit, fit_right, Hits};
@@ -40,12 +40,33 @@ impl Basis {
         }
     }
 
+    fn short(&self) -> &'static str {
+        match self {
+            Basis::Value(_) => "VALUE SHARE",
+            Basis::Tokens(_) => "TOKEN SHARE",
+        }
+    }
+
     fn share(&self, s: &Sum) -> f64 {
         match self {
             Basis::Value(whole) => s.priced / whole,
             Basis::Tokens(whole) => s.tokens as f64 / whole,
         }
     }
+}
+
+/// The rows largest share first, by what the share column measures, so
+/// the shares read in order; use no account claimed goes last.
+fn in_share_order<'a>(rows: &'a [Group], basis: &Basis) -> Vec<&'a Group> {
+    let mut out: Vec<&Group> = rows.iter().collect();
+    out.sort_by(|(ka, a), (kb, b)| {
+        let unknown = |k: &str| fmt::unknown_agent(k).is_some();
+        unknown(ka)
+            .cmp(&unknown(kb))
+            .then(basis.share(b).total_cmp(&basis.share(a)))
+            .then(ka.cmp(kb))
+    });
+    out
 }
 
 /// Column widths: the name, and the bar of the share.
@@ -58,9 +79,10 @@ fn cols(w: usize) -> (usize, usize) {
     (room - bar, bar)
 }
 
-/// One table of groups, scrolled so row `first` is at the top.
+/// One table of groups, scrolled so row `first` is at the top: the name,
+/// tokens, value and a share bar. Returns the first row it showed.
 #[allow(clippy::too_many_arguments)]
-fn table(
+pub(super) fn table(
     f: &mut Frame,
     area: Rect,
     app: &App,
@@ -79,20 +101,28 @@ fn table(
     let w = inner.width as usize;
     let (name_w, bar) = cols(w);
     let basis = Basis::of(total);
+    // The whole title when it fits over the bar; a narrow one says less.
+    let share_head = if widgets::width(basis.head()) <= bar + 5 {
+        basis.head()
+    } else {
+        basis.short()
+    };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw(" "),
             head(t, heading, name_w + GAP),
             head(t, &fit_right("TOKENS", TOK), TOK + 1),
             head(t, &fit_right("VALUE", USD), USD + GAP),
-            head(t, basis.head(), bar + 5),
+            head(t, share_head, bar + 5),
         ])),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     let room = (inner.height - 1) as usize;
+    let rows = in_share_order(rows, &basis);
     let first = first.min(rows.len().saturating_sub(room));
     for (k, (key, s)) in rows.iter().skip(first).take(room).enumerate() {
-        let none = key == NONE;
+        // Use nobody could place reads dim: no space, no known account.
+        let none = key == NONE || fmt::unknown_agent(key).is_some();
         let mut spans = vec![
             Span::raw(" "),
             Span::styled(name(key, name_w), if none { t.s_dim() } else { t.s_text() }),
@@ -122,7 +152,7 @@ fn table(
     first
 }
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
+pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, scope: &Scope) {
     let t = &app.theme;
     let state = &app.analytics;
     let ranges: Vec<&str> = Range::ALL.iter().map(|r| r.word()).collect();
@@ -145,12 +175,12 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         area.width,
         area.height.saturating_sub(2),
     );
-    let Some(usage) = super::usage_or_say(f, body, app) else {
+    let Some(usage) = super::usage_or_say(f, body, app, scope) else {
         return;
     };
     let Some(d) = &state.data else { return };
     let (from, to) = state.range.bounds(d.today);
-    let keep = |e: &crate::usage::ledger::Entry| data::days(e, from, to);
+    let keep = |e: &crate::usage::ledger::Entry| scope.keeps(e) && data::days(e, from, to);
     let total = data::sum(&usage.entries, keep);
     let spaces = data::groups_by_value(&usage.entries, keep, |e| &e.space);
     let folders = data::groups_by_value(&usage.entries, keep, |e| &e.project);
@@ -159,13 +189,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let summary = Line::from(vec![
         Span::styled(format!("{} tokens", fmt::tokens(total.tokens)), t.s_bold()),
         Span::styled("  ·  ", t.s_faint()),
-        match total.dollars() {
-            Some(v) => Span::styled(
-                fmt::dollars(Some(v)),
-                t.s_accent().add_modifier(Modifier::BOLD),
-            ),
-            None => Span::styled("? value", t.s(t.warn())),
-        },
+        fmt::value_span(t, &total, t.s_accent().add_modifier(Modifier::BOLD), 12),
         Span::styled(format!("   {}", fmt::days(from, to)), t.s_dim()),
     ]);
     let sw = widgets::line_width(&summary) as u16;
@@ -176,7 +200,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         );
     }
 
-    if body.height < 8 {
+    if body.height < 4 {
         return;
     }
     // The notes under the tables: what the dashes mean, what has no price.
@@ -196,10 +220,19 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         spans.extend(line.spans);
         notes.push(Line::from(spans));
     }
-    let notes_h = notes.len() as u16;
+    // A short page keeps one table and drops the notes.
+    let notes_h = if body.height >= 12 {
+        notes.len() as u16
+    } else {
+        0
+    };
     let room = body.height.saturating_sub(notes_h);
     // Each table as tall as its rows, the spaces up to half the room.
-    let spaces_h = (spaces.len() as u16 + 3).min(room / 2).max(4);
+    let spaces_h = if room < 8 {
+        room
+    } else {
+        (spaces.len() as u16 + 3).min(room / 2).max(4)
+    };
     let folders_h = (folders.len() as u16 + 3).min(room.saturating_sub(spaces_h));
     let top = Rect::new(body.x, body.y, body.width, spaces_h);
     table(
@@ -249,12 +282,52 @@ pub fn folders_len(app: &App) -> usize {
     };
     let Ok(u) = &d.usage else { return 0 };
     let (from, to) = app.analytics.range.bounds(d.today);
-    data::groups_by_value(&u.entries, |e| data::days(e, from, to), |e| &e.project).len()
+    let scope = Scope::of(app);
+    let keep = |e: &crate::usage::ledger::Entry| scope.keeps(e) && data::days(e, from, to);
+    data::groups_by_value(&u.entries, keep, |e| &e.project).len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn group(key: &str, tokens: u64, priced: f64) -> Group {
+        let mut s = Sum {
+            tokens,
+            priced,
+            ..Sum::default()
+        };
+        if key == "c" {
+            s.unpriced.insert("mystery".into());
+        }
+        (key.to_string(), s)
+    }
+
+    #[test]
+    fn rows_follow_the_share_they_show_and_the_unknown_go_last() {
+        let rows = [
+            group("claude (account unknown)", 900, 9.0),
+            group("a", 10, 50.0),
+            group("b", 500, 1.0),
+            group("c", 100, 0.0),
+        ];
+        let keys = |basis: &Basis| -> Vec<String> {
+            in_share_order(&rows, basis)
+                .into_iter()
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        // A share of tokens: most tokens first.
+        assert_eq!(
+            keys(&Basis::Tokens(1510.0)),
+            ["b", "c", "a", "claude (account unknown)"]
+        );
+        // A share of value: most value first.
+        assert_eq!(
+            keys(&Basis::Value(60.0)),
+            ["a", "b", "c", "claude (account unknown)"]
+        );
+    }
 
     #[test]
     fn the_columns_fit() {

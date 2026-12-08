@@ -138,8 +138,18 @@ pub(super) fn models() -> BTreeMap<String, Price> {
             base(rates(1.75, 14.0, Some(0.175)), Some(2.0)),
         ),
         (
+            // Google's December 2026 introductory API list price.
+            "gemini-3.8-flash",
+            base(rates(0.75, 3.75, Some(0.075)), Some(1.8)),
+        ),
+        (
             "gemini-4-neon",
             base(rates(3.0, 15.0, Some(0.15)), Some(1.8)),
+        ),
+        (
+            // The same December introductory standard rates as Flash 3.8.
+            "gemini-3.6-flash",
+            base(rates(0.75, 3.75, Some(0.075)), None),
         ),
         (
             "gemini-4-hydrogen",

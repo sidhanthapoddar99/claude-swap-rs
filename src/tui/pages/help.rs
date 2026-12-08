@@ -85,24 +85,32 @@ fn keys() -> Vec<Section> {
             "Keys · Analytics page",
             &[
                 (
+                    "↑ ↓",
+                    "pick Overview (every account) or one account; every tab shows the pick",
+                ),
+                (
                     "Tab / Shift-Tab",
-                    "next / previous tab: Overview, Resets, Tokens, Spaces, Activity",
+                    "next / previous tab: Summary, % usage, Tokens, Spaces, Activity",
                 ),
                 ("t T  [ ]", "next / previous tab, as in Settings"),
                 (
-                    "↑ ↓",
-                    "Resets: another account · Spaces: scroll the folders",
+                    "PgUp / PgDn",
+                    "% usage: older cycles, or more accounts · Spaces: eight folders at a time",
                 ),
                 (
-                    "PgUp / PgDn",
-                    "Resets: older cycles · Spaces: eight folders at a time",
+                    "← →",
+                    "% usage: move the chart's crosshair · Tokens: pick a day (a week over 90 days)",
                 ),
-                ("← →", "Tokens: pick a day (a week over 90 days)"),
+                ("Home / End", "% usage: the crosshair to the chart's left end, or to now"),
                 (
                     "r",
-                    "Tokens and Spaces: 7, 30 or 90 days, instead of refresh",
+                    "% usage: 1, 4 or 12 weeks, or every reading · Tokens and Spaces: 7, 30 or 90 days",
                 ),
-                ("g", "Tokens: split by model, account, agent or space"),
+                (
+                    "g",
+                    "Tokens: split by model, account, agent or space (model or space for one account)",
+                ),
+                ("Enter  o d l …", "the account keys, on the account picked"),
                 ("R", "read the agents' logs and the samples again"),
             ],
         ),

@@ -3,12 +3,13 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::samples::{Sample, SampleWindow, WindowId};
 use crate::model::WindowKind;
 use crate::store::Settings;
 
-const JITTER: Duration = Duration::minutes(2);
+pub(crate) const JITTER: Duration = Duration::minutes(2);
 const DROP: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -16,6 +17,37 @@ const DROP: f64 = 5.0;
 pub enum ResetKind {
     Scheduled,
     Early,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum EventKind {
+    Planned,
+    Early,
+    Restored,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct Event {
+    pub t: DateTime<Utc>,
+    pub kind: EventKind,
+    pub before: f64,
+    pub after: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct Point {
+    pub t: DateTime<Utc>,
+    pub used: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct Trend {
+    pub points: Vec<Point>,
+    pub gaps: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+    pub events: Vec<Event>,
+    pub resets: Vec<Reset>,
+    pub cycles: Vec<Cycle>,
+    pub active_points: Range<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,12 +63,18 @@ pub struct Reset {
     /// An entirely missed cycle has no usage measurements.
     pub used_before: Option<f64>,
     pub peak_used: Option<f64>,
+    #[serde(skip)]
+    pub(crate) observed_at: Option<DateTime<Utc>>,
 }
 
 impl Reset {
     pub(crate) fn estimated_time(&self) -> DateTime<Utc> {
-        self.expected_reset
-            .filter(|t| self.kind == Some(ResetKind::Scheduled) && *t > self.after && *t <= self.by)
+        self.observed_at
+            .or_else(|| {
+                self.expected_reset.filter(|t| {
+                    self.kind == Some(ResetKind::Scheduled) && *t > self.after && *t <= self.by
+                })
+            })
             .unwrap_or(self.by)
     }
 }
@@ -50,6 +88,9 @@ pub struct Cycle {
     pub used_at_end: Option<f64>,
     pub samples: usize,
     pub complete: bool,
+    /// Readings accepted into this cycle, in the containing trend's points.
+    #[serde(skip)]
+    pub(crate) points: Range<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -109,18 +150,17 @@ fn boundaries(
     a: Observation<'_>,
     b: Observation<'_>,
     settled: Option<DateTime<Utc>>,
-) -> Vec<Option<DateTime<Utc>>> {
+) -> Vec<DateTime<Utc>> {
     let old = a.window.resets_at;
     let new = b.window.resets_at;
     let current = a.current(settled);
-    let crossed = current && old.is_some_and(|t| t <= b.t);
-    let moved = old.zip(new).is_some_and(|(old, new)| new - old > JITTER);
-    let dropped = b.current(settled) && a.window.used_pct - b.window.used_pct >= DROP;
     let mut found = Vec::new();
-    // An expired deadline belongs to a cycle already crossed. A replacement
-    // anchor or a delayed drop cannot count that boundary again.
-    if crossed || current && (moved || dropped) {
-        found.push(old);
+    if let Some(old) = old.filter(|_| current) {
+        // A crossed deadline still bounds a cycle even when the sampler did
+        // not observe the drop. An expired reading cannot close it twice.
+        if old <= b.t || shifted_anchor(a, b).is_some() {
+            found.push(old);
+        }
     }
     if let (Some(old), Some(new), Some(secs)) = (old, new, a.window.window_secs) {
         if old <= b.t && new > b.t && b.window.window_secs == Some(secs) {
@@ -130,8 +170,42 @@ fn boundaries(
     found
 }
 
+/// A changed deadline and a drop corroborate a rollover near the two readings.
+fn shifted_anchor(a: Observation<'_>, b: Observation<'_>) -> Option<DateTime<Utc>> {
+    let (old, new) = (a.window.resets_at?, b.window.resets_at?);
+    if old <= b.t || new - old <= JITTER || b.window.used_pct >= a.window.used_pct {
+        return None;
+    }
+    let secs = b.window.window_secs.or(a.window.window_secs).or({
+        // Legacy records did not save a duration. The standard period
+        // can corroborate an anchor when it fits the observation bracket.
+        match a.window.id.kind {
+            WindowKind::Weekly | WindowKind::WeeklyScoped => Some(7 * 86_400),
+            WindowKind::Daily => Some(86_400),
+            WindowKind::Session | WindowKind::SessionScoped => Some(18_000),
+            _ => None,
+        }
+    })?;
+    let len = Duration::try_seconds(secs)?;
+    let anchor = new.checked_sub_signed(len)?;
+    if new <= b.t || len <= JITTER || anchor - a.t < -JITTER || anchor - b.t > JITTER {
+        return None;
+    }
+    Some(anchor)
+}
+
+fn restored(a: Observation<'_>, b: Observation<'_>, settled: Option<DateTime<Utc>>) -> bool {
+    a.current(settled)
+        && b.current(settled)
+        && a.window.used_pct - b.window.used_pct >= DROP
+        && a.window
+            .resets_at
+            .zip(b.window.resets_at)
+            .is_some_and(|(old, new)| old > b.t && (old - new).abs() <= JITTER)
+}
+
 fn infer_scheduled(
-    found: &mut Vec<Option<DateTime<Utc>>>,
+    found: &mut Vec<DateTime<Utc>>,
     after: DateTime<Utc>,
     by: DateTime<Utc>,
     old: DateTime<Utc>,
@@ -155,7 +229,7 @@ fn infer_scheduled(
             break;
         }
         if t <= by {
-            inferred.push(Some(t));
+            inferred.push(t);
         }
     }
     found.extend(inferred.into_iter().rev());
@@ -172,9 +246,9 @@ pub(crate) fn summarize(
     let mut resets = Vec::new();
     let mut cycles = Vec::new();
     for (window, observations) in series(samples) {
-        let (events, periods) = analyse(&window, &observations, settings);
-        resets.extend(events);
-        cycles.extend(periods);
+        let trend = analyse(&window, &observations, settings);
+        resets.extend(trend.resets);
+        cycles.extend(trend.cycles);
     }
     resets.sort_by(|a, b| (a.by, a.after, &a.window).cmp(&(b.by, b.after, &b.window)));
     (resets, cycles)
@@ -184,7 +258,16 @@ pub fn cycles(samples: &[Sample], window: &WindowId, settings: &Settings) -> Vec
     series(samples)
         .get(&identity(window))
         .map_or_else(Vec::new, |observations| {
-            analyse(&identity(window), observations, Some(settings)).1
+            analyse(&identity(window), observations, Some(settings)).cycles
+        })
+}
+
+pub(crate) fn trend(samples: &[Sample], window: &WindowId, settings: &Settings) -> Trend {
+    let window = identity(window);
+    series(samples)
+        .get(&window)
+        .map_or_else(Trend::default, |observations| {
+            analyse(&window, observations, Some(settings))
         })
 }
 
@@ -218,42 +301,55 @@ fn analyse(
     window: &WindowId,
     observations: &[Observation<'_>],
     settings: Option<&Settings>,
-) -> (Vec<Reset>, Vec<Cycle>) {
-    let mut resets: Vec<Reset> = Vec::new();
-    let mut cycles = Vec::new();
+) -> Trend {
+    let mut trend = Trend::default();
     let Some(first) = observations.first().copied() else {
-        return (resets, cycles);
+        return trend;
     };
     let mut observed = Measurements::default();
     let mut settled = None;
+    let mut latest = None;
+    let mut pending_drop = None;
     if first.current(settled) {
         observed.add(first);
+        trend.point(first, &mut latest, settings);
     }
     for pair in observations.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        for expected in boundaries(a, b, settled) {
+        let cutoffs = boundaries(a, b, settled);
+        if cutoffs.is_empty() && restored(a, b, settled) {
+            trend.events.push(Event {
+                t: b.t,
+                kind: EventKind::Restored,
+                before: a.window.used_pct,
+                after: b.window.used_pct,
+            });
+        }
+        for &expected in &cutoffs {
+            let shifted = (expected > b.t).then(|| shifted_anchor(a, b)).flatten();
+            let kind = if shifted.is_some_and(|anchor| (expected - anchor).abs() > JITTER) {
+                ResetKind::Early
+            } else {
+                ResetKind::Scheduled
+            };
             let reset = Reset {
                 window: window.clone(),
                 after: a.t,
                 by: b.t,
-                expected_reset: expected,
-                kind: expected.map(|t| {
-                    if b.t - t >= -JITTER {
-                        ResetKind::Scheduled
-                    } else {
-                        ResetKind::Early
-                    }
-                }),
+                expected_reset: Some(expected),
+                kind: Some(kind),
                 gap_secs: (b.t - a.t).num_seconds(),
                 used_before: observed.last.map(|o| o.window.used_pct),
                 peak_used: observed.peak,
+                observed_at: shifted
+                    .map(|anchor| anchor.clamp(a.t + Duration::nanoseconds(1), b.t)),
             };
             let end = reset.estimated_time();
-            if let (Some(settings), Some(start)) = (settings, resets.last()) {
+            if let (Some(settings), Some(start)) = (settings, trend.resets.last()) {
                 let closing_gap = observed
                     .last
                     .is_some_and(|last| long_gap(Some(settings), last.t, end, last.weekly_reset));
-                cycles.push(Cycle {
+                trend.cycles.push(Cycle {
                     window: window.clone(),
                     start: start.estimated_time(),
                     end,
@@ -261,30 +357,76 @@ fn analyse(
                     used_at_end: reset.used_before,
                     samples: observed.count,
                     complete: observed.count > 0 && !observed.gap && !closing_gap,
+                    points: trend.points.len() - observed.count..trend.points.len(),
                 });
             }
-            let known_boundary = expected.is_some_and(|t| t == end && t > a.t);
+            let known_boundary = shifted.is_some() || (expected == end && expected > a.t);
             observed = Measurements {
                 gap: !known_boundary && long_gap(settings, a.t, b.t, a.weekly_reset),
                 ..Measurements::default()
             };
-            if reset.kind == Some(ResetKind::Scheduled) {
-                settled = expected;
+            if kind == ResetKind::Scheduled {
+                settled = Some(expected);
             }
-            resets.push(reset);
+            pending_drop = reset
+                .used_before
+                .filter(|_| cutoffs.len() == 1)
+                .map(|before| {
+                    let kind = match kind {
+                        ResetKind::Early => EventKind::Early,
+                        ResetKind::Scheduled => EventKind::Planned,
+                    };
+                    (end, before, kind)
+                });
+            trend.resets.push(reset);
         }
         // An expired deadline can carry the previous cycle's usage. It
         // locates the rollover but supplies no reading for the next cycle.
         if b.current(settled) {
+            if let Some((t, before, kind)) = pending_drop
+                .take()
+                .filter(|(_, before, _)| *before > b.window.used_pct)
+            {
+                trend.events.push(Event {
+                    t,
+                    kind,
+                    before,
+                    after: b.window.used_pct,
+                });
+            }
             if let Some(last) = observed.last {
                 observed.gap |= long_gap(settings, last.t, b.t, last.weekly_reset);
-            } else if let Some(start) = resets.last() {
+            } else if let Some(start) = trend.resets.last() {
                 observed.gap |= long_gap(settings, start.estimated_time(), b.t, b.weekly_reset);
             }
             observed.add(b);
+            trend.point(b, &mut latest, settings);
         }
     }
-    (resets, cycles)
+    trend.active_points = trend.points.len() - observed.count..trend.points.len();
+    trend
+}
+
+impl Trend {
+    fn point<'a>(
+        &mut self,
+        point: Observation<'a>,
+        latest: &mut Option<Observation<'a>>,
+        settings: Option<&Settings>,
+    ) {
+        if let Some(previous) = latest.replace(point) {
+            let interval = settings.map_or(Duration::zero(), |settings| {
+                super::sampler::interval(settings, previous.t, previous.weekly_reset)
+            });
+            if point.t - previous.t > Duration::hours(3).max(interval * 2) {
+                self.gaps.push((previous.t, point.t));
+            }
+        }
+        self.points.push(Point {
+            t: point.t,
+            used: point.window.used_pct,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -339,14 +481,42 @@ mod tests {
     }
 
     #[test]
-    fn usage_early_reset_can_be_a_drop_or_a_shifted_deadline() {
-        for next in [sample(300, 45.0, Some(900)), sample(300, 50.0, Some(1021))] {
-            let found = detect(&[sample(0, 50.0, Some(900)), next]);
-            assert_eq!(found.len(), 1);
-            assert_eq!(found[0].kind, Some(ResetKind::Early));
+    fn sliding_deadlines_at_zero_are_not_early_resets() {
+        let observations = [
+            sample(0, 0.0, Some(18_000)),
+            sample(600, 0.0, Some(18_600)),
+            sample(1200, 7.0, Some(19_200)),
+            sample(1800, 8.0, Some(19_200)),
+            sample(2000, 0.0, Some(20_000)),
+        ];
+        let resets = detect(&observations);
+        assert_eq!(resets.len(), 1);
+        assert_eq!(resets[0].used_before, Some(8.0));
+        assert_eq!(resets[0].kind, Some(ResetKind::Early));
+    }
+
+    #[test]
+    fn an_early_reset_requires_a_drop_and_a_fresh_deadline() {
+        let first = sample(0, 50.0, Some(900));
+        let found = detect(&[first.clone(), sample(300, 45.0, Some(18_280))]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, Some(ResetKind::Early));
+        assert_eq!(found[0].estimated_time(), time(280));
+        for next in [
+            sample(300, 45.0, Some(900)),
+            sample(300, 50.0, Some(18_300)),
+            sample(300, 45.0, Some(9_000)),
+        ] {
+            assert!(detect(&[first.clone(), next]).is_empty());
         }
-        let close = detect(&[sample(0, 50.0, Some(900)), sample(780, 0.0, Some(900))]);
-        assert_eq!(close[0].kind, Some(ResetKind::Scheduled));
+        let near_deadline = [first, sample(780, 0.0, Some(900))];
+        let timeline = trend(
+            &near_deadline,
+            &near_deadline[0].windows[0].id,
+            &Settings::default(),
+        );
+        assert!(timeline.resets.is_empty());
+        assert_eq!(timeline.events[0].kind, EventKind::Restored);
     }
 
     #[test]
@@ -377,6 +547,72 @@ mod tests {
         ]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].used_before, Some(0.0));
+    }
+
+    #[test]
+    fn a_later_fresh_reading_confirms_a_drop_at_the_planned_deadline() {
+        let samples = [
+            sample(900, 80.0, Some(1000)),
+            sample(1010, 80.0, Some(1000)),
+            sample(1100, 2.0, Some(19_000)),
+        ];
+        let trend = trend(&samples, &samples[0].windows[0].id, &Settings::default());
+        assert_eq!(
+            trend.points.iter().map(|p| p.t).collect::<Vec<_>>(),
+            [time(900), time(1100)]
+        );
+        assert_eq!(
+            trend.events,
+            [Event {
+                t: time(1000),
+                kind: EventKind::Planned,
+                before: 80.0,
+                after: 2.0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_rollover_just_before_the_previous_deadline_is_planned_within_jitter() {
+        let samples = [
+            sample(900, 80.0, Some(1030)),
+            sample(1010, 2.0, Some(19_000)),
+            sample(1020, 3.0, Some(19_000)),
+        ];
+        let trend = trend(&samples, &samples[0].windows[0].id, &Settings::default());
+        assert_eq!(trend.resets.len(), 1);
+        let reset = &trend.resets[0];
+        assert_eq!(reset.kind, Some(ResetKind::Scheduled));
+        assert_eq!(reset.expected_reset, Some(time(1030)));
+        assert_eq!(reset.estimated_time(), time(1000));
+        assert_eq!(trend.events[0].kind, EventKind::Planned);
+        assert_eq!(trend.active_points, 1..3);
+    }
+
+    #[test]
+    fn trend_deduplicates_readings_and_uses_the_larger_gap_threshold() {
+        let samples = [
+            sample(0, 10.0, Some(70_000)),
+            sample(0, 10.0, Some(70_000)),
+            sample(10_800, 20.0, Some(70_000)),
+            sample(25_200, 30.0, Some(70_000)),
+            sample(57_600, 40.0, Some(70_000)),
+        ];
+        let id = &samples[0].windows[0].id;
+        let normal = trend(&samples, id, &Settings::default());
+        assert_eq!(normal.points.len(), 4);
+        assert_eq!(
+            normal.gaps,
+            [(time(10_800), time(25_200)), (time(25_200), time(57_600))]
+        );
+        let slow = Settings {
+            usage_sample_minutes: 240,
+            ..Settings::default()
+        };
+        assert_eq!(
+            trend(&samples, id, &slow).gaps,
+            [(time(25_200), time(57_600))]
+        );
     }
 
     #[test]
@@ -460,8 +696,8 @@ mod tests {
             sample(120, 5.0, Some(3_600)),
             sample(180, 13.0, Some(3_600)),
             sample(720, 12.0, Some(3_600)),
-            sample(3_600, 0.0, Some(21_600)),
-            sample(7_300, 0.0, Some(39_600)),
+            sample(3_600, 1.0, Some(21_600)),
+            sample(7_300, 0.0, Some(25_300)),
         ]);
         let window = &samples[0].windows[0].id;
         let found = cycles(&samples, window, &Settings::default());
@@ -483,6 +719,7 @@ mod tests {
         after.t = time(120);
         after.windows[0].id.kind = WindowKind::SessionScoped;
         after.windows[0].used_pct = 0.0;
+        after.windows[0].resets_at = Some(time(18_120));
         let found = detect(&[before, after]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].window.kind, WindowKind::SessionScoped);
@@ -495,7 +732,10 @@ mod tests {
         let mut second = sample(60, 5.0, None);
         second.windows[0].id.quota_group = Some("Separate pool".into());
         assert!(detect(&[first.clone(), second]).is_empty());
-        let found = detect(&[first, sample(60, 5.0, None)]);
-        assert_eq!(found[0].kind, None);
+        let same = [first, sample(60, 5.0, None)];
+        let timeline = trend(&same, &same[0].windows[0].id, &Settings::default());
+        assert!(timeline.resets.is_empty());
+        assert!(timeline.events.is_empty());
+        assert_eq!(timeline.points.len(), 2);
     }
 }

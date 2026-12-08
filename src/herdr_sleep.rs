@@ -739,6 +739,8 @@ mod tests {
             outlive: true,
             notify: true,
             asleep: true,
+            space: None,
+            place: None,
         }
     }
 

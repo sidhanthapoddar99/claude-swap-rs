@@ -7,7 +7,7 @@
 
 import { panes, terminals, spaces, focused, layout, layoutOptions, settings, shared, setShared } from "herdr";
 
-// { modes: { address: "side" | "center" | "full" }, arranged: [entry], peeks: { address: { pane, tab, parent } } }.
+// { pinned: { address: "side" | "center" | "full" }, arranged: [entry], peeks: { address: { pane, tab, parent } } }.
 export const VIEWS = "cswap.views";
 // Park / placement / side-peek / keep-as-tab jobs handled by cswap-agents (long-lived):
 //   { id, kind: "place", terminal, target, beside, zone }
@@ -285,10 +285,12 @@ export function isSub(address, all = terminals()) {
   return Boolean(k?.parent && all.some(p => p.address === k.parent && p.state === "live"));
 }
 
-// How a terminal opens when it has no pane: its own choice, else the layout's
-// default for agents or for sub-agents (Settings > Look).
+// How a terminal opens when it has no pane: the mode pinned to it in its
+// Open as menu, else the layout's default for agents or for sub-agents
+// (Settings > Look). Pins live under "pinned"; the older "modes" recorded
+// every header click and is dropped, so every agent follows the setting.
 export function modeOf(address, all = terminals()) {
-  const own = shared(VIEWS)?.modes?.[address];
+  const own = shared(VIEWS)?.pinned?.[address];
   if (MODES.includes(own)) return own;
   const sub = isSub(address, all);
   const chosen = layoutOptions()[sub ? "subagents_open_as" : "agents_open_as"];
@@ -298,7 +300,7 @@ export function modeOf(address, all = terminals()) {
 function saveViews(change) {
   const v = shared(VIEWS) ?? {};
   const next = {
-    modes: { ...(v.modes ?? {}) },
+    pinned: { ...(v.pinned ?? {}) },
     arranged: [...(v.arranged ?? [])],
     peeks: { ...(v.peeks ?? {}) },
   };
@@ -307,7 +309,7 @@ function saveViews(change) {
   // Nothing outlives its terminal.
   const live = new Set(terminals().filter(k => k.state === "live").map(k => k.address));
   if (live.size) {
-    for (const a of Object.keys(next.modes)) if (!live.has(a)) delete next.modes[a];
+    for (const a of Object.keys(next.pinned)) if (!live.has(a)) delete next.pinned[a];
     for (const a of Object.keys(next.peeks)) if (!live.has(a)) delete next.peeks[a];
     next.arranged = next.arranged.filter(e => live.has(e.placed));
   }
@@ -315,14 +317,10 @@ function saveViews(change) {
   setShared(VIEWS, next);
 }
 
-// Choosing a mode is choosing how it opens from now on, so it also leaves any
-// split it was arranged in.
-export function setMode(address, mode) {
-  if (!MODES.includes(mode)) throw new Error(`Unknown view mode: ${mode}`);
-  saveViews(v => {
-    v.modes[address] = mode;
-    v.arranged = v.arranged.filter(e => e.placed !== address);
-  });
+// Showing an agent another way from its pane header changes this view only:
+// it leaves any split it was arranged in, and its pinned mode, if any, stays.
+export function leaveSplit(address) {
+  saveViews(v => { v.arranged = v.arranged.filter(e => e.placed !== address); });
 }
 
 // True when a pane is the last one of its space: taking it away closes the space.

@@ -75,6 +75,14 @@ impl Scheme {
     }
 }
 
+/// The meaning colours a level can take: fine, getting full, full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Ok,
+    Warn,
+    Bad,
+}
+
 struct Palette {
     bg: Rgb,
     panel: Rgb,
@@ -411,6 +419,34 @@ impl Theme {
             }
             _ => self.rgb((r, g, b)),
         }
+    }
+
+    /// A meaning colour by name.
+    pub fn tone(&self, tone: Tone) -> Color {
+        match tone {
+            Tone::Ok => self.ok(),
+            Tone::Warn => self.warn(),
+            Tone::Bad => self.bad(),
+        }
+    }
+
+    /// The tone mixed into the panel, `amount` of it (0 to 1): a soft fill
+    /// under a chart's line. `None` where colours cannot be mixed: on the
+    /// terminal's own colours, and over a background cswap does not paint.
+    pub fn tint(&self, tone: Tone, amount: f64) -> Option<Color> {
+        if self.scheme == Scheme::Terminal || !self.paint_bg {
+            return None;
+        }
+        let p = self.palette();
+        let c = match tone {
+            Tone::Ok => p.ok,
+            Tone::Warn => p.warn,
+            Tone::Bad => p.bad,
+        };
+        let k = amount.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * k).round() as u8;
+        let a = p.panel;
+        Some(self.rgb((mix(a.0, c.0), mix(a.1, c.1), mix(a.2, c.2))))
     }
 
     /// Green below 70%, amber below 90%, red above.

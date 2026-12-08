@@ -1,4 +1,4 @@
-//! The conversation locations observed during herdr saves.
+//! Conversation accounts and locations observed in running agents.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -7,7 +7,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{fsx, platform};
 
@@ -18,6 +17,9 @@ pub struct Sighting {
     pub account: String,
     pub space: Option<String>,
     pub tab: Option<String>,
+    /// A process sighting cannot say whether a herdr location changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_only: bool,
     pub first_seen: i64,
     pub last_seen: i64,
 }
@@ -27,59 +29,69 @@ pub(super) struct Locations {
     by_session: BTreeMap<(String, String), Vec<Sighting>>,
 }
 
-fn parse(bytes: &[u8]) -> Result<Locations> {
+fn parse(path: &Path, bytes: &[u8]) -> (Locations, usize) {
     let mut map = Locations::default();
-    for line in bytes
-        .split_inclusive(|&b| b == b'\n')
-        .filter(|line| line.ends_with(b"\n"))
-    {
-        let entry: Sighting =
-            serde_json::from_slice(line).context("invalid herdr usage sighting")?;
-        let key = (entry.agent.clone(), entry.session_id.clone());
-        let history = map.by_session.entry(key).or_default();
-        if let Some(last) = history.last_mut().filter(|last| same_place(last, &entry)) {
-            last.first_seen = last.first_seen.min(entry.first_seen);
-            last.last_seen = last.last_seen.max(entry.last_seen);
+    let mut skipped = 0;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if let Some(entry) = line
+            .ends_with(b"\n")
+            .then(|| serde_json::from_slice(line).ok())
+            .flatten()
+        {
+            map.observe(&entry);
         } else {
-            history.push(entry);
+            skipped += 1;
         }
+    }
+    if skipped > 0 {
+        eprintln!(
+            "cswap: skipped {skipped} invalid usage sightings in {}",
+            path.display()
+        );
     }
     for history in map.by_session.values_mut() {
         history.sort_by_key(|entry| (entry.first_seen, entry.last_seen));
     }
-    Ok(map)
-}
-
-fn same_place(a: &Sighting, b: &Sighting) -> bool {
-    a.account == b.account && a.space == b.space && a.tab == b.tab
+    (map, skipped)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
     match fs::read(path) {
         Ok(bytes) => Ok(bytes),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e).context("cannot read herdr usage sightings"),
+        Err(e) => Err(e).context("cannot read usage sightings"),
     }
 }
 
 impl Locations {
-    pub fn load(dir: &Path) -> Result<Self> {
-        parse(&read(&dir.join("spaces.jsonl"))?)
+    fn observe(&mut self, entry: &Sighting) -> bool {
+        let key = (entry.agent.clone(), entry.session_id.clone());
+        let history = self.by_session.entry(key).or_default();
+        // Process samples and herdr saves have separate location histories.
+        // Neither can extend an account's range past another account.
+        let previous = history
+            .iter_mut()
+            .rev()
+            .take_while(|last| last.account == entry.account)
+            .find(|last| last.account_only == entry.account_only);
+        if let Some(last) =
+            previous.filter(|last| last.space == entry.space && last.tab == entry.tab)
+        {
+            let first = last.first_seen.min(entry.first_seen);
+            let end = last.last_seen.max(entry.last_seen);
+            let changed = (first, end) != (last.first_seen, last.last_seen);
+            last.first_seen = first;
+            last.last_seen = end;
+            changed
+        } else {
+            history.push(entry.clone());
+            true
+        }
     }
 
-    pub(super) fn fingerprint(&self, sessions: &[(String, String, i64)]) -> Result<[u8; 32]> {
-        let mut digest = Sha256::new();
-        for ((agent, id), history) in &self.by_session {
-            let index = sessions.binary_search_by(|(a, s, _)| (a, s).cmp(&(agent, id)));
-            let Ok(index) = index else { continue };
-            let (_, _, last_use) = sessions[index];
-            for sighting in history {
-                let mut relevant = sighting.clone();
-                relevant.last_seen = relevant.last_seen.min(last_use);
-                digest.update(serde_json::to_vec(&relevant)?);
-            }
-        }
-        Ok(digest.finalize().into())
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("spaces.jsonl");
+        Ok(parse(&path, &read(&path)?).0)
     }
 
     pub fn history(&self, agent: &str, session: &str) -> &[Sighting] {
@@ -91,27 +103,20 @@ impl Locations {
 
     pub fn space(&self, agent: &str, session: &str, time: i64) -> Option<&str> {
         let history = self.history(agent, session);
-        let at = history
-            .iter()
+        let locations = history.iter().filter(|s| !s.account_only);
+        let nearest = locations
+            .clone()
             .rev()
             .find(|s| s.first_seen <= time)
-            .or_else(|| history.first())?
-            .first_seen;
-        let start = history.partition_point(|s| s.first_seen < at);
-        let mut same_time = history[start..].iter().take_while(|s| s.first_seen == at);
-        let space = history[start].space.as_deref()?;
-        same_time
+            .or_else(|| locations.clone().next())?;
+        let space = nearest.space.as_deref()?;
+        let start = history.partition_point(|s| s.first_seen < nearest.first_seen);
+        history[start..]
+            .iter()
+            .take_while(|s| s.first_seen == nearest.first_seen)
+            .filter(|s| !s.account_only)
             .all(|s| s.space.as_deref() == Some(space))
             .then_some(space)
-    }
-
-    pub fn account(&self, agent: &str, session: &str, time: i64) -> Option<&str> {
-        let history = self.history(agent, session);
-        let mut covering = history
-            .iter()
-            .filter(|s| (s.first_seen..=s.last_seen).contains(&time));
-        let account = &covering.next()?.account;
-        covering.all(|s| s.account == *account).then_some(account)
     }
 }
 
@@ -123,40 +128,22 @@ pub fn record(dir: &Path, sightings: impl Iterator<Item = Sighting>) -> Result<(
     fsx::with_lock(&dir.join("space-lock"), || {
         let path = dir.join("spaces.jsonl");
         let bytes = read(&path)?;
-        let mut map = parse(&bytes)?;
+        let (mut map, skipped) = parse(&path, &bytes);
         let mut append = Vec::new();
-        for mut entry in sightings {
-            let key = (entry.agent.clone(), entry.session_id.clone());
-            let history = map.by_session.entry(key).or_default();
-            if let Some(last) = history.last().filter(|last| same_place(last, &entry)) {
-                if last.last_seen >= entry.last_seen {
-                    continue;
-                }
-                entry.first_seen = last.first_seen;
+        for entry in sightings {
+            if map.observe(&entry) {
+                serde_json::to_writer(&mut append, &entry)?;
+                append.push(b'\n');
             }
-            serde_json::to_writer(&mut append, &entry)?;
-            append.push(b'\n');
-            history.push(entry);
         }
-        if append.is_empty() {
+        if append.is_empty() && skipped == 0 {
             return Ok(());
         }
         let lines = bytes.iter().filter(|&&byte| byte == b'\n').count();
         let episodes = map.by_session.values().map(Vec::len).sum::<usize>();
-        if lines > episodes * 2 + 128 {
-            let mut joined = bytes;
-            if !joined.ends_with(b"\n") {
-                joined.truncate(
-                    joined
-                        .iter()
-                        .rposition(|&b| b == b'\n')
-                        .map_or(0, |i| i + 1),
-                );
-            }
-            joined.extend_from_slice(&append);
-            let compacted = parse(&joined)?;
+        if skipped > 0 || lines > episodes * 2 + 128 {
             let mut data = Vec::new();
-            for history in compacted.by_session.into_values() {
+            for history in map.by_session.into_values() {
                 for sighting in history {
                     serde_json::to_writer(&mut data, &sighting)?;
                     data.push(b'\n');
@@ -167,12 +154,6 @@ pub fn record(dir: &Path, sightings: impl Iterator<Item = Sighting>) -> Result<(
         let mut options = OpenOptions::new();
         options.append(true).create(true);
         let mut file = platform::private_open(&mut options).open(path)?;
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-            // The last writer died partway through an append. Keep the
-            // complete observations and replace the interrupted tail.
-            let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-            file.set_len(end as u64)?;
-        }
         file.write_all(&append)?;
         Ok(())
     })
@@ -191,6 +172,7 @@ mod tests {
             account: "claude-1".into(),
             space: Some("Dev".into()),
             tab: None,
+            account_only: false,
             first_seen: 10,
             last_seen: 10,
         };
@@ -207,10 +189,9 @@ mod tests {
         }
         let map = Locations::load(dir.path()).unwrap();
         assert_eq!(map.history("claude", "session").len(), 1);
-        assert_eq!(map.history("claude", "session")[0].last_seen, 400);
-        assert_eq!(map.account("claude", "session", 9), None);
-        assert_eq!(map.account("claude", "session", 10), Some("claude-1"));
-        assert_eq!(map.account("claude", "session", 401), None);
+        let sighting = &map.history("claude", "session")[0];
+        assert_eq!((sighting.first_seen, sighting.last_seen), (10, 400));
+        assert_eq!(sighting.account, "claude-1");
         assert!(
             fs::read(dir.path().join("spaces.jsonl"))
                 .unwrap()
@@ -229,6 +210,7 @@ mod tests {
             account: "claude-1".into(),
             space: Some("One".into()),
             tab: Some("Work".into()),
+            account_only: false,
             first_seen: 10,
             last_seen: 10,
         };
@@ -263,7 +245,62 @@ mod tests {
         assert_eq!((history[0].first_seen, history[0].last_seen), (10, 20));
         assert_eq!(locations.space("claude", "thread", 0), Some("One"));
         assert_eq!(locations.space("claude", "thread", 30), Some("Two"));
-        assert_eq!(locations.account("claude", "thread", 15), Some("claude-1"));
-        assert_eq!(locations.account("claude", "thread", 25), None);
+        assert_eq!(history[0].account, "claude-1");
+        assert_eq!(history[1].account, "claude-2");
+    }
+
+    #[test]
+    fn process_sightings_compact_without_erasing_locations_or_bridging_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let sighting = |time, account: &str, space: Option<&str>| Sighting {
+            agent: "claude".into(),
+            session_id: "thread".into(),
+            account: account.into(),
+            space: space.map(str::to_owned),
+            tab: None,
+            account_only: space.is_none(),
+            first_seen: time,
+            last_seen: time,
+        };
+        record(
+            dir.path(),
+            [
+                sighting(10, "claude-1", Some("One")),
+                sighting(11, "claude-1", None),
+                sighting(12, "claude-2", None),
+                sighting(13, "claude-1", None),
+                sighting(14, "claude-1", Some("Two")),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        for time in 15..=170 {
+            let space = (time % 2 == 0).then_some("Two");
+            record(
+                dir.path(),
+                std::iter::once(sighting(time, "claude-1", space)),
+            )
+            .unwrap();
+        }
+        let locations = Locations::load(dir.path()).unwrap();
+        assert_eq!(locations.space("claude", "thread", 12), Some("One"));
+        assert_eq!(locations.space("claude", "thread", 170), Some("Two"));
+        let history = locations.history("claude", "thread");
+        let account_ranges: Vec<_> = history
+            .iter()
+            .filter(|s| s.account_only)
+            .map(|s| (s.account.as_str(), s.first_seen, s.last_seen))
+            .collect();
+        assert_eq!(
+            account_ranges,
+            [
+                ("claude-1", 11, 11),
+                ("claude-2", 12, 12),
+                ("claude-1", 13, 169)
+            ]
+        );
+        assert_eq!(history.len(), 5);
+        let bytes = fs::read(dir.path().join("spaces.jsonl")).unwrap();
+        assert!(bytes.split(|&b| b == b'\n').count() < 60);
     }
 }

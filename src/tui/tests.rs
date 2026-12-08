@@ -231,9 +231,8 @@ fn antigravity_analytics_keeps_the_same_quota_when_the_headline_changes() {
         .lines()
         .find(|line| line.contains("agy-work"))
         .unwrap();
-    assert!(row.contains("41%") && !row.contains("97%"), "{screen}");
     assert!(
-        screen.contains("41% used") && !screen.contains("runs out"),
+        row.contains("41%") && !row.contains("97%") && !row.contains("runs out"),
         "{screen}"
     );
 }
@@ -318,7 +317,7 @@ fn every_page_draws_at_both_sizes_and_shows_its_content() {
         ),
         (
             Page::Analytics,
-            &["Overview", "Tokens", "This computer", "AT RESET", "LAST 4"],
+            &["Overview", "Summary", "Tokens", "This computer", "AT RESET"],
         ),
         (Page::Health, &["Checks"]),
         (
@@ -2264,8 +2263,19 @@ fn the_dot_tells_the_agent_so_its_name_is_written_only_without_colour() {
     for page in pages {
         app.dispatch(Action::Go(page));
         let text = screen(&mut app, 132, 40);
-        assert!(text.contains("work claude"), "{page:?}\n{text}");
+        // Analytics names the agent in a column of its own when it fits.
+        let said = if page == Page::Analytics {
+            text.lines()
+                .any(|l| l.contains(" work ") && l.contains("Claude Code"))
+        } else {
+            text.contains("work claude")
+        };
+        assert!(said, "{page:?}\n{text}");
     }
+    // Too narrow for that column, Analytics tags the name instead.
+    app.dispatch(Action::Go(Page::Analytics));
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("work claude"), "{text}");
 }
 
 /// One cell's colour as CSS, or `None` for the terminal's own.

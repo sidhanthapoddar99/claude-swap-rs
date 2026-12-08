@@ -329,78 +329,93 @@ fn page(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
 }
 
-/// The Analytics page's keys: the tabs, the tab's own keys, a fresh read.
+/// The Analytics page's keys: the tabs, the pick, the tab's own keys, a
+/// fresh read.
 fn analytics_chips(app: &App, tab: pages::analytics::Tab, chips: &mut Vec<Chip<'static>>) {
     use pages::analytics::{GroupBy, Range, Tab};
-    let next = |i: usize, n: usize| (i + 1) % n;
+    let state = &app.analytics;
+    let next_range = || {
+        let i = Range::ALL
+            .iter()
+            .position(|r| *r == state.range)
+            .unwrap_or(0);
+        Action::AnalyticsRange((i + 1) % Range::ALL.len())
+    };
     chips.push(Chip {
         key: "⇥",
         label: "tab",
         action: Action::AnalyticsTab(tab.step(1).index()),
     });
-    if let Some(k) = app.selected_key() {
+    chips.push(Chip {
+        key: "↑↓",
+        label: "account",
+        action: Action::AnalyticsTab(tab.index()),
+    });
+    let key = app.selected_key();
+    if let Some(k) = &key {
         chips.push(Chip {
             key: "⏎",
             label: "actions",
-            action: Action::AccountMenu(k),
+            action: Action::AccountMenu(k.clone()),
         });
     }
     match tab {
-        Tab::Overview => {}
-        Tab::Resets => chips.push(Chip {
-            key: "↑↓",
-            label: "account",
-            action: Action::AnalyticsTab(tab.index()),
-        }),
+        Tab::Summary | Tab::Activity => {}
+        Tab::Usage => {
+            if key.is_some() {
+                chips.push(Chip {
+                    key: "←→",
+                    label: "crosshair",
+                    action: Action::AnalyticsTab(tab.index()),
+                });
+            }
+            chips.push(Chip {
+                key: "r",
+                label: "range",
+                action: Action::AnalyticsPeriod(state.period.next().index()),
+            });
+            chips.push(Chip {
+                key: "PgDn",
+                label: if key.is_some() { "older" } else { "more" },
+                action: Action::AnalyticsTab(tab.index()),
+            });
+        }
         Tab::Tokens => {
             chips.push(Chip {
                 key: "←→",
                 label: "day",
                 action: Action::AnalyticsTab(tab.index()),
             });
-            let state = &app.analytics;
             chips.push(Chip {
                 key: "r",
                 label: "range",
-                action: Action::AnalyticsRange(next(
-                    Range::ALL
-                        .iter()
-                        .position(|r| *r == state.range)
-                        .unwrap_or(0),
-                    Range::ALL.len(),
-                )),
+                action: next_range(),
             });
+            // The next of the groupings offered for this pick.
+            let offered = pages::analytics::groupings(key.is_some());
+            let now = state.group_for(key.is_some());
+            let at = offered.iter().position(|g| *g == now).unwrap_or(0);
+            let next = offered[(at + 1) % offered.len()];
             chips.push(Chip {
                 key: "g",
                 label: "group",
-                action: Action::AnalyticsGroup(next(
-                    GroupBy::ALL
-                        .iter()
-                        .position(|g| *g == state.group)
-                        .unwrap_or(0),
-                    GroupBy::ALL.len(),
-                )),
+                action: Action::AnalyticsGroup(
+                    GroupBy::ALL.iter().position(|g| *g == next).unwrap_or(0),
+                ),
             });
         }
         Tab::Spaces => {
             chips.push(Chip {
                 key: "r",
                 label: "range",
-                action: Action::AnalyticsRange(next(
-                    Range::ALL
-                        .iter()
-                        .position(|r| *r == app.analytics.range)
-                        .unwrap_or(0),
-                    Range::ALL.len(),
-                )),
+                action: next_range(),
             });
             chips.push(Chip {
-                key: "↑↓",
+                key: "PgDn",
                 label: "folders",
                 action: Action::AnalyticsTab(tab.index()),
             });
         }
-        Tab::Activity => {}
     }
     chips.push(Chip {
         key: "R",

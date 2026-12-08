@@ -528,6 +528,23 @@ pub fn agy_config_dir(words: &[String]) -> Option<&str> {
         .next()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn unambiguous_agy_config_dir(words: &[String]) -> Result<Option<&str>> {
+    let args = Arguments::new(spec(Harness::Agy), words);
+    let name = "--gemini_dir";
+    let first = args.values(name).next();
+    if args
+        .matching(name)
+        .any(|flag| flag.inline.is_none() && flag.end == flag.at + 1)
+        || args
+            .values(name)
+            .any(|dir| dir.is_empty() || Some(dir) != first)
+    {
+        anyhow::bail!("ambiguous Antigravity config directory");
+    }
+    Ok(first)
+}
+
 fn selected<'a>(options: &'a [Choice], value: Option<&str>) -> Option<&'a Choice> {
     options.iter().find(|choice| Some(choice.id) == value)
 }

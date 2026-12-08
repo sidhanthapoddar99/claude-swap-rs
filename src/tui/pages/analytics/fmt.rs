@@ -63,12 +63,68 @@ pub fn dollars(v: Option<f64>) -> String {
     }
 }
 
-/// A sum's value, right-aligned in `w` cells. An unknown one is a dim `?`.
-pub fn money(t: &Theme, s: &Sum, w: usize) -> Span<'static> {
+/// A sum's value in at most `w` cells: whole when every model has a
+/// price; when some has none, the priced part as a floor, `$26,804+`; `?`
+/// when nothing in it has a price. Never an estimate.
+pub fn value(s: &Sum, w: usize) -> String {
     match s.dollars() {
-        Some(v) => Span::styled(fit_right(&dollars(Some(v)), w), t.s_text()),
-        None => Span::styled(fit_right("?", w), t.s(t.warn())),
+        Some(v) => dollars(Some(v)),
+        None if s.priced > 0.0 => floor(s.priced, w),
+        None => "?".to_string(),
     }
+}
+
+/// `$26,804+`, or shorter, `$26.8k+`, when that does not fit `w` cells.
+/// Rounded down, so the floor is never above what is known.
+pub fn floor(v: f64, w: usize) -> String {
+    let v = (v.max(0.0) * 100.0).floor() / 100.0;
+    // Cents under $1,000, whole dollars under $100k: both exact.
+    let exact = match v {
+        v if v < 1e3 => Some(dollars(Some(v))),
+        v if v < 1e5 => Some(dollars(Some(v.floor()))),
+        _ => None,
+    };
+    if let Some(text) = exact.map(|d| format!("{d}+")) {
+        if width(&text) <= w {
+            return text;
+        }
+    }
+    let down = |x: f64, unit: &str| {
+        let tenth = (x * 10.0).floor() / 10.0;
+        if tenth < 100.0 {
+            format!("${tenth:.1}{unit}+")
+        } else {
+            format!("${:.0}{unit}+", x.floor())
+        }
+    };
+    match v {
+        v if v < 1e3 => format!("${:.0}+", v.floor()),
+        v if v < 1e6 => down(v / 1e3, "k"),
+        v if v < 1e9 => down(v / 1e6, "M"),
+        v => down(v / 1e9, "B"),
+    }
+}
+
+/// A sum's value as a span in `style`, or a `?` in the warning colour
+/// when nothing in it has a price.
+pub fn value_span(t: &Theme, s: &Sum, style: Style, w: usize) -> Span<'static> {
+    let text = value(s, w);
+    if text == "?" {
+        Span::styled(text, t.s(t.warn()).add_modifier(style.add_modifier))
+    } else {
+        Span::styled(text, style)
+    }
+}
+
+/// A sum's value, right-aligned in `w` cells (see [`value`]).
+pub fn money(t: &Theme, s: &Sum, w: usize) -> Span<'static> {
+    let text = value(s, w);
+    let style = if text == "?" {
+        t.s(t.warn())
+    } else {
+        t.s_text()
+    };
+    Span::styled(fit_right(&text, w), style)
 }
 
 /// Tokens right-aligned in `w` cells, faint when there are none.
@@ -80,14 +136,19 @@ pub fn tokens_cell(t: &Theme, n: u64, w: usize) -> Span<'static> {
     }
 }
 
-/// The dim line under a table whose dollars are partly unknown: which
-/// models have no list price. Empty when every model has one.
+/// The dim line under a value that is partly unknown: which models have
+/// no list price, so a `+` is not read as a guess. Empty when every model
+/// has one.
 pub fn unpriced_line(t: &Theme, s: &Sum, w: usize) -> Option<Line<'static>> {
     if s.unpriced.is_empty() {
         return None;
     }
     let names: Vec<&str> = s.unpriced.iter().map(String::as_str).collect();
-    let text = format!("? no list price for {}", names.join(", "));
+    let text = if s.priced > 0.0 {
+        format!("plus unpriced: {}", names.join(", "))
+    } else {
+        format!("? no list price for {}", names.join(", "))
+    };
     Some(Line::from(Span::styled(truncate(&text, w), t.s_faint())))
 }
 
@@ -138,12 +199,27 @@ pub fn account_name(app: &App, key: &str) -> String {
     match app.all.get(key) {
         Some(acc) if acc.is_native() => format!("{} root", acc.harness.spec().bins[0]),
         Some(acc) => acc.title(),
-        None => match key.strip_suffix(" (account unknown)") {
-            Some(agent) => format!("{agent} · unknown account"),
+        None => match unknown_agent(key) {
+            Some(agent) => {
+                let name = harness(agent).map_or(agent, |h| h.name());
+                format!("{name} · account unknown")
+            }
             None => key.to_string(),
         },
     }
 }
+
+/// What the ledger writes for use no account could claim.
+const UNKNOWN: &str = " (account unknown)";
+
+/// The agent of a ledger key no account could claim, if it is one.
+pub fn unknown_agent(key: &str) -> Option<&str> {
+    key.strip_suffix(UNKNOWN)
+}
+
+/// The note under a list that has an unknown account.
+pub const UNKNOWN_NOTE: &str =
+    " Account unknown: older conversations cswap never saw running. New ones are matched from now on.";
 
 /// A folder made to fit: the home folder as `~`, and the start cut when it
 /// is long, since the end names the project.
@@ -216,22 +292,6 @@ pub fn share(t: &Theme, frac: f64, w: usize, color: ratatui::style::Color) -> Ve
     out
 }
 
-/// A run of small vertical bars, one cell per value (0–100), coloured by
-/// how full each was. A value nobody measured is a faint dot.
-pub fn minibars(t: &Theme, values: &[Option<f64>]) -> Vec<Span<'static>> {
-    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    values
-        .iter()
-        .map(|v| match v {
-            Some(v) => {
-                let i = ((v.clamp(0.0, 100.0) / 100.0 * 7.0).round() as usize).min(7);
-                Span::styled(LEVELS[i].to_string(), Style::default().fg(t.severity(*v)))
-            }
-            None => Span::styled("·", t.s_faint()),
-        })
-        .collect()
-}
-
 /// A headline number in bold, its caption, and a note under both.
 pub fn tile(
     t: &Theme,
@@ -280,6 +340,20 @@ mod tests {
                 let s = dollars(Some(x));
                 assert!(width(&s) <= 7, "{x}: {s}");
             }
+            v *= 1.37;
+        }
+    }
+
+    #[test]
+    fn a_floor_fits_and_never_rounds_up() {
+        assert_eq!(floor(26_804.9, 8), "$26,804+");
+        assert_eq!(floor(26_899.0, 7), "$26.8k+");
+        assert_eq!(floor(141.109, 8), "$141.10+");
+        assert_eq!(floor(141.99, 7), "$141+");
+        assert_eq!(floor(1_999_999.0, 7), "$1.9M+");
+        let mut v = 0.01;
+        while v < 1e11 {
+            assert!(width(&floor(v, 7)) <= 7, "{v}: {}", floor(v, 7));
             v *= 1.37;
         }
     }

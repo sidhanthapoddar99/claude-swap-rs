@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::data::{self, Usage};
-use super::fmt;
+use super::{fmt, Scope};
 use crate::tui::app::App;
 use crate::tui::widgets::{self, card, card_note};
 use crate::usage::ledger::report::{self, Activity};
@@ -19,10 +19,11 @@ const DAYS: i64 = 365;
 const WEEKDAYS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
 /// Tokens a day for the year ending `today`, oldest first.
-fn series(usage: &Usage, today: NaiveDate) -> Vec<Activity> {
+fn series(usage: &Usage, scope: &Scope, today: NaiveDate) -> Vec<Activity> {
     let start = today - Duration::days(DAYS - 1);
     let mut by_day = std::collections::BTreeMap::<NaiveDate, u64>::new();
-    for e in usage.entries.iter().filter(|e| data::days(e, start, today)) {
+    let keep = |e: &&crate::usage::ledger::Entry| scope.keeps(e) && data::days(e, start, today);
+    for e in usage.entries.iter().filter(keep) {
         *by_day.entry(e.day).or_default() += e.totals.total_tokens;
     }
     start
@@ -133,20 +134,22 @@ fn heatmap(f: &mut Frame, area: Rect, app: &App, days: &[Activity]) {
     }
 }
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App) {
+pub fn draw(f: &mut Frame, area: Rect, app: &App, scope: &Scope) {
     let t = &app.theme;
-    let Some(usage) = super::usage_or_say(f, area, app) else {
+    let Some(usage) = super::usage_or_say(f, area, app, scope) else {
         return;
     };
     let Some(d) = &app.analytics.data else { return };
-    let days = series(usage, d.today);
+    let days = series(usage, scope, d.today);
     let streaks = report::streaks(&days);
     let busiest = days
         .iter()
         .filter(|d| d.tokens > 0)
         .max_by_key(|d| d.tokens);
     let start = d.today - Duration::days(DAYS - 1);
-    let year = data::sum(&usage.entries, |e| data::days(e, start, d.today));
+    let year = data::sum(&usage.entries, |e| {
+        scope.keeps(e) && data::days(e, start, d.today)
+    });
     let active = days.iter().filter(|d| d.tokens > 0).count();
 
     // The grid: months, seven weekdays, a blank line, the legend.
@@ -173,10 +176,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     }
     let plural = |n: usize| if n == 1 { "day" } else { "days" };
     let bold = |s: String| Span::styled(s, t.s_text().add_modifier(Modifier::BOLD));
-    let money = match year.dollars() {
-        Some(v) => Span::styled(fmt::dollars(Some(v)), t.s_accent()),
-        None => Span::styled("?".to_string(), t.s(t.warn())),
-    };
+    let money = fmt::value_span(t, &year, t.s_accent(), 12);
     let items = vec![
         fmt::tile(
             t,

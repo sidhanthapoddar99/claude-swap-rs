@@ -12,7 +12,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, terminals, props, shared, run, theme, home, layout, notify } from "herdr";
-import { paneFrame, viewport, noteRect, noteSize, forgetRect, modeOf, setMode, requestPark, requestSidePeek, isSidePeekPane, onlyPane, isWaking, hasLiveDescendants, ASLEEP } from "./views.js";
+import { paneFrame, viewport, noteRect, noteSize, forgetRect, modeOf, leaveSplit, requestPark, requestSidePeek, isSidePeekPane, onlyPane, isWaking, hasLiveDescendants, ASLEEP } from "./views.js";
 import { initDrop, renderDrop } from "./drop.js";
 import { renderBar } from "./bar.js";
 
@@ -62,14 +62,14 @@ export default class Pane extends View {
       .child(svg(file).size(14));
   }
 
-  // Side or center peek from a pane: it becomes how the agent opens, and one
-  // queued job in cswap-agents moves it (docked split beside parent for side
+  // Side or center peek from a pane: this view only (how the agent opens
+  // later stays its pin or the setting), and one queued job in cswap-agents moves it (docked split beside parent for side
   // peek; parked + terminal.peek for center peek). The last pane of a space
   // stays untouched.
   peekFrom(p, mode) {
-    setMode(p.terminal, mode);
+    leaveSplit(p.terminal);
     if (onlyPane(p)) {
-      notify({ title: `${p.terminal} stays in its pane`, body: `It is the only pane in this space. From now on it opens as a ${mode} peek.`, level: "info", timeout: 5000 });
+      notify({ title: `${p.terminal} stays in its pane`, body: "It is the only pane in this space.", level: "info", timeout: 5000 });
       return;
     }
     if (mode === "side") requestSidePeek(p.terminal);
@@ -79,7 +79,7 @@ export default class Pane extends View {
   // Full page: the agent takes the whole terminal area. Split, that is a
   // zoom (again: back to the split); alone in its tab, it has it already.
   fullFrom(p, split, agent) {
-    if (agent && p.terminal) setMode(p.terminal, "full");
+    if (agent && p.terminal) leaveSplit(p.terminal);
     if (split || p.zoomed) run("pane.zoom", { pane: p.pane });
   }
 

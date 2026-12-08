@@ -11,78 +11,19 @@
 
 use std::collections::HashMap;
 
+#[cfg(not(target_os = "linux"))]
 use crate::store::Registry;
 
 /// Account key -> pids of the agents running on it.
 pub type Live = HashMap<String, Vec<u32>>;
 
 #[cfg(target_os = "linux")]
-pub fn scan(reg: &Registry) -> Live {
-    use crate::harness::Harness;
-    use std::fs;
-    use std::path::PathBuf;
+mod linux;
 
-    let mut live = Live::new();
-    // `CSWAP_PROC` moves it, which is what the tests use.
-    let proc_dir = std::env::var_os("CSWAP_PROC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/proc"));
-    let Ok(entries) = fs::read_dir(proc_dir) else {
-        return live;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else {
-            continue;
-        };
-        if pid == std::process::id() {
-            continue;
-        }
-        let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
-            continue;
-        };
-        let comm = comm.trim();
-        let Some(h) = Harness::ALL
-            .into_iter()
-            .find(|h| h.spec().bins.contains(&comm))
-        else {
-            continue;
-        };
-        // Unreadable environ means another user's process: not ours to count.
-        let Ok(environ) = fs::read(entry.path().join("environ")) else {
-            continue;
-        };
-        let var = |name: &str| -> Option<PathBuf> {
-            let prefix = format!("{name}=");
-            environ
-                .split(|b| *b == 0)
-                .find(|v| v.starts_with(prefix.as_bytes()))
-                .map(|v| PathBuf::from(String::from_utf8_lossy(&v[prefix.len()..]).to_string()))
-        };
-        // Antigravity carries its config dir in an option on the command line.
-        let from_flag = if h == Harness::Agy {
-            let args = command_line(pid);
-            crate::harness::launch::agy_config_dir(args.get(1..).unwrap_or_default())
-                .map(PathBuf::from)
-        } else {
-            None
-        };
-        let dir = from_flag.or_else(|| h.spec().home_env.and_then(var));
-        let key = match dir {
-            Some(dir) => reg
-                .of(h)
-                .find(|a| !a.is_native() && a.config_dir() == dir)
-                .map(|a| a.key()),
-            None => reg.of(h).find(|a| a.is_native()).map(|a| a.key()),
-        };
-        if let Some(key) = key {
-            live.entry(key).or_default().push(pid);
-        }
-    }
-    for pids in live.values_mut() {
-        pids.sort_unstable();
-    }
-    live
-}
+#[cfg(target_os = "linux")]
+pub(crate) use linux::launched_conversations;
+#[cfg(target_os = "linux")]
+pub use linux::scan;
 
 #[cfg(not(target_os = "linux"))]
 pub fn scan(reg: &Registry) -> Live {
@@ -202,13 +143,18 @@ pub(crate) fn proc_dir() -> std::path::PathBuf {
 /// The files a process holds open. `None` when that cannot be read, which is
 /// every system but Linux.
 fn open_files(pid: u32) -> Option<Vec<std::path::PathBuf>> {
+    Some(file_descriptors(pid)?.map(|(_, target)| target).collect())
+}
+
+fn file_descriptors(
+    pid: u32,
+) -> Option<impl Iterator<Item = (std::path::PathBuf, std::path::PathBuf)>> {
     let entries = std::fs::read_dir(proc_dir().join(pid.to_string()).join("fd")).ok()?;
-    Some(
-        entries
-            .flatten()
-            .filter_map(|e| std::fs::read_link(e.path()).ok())
-            .collect(),
-    )
+    Some(entries.flatten().filter_map(|entry| {
+        let fd = entry.path();
+        let target = std::fs::read_link(&fd).ok()?;
+        Some((fd, target))
+    }))
 }
 
 pub fn command_line(pid: u32) -> Vec<String> {
@@ -225,19 +171,29 @@ pub fn command_line(pid: u32) -> Vec<String> {
 /// read it.
 pub fn env_of(pid: u32, name: &str) -> Option<String> {
     let environ = std::fs::read(proc_dir().join(pid.to_string()).join("environ")).ok()?;
-    let prefix = format!("{name}=");
+    env_value(&environ, name).map(|value| String::from_utf8_lossy(value).into_owned())
+}
+
+fn env_value<'a>(environ: &'a [u8], name: &str) -> Option<&'a [u8]> {
     environ
         .split(|b| *b == 0)
-        .find(|v| v.starts_with(prefix.as_bytes()))
-        .map(|v| String::from_utf8_lossy(&v[prefix.len()..]).to_string())
+        .find_map(|pair| pair.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
+}
+
+#[cfg(target_os = "linux")]
+fn env_var<'a>(environ: &'a [u8], name: &str) -> Option<&'a str> {
+    std::str::from_utf8(env_value(environ, name)?).ok()
+}
+
+fn stat(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(proc_dir().join(pid.to_string()).join("stat")).ok()?;
+    // `pid (name) state ppid ...`, and the name may hold spaces and brackets.
+    Some(stat[stat.rfind(')')? + 1..].to_owned())
 }
 
 /// The parent of a process, where the system lets cswap read it.
 pub fn parent(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(proc_dir().join(pid.to_string()).join("stat")).ok()?;
-    // `pid (name) state ppid ...`, and the name may hold spaces and brackets.
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(1)?.parse().ok()
+    stat(pid)?.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// A session id as the agents write them: hex digits and dashes.
@@ -260,14 +216,10 @@ pub fn talk(h: crate::harness::Harness, pid: u32, config_dir: &std::path::Path) 
 /// Claude Code notes each running session in `sessions/<pid>.json`. The
 /// conversation can be resumed once its transcript exists.
 fn claude_talk(pid: u32, config_dir: &std::path::Path) -> Talk {
-    let id = std::fs::read(config_dir.join("sessions").join(format!("{pid}.json")))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("sessionId")?.as_str().map(str::to_string))
-        .filter(|id| is_id(id));
-    let Some(id) = id else {
+    let Some(session) = claude_session(pid, config_dir) else {
         return Talk::Unknown;
     };
+    let id = session.session_id;
     let Ok(projects) = std::fs::read_dir(config_dir.join("projects")) else {
         return Talk::Fresh;
     };
@@ -279,45 +231,67 @@ fn claude_talk(pid: u32, config_dir: &std::path::Path) -> Talk {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeSession {
+    session_id: String,
+    #[cfg(target_os = "linux")]
+    pid: Option<u32>,
+    #[cfg(target_os = "linux")]
+    proc_start: Option<String>,
+    #[cfg(target_os = "linux")]
+    started_at: Option<i64>,
+}
+
+fn claude_session(pid: u32, config_dir: &std::path::Path) -> Option<ClaudeSession> {
+    let raw = std::fs::read(config_dir.join("sessions").join(format!("{pid}.json"))).ok()?;
+    let session: ClaudeSession = serde_json::from_slice(&raw).ok()?;
+    is_id(&session.session_id).then_some(session)
+}
+
 /// Codex keeps the transcript of its conversation open: a `rollout-*.jsonl`
 /// whose first line names the session. A helper thread has a transcript of its
 /// own, with a parent, and is not the conversation.
-fn codex_talk(pid: u32) -> Talk {
+fn is_codex_rollout(path: &std::path::Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.starts_with("rollout-") && name.ends_with(".jsonl")
+}
+
+fn codex_open_sessions(
+    files: Vec<std::path::PathBuf>,
+) -> Option<Vec<(std::path::PathBuf, String)>> {
     use std::io::BufRead;
 
-    let Some(files) = open_files(pid) else {
-        return Talk::Unknown;
-    };
-    let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
-    for path in files {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if !(name.starts_with("rollout-") && name.ends_with(".jsonl")) {
-            continue;
-        }
-        let Ok(file) = std::fs::File::open(&path) else {
-            return Talk::Unknown;
-        };
+    let mut found = Vec::new();
+    for path in files.into_iter().filter(|path| is_codex_rollout(path)) {
+        let file = std::fs::File::open(&path).ok()?;
         let mut first = String::new();
-        if std::io::BufReader::new(file).read_line(&mut first).is_err() {
-            return Talk::Unknown;
-        }
-        let Ok(meta) = serde_json::from_str::<serde_json::Value>(&first) else {
-            return Talk::Unknown;
-        };
+        std::io::BufReader::new(file).read_line(&mut first).ok()?;
+        let meta: serde_json::Value = serde_json::from_str(&first).ok()?;
         let payload = &meta["payload"];
         if !payload["parent_thread_id"].is_null() || payload["source"].is_object() {
             continue;
         }
-        let Some(id) = payload["id"].as_str().filter(|id| is_id(id)) else {
-            return Talk::Unknown;
-        };
-        let changed = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        found.push((changed, id.to_string()));
+        let id = payload["id"].as_str().filter(|id| is_id(id))?.to_owned();
+        found.push((path, id));
     }
-    found.sort();
-    if let Some((_, id)) = found.pop() {
+    Some(found)
+}
+
+fn codex_talk(pid: u32) -> Talk {
+    let Some(found) = open_files(pid).and_then(codex_open_sessions) else {
+        return Talk::Unknown;
+    };
+    let newest = found
+        .into_iter()
+        .map(|(path, id)| {
+            let changed = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (changed, id)
+        })
+        .max();
+    if let Some((_, id)) = newest {
         return Talk::open(id, "resume");
     }
     // Resumed, and nothing written since: the command line still says which.
@@ -332,16 +306,24 @@ fn codex_talk(pid: u32) -> Talk {
 }
 
 /// Grok lists its running sessions in `active_sessions.json`, from the start.
+fn grok_session(
+    pid: u32,
+    config_dir: &std::path::Path,
+    current: impl Fn(&serde_json::Value) -> bool,
+) -> Option<String> {
+    let raw = std::fs::read(config_dir.join("active_sessions.json")).ok()?;
+    let all: Vec<serde_json::Value> = serde_json::from_slice(&raw).ok()?;
+    let mut rows = all
+        .iter()
+        .filter(|s| s["pid"].as_u64() == Some(u64::from(pid)));
+    let first = rows.next()?;
+    let id = first["session_id"].as_str().filter(|id| is_id(id))?;
+    (current(first) && rows.all(|row| row["session_id"].as_str() == Some(id) && current(row)))
+        .then(|| id.to_owned())
+}
+
 fn grok_talk(pid: u32, config_dir: &std::path::Path) -> Talk {
-    std::fs::read(config_dir.join("active_sessions.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Vec<serde_json::Value>>(&raw).ok())
-        .and_then(|all| {
-            all.iter()
-                .find(|s| s["pid"].as_u64() == Some(u64::from(pid)))
-                .and_then(|s| s["session_id"].as_str().map(str::to_string))
-        })
-        .filter(|id| is_id(id))
+    grok_session(pid, config_dir, |_| true)
         .map(|id| Talk::open(id, "--resume"))
         .unwrap_or(Talk::Unknown)
 }

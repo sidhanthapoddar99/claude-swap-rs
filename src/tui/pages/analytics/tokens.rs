@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::data::{self, Data, Group, GroupBy, Range, Sum, Usage};
-use super::fmt;
+use super::{fmt, Scope};
 use crate::tui::app::{Action, App};
 use crate::tui::pages::head;
 use crate::tui::widgets::{self, card, fit, fit_right, Hits};
@@ -26,6 +26,7 @@ const AXIS: u16 = 5;
 
 /// The groups with a colour of their own, in order, and the colour of each.
 struct Series {
+    by: GroupBy,
     keys: Vec<String>,
     colors: Vec<Color>,
 }
@@ -43,7 +44,7 @@ impl Series {
                 _ => t.series(i),
             })
             .collect();
-        Series { keys, colors }
+        Series { by, keys, colors }
     }
 
     /// The colour of a group, or the faint one for "other".
@@ -94,7 +95,7 @@ fn bar_widths(n: usize, w: u16) -> (u16, u16) {
     }
 }
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
+pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, scope: &Scope) {
     let state = &app.analytics;
     // The choices first: they work before anything is loaded.
     let ranges: Vec<&str> = Range::ALL.iter().map(|r| r.word()).collect();
@@ -111,7 +112,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             .unwrap_or(0),
         Action::AnalyticsRange,
     );
-    let words: Vec<&str> = GroupBy::ALL.iter().map(|g| g.word()).collect();
+    // One account's tokens are not split by account or agent.
+    let offered = super::groupings(scope.is_account());
+    let group = state.group_for(scope.is_account());
+    let words: Vec<&str> = offered.iter().map(|g| g.word()).collect();
     super::choices(
         f,
         (area.x + 1 + used + 4, area.y),
@@ -119,11 +123,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         hits,
         "g",
         &words,
-        GroupBy::ALL
-            .iter()
-            .position(|g| *g == state.group)
-            .unwrap_or(0),
-        Action::AnalyticsGroup,
+        offered.iter().position(|g| *g == group).unwrap_or(0),
+        |i| {
+            let all = GroupBy::ALL.iter().position(|g| *g == offered[i]);
+            Action::AnalyticsGroup(all.unwrap_or(0))
+        },
     );
     let body = Rect::new(
         area.x,
@@ -131,19 +135,29 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         area.width,
         area.height.saturating_sub(2),
     );
-    let Some(usage) = super::usage_or_say(f, body, app) else {
+    let Some(usage) = super::usage_or_say(f, body, app, scope) else {
         return;
     };
     let Some(d) = &state.data else { return };
-    draw_loaded(f, body, app, hits, d, usage);
+    draw_loaded(f, body, app, hits, d, usage, scope);
 }
 
-fn draw_loaded(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, usage: &Usage) {
+/// The chart and its panel, for the usage `scope` keeps.
+#[allow(clippy::too_many_arguments)]
+fn draw_loaded(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut Hits,
+    d: &Data,
+    usage: &Usage,
+    scope: &Scope,
+) {
     let t = &app.theme;
     let state = &app.analytics;
-    let (range, by) = (state.range, state.group);
+    let (range, by) = (state.range, state.group_for(scope.is_account()));
     let (from, to) = range.bounds(d.today);
-    let in_range = |e: &crate::usage::ledger::Entry| data::days(e, from, to);
+    let in_range = |e: &crate::usage::ledger::Entry| scope.keeps(e) && data::days(e, from, to);
     let total = data::sum(&usage.entries, in_range);
     let top = data::groups(&usage.entries, by, in_range);
     let series = Series::new(app, by, &top);
@@ -151,13 +165,12 @@ fn draw_loaded(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, 
     let roomy = area.height >= 18;
 
     // The totals over the chart.
-    let money = match total.dollars() {
-        Some(v) => Span::styled(
-            fmt::dollars(Some(v)),
-            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
-        ),
-        None => Span::styled("? value", t.s(t.warn()).add_modifier(Modifier::BOLD)),
-    };
+    let money = fmt::value_span(
+        t,
+        &total,
+        Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+        12,
+    );
     let mut lines = vec![Line::from(vec![
         Span::raw(" "),
         Span::styled(format!("{} tokens", fmt::tokens(total.tokens)), t.s_bold()),
@@ -211,7 +224,9 @@ fn draw_loaded(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, 
     let slots: Vec<Vec<Group>> = (0..n)
         .map(|i| {
             let (a, b) = range.slot(d.today, i);
-            data::groups(&usage.entries, by, |e| data::days(e, a, b))
+            data::groups(&usage.entries, by, |e| {
+                scope.keeps(e) && data::days(e, a, b)
+            })
         })
         .collect();
     let picked = n - 1 - state.pick.min(n - 1);
@@ -438,10 +453,7 @@ fn legend_line(f: &mut Frame, area: Rect, app: &App, series: &Series, slots: &[V
     let mut used = AXIS as usize;
     for (key, v) in items {
         let (name, color) = match key {
-            Some(k) => (
-                fmt::label(app, app.analytics.group, k),
-                series.color(app, k),
-            ),
+            Some(k) => (fmt::label(app, series.by, k), series.color(app, k)),
             None => ("other".to_string(), t.faint()),
         };
         let pct = v as f64 / all.max(1) as f64 * 100.0;
@@ -480,13 +492,7 @@ fn pick_sum(app: &App, groups: &[Group]) -> (Sum, Vec<Span<'static>>) {
     let spans = vec![
         Span::styled(format!("{} tokens", fmt::tokens(sum.tokens)), t.s_bold()),
         Span::styled("  ·  ", t.s_faint()),
-        match sum.dollars() {
-            Some(v) => Span::styled(
-                fmt::dollars(Some(v)),
-                t.s_accent().add_modifier(Modifier::BOLD),
-            ),
-            None => Span::styled("? value", t.s(t.warn())),
-        },
+        fmt::value_span(t, &sum, t.s_accent().add_modifier(Modifier::BOLD), 12),
     ];
     (sum, spans)
 }
@@ -519,17 +525,12 @@ fn side_panel(
         .unwrap_or_else(|| date.clone());
     let inner = card(f, area, &title, t, Some(t.accent()));
     if sum.tokens == 0 {
-        let text = format!("Nothing used on {date}.");
+        // The date is in the title already.
+        let text = widgets::truncate("Nothing used then.", inner.width as usize);
         f.render_widget(Paragraph::new(Span::styled(text, t.s_dim())), inner);
         return;
     }
-    let money = match sum.dollars() {
-        Some(v) => Span::styled(
-            fmt::dollars(Some(v)),
-            t.s_accent().add_modifier(Modifier::BOLD),
-        ),
-        None => Span::styled("?", t.s(t.warn()).add_modifier(Modifier::BOLD)),
-    };
+    let money = fmt::value_span(t, &sum, t.s_accent().add_modifier(Modifier::BOLD), 12);
     let w = inner.width as usize;
     let note = [" at API list prices", " at list prices", ""]
         .into_iter()
@@ -551,7 +552,7 @@ fn side_panel(
     // name its own line.
     let one_line = w >= 24;
     let w = w.max(tok + 1 + usd + 4);
-    let group = app.analytics.group;
+    let group = series.by;
     let names: Vec<String> = groups
         .iter()
         .map(|(k, _)| fmt::label(app, group, k))
@@ -711,7 +712,7 @@ fn under_panel(
             spans.push(Span::raw(" "));
             spans.push(fmt::dot(series.color(app, k)));
             spans.push(Span::styled(
-                fit(&fmt::label(app, app.analytics.group, k), name_w),
+                fit(&fmt::label(app, series.by, k), name_w),
                 t.s_text(),
             ));
             spans.push(fmt::tokens_cell(t, s.tokens, tok));

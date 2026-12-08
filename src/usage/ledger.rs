@@ -3,10 +3,12 @@
 mod attribution;
 mod blocks;
 mod calendar;
+mod cycles;
 mod packed;
 pub mod report;
 mod scan;
 
+pub use cycles::CycleTotals;
 pub use report::{report, Group, Range};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -20,7 +22,7 @@ use super::prices::{Book, PRICE_SCALE};
 use super::spaces::Locations;
 use super::tokens::{Kind, Speed, Tokens, Turn};
 use crate::{fsx, store::Registry};
-use attribution::Evidence;
+use attribution::{claude, sightings::History, Evidence, Resolved};
 use scan::{Cache, FileState, Inputs};
 
 const NO_VALUE: &str = "—";
@@ -44,6 +46,18 @@ struct Amount {
 }
 
 impl Amount {
+    fn request(turn: &Turn, charge: Option<u64>) -> Self {
+        Self {
+            tokens: turn.tokens,
+            priced: charge.unwrap_or_default(),
+            unpriced: charge
+                .is_none()
+                .then(|| turn.model.clone())
+                .into_iter()
+                .collect(),
+        }
+    }
+
     fn add(&mut self, other: &Self) -> Result<()> {
         self.tokens += other.tokens;
         self.priced = self
@@ -70,6 +84,22 @@ impl Amount {
 struct DailyRow {
     key: DayKey,
     amount: Amount,
+}
+
+impl DailyRow {
+    fn key(turn: Turn, attributed: Resolved, calendar: &mut calendar::Calendar) -> Result<DayKey> {
+        Ok(DayKey {
+            day: calendar.boundary(turn.time)?,
+            account: attributed
+                .account
+                .unwrap_or_else(|| format!("{} (account unknown)", turn.agent)),
+            agent: turn.agent,
+            model: turn.model,
+            project: attributed.cwd.unwrap_or_else(|| NO_VALUE.to_owned()),
+            space: attributed.space.unwrap_or_else(|| NO_VALUE.to_owned()),
+            speed: turn.speed.reporting(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,10 +129,23 @@ struct Record {
 
 /// Resolve cross-file collisions using exact IDs. Store only the winning
 /// location and timestamp during this pass. Aggregate after the index is gone.
-fn unique_turns(files: &[FileState]) -> Result<Vec<Vec<bool>>> {
-    let mut winners: Vec<_> = files.iter().map(|file| vec![true; file.requests]).collect();
-    let mut seen = HashMap::with_capacity(files.iter().map(|file| file.requests).sum());
+fn unique_turns(files: &[FileState], claude_only: bool) -> Result<Vec<Vec<bool>>> {
+    let mut winners: Vec<_> = files
+        .iter()
+        .map(|file| {
+            let requests = if claude_only && file.kind != Kind::Claude {
+                0
+            } else {
+                file.requests
+            };
+            vec![true; requests]
+        })
+        .collect();
+    let mut seen = HashMap::with_capacity(winners.iter().map(Vec::len).sum());
     for (file, state) in files.iter().enumerate() {
+        if claude_only && state.kind != Kind::Claude {
+            continue;
+        }
         let mut count = 0;
         for (index, turn) in state.turns().enumerate() {
             let turn = turn?;
@@ -153,87 +196,87 @@ fn unique_turns(files: &[FileState]) -> Result<Vec<Vec<bool>>> {
     Ok(winners)
 }
 
-fn add_turn(
-    file: &FileState,
-    turn: &Turn,
-    evidence: &Evidence<'_>,
-    spaces: &Locations,
-    book: &Book,
-    rows: &mut BTreeMap<DayKey, Amount>,
-    calendar: &mut calendar::Calendar,
-) -> Result<()> {
-    if turn.tokens.total() == 0 {
-        return Ok(());
-    }
-    let attributed = evidence.for_turn(file, turn, spaces);
-    let key = DayKey {
-        day: calendar.boundary(turn.time)?,
-        agent: turn.agent.clone(),
-        account: attributed
-            .account
-            .unwrap_or_else(|| format!("{} (account unknown)", turn.agent)),
-        model: turn.model.clone(),
-        project: attributed.cwd.unwrap_or_else(|| NO_VALUE.to_owned()),
-        space: attributed.space.unwrap_or_else(|| NO_VALUE.to_owned()),
-        speed: turn.speed.reporting(),
-    };
-    let amount = rows.entry(key).or_default();
-    amount.tokens += turn.tokens;
-    match book.charge(turn, attributed.requests.as_deref()) {
-        Some(price) => {
-            amount.priced = amount
-                .priced
-                .checked_add(price)
-                .context("usage price exceeds ledger capacity")?;
-        }
-        None => {
-            amount.unpriced.insert(turn.model.clone());
-        }
-    }
-    Ok(())
-}
-
 type SessionTimes = Vec<(String, String, i64)>;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Daily {
     rows: Vec<DailyRow>,
     sessions: SessionTimes,
+    #[serde(default)]
+    claude: Option<claude::Cached>,
+}
+
+impl Daily {
+    fn replace_claude(&mut self, claude: claude::Cached) -> Result<()> {
+        self.rows.retain(|row| row.key.agent != "claude");
+        self.rows.extend(claude.rows()?);
+        self.rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        self.claude = Some(claude);
+        Ok(())
+    }
 }
 
 fn daily(
     registry: &Registry,
     files: &[FileState],
     dir: &Path,
-    spaces: &Locations,
+    history: &History<'_>,
+    rebuild: bool,
+    claude_only: bool,
+    mut cycles: Option<&mut CycleTotals>,
 ) -> Result<Daily> {
     let book = Book::load(dir);
-    let evidence = Evidence::collect(registry, files)?;
-    let winners = unique_turns(files)?;
+    let evidence = (!claude_only)
+        .then(|| Evidence::collect(registry, files))
+        .transpose()?;
+    let winners = unique_turns(files, claude_only)?;
     let mut rows = BTreeMap::<DayKey, Amount>::new();
     let mut sessions = BTreeMap::<_, i64>::new();
     let mut calendar = calendar::Calendar::default();
-    for (file, winners) in files.iter().zip(winners) {
-        for (turn, keep) in file.turns().zip(winners) {
-            if keep {
-                let turn = turn?;
+    let mut claude = claude::Capture::default();
+    for (file_index, (file, winners)) in files.iter().zip(winners).enumerate() {
+        for (index, (turn, _)) in file
+            .turns()
+            .zip(winners)
+            .enumerate()
+            .filter(|(_, (_, keep))| *keep)
+        {
+            let turn = turn?;
+            if rebuild {
                 let last = sessions
                     .entry((turn.agent.clone(), turn.session_id.clone()))
                     .or_insert(i64::MIN);
                 *last = (*last).max(turn.time.timestamp());
-                add_turn(
-                    file,
-                    &turn,
-                    &evidence,
-                    spaces,
-                    &book,
-                    &mut rows,
-                    &mut calendar,
-                )?;
+            }
+            if turn.tokens.total() == 0 {
+                continue;
+            }
+            let attributed = match &evidence {
+                Some(evidence) => evidence.for_turn(file, &turn, history),
+                None => claude::resolve(history, file, &turn),
+            };
+            let cycle = cycles
+                .as_deref_mut()
+                .and_then(|cycles| cycles.at(attributed.account.as_deref()?, turn.time));
+            if !rebuild && cycle.is_none() {
+                continue;
+            }
+            let amount = Amount::request(&turn, book.charge(&turn, attributed.requests.as_deref()));
+            if let Some(cycle) = cycle {
+                cycle.add(&turn.model, &amount)?;
+            }
+            if rebuild {
+                let session = (file.kind == Kind::Claude).then(|| turn.session_id.clone());
+                let key = DailyRow::key(turn, attributed, &mut calendar)?;
+                if let Some(session) = session {
+                    claude.record(session, file_index, index, key, &amount)?;
+                } else {
+                    rows.entry(key).or_default().add(&amount)?;
+                }
             }
         }
     }
-    Ok(Daily {
+    let mut daily = Daily {
         rows: rows
             .into_iter()
             .map(|(key, amount)| DailyRow { key, amount })
@@ -242,43 +285,171 @@ fn daily(
             .into_iter()
             .map(|((agent, id), end)| (agent, id, end))
             .collect(),
+        claude: None,
+    };
+    if rebuild {
+        daily.replace_claude(claude.finish(history)?)?;
+    }
+    Ok(daily)
+}
+
+fn refresh(
+    dir: &Path,
+    registry: &Registry,
+    force: bool,
+    mut cycles: Option<&mut CycleTotals>,
+) -> Result<(Vec<DailyRow>, Scan)> {
+    fsx::with_lock(&dir.join("ledger-lock"), || {
+        let path = dir.join("ledger.json");
+        let read = || match Cache::load(&path) {
+            Ok(cache) => (cache, force),
+            Err(error) => {
+                eprintln!("cswap: rebuilding {}: {error:#}", path.display());
+                (Cache::default(), true)
+            }
+        };
+        let (cache, rebuild) = read();
+        match refresh_cache(dir, &path, registry, cache, rebuild, cycles.as_deref_mut()) {
+            Err(error) if !rebuild && error.is::<blocks::ReadError>() => {
+                eprintln!("cswap: rebuilding usage ledger: {error}");
+                // Shards are read before the supplied cycle totals are touched.
+                // Re-read valid manifest evidence and discard all cached requests.
+                refresh_cache(dir, &path, registry, read().0, true, cycles)
+            }
+            result => result,
+        }
     })
 }
 
-fn refresh(dir: &Path, registry: &Registry, force: bool) -> Result<(Vec<DailyRow>, Scan)> {
-    fsx::with_lock(&dir.join("ledger-lock"), || {
-        let path = dir.join("ledger.json");
-        let mut cache = Cache::load(&path)?;
-        let inventory = scan::inventory(registry)?;
-        let spaces = Locations::load(dir)?;
-        let mut inputs = Inputs::read(dir, registry, spaces.fingerprint(&cache.daily.sessions)?)?;
-        let mut files_read = 0;
-        if force || !cache.matches(&inventory) || cache.inputs != inputs {
-            let store = blocks::Store::new(dir);
-            if !force {
-                store.load(&cache.blocks, &mut cache.files)?;
-            }
-            let (read, dirty) = cache.update(inventory, force)?;
-            files_read = read;
-            cache.daily = daily(registry, &cache.files, dir, &spaces)?;
-            inputs.spaces = spaces.fingerprint(&cache.daily.sessions)?;
-            cache.inputs = inputs;
-            store.write(&mut cache.blocks, &mut cache.files, &dirty)?;
-            cache.save(&path)?;
-            store.prune(&cache.blocks)?;
+fn refresh_cache(
+    dir: &Path,
+    path: &Path,
+    registry: &Registry,
+    mut cache: Cache,
+    force: bool,
+    mut cycles: Option<&mut CycleTotals>,
+) -> Result<(Vec<DailyRow>, Scan)> {
+    let inventory = scan::inventory(registry)?;
+    let spaces = Locations::load(dir)?;
+    let history = History::load(
+        &spaces,
+        registry,
+        dir,
+        cache.daily.claude.as_ref().map(|claude| &claude.saved),
+        &cache.saved_sightings,
+    );
+    let saved_sightings = history.other_saved();
+    let sightings_changed = cache.saved_sightings != saved_sightings;
+    cache.saved_sightings = saved_sightings;
+    let mut inputs = Inputs::read(
+        dir,
+        registry,
+        history.other_fingerprint(&cache.daily.sessions)?,
+    )?;
+    let mut files_read = 0;
+    let store = blocks::Store::new(dir);
+    if force {
+        // Regenerate shards even when their original digest is known.
+        cache.blocks.clear();
+    } else {
+        store.check(&cache.blocks, &cache.files)?;
+    }
+    if force || !cache.matches(&inventory) || cache.inputs != inputs {
+        if !force {
+            store.load(&cache.blocks, &mut cache.files)?;
         }
-        let summary = Scan {
-            files_seen: cache.files.len(),
-            files_read,
-            daily_rows: cache.daily.rows.len(),
-            skipped_records: cache.files.iter().map(|f| f.skipped_records).sum(),
+        let (read, dirty) = cache.update(inventory, force)?;
+        files_read = read;
+        cache.daily = daily(
+            registry,
+            &cache.files,
+            dir,
+            &history,
+            true,
+            false,
+            cycles.as_deref_mut(),
+        )?;
+        cache.cycle_totals = cycles.as_deref().cloned();
+        inputs.spaces = history.other_fingerprint(&cache.daily.sessions)?;
+        cache.inputs = inputs;
+        store.write(&mut cache.blocks, &mut cache.files, &dirty)?;
+        cache.save(path)?;
+        store.prune(&cache.blocks)?;
+    } else {
+        let changed = if let Some(mut claude) = cache.daily.claude.take() {
+            let changed = claude.refresh(&history, &store, &cache.blocks, &mut cache.files, dir)?;
+            if changed {
+                cache.daily.replace_claude(claude)?;
+            } else {
+                cache.daily.claude = Some(claude);
+            }
+            changed
+        } else {
+            // An older manifest has no per-conversation Claude index.
+            // Replay only Claude's request blocks when the other inputs match.
+            for file in cache
+                .files
+                .iter_mut()
+                .filter(|file| file.kind == Kind::Claude)
+            {
+                store.load(&cache.blocks, std::slice::from_mut(file))?;
+            }
+            let mut claude = daily(registry, &cache.files, dir, &history, true, true, None)?;
+            cache
+                .daily
+                .replace_claude(claude.claude.take().context("missing Claude usage index")?)?;
+            cache.inputs = inputs;
+            true
         };
-        Ok((cache.daily.rows, summary))
-    })
+        if changed {
+            cache.cycle_totals = None;
+        }
+        let mut save = changed || sightings_changed;
+        if let Some(cycles) = cycles.filter(|c| !c.is_empty()) {
+            let last_request = cache
+                .daily
+                .sessions
+                .iter()
+                .map(|(_, _, last)| *last)
+                .max()
+                .and_then(|last| DateTime::from_timestamp(last, 999_999_999));
+            if !cache
+                .cycle_totals
+                .as_ref()
+                .is_some_and(|cached| cycles.reuse(cached, last_request))
+            {
+                for file in &mut cache.files {
+                    file.packed.clear();
+                }
+                store.load(&cache.blocks, &mut cache.files)?;
+                daily(
+                    registry,
+                    &cache.files,
+                    dir,
+                    &history,
+                    false,
+                    false,
+                    Some(cycles),
+                )?;
+                cache.cycle_totals = Some(cycles.clone());
+                save = true;
+            }
+        }
+        if save {
+            cache.save(path)?;
+        }
+    }
+    let summary = Scan {
+        files_seen: cache.files.len(),
+        files_read,
+        daily_rows: cache.daily.rows.len(),
+        skipped_records: cache.files.iter().map(|f| f.skipped_records).sum(),
+    };
+    Ok((cache.daily.rows, summary))
 }
 
 pub fn scan(dir: &Path, registry: &Registry, force: bool) -> Result<Scan> {
-    refresh(dir, registry, force).map(|(_, summary)| summary)
+    refresh(dir, registry, force, None).map(|(_, summary)| summary)
 }
 
 /// One local day of usage for one agent, account, model, folder and herdr
@@ -296,8 +467,17 @@ pub struct Entry {
 
 /// The ledger, brought up to date and returned a row per day and grouping,
 /// with how many records could not be read. The dashboard regroups these.
-pub fn entries(dir: &Path, registry: &Registry) -> Result<(Vec<Entry>, u64)> {
-    let (rows, scan) = refresh(dir, registry, false)?;
+pub fn entries(
+    dir: &Path,
+    registry: &Registry,
+    cycles: &mut CycleTotals,
+) -> Result<(Vec<Entry>, u64)> {
+    let (rows, scan) = refresh(dir, registry, false, Some(cycles))?;
+    Ok((merge(rows)?, scan.skipped_records))
+}
+
+/// The ledger's rows a row per local day and grouping.
+fn merge(rows: Vec<DailyRow>) -> Result<Vec<Entry>> {
     // Speed is a pricing detail: fold the rows it splits back together.
     let mut merged = BTreeMap::<_, Amount>::new();
     for row in rows {
@@ -328,5 +508,5 @@ pub fn entries(dir: &Path, registry: &Registry) -> Result<(Vec<Entry>, u64)> {
             },
         )
         .collect();
-    Ok((entries, scan.skipped_records))
+    Ok(entries)
 }

@@ -167,42 +167,6 @@ pub fn state(acc: &Account, signed_in: bool, fetching: bool, now: DateTime<Utc>)
     }
 }
 
-/// One sentence on whether usage is ahead of or behind the clock. The flag is
-/// true when the limit will be hit before the reset.
-pub fn pace_text(w: &Window, now: DateTime<Utc>, clock_24h: bool) -> Option<(String, bool)> {
-    let elapsed = w.elapsed_pct(now)?;
-    let used = w.used_now(now);
-    let (reset, secs) = (w.resets_at?, w.window_secs?);
-    if elapsed < 5.0 {
-        return Some((format!("the {} has only just started", w.period()), false));
-    }
-    if used >= 99.5 {
-        return None;
-    }
-    let projected = w.projected_pct(now)?;
-    if projected >= 100.0 && used > 0.0 {
-        // Time from the window's start at which usage reaches 100%.
-        let start = reset - Duration::seconds(secs);
-        let elapsed_secs = (now - start).num_seconds() as f64;
-        let runs_out = start + Duration::seconds((elapsed_secs * 100.0 / used) as i64);
-        return Some((
-            format!(
-                "at this pace it runs out {}, {} before the reset",
-                model::landing(runs_out, clock_24h),
-                model::span(reset - runs_out)
-            ),
-            true,
-        ));
-    }
-    Some((
-        format!(
-            "{used:.0}% used with {elapsed:.0}% of the {} gone: on pace for {projected:.0}% by the reset",
-            w.period()
-        ),
-        false,
-    ))
-}
-
 /// A short warning when the limit will be hit before it resets, and nothing
 /// otherwise: the bar and its pace marker already show the rest.
 pub fn pace_warning(w: &Window, now: DateTime<Utc>) -> Option<String> {

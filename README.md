@@ -358,7 +358,7 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | **Sync** | Per account: what is linked, what is private, what is shadowed, and when it was last synced. Enter syncs the selected account, `s` syncs all, and `R` repairs shadowed files: it moves them to `~/.cswap/parked/` and relinks. |
 | **Instructions** | The main instruction file in colour, with its size, when it changed and how much of Codex's budget is left; then each agent and its accounts, and whether each reads the main file. Enter on the file reads it all. Enter on an agent shares it, stops sharing, puts its link back or makes its copy the main file, each after you confirm; `R` puts a link back, and `s` links every agent at once, making the main file and missing folders. The **cswap section** row switches cswap's own short block in the main file on or off. Otherwise view only: edit the file in your own editor. |
 | **Sessions** | The agents running right now: which account each is on, since when, and in which folder. |
-| **Analytics** | Five tabs. **Overview**: this computer's tokens and API list value for 7 and 30 days, then each account's week, pace, last four cycles and this computer's share of the week. **Resets**: every weekly cycle of one account, what was used before each reset, early resets, and what 1% bought. **Tokens**: daily stacked bars over 7, 30 or 90 days, by model, account, agent or herdr space. **Spaces**: tokens and value by herdr space and project folder. **Activity**: a 12-month heatmap with streaks. Week percentages are the account's, from every computer on it; tokens and value are this computer's. A value with an unpriced model shows `?`, never a guess. Keys: Tab or `t` for the next tab, `r` for the range, `g` for the grouping, `R` to read the logs again. |
+| **Analytics** | Two blocks. On top, one table of accounts: the first row, **Overview**, is every account together, then each account with its agent, how much of its current cycle is used, when it resets, where the pace lands at the reset (`~`, an estimate, shown once enough of the cycle has passed), and this computer's tokens and API list value in that cycle. When the accounts' cycles differ, each row names its own (week, month). A stale or expired reading says so instead of a percentage. ↑↓ pick a row; the tabs under it show that pick. **Summary**: this computer's tokens and value for 7 and 30 days, today and the top model; for an account, also all its limits. **% usage**: one account's percent used over time as a braille line chart, coloured by level, each reset a straight drop marked planned, early or restored, a gap wide enough to see bridged by faint grey dots, and a dotted line to where the pace lands at the reset; ←→ move a crosshair. Under it, its cycles: how full each got, what it gained (restores can take it past 100%), how it ended, this computer's tokens, value per point gained, and top model. For Overview, a sparkline per account on one time axis, with the average at the end of a cycle and the resets of each kind. **Tokens**: daily stacked bars over 7, 30 or 90 days, by model, account, agent or herdr space. **Spaces**: tokens and value by herdr space and project folder. **Activity**: a 12-month heatmap with streaks. Cycle percentages are the account's, from every computer on it; tokens and value are this computer's. A partly unpriced value shows its priced part as a floor, such as `$26,804+`, and a fully unpriced one `?`, never a guess. Keys: ↑↓ for the row, Tab for the tab, `r` for the range, ←→ for the crosshair or the day, `g` for the grouping, `R` to read the logs again. |
 | **Health** | Anything that needs attention: signed-out accounts, two accounts on one login, shadowed files (press Enter on one to repair it), an agent whose instruction file is a copy instead of the link (Enter to choose), agents that do not read the shared instruction file or have no folder yet (Enter links them, all at once or one by one), a missing shell integration. The checks are grouped: cswap, the shells, the PATH shims, then each agent with its accounts, and a group's title says how many of its checks need a look. |
 | **Integrations** | cswap inside other programs. One so far: the [herdr](#herdr) layout, with what it adds, whether it is installed, and Enter to install or show it. The files are fetched from GitHub only when you install. |
 | **Settings** | Use `t` and `T` to move between four tabs. General covers theme, refresh and updates. Harness lists account options by agent. Permissions holds folder trust, start mode and sandbox options. Shell shows which agents each shell wraps and lets you change them. |
@@ -506,6 +506,20 @@ A sleeping terminal carries the herdr label `cswap.asleep`, set to the time it f
 
 Sleeping agents are found through `/proc`, so this is Linux only, like the rest of `cswap herdr ls`. An agent on another machine sleeps only when cswap is installed there.
 
+### Closed agents come back
+
+An agent whose terminal ends (Ctrl+C, `/exit`, a tab closed by mistake) stays in the sidebar as a closed row, dimmed, in its space at its old place, with its sub-agents under it. A click reopens it in its conversation, in a new terminal with its old tab name and place; its sub-agents come back asleep under it. Hover the row and click ✕ to forget it. Closing an agent from its menu forgets it too, and a closed agent is dropped after a week.
+
+```
+cswap herdr closed [--json]          the agents whose terminal ended, from the saves
+cswap herdr closed --forget <key>…  keep these out of the list, with their sub-agents
+cswap herdr reopen <key> [--json]    start it again in its conversation, sub-agents asleep
+```
+
+Use the conversation key from `cswap herdr closed`, such as `claude:<session>`. An old terminal address or name also works when it identifies one conversation.
+
+cswap knows them from its saves, so the layout saves as soon as an agent starts. Each save keeps the agents that ended since the last one in `~/.cswap/herdr-closed.json`. A sub-agent that ended while an ancestor ran is left out. Agents that ended with a stop of herdr are `cswap herdr restore`'s to bring back.
+
 ## Commands
 
 ```
@@ -546,6 +560,7 @@ herdr ls|info|switch       agents in herdr terminals: account and switch
 herdr restart <terminal>   start a terminal's agent again, same conversation
 herdr sleep|wake <t>       stop an idle agent to free memory; wake it where it was
 herdr save|restore         write down what runs in herdr; bring it back after a stop
+herdr closed|reopen <t>    agents whose terminal ended; start one again where it was
 herdr path [--fix|--auto]  does herdr start the agents through cswap; make it
 herdr install|status       the cswap layout for herdr
 agent-info                 how a coding agent uses cswap: a guide for the agent
@@ -594,7 +609,7 @@ disables network requests.
 | Grok Build | monthly credits | not reported | yes | not reported |
 | Antigravity | week and five hours per model group, through `agy /usage` | not reported | when reported by agy | not reported |
 
-Antigravity's fullest week is the headline bar. Auto-pick and suggestions use Gemini's weekly and five-hour limits when agy reports them. If agy only reports other groups, cswap uses the first group it lists. Gemini stays available when the Claude & GPT group reaches its limit. Analytics uses the same weekly quota as auto-pick, and its Overview and Resets tabs chart samples from that group.
+Antigravity's fullest week is the headline bar. Auto-pick and suggestions use Gemini's weekly and five-hour limits when agy reports them. If agy only reports other groups, cswap uses the first group it lists. Gemini stays available when the Claude & GPT group reaches its limit. Analytics uses the same weekly quota as auto-pick, and its account table and % usage tab chart samples from that group.
 
 Where the vendor does not report a renewal date or a reset, you can note it by hand on the Accounts page.
 

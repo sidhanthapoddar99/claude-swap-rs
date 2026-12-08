@@ -1,0 +1,891 @@
+//! An agent whose herdr terminal ends (Ctrl-C, /exit, a tab closed by
+//! mistake) is gone from herdr, and with it its row in the cswap layout. Its
+//! conversation is not: the save still says which agent, account,
+//! conversation and folder it was. So cswap keeps such agents within reach as
+//! closed ones for a week, and the layout lists them where they were. A click
+//! reopens one: `cswap herdr reopen` starts it again in its conversation,
+//! with its closed sub-agents asleep under it.
+//!
+//! A save lists only what runs, so each save carries the agents that ended
+//! since the one before into `herdr-closed.json`. A sub-agent that ended
+//! while its parent ran was ended on purpose, and is left out. Forgetting
+//! one (the row's ✕, or closing it from the layout) keeps it out.
+//!
+//! Agents that ended with a stop of herdr belong to `cswap herdr restore`,
+//! not to this list: until something is saved after such a stop, the save's
+//! own agents are not offered here.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::cli::Ctx;
+use crate::herdr;
+use crate::herdr_saved::{self, Destination, Did, Entry, How, Outcome, Snapshot};
+use crate::{fsx, paths};
+
+/// How long a closed agent stays within reach, in seconds.
+const KEEP_SECS: i64 = 7 * 86_400;
+/// The most closed agents kept; the oldest go first.
+const MAX_KEPT: usize = 300;
+
+/// One agent that ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closed {
+    #[serde(flatten)]
+    pub entry: Entry,
+    /// Stable selector. The two addresses in Entry are only historical hints.
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub parent_key: Option<String>,
+    /// When it was last seen running, in seconds since 1970.
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Forgot {
+    session: String,
+    /// Older records forgot a session id across all agents.
+    #[serde(default)]
+    agent: Option<String>,
+    at: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Book {
+    #[serde(default)]
+    closed: Vec<Closed>,
+    #[serde(default)]
+    forgotten: Vec<Forgot>,
+}
+
+/// Hold across a read, any launches, and writes to either herdr state file.
+pub(crate) fn with_state_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    fsx::with_lock(&paths::root().join("herdr-state-lock"), f)
+}
+
+fn file() -> PathBuf {
+    paths::root().join("herdr-closed.json")
+}
+
+fn conversation_key(e: &Entry) -> Option<String> {
+    e.session.as_ref().map(|s| format!("{}:{s}", e.agent))
+}
+
+impl Closed {
+    fn from_entry(entry: &Entry, parent_key: Option<String>, last_seen: i64) -> Option<Self> {
+        Some(Self {
+            key: conversation_key(entry)?,
+            entry: entry.clone(),
+            parent_key,
+            last_seen,
+        })
+    }
+}
+
+fn migrate(book: &mut Book) {
+    // A shared last_seen identifies rows written from one old snapshot.
+    // Addresses from unrelated snapshots cannot establish a family link.
+    let mut keys = HashMap::new();
+    for c in &book.closed {
+        if let Some(key) = conversation_key(&c.entry) {
+            keys.entry((c.last_seen, c.entry.terminal.clone()))
+                .and_modify(|other| *other = None)
+                .or_insert(Some(key));
+        }
+    }
+    for c in &mut book.closed {
+        if !c.key.is_empty() {
+            continue;
+        }
+        if let Some(key) = conversation_key(&c.entry) {
+            c.key = key;
+        }
+        c.parent_key = c
+            .entry
+            .parent
+            .as_ref()
+            .and_then(|p| keys.get(&(c.last_seen, p.clone())).cloned().flatten());
+    }
+}
+
+fn read() -> Result<Book> {
+    let mut book = fsx::read_json(&file())?.unwrap_or_default();
+    migrate(&mut book);
+    Ok(book)
+}
+
+fn write(book: &Book) -> Result<()> {
+    fsx::write_json(&file(), book)
+}
+
+/// Follow the saved terminal hierarchy, including agents without a session.
+fn ancestors<'a>(
+    entry: &'a Entry,
+    entries: &'a HashMap<&str, &Entry>,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::successors(entry.parent.as_deref(), |p| {
+        entries.get(p)?.parent.as_deref()
+    })
+    .take(32)
+}
+
+fn snapshot_rows(save: &Snapshot, live: Option<&HashSet<String>>) -> Vec<(Closed, bool)> {
+    let entries: HashMap<_, _> = save
+        .terminals
+        .iter()
+        .map(|e| (e.terminal.as_str(), e))
+        .collect();
+    save.terminals
+        .iter()
+        .filter_map(|e| {
+            if e.conversation != "open" {
+                return None;
+            }
+            let runs = live.is_some_and(|terms| {
+                terms.contains(&e.terminal) || ancestors(e, &entries).any(|p| terms.contains(p))
+            });
+            let parent_key = ancestors(e, &entries).find_map(|p| conversation_key(entries.get(p)?));
+            Some((Closed::from_entry(e, parent_key, save.saved_at)?, runs))
+        })
+        .collect()
+}
+
+fn ended(save: &Snapshot, live: &Live) -> Vec<Closed> {
+    let addresses = (save.saved_at > live.started).then_some(&live.terminals);
+    snapshot_rows(save, addresses)
+        .into_iter()
+        .filter_map(|(row, runs)| (!runs).then_some(row))
+        .collect()
+}
+
+impl Forgot {
+    fn matches(&self, e: &Entry) -> bool {
+        e.session.as_ref() == Some(&self.session)
+            && self.agent.as_ref().is_none_or(|agent| agent == &e.agent)
+    }
+}
+
+/// Put `add` in the book. What runs again, what was forgotten and what
+/// is older than a week go.
+fn merge(book: &mut Book, add: Vec<Closed>, live: &Live, now: i64) {
+    let mut rows = by_key(std::mem::take(&mut book.closed).into_iter().chain(add));
+    book.forgotten.retain(|f| now - f.at < KEEP_SECS);
+    rows.retain(|c| {
+        now - c.last_seen < KEEP_SECS
+            && !live.keys.contains(&c.key)
+            && !book.forgotten.iter().any(|f| f.matches(&c.entry))
+    });
+    rows.sort_by_key(|c| c.last_seen);
+    let over = rows.len().saturating_sub(MAX_KEPT);
+    rows.drain(..over);
+    book.closed = rows;
+}
+
+/// Keep the agents that ended between saves. The caller holds the state lock.
+pub(crate) fn carry(old: Option<&Snapshot>, new: &Snapshot, started: i64) -> Result<()> {
+    let mut live = Live::new(started, &new.terminals);
+    if old.is_some_and(|o| o.saved_at > started) {
+        live.terminals.extend(herdr::live_addresses()?);
+    }
+    let add = old.map_or_else(Vec::new, |o| ended(o, &live));
+    if add.is_empty() && !file().exists() {
+        return Ok(());
+    }
+    let mut book = read()?;
+    merge(&mut book, add, &live, new.saved_at);
+    write(&book)
+}
+
+struct Live {
+    started: i64,
+    terminals: HashSet<String>,
+    keys: HashSet<String>,
+}
+
+impl Live {
+    fn new(started: i64, entries: &[Entry]) -> Self {
+        Self {
+            started,
+            terminals: entries.iter().map(|e| e.terminal.clone()).collect(),
+            keys: entries.iter().filter_map(conversation_key).collect(),
+        }
+    }
+}
+
+fn by_key(rows: impl IntoIterator<Item = Closed>) -> Vec<Closed> {
+    let mut out: Vec<Closed> = Vec::new();
+    for c in rows {
+        match out.iter_mut().find(|o| o.key == c.key) {
+            Some(o) if o.last_seen <= c.last_seen => *o = c,
+            Some(_) => {}
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+fn has_live_ancestor(
+    c: &Closed,
+    rows: &HashMap<&str, &Closed>,
+    live: &Live,
+    suppressed: &HashSet<String>,
+) -> bool {
+    let mut at = c;
+    for _ in 0..32 {
+        if at.last_seen > live.started
+            && at
+                .entry
+                .parent
+                .as_ref()
+                .is_some_and(|p| live.terminals.contains(p))
+        {
+            return true;
+        }
+        let Some(key) = at.parent_key.as_deref() else {
+            break;
+        };
+        if live.keys.contains(key) || suppressed.contains(key) {
+            return true;
+        }
+        let Some(up) = rows.get(key) else { break };
+        at = up;
+    }
+    false
+}
+
+/// Saved rows from before a stop are left to `restore`. The book can contain
+/// older rows as well: only their conversations identify them after a stop.
+fn listing(book: &Book, save: Option<&Snapshot>, live: &Live, now: i64) -> Vec<Closed> {
+    let mut suppressed = HashSet::new();
+    let saved = save
+        .filter(|s| s.saved_at > live.started)
+        .into_iter()
+        .flat_map(|s| snapshot_rows(s, Some(&live.terminals)))
+        .map(|(row, runs)| {
+            if runs {
+                suppressed.insert(row.key.clone());
+            }
+            row
+        });
+    let all = by_key(book.closed.iter().cloned().chain(saved));
+    let rows = all.iter().map(|c| (c.key.as_str(), c)).collect();
+    all.iter()
+        .filter(|c| {
+            !c.key.is_empty()
+                && c.entry.conversation == "open"
+                && (c.last_seen <= live.started || !live.terminals.contains(&c.entry.terminal))
+                && !live.keys.contains(&c.key)
+                && !suppressed.contains(&c.key)
+                && now - c.last_seen < KEEP_SECS
+                && !book.forgotten.iter().any(|f| f.matches(&c.entry))
+                && !has_live_ancestor(c, &rows, live, &suppressed)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The closed agents to offer now. The caller holds the state lock.
+fn closed(c: &Ctx) -> Result<Vec<Closed>> {
+    let book = read()?;
+    let save = herdr_saved::current()?;
+    let started = herdr_saved::core_started(c.now.timestamp())?;
+    let taken: Vec<_> = herdr_saved::taken(c)?.into_iter().map(|(e, _)| e).collect();
+    let mut live = Live::new(started, &taken);
+    live.terminals.extend(herdr::live_addresses()?);
+    // A newly reopened terminal can be live before its process is visible.
+    if let Some(save) = save.as_ref().filter(|s| s.saved_at > started) {
+        live.keys.extend(
+            save.terminals
+                .iter()
+                .filter(|e| live.terminals.contains(&e.terminal))
+                .filter_map(conversation_key),
+        );
+    }
+    Ok(listing(&book, save.as_ref(), &live, c.now.timestamp()))
+}
+
+/// Resolve old CLI aliases only when they identify a single conversation.
+fn select<'a>(all: &'a [Closed], which: &str) -> Result<Option<&'a Closed>> {
+    if let Some(row) = all.iter().find(|c| c.key == which) {
+        return Ok(Some(row));
+    }
+    let mut matches = all
+        .iter()
+        .filter(|c| c.entry.terminal == which || c.entry.name.as_deref() == Some(which));
+    let row = matches.next();
+    if matches.next().is_some() {
+        bail!("{which} matches several conversations: use the key from `cswap herdr closed`");
+    }
+    Ok(row)
+}
+
+/// Append descendants in parent-first order, visiting each conversation once.
+fn with_subs<'a>(all: &'a [Closed], mut out: Vec<&'a Closed>) -> Vec<&'a Closed> {
+    let mut i = 0;
+    while i < out.len() {
+        for e in all {
+            if e.parent_key.as_deref() == Some(out[i].key.as_str())
+                && !out.iter().any(|o| o.key == e.key)
+            {
+                out.push(e);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Keep these agents and their sub-agents out of the closed list.
+fn forget(c: &Ctx, which: &[String]) -> Result<Vec<String>> {
+    let mut book = read()?;
+    let saved = herdr_saved::current()?;
+    let now = c.now.timestamp();
+    let (started, running) = if which.iter().any(|w| w.starts_with("live:")) {
+        let started = herdr_saved::core_started(now)?;
+        let terminals = herdr_saved::taken(c)?.into_iter().map(|(e, _)| e).collect();
+        (
+            started,
+            Some(Snapshot {
+                saved_at: now,
+                terminals,
+            }),
+        )
+    } else {
+        (0, None)
+    };
+    let saved_rows = saved
+        .iter()
+        .chain(&running)
+        .flat_map(|s| snapshot_rows(s, None).into_iter().map(|(row, _)| row));
+    let all = by_key(book.closed.iter().cloned().chain(saved_rows));
+    let mut roots = Vec::new();
+    for selector in which {
+        let row = match selector.strip_prefix("live:") {
+            // Sidebar close uses addresses from the current herdr core only.
+            Some(address) => all
+                .iter()
+                .filter(|r| r.last_seen > started && r.entry.terminal == address)
+                .max_by_key(|r| r.last_seen),
+            None => select(&all, selector)?,
+        };
+        if let Some(row) = row.filter(|r| !roots.iter().any(|o: &&Closed| o.key == r.key)) {
+            roots.push(row);
+        }
+    }
+    let picked = with_subs(&all, roots);
+    book.forgotten.retain(|f| now - f.at < KEEP_SECS);
+    let mut sessions = Vec::new();
+    for row in picked {
+        let Some(session) = &row.entry.session else {
+            continue;
+        };
+        sessions.push(session.clone());
+        if !book.forgotten.iter().any(|f| f.matches(&row.entry)) {
+            book.forgotten.push(Forgot {
+                session: session.clone(),
+                agent: Some(row.entry.agent.clone()),
+                at: now,
+            });
+        }
+    }
+    if !sessions.is_empty() {
+        merge(&mut book, Vec::new(), &Live::new(0, &[]), now);
+        write(&book)?;
+    }
+    sessions.sort();
+    sessions.dedup();
+    Ok(sessions)
+}
+
+/// A picked child brings its closed ancestors and their other children.
+fn tree_of<'a>(list: &'a [Closed], which: &str) -> Result<Vec<&'a Closed>> {
+    let mut root = select(list, which)?.with_context(|| {
+        format!("{which} is not a closed agent cswap can reopen: `cswap herdr closed` lists them")
+    })?;
+    for _ in 0..32 {
+        let Some(up) = list
+            .iter()
+            .find(|c| Some(c.key.as_str()) == root.parent_key.as_deref())
+        else {
+            break;
+        };
+        root = up;
+    }
+    Ok(with_subs(list, vec![root]))
+}
+
+/// What a reopen did.
+pub struct Reopened {
+    /// The agent picked, as it was saved.
+    pub entry: Entry,
+    /// Its terminal now, when it came back.
+    pub address: Option<String>,
+    pub done: Vec<Outcome>,
+}
+
+/// Start the closed agent `which` again in its conversation, in a new
+/// terminal, with its closed sub-agents asleep under it.
+fn reopen(c: &Ctx, which: &str) -> Result<Reopened> {
+    let list = closed(c)?;
+    let tree = tree_of(&list, which)?;
+    let mut moved: HashMap<String, String> = HashMap::new();
+    let mut done = Vec::new();
+    let how = How::default();
+    for (i, row) in tree.iter().enumerate() {
+        // The one clicked comes back awake; its sub-agents wait asleep.
+        let e = Entry {
+            asleep: i > 0,
+            ..row.entry.clone()
+        };
+        if e.asleep && !cfg!(target_os = "linux") {
+            continue;
+        }
+        let parent = row.parent_key.as_ref().and_then(|p| moved.get(p)).cloned();
+        let (did, line) = if e.asleep && parent.is_none() {
+            (
+                Did::Skipped("its parent did not reopen".into()),
+                String::new(),
+            )
+        } else {
+            herdr_saved::restore_one(c, &e, Destination::Closed(parent.as_deref()), how)
+        };
+        if let Did::Run { address } = &did {
+            moved.insert(row.key.clone(), address.clone());
+        }
+        done.push(Outcome {
+            manual: herdr_saved::manual_line(c, &e),
+            entry: e,
+            parent,
+            did,
+            line,
+        });
+        if i == 0 && moved.is_empty() {
+            break;
+        }
+    }
+    let address = moved.remove(&tree[0].key);
+    if address.is_some() {
+        // Save while the lock is still held, before another reopen can list.
+        herdr_saved::save_after_restore(&done, how)?;
+    }
+    let entry = done[0].entry.clone();
+    Ok(Reopened {
+        entry,
+        address,
+        done,
+    })
+}
+
+fn did_json(d: &Did) -> (&'static str, Option<String>) {
+    match d {
+        Did::Typed { started: true } => ("typed", None),
+        Did::Typed { started: false } => ("failed", Some("not seen running yet".to_string())),
+        Did::Run { .. } => ("run", None),
+        Did::Skipped(why) => ("skipped", Some(why.clone())),
+        Did::Failed(why) => ("failed", Some(why.clone())),
+    }
+}
+
+/// `cswap herdr closed`.
+pub fn closed_cmd(forget_these: &[String], as_json: bool) -> Result<()> {
+    if !forget_these.is_empty() {
+        let gone = with_state_lock(|| forget(&Ctx::load()?, forget_these))?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "forgotten": gone }))?
+            );
+        } else if gone.is_empty() {
+            println!("Nothing to forget: none of them is a closed agent with a conversation.");
+        } else {
+            println!("Forgot {} closed agent(s).", gone.len());
+        }
+        return Ok(());
+    }
+    let (c, list) = with_state_lock(|| {
+        let c = Ctx::load()?;
+        let list = closed(&c)?;
+        Ok((c, list))
+    })?;
+    if as_json {
+        let v = json!({ "now": c.now.timestamp(), "closed": list });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    if list.is_empty() {
+        println!("No closed agents.");
+        return Ok(());
+    }
+    for k in &list {
+        let e = &k.entry;
+        let name = e.name.as_deref().unwrap_or("");
+        let place = e.place.as_deref().unwrap_or("no space");
+        println!(
+            "{}  {:<20} {} on {} · {}{}",
+            k.key,
+            name,
+            e.agent,
+            e.account_name,
+            place,
+            k.parent_key
+                .as_deref()
+                .map_or_else(String::new, |p| format!(" · under {p}"))
+        );
+    }
+    println!(
+        "{}",
+        c.p.dim("`cswap herdr reopen <key>` brings one back in its conversation.")
+    );
+    Ok(())
+}
+
+/// `cswap herdr reopen`. False when the agent did not come back.
+pub fn reopen_cmd(which: &str, as_json: bool) -> Result<bool> {
+    let r = with_state_lock(|| reopen(&Ctx::load()?, which))?;
+    let ok = r.address.is_some();
+    if as_json {
+        let rows: Vec<_> = r
+            .done
+            .iter()
+            .map(|o| {
+                let (did, why) = did_json(&o.did);
+                let now = match &o.did {
+                    Did::Run { address } if !address.is_empty() => Some(address.clone()),
+                    Did::Typed { .. } => Some(o.entry.terminal.clone()),
+                    _ => None,
+                };
+                json!({
+                    "key": conversation_key(&o.entry),
+                    "terminal": o.entry.terminal,
+                    "name": o.entry.name,
+                    "asleep": o.entry.asleep,
+                    "did": did,
+                    "why": why,
+                    "now": now,
+                })
+            })
+            .collect();
+        let v = json!({
+            "ok": ok,
+            "key": conversation_key(&r.entry),
+            "terminal": r.entry.terminal,
+            "name": r.entry.name,
+            "address": r.address,
+            "space": r.entry.space,
+            "place": r.entry.place,
+            "terminals": rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(ok);
+    }
+    for o in &r.done {
+        let (did, why) = did_json(&o.did);
+        let now = match &o.did {
+            Did::Run { address } => format!(", now {address}"),
+            _ => String::new(),
+        };
+        println!(
+            "{:<6} {}{}{}{}",
+            o.entry.terminal,
+            did,
+            if o.entry.asleep { ", asleep" } else { "" },
+            now,
+            why.map_or_else(String::new, |w| format!(": {w}"))
+        );
+    }
+    Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(terminal: &str, session: &str, parent: Option<&str>) -> Entry {
+        Entry {
+            terminal: terminal.to_string(),
+            name: Some(format!("{terminal}-name")),
+            agent: "claude".to_string(),
+            account: "claude-1".to_string(),
+            account_name: "work".to_string(),
+            conversation: "open".to_string(),
+            session: Some(session.to_string()),
+            resume: vec!["--resume".to_string(), session.to_string()],
+            options: Vec::new(),
+            cwd: None,
+            parent: parent.map(str::to_string),
+            keep: true,
+            outlive: false,
+            notify: true,
+            asleep: false,
+            space: Some("sp1".to_string()),
+            place: Some("open-src / fastgate".to_string()),
+        }
+    }
+
+    fn snap(at: i64, terminals: Vec<Entry>) -> Snapshot {
+        Snapshot {
+            saved_at: at,
+            terminals,
+        }
+    }
+
+    fn live(started: i64, terms: &[&str], keys: &[&str]) -> Live {
+        Live {
+            started,
+            terminals: terms.iter().map(|s| s.to_string()).collect(),
+            keys: keys.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn row(terminal: &str, session: &str, seen: i64) -> Closed {
+        Closed::from_entry(&entry(terminal, session, None), None, seen).unwrap()
+    }
+
+    #[test]
+    fn an_agent_gone_since_the_last_save_is_carried_with_its_sub_agents() {
+        let old = snap(
+            100,
+            vec![
+                entry("t1", "a", None),
+                entry("t2", "b", Some("t1")),
+                entry("t3", "c", None),
+            ],
+        );
+        let rows = ended(&old, &live(0, &["t3"], &[]));
+        assert_eq!(
+            rows.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(),
+            ["claude:a", "claude:b"]
+        );
+        assert_eq!(rows[1].parent_key.as_deref(), Some("claude:a"));
+        assert!(rows.iter().all(|c| c.last_seen == 100));
+    }
+
+    #[test]
+    fn children_and_grandchildren_of_a_live_agent_are_not_carried_or_listed() {
+        let old = snap(
+            100,
+            vec![
+                entry("t1", "a", None),
+                entry("t2", "b", Some("t1")),
+                entry("t3", "c", Some("t2")),
+            ],
+        );
+        let lead = live(0, &["t1"], &[]);
+        assert!(ended(&old, &lead).is_empty());
+        assert!(listing(&Book::default(), Some(&old), &lead, 101).is_empty());
+
+        let kept = Book {
+            closed: ended(&old, &live(0, &[], &[])),
+            ..Book::default()
+        };
+        let moved_lead = live(200, &["t9"], &["claude:a"]);
+        assert!(listing(&kept, None, &moved_lead, 300).is_empty());
+    }
+
+    #[test]
+    fn same_terminal_is_only_evidence_in_the_same_core() {
+        let old = snap(100, vec![entry("t1", "a", None)]);
+        assert!(ended(&old, &live(0, &["t1"], &[])).is_empty());
+        let restarted = live(101, &["t1"], &["claude:b"]);
+        let closed = ended(&old, &restarted);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].key, "claude:a");
+        assert!(listing(&Book::default(), Some(&old), &restarted, 102).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_intermediary_still_links_to_its_live_ancestor() {
+        let mut middle = entry("t2", "b", Some("t1"));
+        middle.conversation = "unknown".into();
+        middle.session = None;
+        let old = snap(
+            100,
+            vec![entry("t1", "a", None), middle, entry("t3", "c", Some("t2"))],
+        );
+        assert!(ended(&old, &live(0, &["t1"], &[])).is_empty());
+        let gone = ended(&old, &live(0, &[], &[]));
+        assert_eq!(gone.len(), 2);
+        assert_eq!(gone[1].parent_key.as_deref(), Some("claude:a"));
+    }
+
+    #[test]
+    fn merge_drops_old_forgotten_and_running_again() {
+        let mut book = Book::default();
+        let now = 1_000 + KEEP_SECS + 10;
+        merge(
+            &mut book,
+            vec![
+                row("t1", "a", 1_000),
+                row("t2", "b", now),
+                row("t3", "c", now),
+            ],
+            &live(0, &[], &["claude:c"]),
+            now,
+        );
+        assert_eq!(
+            book.closed
+                .iter()
+                .map(|c| c.key.as_str())
+                .collect::<Vec<_>>(),
+            ["claude:b"]
+        );
+        book.forgotten.push(Forgot {
+            session: "b".into(),
+            agent: None,
+            at: now,
+        });
+        merge(&mut book, Vec::new(), &live(0, &[], &[]), now + 1);
+        assert!(book.closed.is_empty());
+    }
+
+    #[test]
+    fn new_rows_replace_the_same_conversation_but_do_not_cross_agents() {
+        let mut book = Book::default();
+        let mut other = entry("t1", "a", None);
+        other.agent = "codex".into();
+        let live = live(0, &[], &[]);
+        merge(
+            &mut book,
+            vec![
+                row("t1", "a", 100),
+                Closed::from_entry(&other, None, 100).unwrap(),
+            ],
+            &live,
+            200,
+        );
+        merge(&mut book, vec![row("t9", "a", 300)], &live, 400);
+        assert_eq!(book.closed.len(), 2);
+        assert_eq!(
+            select(&book.closed, "claude:a")
+                .unwrap()
+                .unwrap()
+                .entry
+                .terminal,
+            "t9"
+        );
+        book.forgotten.push(Forgot {
+            session: "a".into(),
+            agent: Some("claude".into()),
+            at: 400,
+        });
+        assert_eq!(listing(&book, None, &live, 401)[0].key, "codex:a");
+    }
+
+    #[test]
+    fn listing_offers_the_newest_sighting_and_hides_forgotten_conversations() {
+        let book = Book {
+            closed: vec![row("t1", "a", 100)],
+            forgotten: vec![Forgot {
+                session: "f".into(),
+                agent: None,
+                at: 150,
+            }],
+        };
+        let save = snap(
+            200,
+            vec![
+                entry("t5", "e", None),
+                entry("t6", "x", Some("t5")),
+                entry("t7", "y", None),
+                entry("t8", "z", Some("t7")),
+                entry("t9", "f", None),
+                entry("t2", "a", None),
+            ],
+        );
+        let got = listing(&book, Some(&save), &live(0, &["t5"], &["claude:e"]), 300);
+        assert_eq!(
+            got.iter()
+                .map(|c| c.entry.terminal.as_str())
+                .collect::<Vec<_>>(),
+            ["t2", "t7", "t8"]
+        );
+        assert_eq!(got[0].last_seen, 200);
+    }
+
+    #[test]
+    fn listing_leaves_out_a_conversation_that_runs_elsewhere_and_old_ones() {
+        let book = Book {
+            closed: vec![row("t1", "a", 100), row("t2", "b", 100)],
+            ..Book::default()
+        };
+        let got = listing(
+            &book,
+            None,
+            &live(0, &["t40"], &["claude:a"]),
+            100 + KEEP_SECS - 1,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].key, "claude:b");
+        assert!(listing(&book, None, &live(0, &[], &[]), 100 + KEEP_SECS).is_empty());
+    }
+
+    #[test]
+    fn a_sub_agent_picked_alone_reopens_with_its_parent_first() {
+        let saved = snap(
+            100,
+            vec![
+                entry("t2", "b", Some("t1")),
+                entry("t1", "a", None),
+                entry("t3", "c", Some("t2")),
+                entry("t4", "d", None),
+            ],
+        );
+        let list = ended(&saved, &live(0, &[], &[]));
+        let terms = |which| {
+            tree_of(&list, which)
+                .unwrap()
+                .iter()
+                .map(|c| c.entry.terminal.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(terms("claude:c"), ["t1", "t2", "t3"]);
+        assert_eq!(terms("t4-name"), ["t4"]);
+        assert!(tree_of(&list, "t99").is_err());
+        let root = select(&list, "t1").unwrap().unwrap();
+        assert_eq!(with_subs(&list, vec![root]).len(), 3);
+    }
+
+    #[test]
+    fn legacy_rows_migrate_only_their_own_snapshots_family() {
+        let rows = [
+            (entry("t1", "a", None), 10),
+            (entry("t2", "b", Some("t1")), 10),
+            (entry("t1", "c", None), 20),
+            (entry("t2", "d", Some("t1")), 20),
+        ]
+        .map(|(entry, at)| {
+            let mut v = serde_json::to_value(entry).unwrap();
+            v["last_seen"] = json!(at);
+            v
+        });
+        let mut book: Book = serde_json::from_value(json!({ "closed": rows })).unwrap();
+        migrate(&mut book);
+        let got = listing(&book, None, &live(30, &["t1", "t2"], &[]), 50);
+        assert_eq!(got.len(), 4);
+        assert!(select(&got, "t1").is_err());
+        assert_eq!(tree_of(&got, "claude:b").unwrap()[0].key, "claude:a");
+        assert_eq!(tree_of(&got, "claude:d").unwrap()[0].key, "claude:c");
+    }
+
+    #[test]
+    fn closed_entries_read_and_write_with_the_entry_flattened() {
+        let c = row("t1", "a", 7);
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["terminal"], "t1");
+        assert_eq!(v["key"], "claude:a");
+        assert_eq!(v["last_seen"], 7);
+        assert_eq!(v["place"], "open-src / fastgate");
+        let back: Closed = serde_json::from_value(v).unwrap();
+        assert_eq!(back, c);
+        let mut old = serde_json::to_value(entry("t2", "b", None)).unwrap();
+        old.as_object_mut().unwrap().remove("space");
+        old.as_object_mut().unwrap().remove("place");
+        let e: Entry = serde_json::from_value(old).unwrap();
+        assert_eq!(e.space, None);
+    }
+}
