@@ -111,10 +111,10 @@
                   },
                   "focus": {
                     "width": 1,
-                    "color": "accent"
+                    "color": "input"
                   },
                   "radius": 10,
-                  "gap": 8,
+                  "gap": 6,
                   "lone": true
                 }
               }
@@ -153,8 +153,8 @@
               "hidden": true
             }
           ],
-          "padding": 8,
-          "gap": 8
+          "padding": 6,
+          "gap": 6
         },
         {
           "id": "status",
@@ -184,5 +184,29 @@
     12,
     16
   ],
-  "preview": "layouts/cswap.svg"
+  "preview": "layouts/cswap.svg",
+  "options": {
+    "agents_open_as": {
+      "kind": "choice",
+      "label": "Agents open as",
+      "description": "How an agent without a pane opens from the agents list. One in a split always opens in its split.",
+      "default": "full",
+      "choices": [
+        { "value": "side", "label": "Side peek" },
+        { "value": "center", "label": "Center peek" },
+        { "value": "full", "label": "Full page" }
+      ]
+    },
+    "subagents_open_as": {
+      "kind": "choice",
+      "label": "Sub-agents open as",
+      "description": "How a sub-agent opens from the agents list. One in a split always opens in its split.",
+      "default": "center",
+      "choices": [
+        { "value": "side", "label": "Side peek" },
+        { "value": "center", "label": "Center peek" },
+        { "value": "full", "label": "Full page" }
+      ]
+    }
+  }
 }
