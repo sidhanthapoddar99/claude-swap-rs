@@ -1,23 +1,26 @@
 // The drop overlay: a clear window over the whole herdr window while an agent
 // row is dragged from the agents list. It shows where the agent will go (the
-// half of a pane for an edge, the whole pane for a replace) and places it on
-// release. The agents list opens it with props { drop: <terminal> }.
+// half of a pane for an edge, the whole pane for a replace) and hands the
+// placement to cswap-agents on release.
 //
 // It never stays: it closes on release, on a move with the button up (a
 // release outside the window), and on a press.
 
 import { div } from "gpui-kit";
 import { props, closeOverlay, settings } from "herdr";
-import { zoneAt, place } from "./views.js";
+import { zoneAt, requestPlace, pruneRects } from "./views.js";
 
 const zoom = () => Number(settings()?.zoom) || 1;
 const INSET = 4;
 const MOTION = { duration: 110, easing: "ease-out" };
 
 export function initDrop(view) {
+  pruneRects();
   view.zone = null;
   view.shown = null; // the last zone shown, kept while the preview fades out
+  view.animate = false; // slide between targets, but snap on first appearance
   view.origin = { x: 0, y: 0 };
+  view.height = 0;
   view.closed = false;
 }
 
@@ -34,23 +37,29 @@ function same(a, b) {
 function moved(view, e, cx) {
   if (view.closed) return;
   if (e.pressed_button !== "left") { close(view); return; }
-  if (e.bounds) view.origin = { x: e.bounds.x, y: e.bounds.y };
-  const height = e.bounds?.height ?? 0;
+  if (e.bounds) {
+    view.origin = { x: e.bounds.x, y: e.bounds.y };
+    if (e.bounds.height > 0) view.height = e.bounds.height;
+  }
+  const height = e.bounds?.height || view.height || 0;
   const zone = zoneAt(e.position, height, props().drop);
   if (same(zone, view.zone)) return;
+  const prev = view.zone;
   view.zone = zone;
+  // Slide when moving between two active zones; snap immediately on first entry
+  // or when re-entering from outside so it never flies in from (0, 0).
+  view.animate = Boolean(prev && zone);
   if (zone) view.shown = zone;
   cx.notify();
 }
 
-function released(view, e, cx) {
+function released(view, e) {
   if (view.closed) return;
   // Where the release is, not where the last move was: outside cancels.
-  const zone = zoneAt(e.position, view.height ?? 0, props().drop);
+  const height = e.bounds?.height || view.height || 0;
+  const zone = zoneAt(e.position, height, props().drop);
   const terminal = props().drop;
-  // The first commands go out before the overlay closes; the pane headers
-  // carry the placement on from there.
-  if (zone) place(terminal, zone.pane, zone.side, cx);
+  if (zone) requestPlace(terminal, zone.pane, zone.terminal, zone.side);
   close(view);
 }
 
@@ -60,17 +69,17 @@ export function renderDrop(view, t) {
   const r = s?.rect;
   const box = r
     ? { left: (r.x - view.origin.x) / z + INSET, top: (r.y - view.origin.y) / z + INSET, w: Math.max(0, r.w / z - 2 * INSET), h: Math.max(0, r.h / z - 2 * INSET) }
-    : { left: 0, top: 0, w: 0, h: 0 };
+    : null;
   return div()
     .id("cswap-drop")
     .size_full()
     .relative()
     .cursor_grabbing()
-    .on_size_change((size) => { view.height = size.height; })
+    .on_size_change((size) => { if (size.height > 0) view.height = size.height; })
     .on_window_mouse_move((e, cx) => moved(view, e, cx))
-    .on_window_mouse_up("left", (e, cx) => released(view, e, cx))
+    .on_window_mouse_up("left", (e) => released(view, e))
     .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); close(view); })
-    .child(div()
+    .when(Boolean(box), el => el.child(div()
       .id("cswap-drop-preview")
       .absolute()
       .left(box.left)
@@ -85,10 +94,11 @@ export function renderDrop(view, t) {
       .items_center()
       .justify_center()
       .opacity(view.zone ? 1 : 0)
-      .transition("left", MOTION)
-      .transition("top", MOTION)
-      .transition("width", MOTION)
-      .transition("height", MOTION)
+      .when(view.animate, el => el
+        .transition("left", MOTION)
+        .transition("top", MOTION)
+        .transition("width", MOTION)
+        .transition("height", MOTION))
       .transition("opacity", MOTION)
       .child(div()
         .px(10)
@@ -101,5 +111,5 @@ export function renderDrop(view, t) {
         .border_color(t.border)
         .text_size(12)
         .text_color(t.foreground)
-        .child(s?.word ?? "")));
+        .child(s?.word ?? ""))));
 }

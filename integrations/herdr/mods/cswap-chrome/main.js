@@ -13,8 +13,10 @@ const DASHBOARD = "cswap-dashboard";
 const POLICY = "cswap.sleep.policy";
 // The label a sleeping agent's terminal carries (cswap sets and clears it).
 const ASLEEP = "cswap.asleep";
-// States in which a sub-agent keeps its parent awake.
-const TURN = new Set(["working", "blocked"]);
+// View state kept by cswap-pane / cswap-agents; `.side` names an open side peek.
+const VIEWS = "cswap.views";
+// States in which an agent or sub-agent is busy and stays awake.
+const TURN = new Set(["working", "blocked", "error"]);
 
 // cswap by name, then where its installers put it: the app's PATH may lack them.
 async function cswapPath() {
@@ -224,30 +226,58 @@ export default class WorkspaceChrome extends View {
       cx.notify();
     });
   }
-  // The agents due to sleep now, longest idle first. Only agents at the top
-  // (no live parent) on this machine, idle or done, not asleep, not looked
-  // at, and with no sub-agent below them in a turn.
-  sleepy(minutes) {
+  // Update each live terminal's last-active timestamp in memory: focused,
+  // shown on screen (including side peek), working/blocked/error, or viewed
+  // (status/turn transition). Pure in-memory, safe to call from render.
+  noteActivity() {
     const now = Date.now();
-    const live = new Map(terminals().filter(k => k.state === "live").map(k => [k.address, k]));
-    this.since = new Map(agents().map(a => [a.address, a.since]));
-    // Since when each terminal has been in its state, as seen here: for one
-    // herdr gives no time for.
-    this.stamps ??= new Map();
-    this.refused ??= new Map();
-    for (const [address, k] of live) if (this.stamps.get(address)?.s !== k.status) this.stamps.set(address, { s: k.status, at: now });
-    for (const address of [...this.stamps.keys()]) if (!live.has(address)) { this.stamps.delete(address); this.refused.delete(address); }
-    this.live = live;
-    // Looked at: focused (a pane, a peek or a window with the keyboard), or on screen in the shown tab.
+    const all = terminals();
+    const live = new Map(all.filter(k => k.state === "live").map(k => [k.address, k]));
+    const sinceByAddr = new Map(agents().map(a => [a.address, a.since]));
     const f = focused();
-    const looked = new Set([f?.terminal, f?.agent, f?.shown].filter(Boolean));
+    const looked = new Set([f?.terminal, f?.agent, f?.shown, shared(VIEWS)?.side].filter(Boolean));
     const tab = spaces().find(s => s.active)?.tabs.find(tb => tb.active)?.id;
     for (const p of panes()) if (p.terminal && p.tab === tab) looked.add(p.terminal);
-    // Kept awake by a sub-agent in a turn, anywhere below.
+    this.lastActive ??= new Map();
+    this.prevState ??= new Map();
+    this.refused ??= new Map();
+    for (const [address, k] of live) {
+      const prev = this.prevState.get(address);
+      const activeNow = looked.has(address) || TURN.has(k.status);
+      if (!prev) {
+        const initAt = activeNow ? now : (typeof sinceByAddr.get(address) === "number" ? sinceByAddr.get(address) : now);
+        this.lastActive.set(address, initAt);
+      } else if (activeNow || prev.s !== k.status || (k.turn != null && prev.turn != null && k.turn !== prev.turn)) {
+        this.lastActive.set(address, now);
+      }
+      this.prevState.set(address, { s: k.status, turn: k.turn ?? null });
+    }
+    for (const address of [...this.lastActive.keys()]) {
+      if (!live.has(address)) {
+        this.lastActive.delete(address);
+        this.prevState.delete(address);
+        this.refused.delete(address);
+      }
+    }
+    return { now, all, live, looked };
+  }
+  // The agents due to sleep now, longest idle first. Only agents at the top
+  // (no live parent) on this machine, idle or done, not asleep, not looked
+  // at (including side peek), and with no sub-agent below them in a turn.
+  sleepy(minutes) {
+    const { now, all, live, looked } = this.noteActivity();
+    // Walk through ended intermediaries so a live grandchild still protects its ancestor.
+    const byAddr = new Map(all.map(k => [k.address, k]));
     const kept = new Set();
     for (const k of live.values()) {
       if (!TURN.has(k.status)) continue;
-      for (let up = k.parent, n = 0; up && live.has(up) && n < 64; up = live.get(up).parent, n++) kept.add(up);
+      const seen = new Set([k.address]);
+      for (let up = k.parent, n = 0; up && n < 64; n++) {
+        if (seen.has(up)) break;
+        seen.add(up);
+        kept.add(up);
+        up = byAddr.get(up)?.parent;
+      }
     }
     return [...live.values()]
       .filter(k => !k.address.includes("/") && !(k.parent && live.has(k.parent)) && k.program?.agent
@@ -258,14 +288,9 @@ export default class WorkspaceChrome extends View {
       .sort((x, y) => this.idleSince(x.address) - this.idleSince(y.address))
       .map(k => k.address);
   }
-  // When an agent's state last changed: herdr's time when it gives one, else
-  // when this mod first saw that state.
+  // When an agent was last active (focused, shown, working, or viewed).
   idleSince(address) {
-    const at = this.since?.get(address);
-    if (typeof at === "number") return at;
-    const k = this.live?.get(address);
-    if (typeof k?.status_ms === "number") return k.status_ms;
-    return this.stamps?.get(address)?.at ?? Date.now();
+    return this.lastActive?.get(address) ?? Date.now();
   }
   openRestore() {
     openOverlay({ mod: "cswap-chrome", kind: "dialog", modal: true, width: 720, height: 520, props: { restore: true } });
@@ -488,6 +513,7 @@ export default class WorkspaceChrome extends View {
     if (props()?.restore) return this.restoreDialog(t);
     const collapsed = narrow();
     if (props()?.footer) {
+      this.noteActivity();
       this.startPathTimer(cx);
       const row = (id, icon, label, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(8)
         .when(collapsed, el => el.relative().w(32).px(0).justify_center().tooltip(label))

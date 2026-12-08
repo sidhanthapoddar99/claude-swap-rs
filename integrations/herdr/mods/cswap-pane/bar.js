@@ -5,8 +5,8 @@
 
 import { div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { terminals, agents, shared, props, run, theme } from "herdr";
-import { closeSide, setMode, keepAsTab } from "./views.js";
+import { terminals, agents, panes, shared, props, run, theme } from "herdr";
+import { closeSide, setMode, keepAsTab, ASLEEP } from "./views.js";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -40,6 +40,7 @@ export function renderBar(t) {
   const name = shared("cswap.names")?.[address] || k?.name || k?.program?.name || address;
   const pic = icon(k?.program, 14, t.dim);
   const st = statusOf(address, k);
+  const asleep = Boolean(k?.labels?.[ASLEEP]);
   return h_flex()
     .id("cswap-side-bar")
     .size_full()
@@ -57,7 +58,8 @@ export function renderBar(t) {
     .child(h_flex().w(14).flex_none().items_center().justify_center()
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().size(7).rounded(4).bg(t.blocked)))
-      .when(st === "done", el => el.child(div().size(7).rounded(4).bg(t.done))))
+      .when(st === "done", el => el.child(div().size(7).rounded(4).bg(t.done)))
+      .when(!st && asleep, el => el.child(div().text_size(10.5).child("\u{1F4A4}"))))
     .child(button(t, "side-center", "mods/cswap-pane/center-peek.svg", "Center peek: open it over the panes", () => {
       closeSide(overlay);
       setMode(address, "center");
@@ -66,7 +68,9 @@ export function renderBar(t) {
     .child(button(t, "side-full", "mods/cswap-pane/full-page.svg", "Full page: give it a tab of its own", () => {
       closeSide(overlay);
       setMode(address, "full");
-      keepAsTab(address);
+      const existing = panes().find(p => p.terminal === address);
+      if (existing) run("pane.focus", { pane: existing.pane });
+      else keepAsTab(address);
     }))
     .child(button(t, "side-close", "mods/pane/close.svg", "Close the peek. It keeps running.", () => closeSide(overlay)));
 }

@@ -6,9 +6,11 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, agents, machines, shared, setShared, layoutOptions, run, openOverlay, closeOverlay, props } from "herdr";
+import { spaces, agents, panes, terminals, machines, shared, setShared, layoutOptions, run, openOverlay, closeOverlay, props } from "herdr";
 
 export const GOTO = "cswap.goto";
+const ASLEEP = "cswap.asleep";
+const REPORTED = new Set(["working", "blocked", "done", "idle", "error"]);
 
 // The colors herdr's Spaces list gives spaces, kept by space id in
 // shared("space.colors"), and how each looks on a mark (as herdr draws them).
@@ -16,7 +18,7 @@ const PALETTE = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
 // A space's leading emoji, else its first letter (herdr's rule).
-const EMOJI = /^(?:[#*0-9]️?⃣|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=️)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))️?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:‍\p{Extended_Pictographic}️?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}‍])/u;
+const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
 const initial = (name) => EMOJI.exec(name)?.[0] ?? ([...name][0]?.toUpperCase() ?? "?");
 
 function fill(t, id) {
@@ -34,9 +36,9 @@ export function spaceMark(t, s, size = 16) {
     .text_size(Math.round(size * 0.6)).font_bold().text_color("#ffffff").child(initial(s.name));
 }
 
-// herdr's Spaces list gave each new space the color used least. That list is
-// gone from this layout, so the agents list does it, the same way.
-export function keepColors(sp) {
+// Compute updated space colors without writing shared state inside render;
+// caller writes `setShared("space.colors", kept)` outside render when non-null.
+export function nextColors(sp) {
   const stored = shared("space.colors") ?? {};
   const ids = new Set(sp.map((s) => s.id));
   const kept = Object.fromEntries(Object.entries(stored).filter(([id]) => ids.has(id)));
@@ -47,7 +49,7 @@ export function keepColors(sp) {
     kept[s.id] = PALETTE.reduce((best, c) => (uses(c) < uses(best) ? c : best));
     changed = true;
   }
-  if (changed) setShared("space.colors", kept);
+  return changed ? kept : null;
 }
 
 // Every machine with spaces or a layout here: this computer first, then by
@@ -61,7 +63,7 @@ export function machineList(sp = spaces()) {
 }
 
 // A machine's heading: small, uppercase, with a line above every one after the first.
-export function machineHead(t, m, first, id = "machine") {
+export function machineHead(t, m, first, id = "machine", onNew = null) {
   return v_flex().id(`${id}-${m.name ?? "local"}`).flex_none()
     .when(!first, (el) => el.mt(6).border_t(1).border_color(t.border))
     .child(h_flex().h(26).px(8).gap(7).items_center().text_size(10.5).font_medium()
@@ -74,7 +76,11 @@ export function machineHead(t, m, first, id = "machine") {
         .text_size(13).text_color(t.dim).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip(`New space on ${m.name ?? "this computer"}`)
-        .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m.name ?? "" }); })
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (onNew) onNew();
+          else run("space.new", { machine: m.name ?? "" });
+        })
         .child("+"))));
 }
 
@@ -85,7 +91,8 @@ export function openSpaceMenu(id) {
 
 // Ask the agents list to show a space: unfold it, scroll to it, select its first agent.
 export function goTo(id) {
-  setShared(GOTO, { id: Date.now(), space: id });
+  const prev = shared(GOTO)?.id ?? 0;
+  setShared(GOTO, { id: Math.max(Date.now(), prev + 1), space: id });
 }
 
 // ------------------------------------------------------------- the popup
@@ -102,15 +109,49 @@ export function initSpacesMenu(view, cx) {
 
 const STATUS_RANK = { blocked: 3, done: 2, working: 1 };
 
+function spaceCounts(sp) {
+  const count = new Map();
+  const counted = new Set();
+  for (const a of agents()) {
+    count.set(a.space, (count.get(a.space) ?? 0) + 1);
+    counted.add(a.address);
+  }
+  const tabToSpace = new Map(sp.flatMap((s) => s.tabs.map((tb) => [tb.id, s.id])));
+  const paneSpace = new Map();
+  for (const p of panes()) {
+    const sid = tabToSpace.get(p.tab);
+    if (p.terminal && sid) paneSpace.set(p.terminal, sid);
+  }
+  for (const k of terminals()) {
+    if (k.state !== "live" || counted.has(k.address) || REPORTED.has(k.status)) continue;
+    if (!k.labels?.[ASLEEP]) continue;
+    let sid = paneSpace.get(k.address);
+    if (!sid) {
+      const name = (k.labels?.where ?? "").split(" / ")[0];
+      if (name) {
+        const machine = k.address?.includes("/") ? k.address.split("/")[0] : null;
+        sid = (sp.find((s) => s.name === name && (s.machine ?? null) === machine) ?? sp.find((s) => s.name === name))?.id;
+      }
+    }
+    if (sid) count.set(sid, (count.get(sid) ?? 0) + 1);
+  }
+  return count;
+}
+
 export function spacesMenu(view, t) {
   const sp = spaces();
   const ms = machineList(sp);
   const many = ms.length > 1;
-  const count = new Map();
-  for (const a of agents()) count.set(a.space, (count.get(a.space) ?? 0) + 1);
+  const count = spaceCounts(sp);
   const order = ms.flatMap((m) => sp.filter((s) => (s.machine ?? null) === m.name));
   const close = () => closeOverlay(props().overlay);
   const pick = (s) => { close(); goTo(s.id); };
+  const cancelDrag = (cx) => {
+    if (view.pressed === null) return;
+    view.pressed = null;
+    view.over = null;
+    cx.notify();
+  };
 
   const row = (s, index) => {
     const from = view.pressed === null ? -1 : sp.findIndex((x) => x.id === view.pressed);
@@ -157,7 +198,7 @@ export function spacesMenu(view, t) {
     const mine = sp.filter((s) => (s.machine ?? null) === m.name);
     const rows = mine.map((s) => row(s, index++));
     if (!many) return rows;
-    return [machineHead(t, m, i === 0, "spaces-machine"), ...rows];
+    return [machineHead(t, m, i === 0, "spaces-machine", () => { close(); run("space.new", { machine: m.name ?? "" }); }), ...rows];
   });
 
   return v_flex().id("spaces-menu").track_focus(view.menuHandle)
@@ -171,7 +212,9 @@ export function spacesMenu(view, t) {
       cx.stop_propagation();
       cx.notify();
     })
-    .on_mouse_up("left", (_e, cx) => { view.pressed = null; view.over = null; cx.notify(); })
+    .on_window_mouse_move((e, cx) => { if (e.pressed_button !== "left") cancelDrag(cx); })
+    .on_window_mouse_up("left", (_e, cx) => cancelDrag(cx))
+    .on_mouse_up("left", (_e, cx) => cancelDrag(cx))
     .child(h_flex().h(28).px(8).gap(8).flex_none().items_center().text_size(11).text_color(t.dim)
       .child(div().flex_1().child("Spaces"))
       .child(div().flex_none().child("drag to reorder")))
