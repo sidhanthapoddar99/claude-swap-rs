@@ -44,6 +44,7 @@ mod testutil;
 mod text;
 mod tui;
 mod update;
+pub mod usage;
 mod view;
 mod wrap;
 
@@ -271,6 +272,45 @@ enum ShimsCmd {
 }
 
 #[derive(Subcommand)]
+enum UsageCmd {
+    /// Record usage for accounts whose next background sample is due
+    Sample {
+        /// Print only errors
+        #[arg(long)]
+        quiet: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install, remove or check the background sampler
+    Service {
+        #[command(subcommand)]
+        action: UsageServiceCmd,
+        /// Print JSON
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Show observed quota resets and completed cycles
+    Resets {
+        /// One account; all of them when left out
+        account: Option<String>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsageServiceCmd {
+    /// Install and enable the five-minute scheduler
+    On,
+    /// Disable and remove the scheduler
+    Off,
+    /// Show whether the scheduler is installed and enabled
+    Status,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// How a coding agent uses cswap: a short guide written for the agent
     AgentInfo,
@@ -324,13 +364,19 @@ enum Cmd {
         json: bool,
     },
 
-    /// Limits, pace and reset times
+    /// Limits, pace, sampling and reset history
+    #[command(
+        subcommand_precedence_over_arg = true,
+        args_conflicts_with_subcommands = true
+    )]
     Usage {
         /// One account; all of them when left out
         account: Option<String>,
         /// Fetch from the vendor first
         #[arg(short, long)]
         refresh: bool,
+        #[command(subcommand)]
+        what: Option<UsageCmd>,
     },
 
     /// Spare resets and what resets when (view only)
@@ -462,9 +508,9 @@ enum Cmd {
         what: Option<ShimsCmd>,
     },
 
-    /// Undo what cswap wrote outside ~/.cswap: shims, shell lines, skill links
+    /// Remove the background sampler, shims, shell lines and skill links
     #[command(
-        after_help = "Removes the PATH shims with their lines in your login files, the cswap\nline in your shells' rc files and the links to the cswap skill. It then prints\nthe two commands that delete the binary and ~/.cswap. It does not run them: that folder holds your logins."
+        after_help = "Removes the usage service, PATH shims, cswap shell lines and cswap skill\nlinks. It then shows how to remove the binary and ~/.cswap. That folder\nholds your logins."
     )]
     Uninstall {
         /// Do not ask first
@@ -472,9 +518,9 @@ enum Cmd {
         yes: bool,
     },
 
-    /// The guided part of an install: shells, agents, shims, the skill
+    /// Guided setup for shells, agents, shims, the skill and sampling
     #[command(
-        after_help = "Examples:\n  cswap setup                    ask about each step\n  cswap setup --yes              take every recommended answer\n  cswap setup --server           the same, for a machine with no screen\n  cswap setup --yes --agents claude,codex   also install these agents\n\nThe installers run it after they put the binary in place. It wires your\nshells (one line in each rc file), offers the missing agents with their\nvendors' own installers, offers PATH shims (recommended when herdr is here)\nand links the cswap skill for your agents. It ends with what changed.\n`cswap uninstall` undoes all of it except the agents it installed.\nSafe to run again: what is done already is left alone."
+        after_help = "Examples:\n  cswap setup                    ask about each step\n  cswap setup --yes              take every recommended answer\n  cswap setup --server           the same, for a machine with no screen\n  cswap setup --yes --agents claude,codex   also install these agents\n\nThe installers run it after they put the binary in place. It wires your\nshells (one line in each rc file), offers the missing agents with their\nvendors' own installers, offers PATH shims (recommended when herdr is here)\nand links the cswap skill for your agents. It also offers background usage\nsampling and ends with what changed.\n`cswap uninstall` undoes all of it except the agents it installed.\nSafe to run again: what is done already is left alone."
     )]
     Setup {
         /// Take every recommended answer without asking
@@ -583,6 +629,12 @@ fn help(p: &Paint) -> String {
                 ("root", "the agents' own logins"),
                 ("ps", "which agents are running, on which account"),
                 ("usage [account]", "usage limits and when they reset"),
+                (
+                    "usage sample",
+                    "sample due accounts and import Codex quota logs",
+                ),
+                ("usage service", "manage the background quota sampler"),
+                ("usage resets", "show observed quota resets and cycles"),
                 ("resets", "spare resets and what resets when (view only)"),
                 ("suggest [agent]", "which account to use next, and why"),
             ],
@@ -625,7 +677,7 @@ fn help(p: &Paint) -> String {
             &[
                 (
                     "setup [--yes|--server]",
-                    "guided setup: shells, agents, shims, the skill",
+                    "guided setup: shells, agents, shims, the skill, sampling",
                 ),
                 (
                     "install-agent [agent]",
@@ -643,7 +695,7 @@ fn help(p: &Paint) -> String {
                 ),
                 (
                     "uninstall",
-                    "undo the shims, the shell lines and the skill links",
+                    "remove the usage service, shims, shell lines and skill links",
                 ),
                 (
                     "herdr switch <t> <acct>",
@@ -775,6 +827,7 @@ fn run() -> Result<ExitCode> {
             | Cmd::Ps { json: true }
             | Cmd::List { json: true }
             | Cmd::Root { json: true }
+            | Cmd::Usage { what: Some(_), .. }
             | Cmd::Herdr { .. }
     );
     let mut ok = true;
@@ -849,7 +902,26 @@ fn run() -> Result<ExitCode> {
             HerdrCmd::Status { json } => ok = integration::status_cmd(json)?,
         },
         Cmd::List { json } => cli::list(json)?,
-        Cmd::Usage { account, refresh } => cli::usage(account.as_deref(), refresh)?,
+        Cmd::Usage {
+            account,
+            refresh,
+            what,
+        } => match what {
+            None => cli::usage(account.as_deref(), refresh)?,
+            Some(UsageCmd::Sample { quiet, json }) => usage::sampler::command(quiet, json)?,
+            Some(UsageCmd::Service { action, json }) => {
+                use usage::service::Action;
+                let action = match action {
+                    UsageServiceCmd::On => Action::On,
+                    UsageServiceCmd::Off => Action::Off,
+                    UsageServiceCmd::Status => Action::Status,
+                };
+                usage::service::command(action, json)?;
+            }
+            Some(UsageCmd::Resets { account, json }) => {
+                usage::resets_cmd(account.as_deref(), json)?
+            }
+        },
         Cmd::Resets => cli::resets()?,
         Cmd::Suggest { agent } => cli::suggest_cmd(agent.as_deref())?,
         Cmd::Add { agent, name } => cli::add(&agent, name.as_deref())?,

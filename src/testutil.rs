@@ -289,7 +289,13 @@ impl Sandbox {
             let mut snap = week(0.0, pct, 9);
             snap.fetched_at = now - Duration::hours(hours_ago);
             snap.windows[1].resets_at = Some(reset);
-            crate::history::record(&work.key(), &snap);
+            crate::usage::samples::record(
+                &work.key(),
+                &snap,
+                crate::usage::samples::SampleSource::Dashboard,
+                365,
+            )
+            .unwrap();
         }
     }
 }

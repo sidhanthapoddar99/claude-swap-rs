@@ -264,11 +264,17 @@ pub fn remove(acc: &Account, live: &Live) -> Result<()> {
                 .join(", ")
         );
     }
-    let dir = acc.dir();
-    if dir.exists() {
-        fs::remove_dir_all(&dir).with_context(|| format!("cannot remove {}", dir.display()))?;
-    }
-    let _ = fs::remove_file(paths::history_file(&acc.key()));
+    let key = acc.key();
+    fsx::with_lock(&paths::accounts_dir(), || {
+        crate::usage::forget_account(&key, || {
+            let dir = acc.dir();
+            if dir.exists() {
+                fs::remove_dir_all(&dir)
+                    .with_context(|| format!("cannot remove {}", dir.display()))?;
+            }
+            Ok(())
+        })
+    })?;
     // A bare launch that started here falls back to the agent's own login.
     let id = acc.meta.id.to_string();
     let hs = HarnessSettings::load(acc.harness)?;

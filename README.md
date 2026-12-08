@@ -63,6 +63,7 @@ Both download the latest release, check its SHA-256 and install the binary. Then
 - **Agents.** It lists the agents that are not installed, with the vendor's own install command for each, and installs the ones you name. Recommended: none, unless you name them.
 - **PATH shims.** So that agents other programs start, such as herdr, go through cswap too. Recommended when herdr is on the machine.
 - **The cswap skill.** A link in each installed agent's skills folder, so your agents know how to use cswap. Recommended: yes.
+- **Background usage.** A scheduler that collects quota samples while the dashboard is closed. Recommended: yes.
 
 It ends with a summary of what changed. `cswap uninstall` undoes all of it, except agents it installed.
 
@@ -381,6 +382,24 @@ Settings → General → Theme steps through six: `violet` (the one in the pictu
 
 cswap shows the resets an account holds and when they expire. It cannot spend one, and it never calls a vendor route that does. Spend a reset in the agent or on the vendor's site.
 
+### Background usage and reset history
+
+```sh
+cswap usage sample [--quiet] [--json]
+cswap usage service on
+cswap usage service off
+cswap usage service status
+cswap usage resets [account] [--json]
+```
+
+`usage sample` checks which signed-in accounts are due and fetches those accounts in one round. The dashboard and manual refreshes also save a sample whenever a fetch succeeds. Each sample holds the vendor's account-wide usage percentage, reset deadlines and credits where reported. It keeps every reported window, including model or feature limits.
+
+Settings → General → Usage sets the normal interval (15, 30 or 60 minutes, default 30), the near-reset interval (5, 10 or 15 minutes, default 10), and how far ahead of a weekly reset to use it (3, 6, 12 or 24 hours, default 6). The corresponding settings are `usage_sample_minutes`, `usage_near_reset_minutes` and `usage_near_reset_hours`. `history_days` defaults to 365. Samples live in `~/.cswap/usage/samples/`, and old history files are still read. The sampler also imports new rate-limit observations from Codex rollout logs when it can identify which account owns the session directory. It reports shared directories it skipped.
+
+`usage service on` starts a five-minute scheduler using a systemd user timer on Linux, a launchd agent on macOS, or a scheduled task on Windows. If the Linux user manager is unavailable, cswap prints a line for `crontab -e`. The Settings service row shows its state. Enter switches it on or off. `usage service status` also shows the last background sample.
+
+`usage resets` shows the time bounds for each detected reset and how much quota was used beforehand. It also shows each observed cycle's peak, last reading and sample count. A long gap makes a cycle incomplete. If a whole cycle passes between samples, its usage is unknown.
+
 ### Which account to use next
 
 The suggestion follows one idea: use what you would otherwise lose. An account whose week resets soon with room left goes first, and so does a cancelled plan with days left. An account that is at its limit, signed out, or whose plan has ended goes last. `cswap suggest` prints the ranking with the reason for each line, and `--cswap=auto` uses the top one.
@@ -499,6 +518,9 @@ list                       every account and its state        (--json)
 root                       the agents' own logins             (--json)
 ps                         which agents are running, on which account
 usage [account]            usage limits and when they reset   (--refresh)
+usage sample               fetch due quota samples            (--quiet, --json)
+usage service on|off|status  manage background usage sampling
+usage resets [account]     observed quota resets and cycles   (--json)
 resets                     spare resets and what resets when
 suggest [agent]            which account to use next, and why
 
@@ -514,12 +536,12 @@ sync [account]             bring links up to date             (--check, --repair
 instructions [what]        one instruction file for every agent: sync, setup, share, unshare, repair, take, restore, section
 doctor                     check for problems
 migrate                    move cswap 0.6 profiles into ~/.cswap
-setup                      guided setup: shells, agents, shims, the skill   (--yes, --server, --agents)
+setup                      guided setup: shells, agents, shims, the skill, sampling
 install-agent [agent]      install or update an agent with its vendor's installer   (--yes)
 skill [install|remove]     the cswap skill for your agents
 shell-init <shell>         print shell integration
 shims [on|off]             PATH shims: agents other programs start use cswap too
-uninstall                  undo the shims, the shell lines and the skill links
+uninstall                  remove the usage service, shims, shell lines and skill links
 herdr ls|info|switch       agents in herdr terminals: account and switch
 herdr restart <terminal>   start a terminal's agent again, same conversation
 herdr sleep|wake <t>       stop an idle agent to free memory; wake it where it was
@@ -610,7 +632,7 @@ Each old profile becomes a Claude account. Its first alias becomes its name and 
 cswap uninstall
 ```
 
-It asks first (`-y` skips the question), then removes the PATH shims with their lines in your login files, the cswap line in each shell's rc file, and the links to the cswap skill. A line you changed by hand is not cswap's any more and stays.
+It asks first (`-y` skips the question), then removes the background usage service, the PATH shims with their lines in your login files, the cswap line in each shell's rc file, and the links to the cswap skill. A line you changed by hand is not cswap's any more and stays.
 
 It then prints the two things left, and does not do them for you: delete the binary, and delete `~/.cswap`. The accounts' logins live in that folder, so sign in to anything you still need first, with the agent itself.
 

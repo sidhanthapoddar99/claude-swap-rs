@@ -38,6 +38,9 @@ pub struct Settings {
     pub theme: String,
     /// Days of usage samples kept for the analytics page.
     pub history_days: u32,
+    pub usage_sample_minutes: u64,
+    pub usage_near_reset_minutes: u64,
+    pub usage_near_reset_hours: u64,
     /// Auto-pick skips an account whose weekly usage is at or above this.
     pub auto_skip_above_pct: f64,
     /// Check GitHub for a newer cswap, at most once a day.
@@ -77,7 +80,10 @@ impl Default for Settings {
             clock_24h: true,
             paint_background: true,
             theme: "violet".to_string(),
-            history_days: 90,
+            history_days: 365,
+            usage_sample_minutes: 30,
+            usage_near_reset_minutes: 10,
+            usage_near_reset_hours: 6,
             auto_skip_above_pct: 97.0,
             update_check: true,
             shells: BTreeMap::new(),
@@ -97,9 +103,18 @@ impl Default for Settings {
 pub const MIN_REFRESH_MINUTES: u64 = 2;
 
 impl Settings {
+    fn clamp_intervals(&mut self) {
+        self.refresh_minutes = self.refresh_minutes.max(MIN_REFRESH_MINUTES);
+        self.usage_sample_minutes = self.usage_sample_minutes.clamp(MIN_REFRESH_MINUTES, 60);
+        self.usage_near_reset_minutes =
+            self.usage_near_reset_minutes.clamp(MIN_REFRESH_MINUTES, 15);
+        self.usage_near_reset_hours = self.usage_near_reset_hours.clamp(1, 24);
+        self.history_days = self.history_days.clamp(1, 365);
+    }
+
     pub fn load() -> Result<Settings> {
         let mut s: Settings = fsx::read_json(&paths::settings_file())?.unwrap_or_default();
-        s.refresh_minutes = s.refresh_minutes.max(MIN_REFRESH_MINUTES);
+        s.clamp_intervals();
         Ok(s)
     }
 
@@ -107,7 +122,7 @@ impl Settings {
         fsx::with_lock(&paths::root(), || {
             let mut s = Settings::load()?;
             f(&mut s);
-            s.refresh_minutes = s.refresh_minutes.max(MIN_REFRESH_MINUTES);
+            s.clamp_intervals();
             fsx::write_json(&paths::settings_file(), &s)?;
             Ok(s)
         })

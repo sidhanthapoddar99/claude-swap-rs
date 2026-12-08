@@ -43,6 +43,21 @@ esac
 exit "${CSWAP_FAKE_EXIT:-0}"
 "#;
 
+// Keep setup and uninstall away from the host's real scheduler.
+const FAKE_SCHEDULER: &str = r#"#!/bin/sh
+case "$*" in
+  "--user show --property=Version --value"|"--user daemon-reload"|"--user stop cswap-usage.service") exit 0 ;;
+  "--user enable --now cswap-usage.timer") touch "$HOME/usage-enabled" ;;
+  "--user is-enabled cswap-usage.timer") test -f "$HOME/usage-enabled" ;;
+  "--user disable --now cswap-usage.timer") rm -f "$HOME/usage-enabled" ;;
+  "print gui/"*"/org.cswap.usage"|"print user/"*"/org.cswap.usage") test -f "$HOME/usage-enabled" ;;
+  "print gui/"*|"enable gui/"*|"enable user/"*) exit 0 ;;
+  "bootstrap gui/"*|"bootstrap user/"*) touch "$HOME/usage-enabled" ;;
+  "bootout gui/"*|"bootout user/"*) rm -f "$HOME/usage-enabled" ;;
+  *) exit 1 ;;
+esac
+"#;
+
 struct Env {
     home: TempDir,
 }
@@ -59,6 +74,11 @@ impl Env {
         for name in ["claude", "codex"] {
             let path = bin.join(name);
             fs::write(&path, FAKE_AGENT).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for name in ["systemctl", "launchctl"] {
+            let path = bin.join(name);
+            fs::write(&path, FAKE_SCHEDULER).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::create_dir_all(h.join("proc")).unwrap();
@@ -812,6 +832,70 @@ fn help_names_every_command_in_groups() {
     assert!(env.ok(&["--version"]).contains(env!("CARGO_PKG_VERSION")));
     // A mistyped command is an error, not a silent dashboard.
     env.fails(&["nonsense"]);
+}
+
+#[test]
+fn usage_sample_records_every_window_and_reuses_the_last_attempt() {
+    let env = Env::new();
+    env.add_agy();
+    // Only the fake Antigravity login is due in this round.
+    fs::remove_dir_all(env.home().join(".claude")).unwrap();
+    fs::remove_dir_all(env.home().join(".codex")).unwrap();
+    fs::remove_dir_all(env.home().join(".gemini")).unwrap();
+    let usage_file = env.home().join("usage.json");
+    fs::write(&usage_file, include_str!("fixtures/agy-usage.json")).unwrap();
+    let sample = || {
+        let out = env
+            .cmd(&["usage", "sample", "--json"])
+            .env("CSWAP_FAKE_AGY_USAGE", &usage_file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let other = scope.spawn(sample);
+        (sample(), other.join().unwrap())
+    });
+    let rounds = [first, second];
+    assert_eq!(
+        rounds
+            .iter()
+            .filter(|r| r["fetched"] == serde_json::json!(["agy-1"]))
+            .count(),
+        1
+    );
+    assert_eq!(
+        rounds
+            .iter()
+            .filter(|r| r["fetched"] == serde_json::json!([]))
+            .count(),
+        1
+    );
+
+    let dir = env.cswap_home().join("usage/samples/agy-1");
+    let stored = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    let data = fs::read_to_string(stored).unwrap();
+    let sample: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(sample["source"], "background");
+    let windows = sample["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 4);
+    assert!(windows.iter().any(|w| w["quota_group"] == "Claude & GPT"));
+    assert!(windows.iter().any(|w| w["quota_group"] == "Gemini"));
+
+    let status: Value =
+        serde_json::from_str(&env.ok(&["usage", "service", "status", "--json"])).unwrap();
+    assert_eq!(status["last_run"], sample["t"]);
+    assert!(env.ok(&["usage", "sample", "--quiet"]).is_empty());
+    let resets: Value =
+        serde_json::from_str(&env.ok(&["usage", "resets", "agy-1", "--json"])).unwrap();
+    assert_eq!(resets[0]["account"], "agy-1");
+    assert_eq!(resets[0]["resets"], serde_json::json!([]));
+    assert_eq!(resets[0]["cycles"], serde_json::json!([]));
 }
 
 #[test]
@@ -2753,12 +2837,22 @@ fn setup_yes_wires_the_shell_links_the_skill_and_uninstall_undoes_it() {
         "{out}"
     );
 
+    let service: Value =
+        serde_json::from_str(&env.ok(&["usage", "service", "status", "--json"])).unwrap();
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert_eq!(service["enabled"], true);
+    }
+
     // A second run has nothing to change.
     let again = env.ok(&["setup", "--server"]);
     assert!(again.contains("Nothing needed changing"), "{again}");
     assert!(!again.contains("open the dashboard"), "{again}");
 
     env.ok(&["uninstall", "-y"]);
+    let service: Value =
+        serde_json::from_str(&env.ok(&["usage", "service", "status", "--json"])).unwrap();
+    assert_eq!(service["installed"], false);
+    assert_eq!(service["enabled"], false);
     assert!(!fs::read_to_string(&rc).unwrap().contains("cswap"));
     assert!(fs::symlink_metadata(&claude).is_err());
     assert!(fs::symlink_metadata(&agents).is_err());

@@ -197,11 +197,29 @@ fn antigravity_analytics_keeps_the_same_quota_when_the_headline_changes() {
     };
     let mut unlabelled = snap(18, 5.0, 6.0);
     unlabelled.quota_groups.clear();
-    crate::history::record(&agy.key(), &unlabelled);
-    crate::history::record(&agy.key(), &snap(12, 40.0, 39.0));
+    crate::usage::samples::record(
+        &agy.key(),
+        &unlabelled,
+        crate::usage::samples::SampleSource::Dashboard,
+        365,
+    )
+    .unwrap();
+    crate::usage::samples::record(
+        &agy.key(),
+        &snap(12, 40.0, 39.0),
+        crate::usage::samples::SampleSource::Dashboard,
+        365,
+    )
+    .unwrap();
     let current = snap(0, 41.0, 97.0);
     assert_eq!(current.weekly().unwrap().label, "Claude & GPT");
-    crate::history::record(&agy.key(), &current);
+    crate::usage::samples::record(
+        &agy.key(),
+        &current,
+        crate::usage::samples::SampleSource::Dashboard,
+        365,
+    )
+    .unwrap();
     agy.update(|m| m.refresh.data = Some(current)).unwrap();
 
     let (mut app, _rx) = app();
@@ -877,6 +895,48 @@ fn a_click_lands_on_what_is_drawn_there() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(app.page, Page::Help);
+}
+
+#[test]
+fn usage_settings_cycle_and_show_scheduler_state() {
+    use crate::tui::pages::settings::{rows, Id};
+
+    let _sandbox = Sandbox::new();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    for (id, expected) in [
+        (Id::UsageSampleMinutes, "60 min"),
+        (Id::UsageNearResetMinutes, "15 min"),
+        (Id::UsageNearResetHours, "12 h"),
+    ] {
+        let i = rows(&app)
+            .iter()
+            .position(|row| row.id == Some(id))
+            .unwrap();
+        app.sel[Page::Settings.index()] = i;
+        app.dispatch(Action::SettingChange(0));
+        assert_eq!(rows(&app)[i].value, expected);
+    }
+    app.on_msg(super::app::Msg::UsageService(Ok(
+        crate::usage::service::Status {
+            installed: true,
+            enabled: true,
+            last_run: None,
+            notice: None,
+        },
+    )));
+    let rows = rows(&app);
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.id == Some(Id::UsageService))
+            .unwrap()
+            .value,
+        "on",
+    );
+    assert!(rows.iter().any(|row| row
+        .group
+        .as_ref()
+        .is_some_and(|(title, _)| title == "Usage")));
 }
 
 #[test]

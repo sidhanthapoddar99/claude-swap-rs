@@ -302,21 +302,6 @@ pub fn root(as_json: bool) -> Result<()> {
 
 // ---------------------------------------------------------------------- usage
 
-fn fetch(keys: &[String]) -> Vec<(String, Option<String>)> {
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = keys
-            .iter()
-            .map(|key| s.spawn(move || (key.clone(), refresh::fetch(key, None).err())))
-            .collect();
-        jobs.into_iter()
-            .map(|j| {
-                j.join()
-                    .unwrap_or_else(|_| (String::new(), Some("the fetch crashed".into())))
-            })
-            .collect()
-    })
-}
-
 /// The keys to act on: one named account, or every signed-in login once. A
 /// root login that an account also holds is answered by that account's fetch.
 fn targets(c: &Ctx, account: Option<&str>) -> Result<Vec<String>> {
@@ -340,7 +325,7 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
         println!("No signed-in account to refresh.");
         return Ok(());
     }
-    let results = fetch(&keys);
+    let results = refresh::fetch_many(&keys, None, crate::usage::samples::SampleSource::Refresh);
     let c = Ctx::load()?;
     let p = &c.p;
     let mut failed = 0;
@@ -348,8 +333,8 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
         let Some(acc) = c.reg.get(&key) else { continue };
         let name = format!("{} {}", fit(&key, 10), fit(&acc.title(), 18));
         match error {
-            None => println!("{} {name} {}", p.ok("✓"), usage_cell(&c, acc)),
-            Some(e) => {
+            Ok(_) => println!("{} {name} {}", p.ok("✓"), usage_cell(&c, acc)),
+            Err(e) => {
                 failed += 1;
                 println!("{} {name} {}", p.bad("✗"), p.warn(&e));
             }
@@ -364,7 +349,11 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
 pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
     if refresh_first {
         let c = Ctx::load()?;
-        fetch(&targets(&c, account)?);
+        refresh::fetch_many(
+            &targets(&c, account)?,
+            None,
+            crate::usage::samples::SampleSource::Refresh,
+        );
     }
     let c = Ctx::load()?;
     let p = &c.p;
@@ -1268,10 +1257,13 @@ pub fn shims_off() -> Result<()> {
 pub fn uninstall(yes: bool) -> Result<()> {
     let p = Paint::stdout();
     if !yes
-        && !confirm("Remove cswap's PATH shims, the cswap lines in your shell and login files, and the cswap skill links?")?
+        && !confirm("Remove the background usage service, cswap's PATH shims, shell and login lines, and skill links?")?
     {
         println!("Nothing was changed.");
         return Ok(());
+    }
+    if crate::usage::service::off()? {
+        println!("Background usage service: removed.");
     }
     if crate::shim::supported() {
         let saved = crate::shim::set(&[])?;

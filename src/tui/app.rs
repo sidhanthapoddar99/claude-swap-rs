@@ -369,6 +369,7 @@ pub enum Msg {
     },
     /// The answer to a check asked for in Settings: a newer version, or none.
     UpdateChecked(Result<Option<String>, String>),
+    UsageService(Result<crate::usage::service::Status, String>),
     /// How installing the herdr layout went.
     Integrated(Result<crate::integration::Installed, String>),
     /// Each agent's `--version`, or `None` when it does not answer.
@@ -457,6 +458,8 @@ pub struct App {
     /// many it shows at once. The draw step sets it.
     pub doc_view: (usize, usize),
     pub settings_tab: usize,
+    pub usage_service: Option<Result<crate::usage::service::Status, String>>,
+    pub usage_service_busy: bool,
     /// Where the herdr integration stands, read when its page is opened.
     pub integration: crate::integration::State,
     /// An install is running on its thread.
@@ -519,6 +522,18 @@ fn end_of_day(date: NaiveDate) -> DateTime<Utc> {
         .unwrap_or_else(|| naive.and_utc())
 }
 
+fn run_usage_service(
+    action: crate::usage::service::Action,
+) -> Result<crate::usage::service::Status> {
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["usage", "service", action.word(), "--json"])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
 impl App {
     pub fn new(tx: Sender<Msg>) -> Result<App> {
         let settings = Settings::load()?;
@@ -540,6 +555,8 @@ impl App {
             help_view: (0, 0),
             doc_view: (0, 0),
             settings_tab: 0,
+            usage_service: None,
+            usage_service_busy: false,
             update: UpdateCheck::default(),
             integration: crate::integration::State::NotInstalled,
             installing: false,
@@ -566,7 +583,6 @@ impl App {
         let mut reg = Registry::load()?;
         for acc in reg.accounts.iter_mut() {
             let _ = refresh::refresh_local(acc);
-            history::prune(&acc.key(), app.settings.history_days);
         }
         // Every agent the skill is linked for reads this cswap's text.
         let _ = crate::skill::refresh_copy();
@@ -657,16 +673,21 @@ impl App {
     }
 
     fn load_history(&mut self) {
-        self.history = self
-            .reg
-            .accounts
-            .iter()
-            .map(|a| {
-                let key = a.key();
-                let samples = history::for_snapshot(&key, a.snapshot());
-                (key, samples)
-            })
-            .collect();
+        let mut histories = HashMap::new();
+        let mut error = None;
+        for account in &self.reg.accounts {
+            let key = account.key();
+            match history::for_snapshot(&key, account.snapshot()) {
+                Ok(samples) => {
+                    histories.insert(key, samples);
+                }
+                Err(err) => error = Some(format!("{key}: {err:#}")),
+            }
+        }
+        if let Some(error) = error {
+            self.say(Tone::Warn, error);
+        }
+        self.history = histories;
     }
 
     /// Compare every cswap account's links against its native dir and record
@@ -785,6 +806,26 @@ impl App {
         self.say(Tone::Bad, format!("{e:#}"));
     }
 
+    pub fn ask_usage_service(&mut self, action: crate::usage::service::Action) {
+        if self.usage_service_busy || cfg!(test) {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.usage_service_busy = true;
+        self.workers.retain(|w| !w.is_finished());
+        self.workers.push(std::thread::spawn(move || {
+            let result = run_usage_service(action);
+            let _ = tx.send(Msg::UsageService(result.map_err(|e| format!("{e:#}"))));
+        }));
+    }
+
+    fn read_usage_service(&mut self) {
+        use pages::settings::{tab, Tab};
+        if self.page == Page::Settings && tab(self.settings_tab) == Tab::General {
+            self.ask_usage_service(crate::usage::service::Action::Status);
+        }
+    }
+
     // ------------------------------------------------------------ refreshes
 
     /// Fetch one account on its own thread. `scheduled` marks the dashboard's
@@ -798,7 +839,12 @@ impl App {
         let settings = scheduled.then(|| self.settings.clone());
         self.workers.retain(|w| !w.is_finished());
         let worker = std::thread::spawn(move || {
-            let error = refresh::fetch(&key, settings.as_ref()).err();
+            let error = refresh::fetch(
+                &key,
+                settings.as_ref().map(refresh::Schedule::Dashboard),
+                crate::usage::samples::SampleSource::Dashboard,
+            )
+            .err();
             let _ = tx.send(Msg::Refreshed { key, error });
         });
         self.workers.push(worker);
@@ -855,9 +901,12 @@ impl App {
             return;
         }
         let on_open = self.settings.refresh_on_open;
-        let due = refresh::round(&self.all.accounts, &self.settings, Utc::now(), |a| {
-            self.busy.contains(&a.key()) || (a.meta.refresh.last_attempt.is_none() && !on_open)
-        });
+        let due = refresh::round(
+            &self.all.accounts,
+            refresh::Schedule::Dashboard(&self.settings),
+            Utc::now(),
+            |a| self.busy.contains(&a.key()) || (a.meta.refresh.last_attempt.is_none() && !on_open),
+        );
         for key in due {
             self.spawn_refresh(&key, true);
         }
@@ -865,6 +914,13 @@ impl App {
 
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
+            Msg::UsageService(result) => {
+                self.usage_service_busy = false;
+                if let Err(error) = &result {
+                    self.say(Tone::Warn, error);
+                }
+                self.usage_service = Some(result);
+            }
             Msg::Refreshed { key, error } => {
                 self.busy.remove(&key);
                 self.reload();
@@ -1129,7 +1185,10 @@ impl App {
             Page::Analytics => self.load_history(),
             Page::Health => self.reload(),
             Page::Integrations => self.integration = crate::integration::state(),
-            Page::Settings => self.read_permission_defaults(),
+            Page::Settings => {
+                self.read_permission_defaults();
+                self.read_usage_service();
+            }
             _ => {}
         }
         self.clamp();
@@ -1948,6 +2007,7 @@ impl App {
                 self.sel[Page::Settings.index()] = 0;
                 self.focus = Focus::Main;
                 self.read_permission_defaults();
+                self.read_usage_service();
             }
             Action::SettingChange(dir) => pages::settings::change(self, dir),
             Action::OpenSettingsPicker(i) => {

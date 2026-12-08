@@ -1,7 +1,7 @@
 //! Fetch one account's usage and store the outcome in its settings.
 //!
-//! Only the open dashboard and the explicit `cswap refresh` call this. A
-//! wrapped launch never does: it reads what was last stored.
+//! The dashboard, explicit refresh, and background sampler use the same
+//! fetch and account state. A wrapped launch reads the stored state.
 //!
 //! The dashboard asks in rounds, one per refresh interval, and asks each
 //! login once: a root login that an account also holds takes that account's
@@ -12,11 +12,11 @@ use chrono::{DateTime, Duration, Utc};
 use std::time::SystemTime;
 
 use crate::harness::Local;
-use crate::history;
 use crate::http::FetchError;
 use crate::manage;
 use crate::model::Source;
 use crate::store::{Account, AccountMeta, Registry, Settings};
+use crate::usage::samples::{self, SampleSource};
 
 /// Fold what a login says about itself into the stored account. A field the
 /// login does not report keeps its stored value, and anything entered by hand
@@ -66,24 +66,21 @@ pub fn refresh_local(acc: &mut Account) -> anyhow::Result<()> {
 }
 
 /// Fetch usage for one account and record the outcome, success or not.
-pub fn refresh_account(acc: &mut Account) -> Result<(), FetchError> {
+fn refresh_account(acc: &mut Account) -> Result<(), FetchError> {
     let native = acc.is_native();
     let dir = acc.config_dir();
     let result = acc.harness.fetch(&dir, native, acc.snapshot());
     let now = Utc::now();
     let stored = match &result {
-        Ok(fetched) => {
-            history::record(&acc.key(), &fetched.snapshot);
-            acc.update(|m| {
-                merge(m, &fetched.local);
-                m.refresh.last_attempt = Some(now);
-                m.refresh.last_success = Some(now);
-                m.refresh.error = None;
-                m.refresh.needs_user = false;
-                m.refresh.retry_at = None;
-                m.refresh.data = Some(fetched.snapshot.clone());
-            })
-        }
+        Ok(fetched) => acc.update(|m| {
+            merge(m, &fetched.local);
+            m.refresh.last_attempt = Some(now);
+            m.refresh.last_success = Some(now);
+            m.refresh.error = None;
+            m.refresh.needs_user = false;
+            m.refresh.retry_at = None;
+            m.refresh.data = Some(fetched.snapshot.clone());
+        }),
         Err(e) => {
             let local = acc.harness.local(&dir, native);
             acc.update(|m| {
@@ -122,12 +119,7 @@ fn cred_mtime(acc: &Account) -> Option<DateTime<Utc>> {
 /// again only once its credentials file has changed, so a dead login is not
 /// polled every ten minutes for ever.
 pub fn due(acc: &Account, settings: &Settings, now: DateTime<Utc>) -> bool {
-    askable(acc, now)
-        && acc
-            .meta
-            .refresh
-            .last_attempt
-            .is_none_or(|last| now - last >= Duration::minutes(settings.refresh_minutes as i64))
+    eligible(acc, Schedule::Dashboard(settings), now, false)
 }
 
 /// May this account be fetched at all now, whatever its last fetch was? Not
@@ -146,10 +138,33 @@ fn askable(acc: &Account, now: DateTime<Utc>) -> bool {
     !acc.meta.refresh.retry_at.is_some_and(|t| t > now)
 }
 
-/// Half the refresh interval. An account fetched more recently than this is
-/// left alone by a round, and by a second dashboard.
-fn half(settings: &Settings) -> Duration {
-    Duration::seconds(settings.refresh_minutes as i64 * 30)
+#[derive(Clone, Copy)]
+pub enum Schedule<'a> {
+    Dashboard(&'a Settings),
+    Background(&'a Settings),
+}
+
+impl Schedule<'_> {
+    fn wait(self, acc: &Account, now: DateTime<Utc>, joining: bool) -> Duration {
+        match self {
+            Self::Dashboard(settings) => {
+                let seconds = if joining { 30 } else { 60 };
+                Duration::seconds(settings.refresh_minutes as i64 * seconds)
+            }
+            Self::Background(settings) => {
+                crate::usage::sampler::account_interval(settings, acc, now)
+            }
+        }
+    }
+}
+
+fn eligible(acc: &Account, schedule: Schedule<'_>, now: DateTime<Utc>, joining: bool) -> bool {
+    askable(acc, now)
+        && acc
+            .meta
+            .refresh
+            .last_attempt
+            .is_none_or(|last| now - last >= schedule.wait(acc, now, joining))
 }
 
 /// The account whose answer a root login takes instead of asking itself: an
@@ -176,38 +191,34 @@ fn same_usage(a: &Account, b: &Account) -> bool {
     manage::same_login(a, b) && orgs
 }
 
-/// The accounts the dashboard fetches now. Nothing until one account is due.
-/// Then that one and, with it, every account past half its wait, so accounts
-/// last fetched at different moments fall into step: one round per interval
-/// instead of a trickle of requests. `skip` leaves accounts out: the ones
-/// being fetched already.
+/// Choose this round's accounts. The dashboard groups nearby fetches once
+/// one account is due. The sampler waits the full interval for each account.
+/// `skip` leaves out accounts already being fetched locally.
 pub fn round(
     all: &[Account],
-    settings: &Settings,
+    schedule: Schedule<'_>,
     now: DateTime<Utc>,
     skip: impl Fn(&Account) -> bool,
 ) -> Vec<String> {
     let mine = |a: &&Account| !skip(a) && carrier(all, a).is_none();
-    if !all.iter().filter(mine).any(|a| due(a, settings, now)) {
+    let accounts = all.iter().filter(mine);
+    if matches!(schedule, Schedule::Dashboard(settings) if !accounts.clone().any(|a| due(a, settings, now)))
+    {
         return Vec::new();
     }
-    let half = half(settings);
-    all.iter()
-        .filter(mine)
-        .filter(|a| askable(a, now))
-        .filter(|a| a.meta.refresh.last_attempt.is_none_or(|t| now - t >= half))
+    accounts
+        .filter(|a| eligible(a, schedule, now, true))
         .map(Account::key)
         .collect()
 }
 
-/// Take the fetch of this account for this process. No when another process
-/// fetched it, or is fetching it, within half the interval. Read and written
-/// under the account's lock, so two dashboards cannot both say yes.
-fn claim(acc: &mut Account, settings: &Settings, now: DateTime<Utc>) -> anyhow::Result<bool> {
-    let half = half(settings);
+/// Claim a scheduled fetch under the account's lock using the current state.
+fn claim(acc: &mut Account, schedule: Schedule<'_>, now: DateTime<Utc>) -> anyhow::Result<bool> {
+    let mut current = acc.clone();
     let mut mine = false;
     acc.update(|m| {
-        if m.refresh.last_attempt.is_none_or(|t| now - t >= half) {
+        current.meta = m.clone();
+        if eligible(&current, schedule, now, true) {
             m.refresh.last_attempt = Some(now);
             mine = true;
         }
@@ -215,37 +226,75 @@ fn claim(acc: &mut Account, settings: &Settings, now: DateTime<Utc>) -> anyhow::
     Ok(mine)
 }
 
-/// Fetch the account `key` and store the outcome, also for the root login
-/// that is the same login. With `scheduled`, the fetch is the dashboard's own
-/// and is skipped when another dashboard has just made it. Says whether a
-/// request was made.
-pub fn fetch(key: &str, scheduled: Option<&Settings>) -> Result<bool, String> {
+/// Fetch the account and apply the result to any equivalent root login.
+pub fn fetch(
+    key: &str,
+    schedule: Option<Schedule<'_>>,
+    source: SampleSource,
+) -> Result<bool, String> {
     let mut reg = Registry::load().map_err(|e| format!("{e:#}"))?;
+    let days = Settings::load().map_err(|e| format!("{e:#}"))?.history_days;
     let acc = reg
         .get_mut(key)
         .ok_or_else(|| "the account is gone".to_string())?;
-    if let Some(settings) = scheduled {
-        if !claim(acc, settings, Utc::now()).map_err(|e| format!("{e:#}"))? {
+    if let Some(schedule) = schedule {
+        if !claim(acc, schedule, Utc::now()).map_err(|e| format!("{e:#}"))? {
             return Ok(false);
         }
     }
-    let result = refresh_account(acc);
+
+    let fetched = refresh_account(acc).map_err(|e| e.text);
     let done = acc.clone();
+    let snap = done.snapshot().filter(|_| fetched.is_ok());
+    let mut saved = snap.map_or(Ok(()), |s| samples::record(key, s, source, days));
     // A dead login says nothing about the root login's own.
     if !done.is_native() && !done.meta.refresh.needs_user {
-        let riders = reg
+        for root in reg
             .accounts
             .iter_mut()
-            .filter(|r| r.is_native() && r.harness == done.harness && same_usage(r, &done));
-        for root in riders {
-            let refresh = done.meta.refresh.clone();
-            let _ = root.update(|m| m.refresh = refresh);
-            if let (Ok(()), Some(snap)) = (&result, done.snapshot()) {
-                history::record(&root.key(), snap);
+            .filter(|r| r.is_native() && r.harness == done.harness)
+        {
+            let local = root.harness.local(&root.config_dir(), true);
+            merge(&mut root.meta, &local);
+            if !same_usage(root, &done) {
+                continue;
             }
+            let refresh = done.meta.refresh.clone();
+            let mirrored = root
+                .update(|m| {
+                    merge(m, &local);
+                    m.refresh = refresh;
+                })
+                .and_then(|()| {
+                    snap.map_or(Ok(()), |s| samples::record(&root.key(), s, source, days))
+                });
+            saved = saved.and(mirrored);
         }
     }
-    result.map(|()| true).map_err(|e| e.text)
+    fetched?;
+    saved.map_err(|e| format!("fetched, but could not save usage history: {e:#}"))?;
+    Ok(true)
+}
+
+pub fn fetch_many(
+    keys: &[String],
+    schedule: Option<Schedule<'_>>,
+    source: SampleSource,
+) -> Vec<(String, Result<bool, String>)> {
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = keys
+            .iter()
+            .map(|key| (key, scope.spawn(move || fetch(key, schedule, source))))
+            .collect();
+        jobs.into_iter()
+            .map(|(key, job)| {
+                let result = job
+                    .join()
+                    .unwrap_or_else(|_| Err("the fetch crashed".into()));
+                (key.clone(), result)
+            })
+            .collect()
+    })
 }
 
 /// When the dashboard will next fetch this account, for the header countdown.
@@ -374,16 +423,25 @@ mod tests {
         for a in &all {
             sb.login(a);
         }
-        assert!(round(&all, &s, now, |_| false).is_empty());
+        assert!(round(&all, Schedule::Dashboard(&s), now, |_| false).is_empty());
         // The first comes due. The second is past half its wait and joins, so
         // the two are in step from now on. The third was asked too recently.
         all[0].meta.refresh.last_attempt = Some(now - Duration::minutes(10));
-        assert_eq!(round(&all, &s, now, |_| false), ["claude-1", "claude-2"]);
+        assert_eq!(
+            round(&all, Schedule::Dashboard(&s), now, |_| false),
+            ["claude-1", "claude-2"]
+        );
         // One that is being fetched already is left out.
-        assert_eq!(round(&all, &s, now, |a| a.meta.id == 1), [] as [&str; 0]);
+        assert_eq!(
+            round(&all, Schedule::Dashboard(&s), now, |a| a.meta.id == 1),
+            [] as [&str; 0]
+        );
         // A rate limit keeps an account out of the round it would have joined.
         all[1].meta.refresh.retry_at = Some(now + Duration::minutes(20));
-        assert_eq!(round(&all, &s, now, |_| false), ["claude-1"]);
+        assert_eq!(
+            round(&all, Schedule::Dashboard(&s), now, |_| false),
+            ["claude-1"]
+        );
     }
 
     #[test]
@@ -407,7 +465,10 @@ mod tests {
         let mut all = vec![root, same, other];
         // Never fetched: all are due, and the root login is asked through
         // the account that holds its login.
-        assert_eq!(round(&all, &s, now, |_| false), ["claude-1", "claude-2"]);
+        assert_eq!(
+            round(&all, Schedule::Dashboard(&s), now, |_| false),
+            ["claude-1", "claude-2"]
+        );
         assert_eq!(
             carrier(&all, &all[0]).map(Account::key).as_deref(),
             Some("claude-1")
@@ -416,7 +477,10 @@ mod tests {
         // That account's login died: the root login asks for itself again.
         all[1].meta.refresh.needs_user = true;
         all[1].meta.refresh.last_attempt = Some(now + Duration::seconds(5));
-        assert_eq!(round(&all, &s, now, |_| false), ["claude-0", "claude-2"]);
+        assert_eq!(
+            round(&all, Schedule::Dashboard(&s), now, |_| false),
+            ["claude-0", "claude-2"]
+        );
     }
 
     #[test]
@@ -429,8 +493,14 @@ mod tests {
         let acc = reg.accounts.iter_mut().find(|a| !a.is_native()).unwrap();
         acc.update(|m| m.refresh.last_attempt = Some(now - Duration::minutes(30)))
             .unwrap();
-        assert!(claim(acc, &s, now).unwrap(), "stale: this process takes it");
-        assert!(!claim(acc, &s, now).unwrap(), "taken a moment ago");
-        assert!(claim(acc, &s, now + Duration::minutes(6)).unwrap());
+        assert!(
+            claim(acc, Schedule::Dashboard(&s), now).unwrap(),
+            "stale: this process takes it"
+        );
+        assert!(
+            !claim(acc, Schedule::Dashboard(&s), now).unwrap(),
+            "taken a moment ago"
+        );
+        assert!(claim(acc, Schedule::Dashboard(&s), now + Duration::minutes(6)).unwrap());
     }
 }

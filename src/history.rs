@@ -1,13 +1,14 @@
 //! Usage samples over time, one JSON line per successful fetch. This is what
 //! the analytics page draws from.
 
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 
-use crate::model::Snapshot;
+use crate::model::{Snapshot, WindowKind};
 use crate::paths;
+use crate::usage::samples::{self, SampleWindow};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sample {
@@ -26,71 +27,89 @@ pub struct Sample {
     pub week_reset: Option<DateTime<Utc>>,
 }
 
-/// Append one sample for `key`. Best effort: a history that cannot be written
-/// must never fail a refresh.
-pub fn record(key: &str, snap: &Snapshot) {
-    let week = snap.selection_weekly();
-    let sample = Sample {
-        t: snap.fetched_at,
-        quota_group: snap.preferred_quota_group().map(str::to_string),
-        week: week.map(|w| w.used_pct),
-        session: snap.session().map(|w| w.used_pct),
-        week_reset: week.and_then(|w| w.resets_at),
-    };
+/// Read the old history format. Older cswap versions appended directly, so
+/// one interrupted or malformed line must not hide the rest.
+pub fn read(key: &str) -> Result<Vec<Sample>> {
     let path = paths::history_file(key);
-    let Some(parent) = path.parent() else { return };
-    if crate::fsx::private_dir(parent).is_err() {
-        return;
-    }
-    let Ok(line) = serde_json::to_string(&sample) else {
-        return;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
-    let mut opts = OpenOptions::new();
-    opts.append(true).create(true);
-    if let Ok(mut f) = crate::platform::private_open(&mut opts).open(&path) {
-        let _ = writeln!(f, "{line}");
-    }
-}
-
-/// Every sample for `key`, oldest first. Lines that do not parse are skipped.
-pub fn load(key: &str) -> Vec<Sample> {
-    let Ok(text) = fs::read_to_string(paths::history_file(key)) else {
-        return Vec::new();
-    };
-    text.lines()
+    Ok(text
+        .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+        .collect())
 }
 
-/// Only chart samples known to belong to the current quota pool. Old
-/// unlabelled Antigravity samples may have measured a different group.
-pub fn for_snapshot(key: &str, snap: Option<&Snapshot>) -> Vec<Sample> {
-    let mut samples = load(key);
-    if let Some(snap) = snap {
-        let group = snap.preferred_quota_group();
-        samples.retain(|sample| sample.quota_group.as_deref() == group);
-    }
-    samples
-}
-
-/// Drop samples older than `days`. Called once when the dashboard opens.
-pub fn prune(key: &str, days: u32) {
-    let path = paths::history_file(key);
-    let samples = load(key);
-    if samples.is_empty() {
-        return;
-    }
-    let cutoff = Utc::now() - Duration::days(days as i64);
-    let kept: Vec<&Sample> = samples.iter().filter(|s| s.t >= cutoff).collect();
-    if kept.len() == samples.len() {
-        return;
-    }
-    let text: String = kept
-        .iter()
-        .filter_map(|s| serde_json::to_string(s).ok())
-        .map(|l| l + "\n")
+/// Project the full observations into the headline series used by the
+/// existing chart. Keep its selected quota group even when another is fuller.
+pub fn for_snapshot(key: &str, snap: Option<&Snapshot>) -> Result<Vec<Sample>> {
+    let group = snap.and_then(Snapshot::preferred_quota_group);
+    let output = samples::samples(key, None)?
+        .into_iter()
+        .filter_map(|sample| {
+            let group = if snap.is_some() {
+                group
+            } else {
+                sample.preferred_quota_group.as_deref()
+            };
+            let matches = |w: &&SampleWindow| w.id.quota_group.as_deref() == group;
+            let find = |kinds: &[WindowKind]| {
+                kinds.iter().find_map(|kind| {
+                    sample
+                        .windows
+                        .iter()
+                        .filter(matches)
+                        .find(|w| &w.id.kind == kind)
+                })
+            };
+            use WindowKind::*;
+            let weekly = if group.is_some() {
+                &[Weekly, WeeklyScoped, Monthly, Daily][..]
+            } else {
+                &[Weekly, Monthly, Daily][..]
+            };
+            let short = if group.is_some() {
+                &[Session, SessionScoped][..]
+            } else {
+                &[Session][..]
+            };
+            let week = find(weekly);
+            let session = find(short);
+            if week.is_none() && session.is_none() {
+                return None;
+            }
+            Some(Sample {
+                t: sample.t,
+                quota_group: group.map(str::to_owned),
+                week: week.map(|w| w.used_pct),
+                session: session.map(|w| w.used_pct),
+                week_reset: week.and_then(|w| w.resets_at),
+            })
+        })
         .collect();
-    let _ = crate::fsx::write_private(&path, text.as_bytes());
+    Ok(output)
+}
+
+/// Retain legacy observations within the same cutoff as current samples.
+pub fn prune(key: &str, cutoff: DateTime<Utc>) -> Result<()> {
+    let path = paths::history_file(key);
+    if !path.is_file() {
+        return Ok(());
+    }
+    crate::fsx::with_lock(&crate::paths::root().join("history"), || {
+        let samples = read(key)?;
+        if samples.iter().any(|s| s.t < cutoff) {
+            let mut data = Vec::new();
+            for sample in samples.iter().filter(|s| s.t >= cutoff) {
+                serde_json::to_writer(&mut data, sample)?;
+                data.push(b'\n');
+            }
+            crate::fsx::write_private(&path, &data)?;
+        }
+        Ok(())
+    })
 }
 
 /// Weekly usage gained per day over the last `hours`, from the samples of the

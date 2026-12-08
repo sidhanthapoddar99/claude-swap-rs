@@ -3,6 +3,12 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.11.0
+
+- Keep quota observations for every reported window and read older usage history. The default retention is one year.
+- Use `cswap usage sample` to fetch due accounts and import attributable Codex quota observations. Use `cswap usage service` or Settings → General → Usage to run it in the background.
+- Use `cswap usage resets` to see when quota reset, usage before the reset and how complete each cycle's measurements are.
+
 ## 1.10.0
 
 ### The herdr layout: one sidebar list

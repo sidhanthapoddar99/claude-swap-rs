@@ -6,7 +6,8 @@
 //! 1. the shells: one line in each rc file, so typed agents go through cswap;
 //! 2. agents that are missing: each vendor's own installer;
 //! 3. PATH shims, recommended when herdr is on the machine;
-//! 4. the cswap skill, linked into each installed agent's skills folder.
+//! 4. the cswap skill, linked into each installed agent's skills folder;
+//! 5. the background quota sampler.
 //!
 //! It ends with what changed and the one command that undoes it.
 //! `--yes` takes every recommended answer; `--server` does the same and
@@ -104,6 +105,7 @@ pub fn run(o: Options) -> Result<()> {
     let installed = agents(&ask, &p, &wanted, &mut changed)?;
     shims(&ask, &p, &mut changed)?;
     skills(&ask, &p, &mut changed, &mut notes)?;
+    usage_service(&ask, &p, &mut changed, &mut notes)?;
     summary(&p, &o, &changed, &notes, wired, installed);
     Ok(())
 }
@@ -379,6 +381,33 @@ fn skills(
             notes.push(format!(
                 "cswap skill was not linked: {err:#} (retry later with: cswap skill install)"
             ));
+        }
+    }
+    Ok(())
+}
+
+fn usage_service(
+    ask: &Asker,
+    p: &Paint,
+    changed: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    use crate::usage::service;
+
+    println!();
+    println!("{}", p.bold("Background usage"));
+    if service::status().is_ok_and(|s| s.enabled) {
+        println!("  {} already enabled", p.ok("✓"));
+        return Ok(());
+    }
+    println!("  Collects quota samples even with the dashboard closed.");
+    if ask.yes_no("Turn it on?", true)? {
+        match service::on() {
+            Ok(()) => {
+                println!("  {} background usage enabled", p.ok("✓"));
+                changed.push("enabled background usage sampling".into());
+            }
+            Err(e) => notes.push(format!("Could not enable background usage sampling: {e:#}")),
         }
     }
     Ok(())
