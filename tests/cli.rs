@@ -1021,6 +1021,7 @@ case "$1" in
     if [ "$front" = 1 ]; then name=zsh; else name=claude; fi
     printf '{"address":"t7","state":"live","keep":%s,"argv":["%s"],' "$keep" "$argv"
     printf '"status":{"state":"%s"},' "$(cat "$dir/status")"
+    printf '"labels":{"where":"Engineering / CLI"},'
     if [ -f "$dir/argv-$front" ]; then fargv=$(cat "$dir/argv-$front"); else fargv='[]'; fi
     printf '"foreground":{"pid":%s,"name":"%s","argv":%s}}\n' "$front" "$name" "$fargv"
     ;;
@@ -1431,6 +1432,11 @@ fn a_saved_agent_is_started_again_in_its_terminal_after_a_stop() {
     assert_eq!(e["account"], "claude-0");
     assert_eq!(e["session"], SESSION);
     assert_eq!(e["options"], serde_json::json!(["--model", "opus"]));
+    let locations = fs::read_to_string(env.cswap_home().join("usage/spaces.jsonl")).unwrap();
+    let location: Value = serde_json::from_str(&locations).unwrap();
+    assert_eq!(location["session_id"], SESSION);
+    assert_eq!(location["space"], "Engineering");
+    assert_eq!(location["tab"], "CLI");
     // The layout asks every minute; cswap writes only when a save is due.
     let soon: Value =
         serde_json::from_str(&env.ok(&["herdr", "save", "--auto", "--json"])).unwrap();
@@ -2852,4 +2858,195 @@ fn setup_agents_without_yes_asks_and_install_sh_validates_flags() {
         assert!(err.contains("needs a"), "{flag}: {err}");
         assert!(!err.contains("unbound variable"), "{flag}: {err}");
     }
+}
+
+fn usage_json(env: &Env, by: &str) -> Value {
+    let report = env.ok(&["usage", "report", "--days", "365", "--by", by, "--json"]);
+    serde_json::from_str(&report).unwrap()
+}
+
+#[test]
+fn usage_incremental_and_full_scans_agree_after_log_changes() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    let env = Env::new();
+    let claude = env.home().join(".claude/projects/proj-a");
+    let codex = env.home().join(".codex/sessions/fixture");
+    let ledger = env.cswap_home().join("usage/ledger.json");
+    let date = chrono::Utc::now().date_naive();
+    let log = claude.join("session.jsonl");
+    let subagents = claude.join("session/subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    fs::create_dir_all(&codex).unwrap();
+    let account = env.account_dir("claude-1");
+    fs::create_dir_all(account.join("config_dir")).unwrap();
+    fs::write(account.join("settings.json"), r#"{"label":"work"}"#).unwrap();
+    symlink(
+        env.home().join(".claude/projects"),
+        account.join("config_dir/projects"),
+    )
+    .unwrap();
+    let claude_event = |id: &str, output: u64, second| {
+        serde_json::json!({
+            "type":"assistant", "sessionId":"session", "requestId":"request", "cwd":"/work",
+            "timestamp":format!("{date}T00:00:{second:02}Z"),
+            "message":{"id":id,"model":"claude-opus-5-5","usage":{
+                "input_tokens":10,"output_tokens":output,"cache_read_input_tokens":30,
+                "cache_creation":{"ephemeral_5m_input_tokens":40,"ephemeral_1h_input_tokens":50},
+                "speed":"fast"
+            }}
+        })
+    };
+    let initial = claude_event("message-1", 2, 1);
+    let helper = claude_event("helper", 1, 1);
+    fs::write(&log, format!("{initial}\n")).unwrap();
+    fs::write(subagents.join("agent-1.jsonl"), format!("{helper}\n")).unwrap();
+
+    let rollout = codex.join("rollout-fixture.jsonl");
+    let codex_count = |second, input, output, cached| {
+        serde_json::json!({
+            "type":"event_msg","timestamp":format!("{date}T00:00:{second:02}Z"),"payload":{
+                "type":"token_count","info":{
+                    "total_token_usage":{"input_tokens":input,"output_tokens":output,"cached_input_tokens":cached},
+                    "last_token_usage":{"input_tokens":100,"output_tokens":50,"cached_input_tokens":20}
+                }
+            }
+        })
+    };
+    let meta = serde_json::json!({"type":"session_meta","payload":{"id":"code","cwd":"/work"}});
+    let context = serde_json::json!({"type":"turn_context","payload":{"model":"gpt-6.2-sol"}});
+    let count = codex_count(1, 100, 50, 20);
+    fs::write(&rollout, format!("{meta}\n{context}\n{count}\n")).unwrap();
+    let first = usage_json(&env, "agent");
+    assert_eq!(first["totals"]["total_tokens"], 413);
+    assert!(ledger.is_file());
+
+    let updated = claude_event("message-1", 4, 2).to_string();
+    let middle = updated.len() / 2;
+    let mut app = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    app.write_all(&updated.as_bytes()[..middle]).unwrap();
+    assert_eq!(first, usage_json(&env, "agent"));
+    app.write_all(&updated.as_bytes()[middle..]).unwrap();
+    writeln!(app).unwrap();
+    let new_context = serde_json::json!({"type":"turn_context","payload":{
+        "model":"gpt-6.2-astra","service_tier":"priority"
+    }});
+    let repeated = codex_count(2, 100, 50, 20);
+    let second = codex_count(3, 160, 90, 45);
+    let mut app = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+    writeln!(app, "{repeated}\n{new_context}\n{second}").unwrap();
+    let incremental = usage_json(&env, "agent");
+    assert_eq!(incremental["totals"]["total_tokens"], 515);
+    assert_eq!(incremental["totals"]["tokens"]["cache_read"], 105);
+    env.ok(&["usage", "scan"]);
+    assert_eq!(incremental, usage_json(&env, "agent"));
+
+    // Archive a rollout, replace a file with the same size, and truncate
+    // another. All three operations must remove the obsolete contribution.
+    let archive = env.home().join(".codex/archived_sessions");
+    fs::create_dir_all(&archive).unwrap();
+    fs::rename(&rollout, archive.join(rollout.file_name().unwrap())).unwrap();
+    fs::write(&log, format!("{initial}\n")).unwrap();
+    let new_helper = claude_event("helper", 9, 1);
+    let replacement = subagents.join("replacement");
+    fs::write(&replacement, format!("{new_helper}\n")).unwrap();
+    fs::rename(&replacement, subagents.join("agent-1.jsonl")).unwrap();
+    let mut app = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(app, r#"{{"type":"assistant","message":{{"usage":bad}}}}"#).unwrap();
+    let incremental = usage_json(&env, "account");
+    assert_eq!(incremental["skipped_records"], 1);
+    assert_eq!(incremental["totals"]["total_tokens"], 521);
+    assert!(incremental["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["label"] == "claude (account unknown)"));
+    env.ok(&["usage", "scan"]);
+    assert_eq!(incremental, usage_json(&env, "account"));
+    assert_eq!(incremental["activity"].as_array().unwrap().len(), 365);
+    assert_eq!(incremental["streaks"]["current"], 1);
+    assert_eq!(incremental["busiest_day"]["tokens"], 521);
+}
+
+#[test]
+fn usage_reports_account_evidence_and_matches_grok_request_sizes() {
+    use std::os::unix::fs::symlink;
+    let env = Env::new();
+    let date = chrono::Utc::now().date_naive();
+    let grok = env.home().join(".grok");
+    let usage = grok.join("sessions/%2Fwork/grok-session");
+    fs::create_dir_all(&usage).unwrap();
+    let usage_data = serde_json::json!({
+        "sessionId":"grok-session","turns":[{
+            "turnNumber":1,"endedAt":format!("{date}T00:00:03Z"),
+            "primaryModelId":"grok-4.7-build","modelCalls":2,
+            "modelUsage":{"grok-4.7-build":{"inputTokens":400000,"modelCalls":2}}
+        }]
+    });
+    fs::write(usage.join("usage.json"), usage_data.to_string()).unwrap();
+    let grok_profile = env.account_dir("grok-1");
+    fs::create_dir_all(grok_profile.join("config_dir/logs")).unwrap();
+    fs::write(grok_profile.join("settings.json"), r#"{"label":"work"}"#).unwrap();
+    symlink(
+        grok.join("sessions"),
+        grok_profile.join("config_dir/sessions"),
+    )
+    .unwrap();
+    let call = |second, count| {
+        serde_json::json!({
+            "src":"shell","msg":"shell.turn.inference_done","ts":format!("{date}T00:00:{second:02}Z"),
+            "sid":"grok-session","ctx":{"prompt_tokens":count}
+        })
+    };
+    let log = grok_profile.join("config_dir/logs/unified.jsonl");
+    fs::write(log, format!("{}\n{}\n", call(1, 300000), call(2, 100000))).unwrap();
+
+    let agy = env.home().join(".gemini/antigravity-cli");
+    let agy_profile = env.account_dir("agy-1");
+    let agy_config = agy_profile.join("config_dir/antigravity-cli");
+    fs::create_dir_all(agy_config.join("cache")).unwrap();
+    fs::write(agy_profile.join("settings.json"), r#"{"label":"work"}"#).unwrap();
+    let transcript = serde_json::json!({
+        "type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","step_index":1,
+        "created_at":format!("{date}T00:00:01Z"),"input_tokens":100,"output_tokens":100,
+        "cache_read_tokens":300
+    });
+    let agy_other = serde_json::json!({
+        "type":"PLANNER_RESPONSE","model":"unknown-model","step_index":1,
+        "created_at":format!("{date}T00:00:01Z"),"input_tokens":100,"output_tokens":100
+    });
+    for (id, row) in [("agy-session", transcript), ("agy-other", agy_other)] {
+        let dir = agy.join("brain").join(id).join(".system_generated/logs");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("transcript.jsonl"), format!("{row}\n")).unwrap();
+    }
+    symlink(agy.join("brain"), agy_config.join("brain")).unwrap();
+    fs::write(agy_config.join("cache/conversation_metadata.json"),
+        r#"{"conversations":{"agy-session":{"summary":{"WorkspaceURIs":["file:///work%20here"]}}}}"#).unwrap();
+
+    let usage_dir = env.cswap_home().join("usage");
+    fs::create_dir_all(&usage_dir).unwrap();
+    let where_seen = serde_json::json!({
+        "agent":"grok","session_id":"grok-session","account":"grok-1",
+        "space":"Design","tab":"Tools","first_seen":1,"last_seen":2
+    });
+    fs::write(usage_dir.join("spaces.jsonl"), format!("{where_seen}\n")).unwrap();
+    let report = usage_json(&env, "account");
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["label"], "grok-1");
+    assert_eq!(rows[0]["dollars"], 1.4);
+    assert_eq!(rows[1]["label"], "agy-1");
+    assert_eq!(rows[1]["total_tokens"], 500);
+    assert_eq!(rows[2]["label"], "agy (account unknown)");
+    assert_eq!(report["totals"]["dollars"], Value::Null);
+    assert_eq!(report["totals"]["unpriced_models"][0], "unknown-model");
+    assert_eq!(
+        usage_json(&env, "project")["rows"][1]["label"],
+        "/work here"
+    );
+    assert_eq!(usage_json(&env, "space")["rows"][0]["label"], "Design");
+    assert!(env
+        .fails(&["usage", "report", "--days", "3", "--since", "2026-01-01"])
+        .contains("cannot be used"));
+    assert!(env.ok(&["usage", "-h"]).contains("report"));
 }

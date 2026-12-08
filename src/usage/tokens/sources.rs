@@ -1,0 +1,185 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{harness::Harness, store::Registry};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(in crate::usage) enum Kind {
+    Claude,
+    Codex,
+    Agy,
+    AgyMetadata,
+    GrokUsage,
+    GrokLog,
+}
+
+impl Kind {
+    pub fn document(self) -> bool {
+        matches!(self, Self::GrokUsage | Self::AgyMetadata)
+    }
+
+    pub fn can_append(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::GrokLog)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::usage) struct Source {
+    accounts: BTreeSet<String>,
+    alias: bool,
+}
+
+impl Source {
+    pub fn account(&self) -> Option<&str> {
+        if self.accounts.len() == 1 && !self.alias {
+            self.accounts.first().map(String::as_str)
+        } else {
+            None
+        }
+    }
+}
+
+type Files = BTreeMap<(PathBuf, Kind), Source>;
+
+fn entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
+    match fs::read_dir(path) {
+        Ok(iter) => Ok(iter.collect::<io::Result<_>>()?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("cannot list {}", path.display())),
+    }
+}
+
+fn dirs(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in entries(path)? {
+        if entry.file_type()?.is_dir() {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve shared directories before opening logs. A symlink can move a log
+/// into the same tree as another account, but never lets us open a login file.
+fn add(files: &mut Files, path: &Path, kind: Kind, key: &str) -> Result<()> {
+    let real = match path.canonicalize() {
+        Ok(real) => real,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("cannot resolve {}", path.display())),
+    };
+    if path.file_name() != real.file_name() || !real.is_file() {
+        return Ok(());
+    }
+    let name = real
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if ["credential", "auth", "oauth", "token", "key"]
+        .iter()
+        .any(|part| name.contains(part))
+    {
+        return Ok(());
+    }
+    let source = files.entry((real.clone(), kind)).or_default();
+    source.accounts.insert(key.to_owned());
+    // CSWAP_HOME can itself be a symlink. Compare the known config root
+    // separately when deciding whether the conversation path is shared.
+    source.alias |= real != path;
+    Ok(())
+}
+
+fn jsonl(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+}
+
+fn claude(files: &mut Files, root: &Path, key: &str) -> Result<()> {
+    for project in dirs(&root.join("projects"))? {
+        for entry in entries(&project)? {
+            let path = entry.path();
+            if jsonl(&path) {
+                add(files, &path, Kind::Claude, key)?;
+            } else if entry.file_type()?.is_dir() {
+                for sub in entries(&path.join("subagents"))? {
+                    let log = sub.path();
+                    if jsonl(&log) {
+                        add(files, &log, Kind::Claude, key)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn codex(files: &mut Files, root: &Path, key: &str) -> Result<()> {
+    for entry in entries(root)? {
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            codex(files, &path, key)?;
+        } else if jsonl(&path) && entry.file_name().to_string_lossy().starts_with("rollout-") {
+            add(files, &path, Kind::Codex, key)?;
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::usage) fn discover(registry: &Registry) -> Result<Files> {
+    let mut files = Files::new();
+    for account in &registry.accounts {
+        let root = match account.config_dir().canonicalize() {
+            Ok(root) => root,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).context("cannot resolve agent config directory"),
+        };
+        let key = account.key();
+        match account.harness {
+            Harness::Claude => claude(&mut files, &root, &key)?,
+            Harness::Codex => {
+                codex(&mut files, &root.join("sessions"), &key)?;
+                codex(&mut files, &root.join("archived_sessions"), &key)?;
+            }
+            Harness::Grok => {
+                add(
+                    &mut files,
+                    &root.join("logs/unified.jsonl"),
+                    Kind::GrokLog,
+                    &key,
+                )?;
+                for project in dirs(&root.join("sessions"))? {
+                    for session in dirs(&project)? {
+                        add(
+                            &mut files,
+                            &session.join("usage.json"),
+                            Kind::GrokUsage,
+                            &key,
+                        )?;
+                    }
+                }
+            }
+            Harness::Agy => {
+                let root = root.join("antigravity-cli");
+                add(
+                    &mut files,
+                    &root.join("cache/conversation_metadata.json"),
+                    Kind::AgyMetadata,
+                    &key,
+                )?;
+                for conversation in dirs(&root.join("brain"))? {
+                    add(
+                        &mut files,
+                        &conversation.join(".system_generated/logs/transcript.jsonl"),
+                        Kind::Agy,
+                        &key,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(files)
+}

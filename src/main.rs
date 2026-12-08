@@ -44,6 +44,7 @@ mod testutil;
 mod text;
 mod tui;
 mod update;
+mod usage;
 mod view;
 mod wrap;
 
@@ -111,6 +112,41 @@ enum SectionCmd {
     Off,
     /// Bring the section up to date, when it is on
     Update,
+}
+
+#[derive(Subcommand)]
+enum TokenUsageCmd {
+    /// Report token use and API list prices for this computer
+    Report {
+        /// Number of UTC days, including today (default: 30)
+        #[arg(long, conflicts_with = "since")]
+        days: Option<u32>,
+        /// First UTC day to include (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<chrono::NaiveDate>,
+        /// Group rows by this field
+        #[arg(long, value_enum, default_value = "model")]
+        by: usage::ledger::Group,
+        /// Print JSON, including the chart and activity series
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebuild the local usage ledger from the agent logs
+    Scan,
+    /// Manage the public API price catalog
+    Prices {
+        #[command(subcommand)]
+        what: UsagePricesCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsagePricesCmd {
+    /// Download a fresh copy of the public price catalog
+    Update {
+        #[arg(long, hide = true)]
+        background: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -324,13 +360,19 @@ enum Cmd {
         json: bool,
     },
 
-    /// Limits, pace and reset times
+    /// Limits, reset times and local token use
+    #[command(
+        args_conflicts_with_subcommands = true,
+        subcommand_precedence_over_arg = true
+    )]
     Usage {
         /// One account; all of them when left out
         account: Option<String>,
         /// Fetch from the vendor first
         #[arg(short, long)]
         refresh: bool,
+        #[command(subcommand)]
+        tokens: Option<TokenUsageCmd>,
     },
 
     /// Spare resets and what resets when (view only)
@@ -583,6 +625,10 @@ fn help(p: &Paint) -> String {
                 ("root", "the agents' own logins"),
                 ("ps", "which agents are running, on which account"),
                 ("usage [account]", "usage limits and when they reset"),
+                (
+                    "usage report",
+                    "tokens and API list prices for this computer",
+                ),
                 ("resets", "spare resets and what resets when (view only)"),
                 ("suggest [agent]", "which account to use next, and why"),
             ],
@@ -849,7 +895,35 @@ fn run() -> Result<ExitCode> {
             HerdrCmd::Status { json } => ok = integration::status_cmd(json)?,
         },
         Cmd::List { json } => cli::list(json)?,
-        Cmd::Usage { account, refresh } => cli::usage(account.as_deref(), refresh)?,
+        Cmd::Usage {
+            account,
+            refresh,
+            tokens,
+        } => match tokens {
+            None => cli::usage(account.as_deref(), refresh)?,
+            Some(TokenUsageCmd::Report {
+                days,
+                since,
+                by,
+                json,
+            }) => {
+                let range = since.map_or(
+                    usage::ledger::Range::Days(days.unwrap_or(30)),
+                    usage::ledger::Range::Since,
+                );
+                cli::usage_report(range, by, json)?;
+            }
+            Some(TokenUsageCmd::Scan) => cli::usage_scan()?,
+            Some(TokenUsageCmd::Prices {
+                what: UsagePricesCmd::Update { background },
+            }) => {
+                if let Some(count) = usage::prices::update(&paths::usage_dir(), background)? {
+                    if !background {
+                        println!("Updated prices for {count} models.");
+                    }
+                }
+            }
+        },
         Cmd::Resets => cli::resets()?,
         Cmd::Suggest { agent } => cli::suggest_cmd(agent.as_deref())?,
         Cmd::Add { agent, name } => cli::add(&agent, name.as_deref())?,

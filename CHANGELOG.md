@@ -3,6 +3,15 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.11.0
+
+- `cswap usage report` shows this computer's tokens and API list value for
+  Claude Code, Codex, Antigravity and Grok Build. Group by model, account,
+  agent, project, herdr space or day. JSON includes daily usage, a year of
+  activity and streaks.
+- `cswap usage scan` rebuilds the local ledger. `cswap usage prices update`
+  updates list prices. `cswap herdr save` records where each conversation ran.
+
 ## 1.10.0
 
 ### The herdr layout: one sidebar list

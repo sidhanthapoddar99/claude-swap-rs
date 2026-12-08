@@ -51,6 +51,10 @@ pub fn account_dir(key: &str) -> PathBuf {
     accounts_dir().join(key)
 }
 
+pub fn usage_dir() -> PathBuf {
+    root().join("usage")
+}
+
 pub fn history_file(key: &str) -> PathBuf {
     root().join("history").join(format!("{key}.jsonl"))
 }

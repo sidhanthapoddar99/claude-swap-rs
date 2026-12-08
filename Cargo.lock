@@ -275,6 +275,7 @@ dependencies = [
  "chrono",
  "clap",
  "libc",
+ "memchr",
  "ratatui",
  "serde",
  "serde_json",
