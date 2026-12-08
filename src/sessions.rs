@@ -193,7 +193,7 @@ impl Talk {
     }
 }
 
-fn proc_dir() -> std::path::PathBuf {
+pub(crate) fn proc_dir() -> std::path::PathBuf {
     std::env::var_os("CSWAP_PROC")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/proc"))

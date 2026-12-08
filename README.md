@@ -414,6 +414,25 @@ Right after a stop the automatic save would write an empty list over the one you
 
 To restart herdr without losing anything in the first place, use `hc server restart`: it keeps the programs running.
 
+### Sleep: idle agents that use no memory
+
+An idle Claude Code holds about 300 MB, and the MCP servers it starts about 200 MB more. Pausing a process frees none of that, so sleep stops the agent and leaves a small sleeper in its terminal (about 6 MB). The terminal keeps its tab, its place and its sub-agents.
+
+```
+cswap herdr sleep t7               stop it and leave a sleeper in its place
+cswap herdr wake t7                wake it: same terminal, conversation and account
+cswap herdr restore --asleep       bring the saved agents back asleep
+cswap herdr sleep-policy --json    the auto-sleep timer and the restore setting
+```
+
+The sleeper shows one line: "💤 work is asleep · press Enter to wake". Enter wakes the agent in the same terminal, on the same account, in the same conversation. Text typed into the sleeper goes to the agent as its first prompt, and `hc send` types its text the same way. So a message sent to a sleeping agent wakes it and is not lost; it arrives once the agent has started, a few seconds later. Ctrl+C leaves the sleeper without waking the agent, and prints the line that starts it by hand.
+
+Sleep refuses an agent in a turn, one waiting for your answer, one with sub-agents or helpers at work, and one whose conversation cswap cannot tell, because waking that one would start a new conversation. It says why. `cswap herdr ls` lists sleeping agents with their account, and a save writes them down as asleep, so a restore brings them back asleep too.
+
+A sleeping terminal carries the herdr label `cswap.asleep`, set to the time it fell asleep. Two settings sit with **herdr save every** on the Settings page, under Shell. **herdr sleep after** is how long an agent may sit idle before the layout puts it to sleep: off, 15 or 30 minutes, 1 or 2 hours, 30 minutes unless changed. **herdr restores asleep** brings the saved agents back asleep after a stop of herdr, so nothing loads until you wake it. It is on unless changed.
+
+Sleeping agents are found through `/proc`, so this is Linux only, like the rest of `cswap herdr ls`. An agent on another machine sleeps only when cswap is installed there.
+
 ## Commands
 
 ```
@@ -446,6 +465,7 @@ shims [on|off]             PATH shims: agents other programs start use cswap too
 uninstall                  undo the shims and the lines in your shell files
 herdr ls|info|switch       agents in herdr terminals: account and switch
 herdr restart <terminal>   start a terminal's agent again, same conversation
+herdr sleep|wake <t>       stop an idle agent to free memory; wake it where it was
 herdr save|restore         write down what runs in herdr; bring it back after a stop
 herdr path [--fix|--auto]  does herdr start the agents through cswap; make it
 herdr install|status       the cswap layout for herdr

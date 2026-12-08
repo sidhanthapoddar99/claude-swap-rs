@@ -3,6 +3,30 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.10.0
+
+### Sleep: idle agents in herdr that use no memory
+
+- `cswap herdr sleep <terminal>` stops an idle agent the way a restart does, and leaves a small sleeper in its terminal. The terminal keeps its tab, its place and its sub-agents. An idle Claude Code holds about 300 MB and its MCP servers about 200 MB more; the sleeper holds about 6 MB.
+- The sleeper shows "💤 <name> is asleep · press Enter to wake". Enter wakes the agent in the same terminal, on the same account, in the same conversation. The sleeper's process becomes the agent, so nothing of it stays behind.
+- A message wakes it too. Text typed or pasted into the sleeper, which is how `hc send` delivers a message, goes to the agent as its first prompt. A message sent to a sleeping agent is not lost.
+- `cswap herdr wake <terminal>` wakes it from outside. Ctrl+C in the sleeper leaves it stopped and prints the line that starts it by hand.
+- Sleep refuses an agent in a turn, one waiting for your answer, one with sub-agents or helpers at work, and one whose conversation cswap cannot tell. It says why.
+- A sleeping terminal carries the herdr label `cswap.asleep`, set to the time it fell asleep.
+- `cswap herdr ls` lists sleeping agents, with `"asleep": true` in its JSON. `info`, `switch` and `restart` on a sleeping agent say to wake it first.
+
+### Save and restore know about sleep
+
+- A save writes sleeping agents down as asleep, and a restore brings them back asleep.
+- `cswap herdr restore --asleep` brings every saved agent back asleep, so nothing loads until it is woken.
+- An automatic save counts a sleeping agent as back, so saving goes on after a restore that brought agents back asleep.
+
+### Settings
+
+- **herdr sleep after**: how long an agent may sit idle before the cswap layout puts it to sleep. Off, 15 or 30 minutes, 1 or 2 hours. 30 minutes unless changed.
+- **herdr restores asleep**: after a stop of herdr, the saved agents come back asleep. On unless changed.
+- Both sit with **herdr save every** on the Settings page, under Shell. `cswap herdr sleep-policy --json` prints them, and `cswap herdr save --json` carries them as `sleep`, for the layout to read.
+
 ## 1.9.0
 
 ### Link every agent in one go

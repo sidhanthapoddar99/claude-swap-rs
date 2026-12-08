@@ -1003,7 +1003,8 @@ fn a_corrupt_agy_account_does_not_prevent_other_launches_or_listing() {
 /// and a shell after that, as herdr does for a kept terminal. `hc/ls` is what
 /// `hc ls` lists: the terminals under `t7`. With `hc/swallow` the shell has
 /// text at its prompt that swallows the next line sent, until a Ctrl+C
-/// clears it.
+/// clears it. `hc/argv-<pid>` is the command line herdr shows for the
+/// program in front, as a JSON array.
 const FAKE_HC: &str = r#"#!/bin/sh
 dir="$HOME/hc"
 old=$(cat "$dir/pid")
@@ -1020,7 +1021,8 @@ case "$1" in
     if [ "$front" = 1 ]; then name=zsh; else name=claude; fi
     printf '{"address":"t7","state":"live","keep":%s,"argv":["%s"],' "$keep" "$argv"
     printf '"status":{"state":"%s"},' "$(cat "$dir/status")"
-    printf '"foreground":{"pid":%s,"name":"%s"}}\n' "$front" "$name"
+    if [ -f "$dir/argv-$front" ]; then fargv=$(cat "$dir/argv-$front"); else fargv='[]'; fi
+    printf '"foreground":{"pid":%s,"name":"%s","argv":%s}}\n' "$front" "$name" "$fargv"
     ;;
   ls)
     if [ -f "$dir/ls" ]; then cat "$dir/ls"; else echo '{"terminals":[]}'; fi
@@ -1034,6 +1036,7 @@ case "$1" in
     fi
     ;;
   keep) echo "$*" >> "$dir/log"; : > "$dir/keep" ;;
+  label) echo "$*" >> "$dir/log" ;;
   send)
     echo "$*" >> "$dir/log"
     if [ ! -f "$dir/swallow" ]; then
@@ -1571,6 +1574,227 @@ fn an_agent_whose_sub_agents_are_working_is_left_alone_unless_forced() {
     assert_eq!(done["started"], true);
     assert_eq!(done["resumed"], true);
     let _ = Command::new("kill").arg(next.to_string()).status();
+}
+
+/// What a sleeper holding the Claude Code of `herdr_terminal` looks like:
+/// its command line, and the same as herdr shows it.
+fn sleeper_argv() -> (String, String) {
+    let held = serde_json::json!({
+        "terminal": "t7", "name": null, "agent": "claude",
+        "account": "claude-0", "account_name": "root",
+        "conversation": "open", "session": SESSION,
+        "resume": ["--resume", SESSION], "options": ["--model", "opus"],
+        "cwd": null, "parent": null, "keep": false, "outlive": false,
+        "notify": true, "asleep": true,
+    })
+    .to_string();
+    let words = ["cswap", "herdr", "sleeper", held.as_str()];
+    (words.join("\0"), serde_json::json!(words).to_string())
+}
+
+/// Make the process that `hc send` starts next look like a sleeper.
+fn next_is_a_sleeper(env: &Env, next: u32) {
+    let h = env.home();
+    let (cmdline, argv) = sleeper_argv();
+    fs::write(h.join("hc/next-proc/comm"), "cswap\n").unwrap();
+    fs::write(h.join("hc/next-proc/cmdline"), cmdline).unwrap();
+    fs::write(h.join("hc/next-proc/environ"), "HC_TERMINAL_ID=t7\0").unwrap();
+    fs::write(h.join(format!("hc/argv-{next}")), argv).unwrap();
+}
+
+/// The JSON a typed sleeper line holds.
+fn held_by(line: &str) -> Value {
+    let quoted = line
+        .strip_prefix("cswap herdr sleeper ")
+        .unwrap_or_else(|| panic!("not a sleeper: {line}"));
+    let inner = &quoted[1..quoted.len() - 1];
+    serde_json::from_str(&inner.replace(r"'\''", "'")).unwrap()
+}
+
+#[test]
+fn an_idle_agent_sleeps_in_its_terminal_and_wakes_there() {
+    let env = Env::new();
+    let sleeper = herdr_terminal(&env, "claude\0--model\0opus\0");
+    let h = env.home();
+    next_is_a_sleeper(&env, sleeper);
+
+    // Never in a turn, waiting for a person, with sub-agents at work, or
+    // when waking would start a new conversation.
+    fs::write(h.join("hc/status"), "working").unwrap();
+    let err = env.fails(&["herdr", "sleep", "t7"]);
+    assert!(err.contains("middle of a turn"), "{err}");
+    fs::write(h.join("hc/status"), "blocked").unwrap();
+    let err = env.fails(&["herdr", "sleep", "t7"]);
+    assert!(err.contains("waiting for an answer"), "{err}");
+    fs::write(h.join("hc/status"), "idle").unwrap();
+    fs::write(
+        h.join("hc/ls"),
+        r#"{"terminals":[{"address":"t8","parent":"t7","state":"live","status":"working"}]}"#,
+    )
+    .unwrap();
+    let err = env.fails(&["herdr", "sleep", "t7"]);
+    assert!(err.contains("a sub-agent still working: t8"), "{err}");
+    fs::remove_file(h.join("hc/ls")).unwrap();
+    let old: u32 = fs::read_to_string(h.join("hc/pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let note = h.join(format!(".claude/sessions/{old}.json"));
+    let kept = fs::read(&note).unwrap();
+    fs::remove_file(&note).unwrap();
+    let err = env.fails(&["herdr", "sleep", "t7"]);
+    assert!(err.contains("cannot tell which conversation"), "{err}");
+    fs::write(&note, kept).unwrap();
+    assert!(!h.join("hc/log").exists(), "a refusal touched the terminal");
+
+    let done: Value = serde_json::from_str(&env.ok(&["herdr", "sleep", "t7", "--json"])).unwrap();
+    assert_eq!(done["asleep"], true, "{done}");
+    assert_eq!(done["session"], SESSION);
+    assert_eq!(done["label"], "cswap.asleep");
+    let line = done["line"].as_str().unwrap();
+    // Stopped as a restart stops it, then the sleeper typed in its place.
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "keys t7 ctrl+c",
+            "keys t7 ctrl+c",
+            &format!("send t7 {line}")
+        ]
+    );
+    let held = held_by(line);
+    assert_eq!(held["account"], "claude-0");
+    assert_eq!(held["session"], SESSION);
+    assert_eq!(held["resume"], serde_json::json!(["--resume", SESSION]));
+    assert_eq!(held["options"], serde_json::json!(["--model", "opus"]));
+    assert_eq!(held["asleep"], true);
+    fs::remove_dir_all(h.join("proc").join(old.to_string())).unwrap();
+
+    // Listed asleep, saved asleep, and not moved while asleep.
+    let all: Value = serde_json::from_str(&env.ok(&["herdr", "ls", "--json"])).unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all[0]["terminal"], "t7");
+    assert_eq!(all[0]["asleep"], true);
+    assert_eq!(all[0]["name"], "root");
+    assert!(env.ok(&["herdr", "ls"]).contains("asleep"));
+    let saved: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
+    assert_eq!(saved["terminals"][0]["asleep"], true, "{saved}");
+    assert_eq!(saved["terminals"][0]["session"], SESSION);
+    for args in [
+        vec!["herdr", "info", "t7"],
+        vec!["herdr", "restart", "t7"],
+        vec!["herdr", "sleep", "t7"],
+    ] {
+        let err = env.fails(&args);
+        assert!(err.contains("t7 is asleep"), "{err}");
+    }
+
+    // Woken from outside: Enter in the sleeper, then the agent runs there.
+    let woke = orphan();
+    let dir = h.join("proc").join(woke.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("comm"), "claude\n").unwrap();
+    fs::write(dir.join("environ"), "HC_TERMINAL_ID=t7\0").unwrap();
+    fs::write(dir.join("cmdline"), "claude\0").unwrap();
+    fs::write(h.join("hc/pid"), sleeper.to_string()).unwrap();
+    fs::write(h.join("hc/next"), woke.to_string()).unwrap();
+    let up: Value = serde_json::from_str(&env.ok(&["herdr", "wake", "t7", "--json"])).unwrap();
+    assert_eq!(up["started"], true, "{up}");
+    assert_eq!(up["resumed"], true);
+    assert_eq!(up["account"], "root");
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert_eq!(log.lines().last(), Some("keys t7 enter"));
+    let err = env.fails(&["herdr", "wake", "t7"]);
+    assert!(err.contains("t7 is not asleep"), "{err}");
+
+    let _ = Command::new("kill").arg(woke.to_string()).status();
+}
+
+/// After a stop of herdr, the saved agents can come back asleep.
+#[test]
+fn a_restore_brings_the_saved_agents_back_asleep() {
+    let env = Env::new();
+    let sleeper = herdr_terminal(&env, "claude\0--model\0opus\0");
+    let h = env.home();
+    next_is_a_sleeper(&env, sleeper);
+
+    let policy: Value =
+        serde_json::from_str(&env.ok(&["herdr", "sleep-policy", "--json"])).unwrap();
+    assert_eq!(
+        policy,
+        serde_json::json!({"auto_sleep_minutes": 30, "restore_asleep": true, "label": "cswap.asleep"})
+    );
+    let saved: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
+    assert_eq!(saved["sleep"], policy);
+    assert_eq!(saved["terminals"][0]["asleep"], false);
+
+    // The stop: the agent ends, and its kept terminal is a shell again.
+    let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+    let _ = Command::new("kill").arg(old.trim()).status();
+    while Command::new("kill")
+        .args(["-0", old.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    fs::remove_dir_all(h.join("proc").join(old.trim())).unwrap();
+    fs::write(h.join("hc/uptime"), "0").unwrap();
+
+    let plan: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--asleep", "--dry-run", "--json"]))
+            .unwrap();
+    let row = &plan["terminals"][0];
+    assert_eq!(row["did"], "typed");
+    assert_eq!(row["asleep"], true);
+    assert_eq!(held_by(row["line"].as_str().unwrap())["session"], SESSION);
+    // By hand it is still the agent itself.
+    assert!(row["manual"]
+        .as_str()
+        .unwrap()
+        .contains("cswap claude --cswap=root"));
+
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--asleep", "--json"])).unwrap();
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["terminals"][0]["started"], true);
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines[0], "keys t7 ctrl+c");
+    assert!(
+        lines[1].starts_with("send t7 cswap herdr sleeper '"),
+        "{log}"
+    );
+    // What runs now is saved: the agent, asleep, so an automatic save does
+    // not wait for it to come back.
+    let now: Value = serde_json::from_str(
+        &fs::read_to_string(env.cswap_home().join("herdr-saved.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(now["terminals"][0]["asleep"], true, "{now}");
+    let auto: Value =
+        serde_json::from_str(&env.ok(&["herdr", "save", "--auto", "--json"])).unwrap();
+    assert_eq!(auto["pending"], false, "{auto}");
+
+    // A terminal that is gone gets a sleeper of its own.
+    fs::write(h.join("hc/gone"), "").unwrap();
+    let plan: Value = serde_json::from_str(&env.ok(&[
+        "herdr",
+        "restore",
+        "--previous",
+        "--asleep",
+        "--dry-run",
+        "--json",
+    ]))
+    .unwrap();
+    let line = plan["terminals"][0]["line"].as_str().unwrap();
+    assert!(line.starts_with("hc run --bg --json"), "{line}");
+    assert!(line.contains(" cswap herdr sleeper '"), "{line}");
+
+    let _ = Command::new("kill").arg(sleeper.to_string()).status();
 }
 
 /// Text that reached the shell before the launch, such as a report with an
