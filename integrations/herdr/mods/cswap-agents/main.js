@@ -2651,7 +2651,9 @@ export default class Agents extends View {
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      // A row always leads with the agent's own name. Pinned and priority rows add their space after it, dimmed.
+      const name = more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const where = full ? a.space_name : null;
       const rowMachine = spaceByIdNow.get(a.space)?.machine ?? termMachine(a.address);
       const rowDragMeta = {
         tab: a.tab,
@@ -2709,8 +2711,8 @@ export default class Agents extends View {
               cx.notify();
             })).child(pic)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-          .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`)))
+          .child(div().min_w(0).max_w(where ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
+          .when(Boolean(where), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${where}`)))
           // A switch or a restart under way, in words; the status column turns meanwhile.
           .when(this.switching.has(a.address), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(this.switching.get(a.address)))))
         // Under a machine heading the machine goes without saying.
