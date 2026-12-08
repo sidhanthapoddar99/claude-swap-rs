@@ -15,8 +15,14 @@
     "mods/cswap-chrome/mod.json",
     "mods/cswap-new-menu/main.js",
     "mods/cswap-new-menu/mod.json",
+    "mods/cswap-pane/bar.js",
+    "mods/cswap-pane/center-peek.svg",
+    "mods/cswap-pane/drop.js",
+    "mods/cswap-pane/full-page.svg",
     "mods/cswap-pane/main.js",
     "mods/cswap-pane/mod.json",
+    "mods/cswap-pane/side-peek.svg",
+    "mods/cswap-pane/views.js",
     "mods/cswap-tabs/main.js",
     "mods/cswap-tabs/mod.json"
   ]

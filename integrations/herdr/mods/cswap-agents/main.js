@@ -953,8 +953,9 @@ export default class Agents extends View {
       .child(item("close-agent-tree", "Close agent tree…", 8, cx => this.requestCloseAgentTree(cx)));
   }
 
+  // A row without a pane opens the way its agent opens (cswap views, below).
   peek(addr) {
-    run("terminal.peek", { terminal: addr });
+    openView(addr);
   }
 
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
@@ -1013,8 +1014,9 @@ export default class Agents extends View {
       .opacity(0.45)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover).opacity(0.8))
-      .tooltip("Hidden: it keeps running. Right-click to unhide.")
+      .tooltip("Hidden: it keeps running. Click to open it.")
       .on_click((e, cx) => { if (!this.pick(k.address, e, cx)) this.peek(k.address); })
+      .on_mouse_down("left", (e) => viewPress(k.address, e))
       .on_mouse_down("right", (_e, cx) => this.openAgentMenu(k.address, cx))
       .child(pic ?? div().size(16).flex_none())
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(named && where ? `${where} \u00b7 ${name}` : name))
@@ -1041,12 +1043,13 @@ export default class Agents extends View {
       .when(on, (el) => el.bg(t.raised))
       .when(picked, (el) => el.bg(t.selected))
       .hover((s) => s.bg(t.hover))
-      // One with a pane of its own (opened as a tab, or beside a pane) is shown there; one without is peeked at.
+      // One with a pane of its own (opened as a tab, or beside a pane) is shown there; one without opens by its view mode.
       .on_click((e, cx) => {
         if (this.pick(k.address, e, cx)) return;
         const pane = this.paneOf?.get(k.address);
         pane ? run("pane.focus", { pane }) : this.peek(k.address);
       })
+      .on_mouse_down("left", (e) => viewPress(k.address, e))
       .on_mouse_down("right", (_e, cx) => this.openAgentMenu(k.address, cx))
       .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
@@ -1383,6 +1386,7 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click((e, cx) => { if (!this.pick(a.address, e, cx)) run("pane.focus", { pane: a.pane }); })
+        .on_mouse_down("left", (e) => viewPress(a.address, e))
         .on_mouse_down("right", (_e, cx) => this.openAgentMenu(a.address, cx))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
@@ -1464,6 +1468,9 @@ export default class Agents extends View {
         : v_flex().id(`group-${g.id}`).flex_none().children([header(g), ...(this.folded.has(g.id) ? [] : body(g))]));
 
     return v_flex()
+      .id("ag-root")
+      .on_window_mouse_move((e) => viewDragMove(e))
+      .on_window_mouse_up("left", () => viewDragEnd())
       .size_full()
       .min_h(0)
       .bg(t.chrome)
@@ -1546,4 +1553,42 @@ export default class Agents extends View {
         ),
       );
   }
+}
+
+// ---- cswap views (drag to split, open by view mode) -------------------------
+// Kept apart from the list on purpose. The pane headers (cswap-pane) hold the
+// drop overlay, the view modes and the arranged splits; this list only starts
+// a drag and hands over a click.
+
+// A left press on a row, until it turns into a drag or ends.
+let VIEW_PRESS = null;
+// How far the pointer moves (window px) before a press is a drag.
+const VIEW_DRAG = 6;
+
+function viewPress(address, e) {
+  VIEW_PRESS = { address, x: e.position.x, y: e.position.y, open: false };
+}
+
+// Past the threshold, open the drop overlay over the whole window: it shows
+// where the agent will go and places it on release.
+function viewDragMove(e) {
+  const press = VIEW_PRESS;
+  if (!press || press.open) return;
+  if (e.pressed_button !== "left") { VIEW_PRESS = null; return; }
+  if (Math.hypot(e.position.x - press.x, e.position.y - press.y) < VIEW_DRAG) return;
+  press.open = true;
+  openOverlay({ mod: "cswap-pane", kind: "window", frame: "none", key: "cswap-drop", at: { x: 0, y: 0 }, width: 1, height: 1, props: { drop: press.address } });
+}
+
+function viewDragEnd() {
+  VIEW_PRESS = null;
+}
+
+// A row without a pane: a pane header opens it the way its agent opens (side
+// peek, center peek, full page, or back into its split). With no pane shown
+// there is no header to ask, so it is peeked at as before.
+function openView(address) {
+  const tab = focused()?.tab;
+  if (tab && panes().some(p => p.tab === tab)) setShared("cswap.views.open", { terminal: address, id: Date.now() });
+  else run("terminal.peek", { terminal: address });
 }
