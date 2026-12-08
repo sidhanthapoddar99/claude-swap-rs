@@ -14,6 +14,11 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
   activity and streaks.
 - `cswap usage scan` rebuilds the local ledger. `cswap usage prices update`
   updates list prices. `cswap herdr save` records where each conversation ran.
+- The dashboard's Analytics page is rebuilt with five tabs: Overview,
+  Resets, Tokens, Spaces and Activity. It shows how much of each account's
+  week went before the reset, and this computer's tokens and API list value
+  by model, account, agent, herdr space and project folder, with a 12-month
+  heatmap. It reads the logs in the background. Unpriced models show `?`.
 
 ## 1.10.0
 

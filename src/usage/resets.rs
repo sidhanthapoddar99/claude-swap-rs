@@ -59,7 +59,9 @@ struct Observation<'a> {
     weekly_reset: Option<DateTime<Utc>>,
 }
 
-fn identity(id: &WindowId) -> WindowId {
+/// The quota pool a window belongs to, the same while Antigravity moves its
+/// headline between groups.
+pub(crate) fn identity(id: &WindowId) -> WindowId {
     let mut id = id.clone();
     // Antigravity promotes the fullest group to the headline kind. The
     // underlying quota pool keeps the same label and length as it moves.
@@ -163,7 +165,7 @@ pub fn detect(samples: &[Sample]) -> Vec<Reset> {
     summarize(samples, None).0
 }
 
-pub(super) fn summarize(
+pub(crate) fn summarize(
     samples: &[Sample],
     settings: Option<&Settings>,
 ) -> (Vec<Reset>, Vec<Cycle>) {

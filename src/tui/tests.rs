@@ -14,12 +14,12 @@ use crate::harness::Harness;
 use crate::store::Registry;
 use crate::testutil::Sandbox;
 
-fn app() -> (App, mpsc::Receiver<Msg>) {
+pub(crate) fn app() -> (App, mpsc::Receiver<Msg>) {
     let (tx, rx) = mpsc::channel();
     (App::new(tx).unwrap(), rx)
 }
 
-fn screen(app: &mut App, w: u16, h: u16) -> String {
+pub(crate) fn screen(app: &mut App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| ui::draw(f, app)).unwrap();
     let buf = term.backend().buffer().clone();
@@ -57,7 +57,7 @@ fn the_dashboard_opens_with_healthy_accounts_when_one_file_is_corrupt() {
     assert!(text.contains("work"), "{text}");
 }
 
-fn key(app: &mut App, code: KeyCode) {
+pub(crate) fn key(app: &mut App, code: KeyCode) {
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
@@ -69,7 +69,7 @@ fn type_text(app: &mut App, text: &str) {
 
 /// Print every page when `CSWAP_SHOW=1`, to look at the layout by eye:
 /// `CSWAP_SHOW=1 cargo test every_page -- --nocapture`.
-fn show(name: &str, text: &str) {
+pub(crate) fn show(name: &str, text: &str) {
     if std::env::var_os("CSWAP_SHOW").is_some() {
         println!("──── {name}\n{text}");
     }
@@ -224,19 +224,12 @@ fn antigravity_analytics_keeps_the_same_quota_when_the_headline_changes() {
 
     let (mut app, _rx) = app();
     app.dispatch(Action::Go(Page::Analytics));
-    let samples = &app.history[&agy.key()];
-    assert_eq!(
-        samples.iter().map(|s| s.week).collect::<Vec<_>>(),
-        [Some(40.0), Some(41.0)]
-    );
-    assert!(samples
-        .iter()
-        .all(|s| s.quota_group.as_deref() == Some("Gemini") && s.week_reset == Some(reset)));
-    assert_eq!(crate::history::burn_per_day(samples, 24, now), Some(2.0));
+    // The row follows Gemini's week, the group auto-pick uses, even though
+    // Claude & GPT is fuller now.
     let screen = screen(&mut app, 132, 40);
     let row = screen
         .lines()
-        .find(|line| line.contains("agy-work") && line.contains("2.0%"))
+        .find(|line| line.contains("agy-work"))
         .unwrap();
     assert!(row.contains("41%") && !row.contains("97%"), "{screen}");
     assert!(
@@ -323,7 +316,10 @@ fn every_page_draws_at_both_sizes_and_shows_its_content() {
             Page::Instructions,
             &["Main file", "not set up", "Claude Code", "No main file yet"],
         ),
-        (Page::Analytics, &["Burn rate", "PER DAY", "AT RESET"]),
+        (
+            Page::Analytics,
+            &["Overview", "Tokens", "This computer", "AT RESET", "LAST 4"],
+        ),
         (Page::Health, &["Checks"]),
         (
             Page::Integrations,

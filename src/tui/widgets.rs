@@ -71,15 +71,6 @@ pub fn pct_span<'a>(t: &Theme, pct: f64) -> Span<'a> {
     )
 }
 
-/// An eight-level sparkline of `values` (0–100), one cell per value.
-pub fn spark(values: &[f64]) -> String {
-    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    values
-        .iter()
-        .map(|v| LEVELS[((v.clamp(0.0, 100.0) / 100.0 * 7.0).round() as usize).min(7)])
-        .collect()
-}
-
 // --------------------------------------------------------------------- cards
 
 /// A rounded panel with a title. Returns the area inside it.
@@ -347,11 +338,5 @@ mod tests {
         assert!(matches!(hits.at(3, 2), Some(Action::RefreshAll)));
         assert!(matches!(hits.at(0, 0), Some(Action::Back)));
         assert!(hits.at(20, 20).is_none());
-    }
-
-    #[test]
-    fn sparkline_has_one_cell_per_value() {
-        assert_eq!(spark(&[0.0, 50.0, 100.0]).chars().count(), 3);
-        assert_eq!(spark(&[100.0]), "█");
     }
 }

@@ -514,12 +514,6 @@ mod tests {
             last_background(std::slice::from_ref(&account)).unwrap(),
             (Some(snap.fetched_at), 0)
         );
-        assert_eq!(
-            history::for_snapshot(&account.key(), Some(&snap))
-                .unwrap()
-                .len(),
-            1
-        );
         let path = account_dir(&account.key())
             .unwrap()
             .join(format!("{}.jsonl", snap.fetched_at.date_naive()));

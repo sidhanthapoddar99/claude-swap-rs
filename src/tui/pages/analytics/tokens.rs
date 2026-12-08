@@ -1,0 +1,677 @@
+//! Tokens: this computer's tokens a day as stacked bars, split by model,
+//! account, agent or herdr space. The arrows pick a bar; the panel beside
+//! the chart (under it on a narrow screen) lists that day's groups with their
+//! tokens and value. Over 90 days a bar is a week.
+
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+
+use super::data::{self, Data, Group, GroupBy, Range, Sum, Usage};
+use super::fmt;
+use crate::tui::app::{Action, App};
+use crate::tui::pages::head;
+use crate::tui::widgets::{self, card, fit, fit_right, Hits};
+
+/// How many groups get a colour of their own; the rest are "other".
+const TOP: usize = 5;
+/// The panel's width beside the chart, and the narrowest the page can be
+/// for it to sit there.
+const PANEL_W: u16 = 28;
+const SIDE_MIN: u16 = 88;
+/// The y axis: a number and a space.
+const AXIS: u16 = 5;
+
+/// The groups with a colour of their own, in order, and the colour of each.
+struct Series {
+    keys: Vec<String>,
+    colors: Vec<Color>,
+}
+
+impl Series {
+    fn new(app: &App, by: GroupBy, top: &[Group]) -> Series {
+        let t = &app.theme;
+        let keys: Vec<String> = top.iter().take(TOP).map(|(k, _)| k.clone()).collect();
+        let colors = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| match (by, fmt::harness(k)) {
+                // An agent keeps its own colour everywhere.
+                (GroupBy::Agent, Some(h)) => t.harness(h),
+                _ => t.series(i),
+            })
+            .collect();
+        Series { keys, colors }
+    }
+
+    /// The colour of a group, or the faint one for "other".
+    fn color(&self, app: &App, key: &str) -> Color {
+        self.keys
+            .iter()
+            .position(|k| k == key)
+            .map_or(app.theme.faint(), |i| self.colors[i])
+    }
+
+    /// A slot's tokens split into the coloured groups, "other" last.
+    fn split(&self, groups: &[Group]) -> Vec<u64> {
+        let mut out = vec![0; self.keys.len() + 1];
+        for (k, s) in groups {
+            match self.keys.iter().position(|x| x == k) {
+                Some(i) => out[i] += s.tokens,
+                None => out[self.keys.len()] += s.tokens,
+            }
+        }
+        out
+    }
+}
+
+/// A round number at or above `v`, for the top of the axis.
+fn nice(v: u64) -> u64 {
+    if v == 0 {
+        return 1;
+    }
+    let mag = 10f64.powi((v as f64).log10().floor() as i32);
+    for step in [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0] {
+        let top = step * mag;
+        if top >= v as f64 {
+            return top as u64;
+        }
+    }
+    (10.0 * mag) as u64
+}
+
+/// Width of a bar and of the gap after it, for `n` bars in `w` cells.
+fn bar_widths(n: usize, w: u16) -> (u16, u16) {
+    // The last bar needs no gap after it.
+    let slot = ((w as usize + 1) / n.max(1)).max(1) as u16;
+    match slot {
+        0..=1 => (1, 0),
+        2 => (1, 1),
+        3..=5 => (slot - 1, 1),
+        _ => ((slot - 2).min(8), slot - (slot - 2).min(8)),
+    }
+}
+
+pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
+    let state = &app.analytics;
+    // The choices first: they work before anything is loaded.
+    let ranges: Vec<&str> = Range::ALL.iter().map(|r| r.word()).collect();
+    let used = super::choices(
+        f,
+        (area.x + 1, area.y),
+        app,
+        hits,
+        "r",
+        &ranges,
+        Range::ALL
+            .iter()
+            .position(|r| *r == state.range)
+            .unwrap_or(0),
+        Action::AnalyticsRange,
+    );
+    let words: Vec<&str> = GroupBy::ALL.iter().map(|g| g.word()).collect();
+    super::choices(
+        f,
+        (area.x + 1 + used + 4, area.y),
+        app,
+        hits,
+        "g",
+        &words,
+        GroupBy::ALL
+            .iter()
+            .position(|g| *g == state.group)
+            .unwrap_or(0),
+        Action::AnalyticsGroup,
+    );
+    let body = Rect::new(
+        area.x,
+        area.y + 2,
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    let Some(usage) = super::usage_or_say(f, body, app) else {
+        return;
+    };
+    let Some(d) = &state.data else { return };
+    draw_loaded(f, body, app, hits, d, usage);
+}
+
+fn draw_loaded(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, usage: &Usage) {
+    let t = &app.theme;
+    let state = &app.analytics;
+    let (range, by) = (state.range, state.group);
+    let (from, to) = range.bounds(d.today);
+    let in_range = |e: &crate::usage::ledger::Entry| data::days(e, from, to);
+    let total = data::sum(&usage.entries, in_range);
+    let top = data::groups(&usage.entries, by, in_range);
+    let series = Series::new(app, by, &top);
+    // A short screen keeps the chart and drops the extras around it.
+    let roomy = area.height >= 18;
+
+    // The totals over the chart.
+    let money = match total.dollars() {
+        Some(v) => Span::styled(
+            fmt::dollars(Some(v)),
+            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+        ),
+        None => Span::styled("? value", t.s(t.warn()).add_modifier(Modifier::BOLD)),
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::raw(" "),
+        Span::styled(format!("{} tokens", fmt::tokens(total.tokens)), t.s_bold()),
+        Span::styled("  ·  ", t.s_faint()),
+        money,
+        Span::styled(format!("   {}", fmt::days(from, to)), t.s_dim()),
+    ])];
+    if roomy {
+        let x = total.detail;
+        let write = x.cache_write_5m
+            + x.cache_write_1h
+            + x.cache_write_30m
+            + x.cache_write_12h
+            + x.cache_write_unspecified;
+        let mut detail = format!(
+            " {} input · {} output · {} cache read · {} cache write",
+            fmt::tokens(x.input),
+            fmt::tokens(x.output),
+            fmt::tokens(x.cache_read),
+            fmt::tokens(write)
+        );
+        match usage.skipped {
+            0 => {}
+            1 => detail.push_str(" · 1 log line unread"),
+            n => detail.push_str(&format!(" · {n} log lines unread")),
+        }
+        lines.push(Line::from(Span::styled(
+            widgets::truncate(&detail, area.width as usize),
+            t.s_dim(),
+        )));
+    }
+    if let Some(line) = fmt::unpriced_line(t, &total, area.width as usize - 1) {
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(line.spans);
+        lines.push(Line::from(spans));
+    }
+    let head_h = lines.len() as u16 + u16::from(roomy);
+    f.render_widget(
+        Paragraph::new(lines),
+        Rect::new(area.x, area.y, area.width, head_h),
+    );
+    let mut rest = Rect::new(
+        area.x,
+        area.y + head_h,
+        area.width,
+        area.height.saturating_sub(head_h),
+    );
+
+    // Every bar's groups, oldest first.
+    let n = range.slots();
+    let slots: Vec<Vec<Group>> = (0..n)
+        .map(|i| {
+            let (a, b) = range.slot(d.today, i);
+            data::groups(&usage.entries, by, |e| data::days(e, a, b))
+        })
+        .collect();
+    let picked = n - 1 - state.pick.min(n - 1);
+    let days = range.slot(d.today, picked);
+
+    // The picked bar's groups: beside the chart, or in a strip under it.
+    if rest.width >= SIDE_MIN {
+        let panel = Rect::new(rest.x + rest.width - PANEL_W, rest.y, PANEL_W, rest.height);
+        rest.width -= PANEL_W + 1;
+        side_panel(f, panel, app, &series, &slots[picked], days);
+        chart(f, rest, app, hits, &series, &slots, picked, d, true);
+    } else {
+        let per_line = (rest.width as usize / STRIP_ITEM).max(1);
+        let lines = slots[picked].len().div_ceil(per_line).clamp(1, 3) as u16;
+        let strip_h = 1 + lines;
+        rest.height = rest.height.saturating_sub(strip_h + 1);
+        let strip = Rect::new(rest.x, rest.y + rest.height + 1, rest.width, strip_h);
+        chart(f, rest, app, hits, &series, &slots, picked, d, roomy);
+        under_panel(f, strip, app, &series, &slots[picked], days);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chart(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut Hits,
+    series: &Series,
+    slots: &[Vec<Group>],
+    picked: usize,
+    d: &Data,
+    legend: bool,
+) {
+    let t = &app.theme;
+    let state = &app.analytics;
+    // Rows: room for a label, the bars, the floor, the dates, the legend.
+    let fixed = 3 + u16::from(legend);
+    if area.height < fixed + 3 || area.width < AXIS + 10 {
+        return;
+    }
+    let bars_h = area.height - fixed;
+    let n = slots.len();
+    let plot_w = area.width - AXIS;
+    let (bw, gap) = bar_widths(n, plot_w);
+    let used_w = n as u16 * (bw + gap) - gap;
+    let x0 = area.x + AXIS + plot_w.saturating_sub(used_w) / 2;
+    let totals: Vec<u64> = slots
+        .iter()
+        .map(|g| g.iter().map(|(_, s)| s.tokens).sum())
+        .collect();
+    let top = nice(totals.iter().copied().max().unwrap_or(0));
+    let floor = area.y + 1 + bars_h;
+
+    // The axis: the top, the middle and zero.
+    let axis = |v: u64| Span::styled(fit_right(&fmt::tokens(v), AXIS as usize - 1), t.s_faint());
+    for (y, v) in [
+        (area.y + 1, top),
+        (area.y + 1 + bars_h / 2, top / 2),
+        (floor, 0),
+    ] {
+        f.render_widget(Paragraph::new(axis(v)), Rect::new(area.x, y, AXIS - 1, 1));
+    }
+    let buf = f.buffer_mut();
+    buf.set_string(
+        area.x + AXIS,
+        floor,
+        "─".repeat(plot_w as usize),
+        t.s_faint(),
+    );
+
+    // Wide bars carry their totals; narrow ones only the picked bar's, in
+    // the free row at the top.
+    let every = bw >= 4;
+    for (i, groups) in slots.iter().enumerate() {
+        let x = x0 + i as u16 * (bw + gap);
+        let parts = series.split(groups);
+        let total = totals[i];
+        let h8 = ((total as f64 / top as f64) * bars_h as f64 * 8.0).round() as u64;
+        // Where each group ends, in eighths of a cell from the floor.
+        let mut ends = Vec::with_capacity(parts.len());
+        let mut acc = 0u64;
+        for p in &parts {
+            acc += p;
+            ends.push((acc * h8).checked_div(total).unwrap_or(0));
+        }
+        let color_at = |e: u64| {
+            let j = ends
+                .iter()
+                .position(|end| *end > e)
+                .unwrap_or(parts.len() - 1);
+            if j < series.keys.len() {
+                series.colors[j]
+            } else {
+                t.faint()
+            }
+        };
+        for r in 0..bars_h as u64 {
+            let lo = r * 8;
+            if h8 <= lo {
+                break;
+            }
+            let (glyph, color) = if h8 >= lo + 8 {
+                ("█", color_at(lo + 4))
+            } else {
+                let k = (h8 - lo) as usize;
+                (["", "▁", "▂", "▃", "▄", "▅", "▆", "▇"][k], color_at(h8 - 1))
+            };
+            for dx in 0..bw {
+                if let Some(cell) = buf.cell_mut((x + dx, floor - 1 - r as u16)) {
+                    cell.set_symbol(glyph).set_fg(color);
+                }
+            }
+        }
+        // The smallest day still shows on the floor.
+        if total > 0 && h8 == 0 {
+            for dx in 0..bw {
+                if let Some(cell) = buf.cell_mut((x + dx, floor - 1)) {
+                    cell.set_symbol("▁").set_fg(color_at(0));
+                }
+            }
+        }
+        let is_pick = i == picked;
+        if is_pick || (every && total > 0) {
+            let label = fmt::tokens(total);
+            let lw = widgets::width(&label) as u16;
+            let painted = h8.div_ceil(8) as u16;
+            let ly = if every {
+                floor - 1 - painted.min(bars_h)
+            } else {
+                area.y
+            };
+            let lx = (x + bw / 2 + 1)
+                .saturating_sub(lw.div_ceil(2))
+                .clamp(area.x + AXIS, (area.x + area.width).saturating_sub(lw));
+            let style = if is_pick {
+                t.s_accent().add_modifier(Modifier::BOLD)
+            } else {
+                t.s_dim()
+            };
+            buf.set_string(lx, ly, &label, style);
+        }
+        if is_pick {
+            buf.set_string(x + bw / 2, floor, "▲", t.s_accent());
+        }
+        hits.add(
+            Rect::new(x, area.y, bw + gap, bars_h + 3),
+            Action::AnalyticsPick(n - 1 - i),
+        );
+    }
+
+    // The dates under the floor: the picked one first, then as many others
+    // as fit without touching, newest first so today keeps its label.
+    let label = |i: usize| {
+        let (a, _) = state.range.slot(d.today, i);
+        if state.range == Range::Week {
+            a.format("%a %-d").to_string()
+        } else {
+            fmt::day(a)
+        }
+    };
+    let mut taken: Vec<(u16, u16)> = Vec::new();
+    let mut place = |i: usize| -> Option<(u16, String)> {
+        let text = label(i);
+        let w = widgets::width(&text) as u16;
+        let mid = x0 + i as u16 * (bw + gap) + bw / 2;
+        let lx = (mid + 1)
+            .saturating_sub(w.div_ceil(2))
+            .clamp(area.x + AXIS, (area.x + area.width).saturating_sub(w));
+        let span = (lx.saturating_sub(1), lx + w + 1);
+        if taken.iter().any(|(a, b)| span.0 < *b && *a < span.1) {
+            return None;
+        }
+        taken.push(span);
+        Some((lx, text))
+    };
+    let mut labels = Vec::new();
+    if let Some(l) = place(picked) {
+        labels.push((l, true));
+    }
+    for i in (0..n).rev().filter(|i| *i != picked) {
+        if let Some(l) = place(i) {
+            labels.push((l, false));
+        }
+    }
+    let buf = f.buffer_mut();
+    for ((lx, text), lit) in labels {
+        let style = if lit {
+            t.s_accent().add_modifier(Modifier::BOLD)
+        } else {
+            t.s_faint()
+        };
+        buf.set_string(lx, floor + 1, text, style);
+    }
+
+    if legend {
+        legend_line(
+            f,
+            Rect::new(area.x, floor + 2, area.width, 1),
+            app,
+            series,
+            slots,
+        );
+    }
+}
+
+/// Each colour's share of the whole range, under the chart.
+fn legend_line(f: &mut Frame, area: Rect, app: &App, series: &Series, slots: &[Vec<Group>]) {
+    let t = &app.theme;
+    let all: u64 = slots.iter().flatten().map(|(_, s)| s.tokens).sum();
+    let share = |key: &str| -> u64 {
+        slots
+            .iter()
+            .flatten()
+            .filter(|(g, _)| g == key)
+            .map(|(_, s)| s.tokens)
+            .sum()
+    };
+    let mut items: Vec<(Option<&str>, u64)> = series
+        .keys
+        .iter()
+        .map(|k| (Some(k.as_str()), share(k)))
+        .collect();
+    let other = all.saturating_sub(items.iter().map(|(_, v)| v).sum());
+    if other > 0 {
+        items.push((None, other));
+    }
+    let mut spans = vec![Span::raw(" ".repeat(AXIS as usize))];
+    let mut used = AXIS as usize;
+    for (key, v) in items {
+        let (name, color) = match key {
+            Some(k) => (
+                fmt::label(app, app.analytics.group, k),
+                series.color(app, k),
+            ),
+            None => ("other".to_string(), t.faint()),
+        };
+        let pct = v as f64 / all.max(1) as f64 * 100.0;
+        let name = widgets::truncate(&name, 20);
+        let piece = vec![
+            fmt::dot(color),
+            Span::styled(name, t.s_text()),
+            Span::styled(format!(" {pct:.0}%   "), t.s_dim()),
+        ];
+        let w = widgets::line_width(&Line::from(piece.clone()));
+        if used + w > area.width as usize + 3 {
+            break;
+        }
+        used += w;
+        spans.extend(piece);
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The picked bar's title: a weekday, or the run of days.
+fn pick_title((from, to): (chrono::NaiveDate, chrono::NaiveDate)) -> String {
+    if from == to {
+        fmt::weekday(from)
+    } else {
+        fmt::days(from, to)
+    }
+}
+
+/// The picked bar's tokens and value, in bold.
+fn pick_sum(app: &App, groups: &[Group]) -> (Sum, Vec<Span<'static>>) {
+    let t = &app.theme;
+    let mut sum = Sum::default();
+    for (_, s) in groups {
+        sum.merge(s);
+    }
+    let spans = vec![
+        Span::styled(format!("{} tokens", fmt::tokens(sum.tokens)), t.s_bold()),
+        Span::styled("  ·  ", t.s_faint()),
+        match sum.dollars() {
+            Some(v) => Span::styled(
+                fmt::dollars(Some(v)),
+                t.s_accent().add_modifier(Modifier::BOLD),
+            ),
+            None => Span::styled("? value", t.s(t.warn())),
+        },
+    ];
+    (sum, spans)
+}
+
+/// The picked bar's groups in a card beside the chart: the name on its own
+/// line when the names are long, then the tokens and the value.
+fn side_panel(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    series: &Series,
+    groups: &[Group],
+    days: (chrono::NaiveDate, chrono::NaiveDate),
+) {
+    let t = &app.theme;
+    if area.height < 3 {
+        return;
+    }
+    let inner = card(f, area, &pick_title(days), t, Some(t.accent()));
+    let w = inner.width as usize;
+    let (sum, head_spans) = pick_sum(app, groups);
+    if sum.tokens == 0 {
+        let text = format!("Nothing used on {}.", pick_title(days));
+        f.render_widget(Paragraph::new(Span::styled(text, t.s_dim())), inner);
+        return;
+    }
+    let mut lines = vec![Line::from(head_spans), Line::default()];
+    let (tok, usd) = (6, 8);
+    let w = w.max(tok + 1 + usd + 4);
+    let group = app.analytics.group;
+    let names: Vec<String> = groups
+        .iter()
+        .map(|(k, _)| fmt::label(app, group, k))
+        .collect();
+    let one_line_w = w.saturating_sub(2 + tok + 1 + usd);
+    let one_line = names.iter().all(|n| widgets::width(n) <= one_line_w);
+    let numbers = |s: &Sum| {
+        vec![
+            fmt::tokens_cell(t, s.tokens, tok),
+            Span::raw(" "),
+            fmt::money(t, s, usd),
+        ]
+    };
+    lines.push(Line::from(vec![
+        head(t, &group.word().to_uppercase(), w - tok - 1 - usd),
+        head(t, &fit_right("TOKENS", tok), tok + 1),
+        head(t, &fit_right("VALUE", usd), usd),
+    ]));
+    let per = if one_line { 1 } else { 2 };
+    let unpriced = fmt::unpriced_line(t, &sum, w);
+    let room =
+        (inner.height as usize).saturating_sub(lines.len() + usize::from(unpriced.is_some()));
+    let fits = room / per;
+    let shown = if groups.len() > fits {
+        fits.saturating_sub(1)
+    } else {
+        groups.len()
+    };
+    for ((k, s), name) in groups.iter().zip(&names).take(shown) {
+        let dot = fmt::dot(series.color(app, k));
+        if one_line {
+            let mut spans = vec![dot, Span::styled(fit(name, one_line_w), t.s_text())];
+            spans.extend(numbers(s));
+            lines.push(Line::from(spans));
+        } else {
+            lines.push(Line::from(vec![
+                dot,
+                Span::styled(widgets::truncate(name, w - 2), t.s_text()),
+            ]));
+            let mut spans = vec![Span::raw(" ".repeat(w - tok - 1 - usd))];
+            spans.extend(numbers(s));
+            lines.push(Line::from(spans));
+        }
+    }
+    if shown < groups.len() {
+        lines.push(Line::from(Span::styled(
+            format!("  and {} more", groups.len() - shown),
+            t.s_faint(),
+        )));
+    }
+    if let Some(line) = unpriced {
+        lines.push(line);
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The width of one group in the strip under a narrow chart.
+const STRIP_ITEM: usize = 36;
+
+/// The picked bar's groups in a strip under the chart, two or more to a
+/// line, for a screen too narrow for the side panel.
+fn under_panel(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    series: &Series,
+    groups: &[Group],
+    days: (chrono::NaiveDate, chrono::NaiveDate),
+) {
+    let t = &app.theme;
+    if area.height == 0 {
+        return;
+    }
+    let (sum, head_spans) = pick_sum(app, groups);
+    let mut head = vec![
+        Span::styled(" ▲ ", t.s_accent()),
+        Span::styled(
+            format!("{}   ", pick_title(days)),
+            t.s_accent().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if sum.tokens == 0 {
+        head.push(Span::styled("nothing used", t.s_dim()));
+    } else {
+        head.extend(head_spans);
+    }
+    let w = area.width as usize;
+    let per_line = (w / STRIP_ITEM).max(1);
+    let item_w = w / per_line;
+    let lines_room = (area.height as usize).saturating_sub(1);
+    let fits = lines_room * per_line;
+    let shown = if groups.len() > fits {
+        fits.saturating_sub(1)
+    } else {
+        groups.len()
+    };
+    if shown < groups.len() {
+        head.push(Span::styled(
+            format!("   and {} more", groups.len() - shown),
+            t.s_faint(),
+        ));
+    }
+    let mut lines = vec![Line::from(widgets::clip(head, w))];
+    let (tok, usd) = (6, 8);
+    let name_w = item_w.saturating_sub(3 + tok + 1 + usd + 2);
+    for chunk in groups[..shown].chunks(per_line) {
+        let mut spans = Vec::new();
+        for (k, s) in chunk {
+            spans.push(Span::raw(" "));
+            spans.push(fmt::dot(series.color(app, k)));
+            spans.push(Span::styled(
+                fit(&fmt::label(app, app.analytics.group, k), name_w),
+                t.s_text(),
+            ));
+            spans.push(fmt::tokens_cell(t, s.tokens, tok));
+            spans.push(Span::raw(" "));
+            spans.push(fmt::money(t, s, usd));
+            spans.push(Span::raw("  "));
+        }
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_axis_tops_out_at_a_round_number() {
+        assert_eq!(nice(0), 1);
+        assert_eq!(nice(7), 8);
+        assert_eq!(nice(1_234_000), 1_500_000);
+        assert_eq!(nice(1_300_000_000), 1_500_000_000);
+        assert_eq!(nice(900), 1000);
+    }
+
+    #[test]
+    fn bars_always_fit_their_chart() {
+        for n in [7usize, 13, 30] {
+            for w in 30..120u16 {
+                let (bw, gap) = bar_widths(n, w);
+                assert!(bw >= 1);
+                if n as u16 <= w {
+                    assert!(n as u16 * (bw + gap) - gap <= w, "{n} {w}: {bw}+{gap}");
+                }
+                if 2 * n as u16 - 1 <= w {
+                    assert_eq!(gap.min(1), 1, "{n} {w}: room for a gap");
+                }
+            }
+        }
+    }
+}

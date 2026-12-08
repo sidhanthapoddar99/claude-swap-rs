@@ -98,7 +98,9 @@ pub struct Report {
     pub skipped_records: u64,
 }
 
-fn streaks(activity: &[Activity]) -> Streaks {
+/// The current and the longest run of days with any usage. Today, still
+/// empty, does not break the current run.
+pub fn streaks(activity: &[Activity]) -> Streaks {
     let mut consecutive = 0;
     let mut longest = 0;
     for day in activity {

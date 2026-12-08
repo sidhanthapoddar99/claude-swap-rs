@@ -280,3 +280,53 @@ fn refresh(dir: &Path, registry: &Registry, force: bool) -> Result<(Vec<DailyRow
 pub fn scan(dir: &Path, registry: &Registry, force: bool) -> Result<Scan> {
     refresh(dir, registry, force).map(|(_, summary)| summary)
 }
+
+/// One local day of usage for one agent, account, model, folder and herdr
+/// space, the finest grain the ledger keeps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub day: chrono::NaiveDate,
+    pub agent: String,
+    pub account: String,
+    pub model: String,
+    pub project: String,
+    pub space: String,
+    pub totals: Totals,
+}
+
+/// The ledger, brought up to date and returned a row per day and grouping,
+/// with how many records could not be read. The dashboard regroups these.
+pub fn entries(dir: &Path, registry: &Registry) -> Result<(Vec<Entry>, u64)> {
+    let (rows, scan) = refresh(dir, registry, false)?;
+    // Speed is a pricing detail: fold the rows it splits back together.
+    let mut merged = BTreeMap::<_, Amount>::new();
+    for row in rows {
+        let k = row.key;
+        merged
+            .entry((
+                calendar::local_date(k.day),
+                k.agent,
+                k.account,
+                k.model,
+                k.project,
+                k.space,
+            ))
+            .or_default()
+            .add(&row.amount)?;
+    }
+    let entries = merged
+        .into_iter()
+        .map(
+            |((day, agent, account, model, project, space), amount)| Entry {
+                day,
+                agent,
+                account,
+                model,
+                project,
+                space,
+                totals: amount.totals(),
+            },
+        )
+        .collect();
+    Ok((entries, scan.skipped_records))
+}
