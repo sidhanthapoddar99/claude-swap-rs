@@ -77,6 +77,13 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
 - A sleeping terminal carries the herdr label `cswap.asleep`, set to the time it fell asleep.
 - `cswap herdr ls` lists sleeping agents, with `"asleep": true` in its JSON. `info`, `switch` and `restart` on a sleeping agent say to wake it first.
 
+### Sleep in the herdr layout
+
+- A sleeping agent keeps its row, dimmed, with 💤 and how long it has slept. A click wakes it and shows it.
+- The agent menu has **Sleep** or **Wake** after Restart agent. Sleep is off, with the reason, while the agent is in a turn, needs you, or has sub-agents at work.
+- The layout puts idle agents to sleep after the timer in Settings, one at a time. It never picks the focused agent, one shown on screen, or a sub-agent.
+- After herdr was stopped, the saved agents come back asleep when the setting says so. The restore dialog has a **Back asleep** switch.
+
 ### Save and restore know about sleep
 
 - A save writes sleeping agents down as asleep, and a restore brings them back asleep.
