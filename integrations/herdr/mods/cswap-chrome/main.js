@@ -13,8 +13,6 @@ const DASHBOARD = "cswap-dashboard";
 const POLICY = "cswap.sleep.policy";
 // The label a sleeping agent's terminal carries (cswap sets and clears it).
 const ASLEEP = "cswap.asleep";
-// View state kept by cswap-pane / cswap-agents; `.side` names an open side peek.
-const VIEWS = "cswap.views";
 // States in which an agent or sub-agent is busy and stays awake.
 const TURN = new Set(["working", "blocked", "error"]);
 
@@ -227,15 +225,15 @@ export default class WorkspaceChrome extends View {
     });
   }
   // Update each live terminal's last-active timestamp in memory: focused,
-  // shown on screen (including side peek), working/blocked/error, or viewed
-  // (status/turn transition). Pure in-memory, safe to call from render.
+  // shown on screen (including docked side peeks, which are real panes in the
+  // active tab), working/blocked/error, or viewed (status/turn transition).
   noteActivity() {
     const now = Date.now();
     const all = terminals();
     const live = new Map(all.filter(k => k.state === "live").map(k => [k.address, k]));
     const sinceByAddr = new Map(agents().map(a => [a.address, a.since]));
     const f = focused();
-    const looked = new Set([f?.terminal, f?.agent, f?.shown, shared(VIEWS)?.side].filter(Boolean));
+    const looked = new Set([f?.terminal, f?.agent, f?.shown].filter(Boolean));
     const tab = spaces().find(s => s.active)?.tabs.find(tb => tb.active)?.id;
     for (const p of panes()) if (p.terminal && p.tab === tab) looked.add(p.terminal);
     this.lastActive ??= new Map();

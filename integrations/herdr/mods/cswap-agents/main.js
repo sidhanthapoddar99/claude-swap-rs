@@ -83,10 +83,9 @@ const CLEAR = "cswap.clear";
 // Sleep: a menu's request to put an agent to sleep or wake it, `{ id,
 // address, wake }`. The list does the work, as with a switch.
 const SLEEP = "cswap.sleep";
-// Views & placement: `{ modes, arranged, side, sideOverlay }`, side-peek open
-// requests for a mounted pane header, and park/place jobs run by this list.
+// Views & placement: `{ modes, arranged, peeks }` and park/place/sidePeek/tab
+// jobs run by this long-lived list.
 const VIEWS = "cswap.views";
-const VIEWS_OPEN = "cswap.views.open";
 const PLACE = "cswap.place";
 const WAKING = "cswap.waking";
 const MODES = ["side", "center", "full"];
@@ -122,17 +121,15 @@ function saveViews(change) {
   const next = {
     modes: { ...(v.modes ?? {}) },
     arranged: [...(v.arranged ?? [])],
-    side: v.side ?? null,
-    sideOverlay: v.sideOverlay ?? null,
-    sideRect: v.sideRect ?? null,
+    peeks: { ...(v.peeks ?? {}) },
   };
   change(next);
   next.arranged = next.arranged.filter((e) => e?.v >= ARRANGED_VER);
   const live = new Set(terminals().filter((k) => k.state === "live").map((k) => k.address));
   if (live.size) {
     for (const a of Object.keys(next.modes)) if (!live.has(a)) delete next.modes[a];
+    for (const a of Object.keys(next.peeks)) if (!live.has(a)) delete next.peeks[a];
     next.arranged = next.arranged.filter((e) => live.has(e.placed));
-    if (next.side && !live.has(next.side)) { next.side = null; next.sideOverlay = null; next.sideRect = null; }
   }
   next.arranged = next.arranged.slice(-LOG_MAX);
   setShared(VIEWS, next);
@@ -156,11 +153,9 @@ function arrangedFor(address, ps = panes()) {
   }
   return null;
 }
-function closeSideIf(address) {
-  const cur = shared(VIEWS);
-  if (!cur || cur.side !== address) return;
-  if (cur.sideOverlay) closeOverlay(cur.sideOverlay);
-  saveViews((v) => { v.side = null; v.sideOverlay = null; v.sideRect = null; });
+function forgetPeek(address) {
+  if (!address || !shared(VIEWS)?.peeks?.[address]) return;
+  saveViews((v) => { delete v.peeks[address]; });
 }
 let LAST_VP = null;
 function viewport() {
@@ -192,30 +187,6 @@ function areaRectFallback() {
   const bottom = vp.height - ((shownNode(status) ? status.size?.px ?? 0 : 0) + pad) * z;
   if (right <= x || bottom <= y) return null;
   return { x, y, w: right - x, h: bottom - y };
-}
-function openSideFallback(terminal) {
-  const cur = shared(VIEWS);
-  const area = areaRectFallback();
-  if (!area) { run("terminal.peek", { terminal }); return; }
-  if (cur?.sideOverlay) closeOverlay(cur.sideOverlay);
-  const z = Number(settings()?.zoom) || 1;
-  const w = Math.min(area.w, Math.max(420 * z, area.w * 0.42));
-  const rect = { x: Math.round(area.x + area.w - w), y: Math.round(area.y), w: Math.round(w), h: Math.round(area.h) };
-  const overlay = openOverlay({
-    kind: "window",
-    at: { x: rect.x, y: rect.y },
-    width: Math.round(w / z),
-    height: Math.round(area.h / z),
-    layout: {
-      type: "column",
-      children: [
-        { type: "block", size: { px: 30 }, content: { mod: "cswap-pane", props: { peekBar: terminal } } },
-        { type: "block", content: { terminal } },
-      ],
-    },
-  });
-  saveViews((v) => { v.side = terminal; v.sideOverlay = overlay; v.sideRect = rect; });
-  run("pane.focus", { terminal });
 }
 async function waitUntil(cx, pred, timeoutMs = PLACE_TIMEOUT) {
   const end = Date.now() + timeoutMs;
@@ -395,8 +366,9 @@ export default class Agents extends View {
       cx.spawn(async (cx) => {
         const cur = shared(VIEWS);
         const staleArranged = (cur?.arranged ?? []).some((e) => !(e?.v >= ARRANGED_VER));
-        if (cur?.side || cur?.sideOverlay || cur?.sideRect || staleArranged) {
-          saveViews((v) => { v.side = null; v.sideOverlay = null; v.sideRect = null; });
+        const hasOldSide = Boolean(cur?.side || cur?.sideOverlay || cur?.sideRect);
+        if (hasOldSide || staleArranged) {
+          saveViews(() => {});
         }
         if (shared(WAKING)?.length) setShared(WAKING, []);
         const sb = find(layout(), "sidebar");
@@ -1388,6 +1360,7 @@ export default class Agents extends View {
     run("terminal.park", { terminal: address });
     const parked = await waitUntil(cx, () => !panes().some((p) => p.terminal === address), PLACE_TIMEOUT);
     if (parked) {
+      forgetPeek(address);
       this.renameRemainingTab(oldTabId, oldTabName, leavingName);
       if (top) {
         try { await hc(["keep", address]); } catch { /* best effort */ }
@@ -1396,12 +1369,134 @@ export default class Agents extends View {
     return parked;
   }
 
+  // Dock a terminal as a real split pane to the right of its parent agent's
+  // pane (or the focused pane for top-level agents), ~40% wide. Replaces any
+  // existing side peek beside the same parent. Falls back to center peek +
+  // toast when the parent has no pane or is on another machine.
+  async openDockedSidePeek(address, cx) {
+    const fallbackCenter = (reason) => {
+      run("terminal.peek", { terminal: address });
+      notify({ title: `Opened ${address} in center peek`, body: reason, level: "info", timeout: 5000 });
+    };
+    const findHost = (ps, sp, all) => {
+      const k = all.find((x) => x.address === address);
+      const liveParent = k?.parent && all.some((p) => p.address === k.parent && p.state === "live") ? k.parent : null;
+      if (liveParent) {
+        const hp = ps.find((p) => p.terminal === liveParent);
+        if (!hp) return { host: null, reason: `Its parent (${liveParent}) has no open pane.` };
+        if (termMachine(address) !== paneMachine(hp, sp)) return { host: null, reason: `Its parent (${liveParent}) is on another machine.` };
+        return { host: hp, key: liveParent };
+      }
+      const f = focused();
+      const hp = ps.find((p) => p.pane === f?.pane) ?? ps.find((p) => p.focused) ?? null;
+      if (!hp || hp.terminal === address) return { host: null, reason: "No other pane is focused to open beside." };
+      if (termMachine(address) !== paneMachine(hp, sp)) return { host: null, reason: "The focused pane is on another machine." };
+      return { host: hp, key: hp.terminal || hp.pane };
+    };
+
+    let ps = panes();
+    let sp = spaces();
+    let all = terminals();
+    const own = ps.find((p) => p.terminal === address);
+    let resolved = findHost(ps, sp, all);
+
+    // If it already has a pane in the host's tab, just show and focus it.
+    if (own && resolved.host && own.tab === resolved.host.tab) {
+      const hostSpace = sp.find((s) => s.tabs.some((tb) => tb.id === own.tab));
+      if (hostSpace && !hostSpace.active) run("space.select", { id: hostSpace.id });
+      if (hostSpace && !hostSpace.tabs.find((tb) => tb.id === own.tab)?.active) run("tab.select", { id: own.tab });
+      run("pane.focus", { pane: own.pane });
+      return;
+    }
+
+    // If it currently has a pane elsewhere (e.g. clicking Side peek on a pane
+    // header), park it first (never closing the last pane of a space).
+    if (own) {
+      const parked = await this.parkAndKeep(address, cx, true);
+      if (!parked) return;
+      ps = panes();
+      sp = spaces();
+      all = terminals();
+      resolved = findHost(ps, sp, all);
+    }
+
+    if (!resolved.host) { fallbackCenter(resolved.reason); return; }
+    const hostPaneId = resolved.host.pane;
+    const hostKey = resolved.key;
+
+    // Replace any existing side peek beside the same parent (or in the same tab).
+    const existingPeeks = shared(VIEWS)?.peeks ?? {};
+    for (const [oldAddr, info] of Object.entries(existingPeeks)) {
+      if (oldAddr === address) continue;
+      if (info?.parent !== hostKey && info?.tab !== resolved.host.tab) continue;
+      if (panes().some((p) => p.terminal === oldAddr)) {
+        await this.parkAndKeep(oldAddr, cx, false);
+      } else {
+        forgetPeek(oldAddr);
+      }
+    }
+
+    ps = panes();
+    sp = spaces();
+    all = terminals();
+    const liveHost = ps.find((p) => p.pane === hostPaneId) ?? (resolved.key ? ps.find((p) => p.terminal === resolved.key) : null);
+    if (!liveHost) { fallbackCenter("The parent pane is no longer open."); return; }
+
+    // Remember both names before the tab becomes a split.
+    const movingName = shownNameOf(address, ps, sp, all);
+    if (movingName) rememberName(address, movingName);
+    if (liveHost.terminal) {
+      const hostName = shownNameOf(liveHost.terminal, ps, sp, all);
+      if (hostName) rememberName(liveHost.terminal, hostName);
+    }
+
+    // Show the parent's space and tab if not currently visible.
+    const hostSpace = sp.find((s) => s.tabs.some((tb) => tb.id === liveHost.tab));
+    if (hostSpace && !hostSpace.active) {
+      run("space.select", { id: hostSpace.id });
+      await waitUntil(cx, () => Boolean(spaces().find((s) => s.id === hostSpace.id)?.active), PLACE_TIMEOUT);
+    }
+    if (hostSpace && !spaces().find((s) => s.id === hostSpace.id)?.tabs.find((tb) => tb.id === liveHost.tab)?.active) {
+      run("tab.select", { id: liveHost.tab });
+      await waitUntil(cx, () => Boolean(spaces().find((s) => s.id === hostSpace.id)?.tabs.find((tb) => tb.id === liveHost.tab)?.active), PLACE_TIMEOUT);
+    }
+    const zoomed = panes().find((p) => p.tab === liveHost.tab && p.zoomed);
+    if (zoomed) {
+      run("pane.zoom", { pane: zoomed.pane });
+      await waitUntil(cx, () => !panes().some((p) => p.tab === liveHost.tab && p.zoomed), 2000);
+    }
+
+    const panesBefore = panes().filter((p) => p.tab === liveHost.tab).length;
+    run("pane.focus", { pane: liveHost.pane });
+    run("terminal.keep", { terminal: address, place: "right" });
+    const placed = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === address && p.tab === liveHost.tab)), PLACE_TIMEOUT);
+    if (!placed) {
+      fallbackCenter("herdr did not dock the pane in time.");
+      return;
+    }
+    const newPane = panes().find((p) => p.terminal === address && p.tab === liveHost.tab);
+    // Split starts 50/50; nudge the divider right by ~10% so the peek is ~40% wide.
+    const area = areaRectFallback();
+    const z = Number(settings()?.zoom) || 1;
+    if (area && area.w > 0) {
+      const delta = Math.round((area.w / z / Math.max(1, panesBefore)) * 0.1);
+      if (delta >= 20) run("pane.resize", { pane: liveHost.pane, direction: "right", px: delta });
+    }
+    if (newPane) {
+      saveViews((v) => { v.peeks[address] = { pane: newPane.pane, tab: liveHost.tab, parent: hostKey }; });
+      run("pane.focus", { pane: newPane.pane });
+    }
+  }
+
   async runPlaceJob(job, cx) {
+    if (job.kind === "sidePeek") {
+      await this.openDockedSidePeek(job.terminal, cx);
+      return;
+    }
     if (job.kind === "park") {
       const parked = await this.parkAndKeep(job.terminal, cx, true);
       if (!parked) return;
       if (job.peek === "center") run("terminal.peek", { terminal: job.terminal });
-      else if (job.peek === "side") this.requestSidePeek(job.terminal, cx);
       return;
     }
     if (job.kind === "moveTab") {
@@ -1459,7 +1554,7 @@ export default class Agents extends View {
       if ((shared(VIEWS)?.arranged ?? []).some((e) => e.placed === own.terminal)) {
         saveViews((v) => { v.arranged = v.arranged.filter((e) => e.placed !== own.terminal); });
       }
-      closeSideIf(own.terminal);
+      forgetPeek(own.terminal);
       const wasTop = !isSubTerm(own.terminal, all);
       run("terminal.park", { terminal: own.terminal });
       const parked = await waitUntil(cx, () => !panes().some((p) => p.terminal === own.terminal), PLACE_TIMEOUT);
@@ -1523,7 +1618,7 @@ export default class Agents extends View {
       if ((shared(VIEWS)?.arranged ?? []).some((e) => e.placed === job.terminal)) {
         saveViews((v) => { v.arranged = v.arranged.filter((e) => e.placed !== job.terminal); });
       }
-      closeSideIf(job.terminal);
+      forgetPeek(job.terminal);
       const own = ps.find((p) => p.terminal === job.terminal);
       if (own) {
         const alone = ps.filter((p) => p.tab === own.tab).length === 1;
@@ -1601,8 +1696,8 @@ export default class Agents extends View {
       notify({ title: `${job.terminal} was not placed`, body: "The pane it was dropped on is gone.", level: "warning" });
       return;
     }
-    // Close any open side peek for this terminal now that it is getting a pane.
-    closeSideIf(job.terminal);
+    // Clear any side-peek tag now that the user explicitly placed this pane.
+    forgetPeek(job.terminal);
     run("pane.focus", { pane: liveTarget.pane });
     run("terminal.keep", { terminal: job.terminal, place: job.zone === "top" || job.zone === "bottom" ? "down" : "right" });
     const placed = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === job.terminal && p.tab === liveTarget.tab)), PLACE_TIMEOUT);
@@ -1633,22 +1728,7 @@ export default class Agents extends View {
     });
   }
 
-  // Ask a mounted cswap-pane copy to open (or focus an already-open) side peek;
-  // if none consumes the job within 300 ms, open a fresh side peek directly.
-  requestSidePeek(address, cx) {
-    const id = nextId(shared(VIEWS_OPEN));
-    setShared(VIEWS_OPEN, { terminal: address, id });
-    cx.spawn(async (cx) => {
-      await cx.sleep(300);
-      if (shared(VIEWS_OPEN)?.id !== id) return;
-      setShared(VIEWS_OPEN, null);
-      openSideFallback(address);
-    });
-  }
-
-  // Open a terminal by its pane, its arranged split, or its mode. Side peek
-  // always goes through requestSidePeek so a live peek window is focused and a
-  // stale persisted `.side` opens a new window instead of doing nothing.
+  // Open a terminal by its pane, its arranged split, or its mode.
   openView(address, cx) {
     const ps = panes();
     const pane = ps.find((p) => p.terminal === address);
@@ -1661,7 +1741,7 @@ export default class Agents extends View {
     const mode = modeOf(address);
     if (mode === "center") { run("terminal.peek", { terminal: address }); return; }
     if (mode === "full") { this.enqueuePlace({ id: nextId(shared(PLACE)), kind: "tab", terminal: address }, cx); return; }
-    this.requestSidePeek(address, cx);
+    this.enqueuePlace({ id: nextId(shared(PLACE)), kind: "sidePeek", terminal: address }, cx);
   }
 
   // Put one agent to sleep and say how it went. The row reads "falling
@@ -2403,6 +2483,33 @@ export default class Agents extends View {
           this.syncingNames = false;
         }
       });
+    }
+    // Drop orphaned docked-peek entries (e.g. closed or unsplit outside our buttons).
+    const peeks = shared(VIEWS)?.peeks;
+    if (peeks && !this.placing && !this.pruningPeeks) {
+      const deadPeeks = Object.entries(peeks).filter(([addr, info]) => {
+        if (!liveSet.has(addr)) return true;
+        const tabPanes = info?.tab ? (panesByTab.get(info.tab) ?? []) : [];
+        return tabPanes.length <= 1 || !tabPanes.some((p) => p.terminal === addr);
+      });
+      if (deadPeeks.length) {
+        this.pruningPeeks = true;
+        cx.spawn(() => {
+          try {
+            saveViews((v) => {
+              for (const [addr] of deadPeeks) {
+                const info = v.peeks[addr];
+                if (!info) continue;
+                const psNow = panes();
+                const tabPanes = psNow.filter((p) => p.tab === info.tab);
+                if (tabPanes.length <= 1 || !tabPanes.some((p) => p.terminal === addr)) delete v.peeks[addr];
+              }
+            });
+          } finally {
+            this.pruningPeeks = false;
+          }
+        });
+      }
     }
     // A name outlives nothing: drop the ones of terminals that are gone (re-read inside spawn).
     if (names && all.length && !this.pruningNames && Object.keys(names).some((a) => !liveSet.has(a))) {

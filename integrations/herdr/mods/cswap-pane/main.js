@@ -5,16 +5,14 @@
 // full page (zoom, when split) and ✕ closes it (unless it has live sub-agents,
 // in which case ✕ hides it instead of closing them).
 //
-// The same mod draws two more things, by props:
-//   { drop: <terminal> }     the drop overlay while an agent row is dragged
-//                            from the agents list (drop.js);
-//   { peekBar: <terminal> }  the bar on top of a side peek (bar.js).
-// They share views.js, where the pane boxes and side-peek state live.
+// The same mod also draws the drop overlay (`{ drop: <terminal> }`, drop.js)
+// while an agent row is dragged from the agents list, and delegates docked
+// side-peek pane headers to bar.js. They share views.js.
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, terminals, props, shared, run, theme, home, layout, notify } from "herdr";
-import { paneFrame, viewport, noteRect, noteSize, forgetRect, takeSideOpen, modeOf, setMode, requestPark, onlyPane, noteSide, forgetSide, isWaking, hasLiveDescendants, ASLEEP } from "./views.js";
+import { paneFrame, viewport, noteRect, noteSize, forgetRect, modeOf, setMode, requestPark, requestSidePeek, isSidePeekPane, onlyPane, isWaking, hasLiveDescendants, ASLEEP } from "./views.js";
 import { initDrop, renderDrop } from "./drop.js";
 import { renderBar } from "./bar.js";
 
@@ -41,13 +39,11 @@ export default class Pane extends View {
     this.hovered = false;
     const p = props();
     if (p?.drop) initDrop(this);
-    if (p?.peekBar) noteSide(p.peekBar, p.overlay);
   }
 
   async close() {
     const p = props();
     if (p?.pane) forgetRect(p.pane);
-    if (p?.peekBar) forgetSide(p.peekBar, p.overlay);
   }
 
   button(t, id, file, tip, active, action) {
@@ -67,15 +63,17 @@ export default class Pane extends View {
   }
 
   // Side or center peek from a pane: it becomes how the agent opens, and one
-  // queued job in cswap-agents parks the pane first and opens the peek only
-  // after the park succeeds. The last pane of a space stays untouched.
+  // queued job in cswap-agents moves it (docked split beside parent for side
+  // peek; parked + terminal.peek for center peek). The last pane of a space
+  // stays untouched.
   peekFrom(p, mode) {
     setMode(p.terminal, mode);
     if (onlyPane(p)) {
       notify({ title: `${p.terminal} stays in its pane`, body: `It is the only pane in this space. From now on it opens as a ${mode} peek.`, level: "info", timeout: 5000 });
       return;
     }
-    requestPark(p.terminal, mode);
+    if (mode === "side") requestSidePeek(p.terminal);
+    else requestPark(p.terminal, mode);
   }
 
   // Full page: the agent takes the whole terminal area. Split, that is a
@@ -97,12 +95,10 @@ export default class Pane extends View {
     });
   }
 
-  render(cx) {
+  render() {
     const t = theme();
     viewport();
     if (props()?.drop) return renderDrop(this, t);
-    if (props()?.peekBar) { takeSideOpen(cx); return renderBar(t); }
-    takeSideOpen(cx);
     // Read panes() and terminals() once per render.
     const ps = panes();
     const p = ps.find((x) => x.pane === props()?.pane);
@@ -120,6 +116,7 @@ export default class Pane extends View {
     const split = ps.filter(x => x.tab === p.tab).length > 1;
     const mode = agent ? modeOf(p.terminal, all) : null;
     const bottom = paneFrame(layout())?.header?.position === "bottom";
+    if (isSidePeekPane(p, split)) return renderBar(t, { p, name, pic, st, asleep, waking, bottom });
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
@@ -147,7 +144,7 @@ export default class Pane extends View {
       .when(waking && !st, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.dim).spin(900)))
       .when(asleep && !waking && !st, el => el.child(div().flex_none().text_size(10.5).child("\u{1F4A4}")))
       .when(this.hovered && agent, el => el
-        .child(this.button(t, `ph-side-${pane}`, "mods/cswap-pane/side-peek.svg", "Side peek: open it in a panel at the right", mode === "side", () => this.peekFrom(p, "side")))
+        .child(this.button(t, `ph-side-${pane}`, "mods/cswap-pane/side-peek.svg", "Side peek: opens beside its parent agent", mode === "side", () => this.peekFrom(p, "side")))
         .child(this.button(t, `ph-center-${pane}`, "mods/cswap-pane/center-peek.svg", "Center peek: open it over the panes", mode === "center", () => this.peekFrom(p, "center"))))
       .when(this.hovered && (agent || split || p.zoomed), el => el
         .child(this.button(t, `ph-full-${pane}`, p.zoomed ? "mods/pane/unzoom.svg" : "mods/cswap-pane/full-page.svg",

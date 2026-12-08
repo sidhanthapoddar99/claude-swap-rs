@@ -3,24 +3,22 @@
 // (the sidebar list, which lives for the whole session).
 //
 // Every copy of cswap-pane shares this module: the pane headers, the drop
-// overlay the agents list opens while you drag, and the side peek's bar.
+// overlay the agents list opens while you drag, and the docked side-peek bar.
 
-import { panes, terminals, spaces, focused, layout, layoutOptions, settings, shared, setShared, run, notify, openOverlay, closeOverlay } from "herdr";
+import { panes, terminals, spaces, focused, layout, layoutOptions, settings, shared, setShared } from "herdr";
 
-// { modes: { address: "side" | "center" | "full" }, arranged: [entry], side: address | null, sideOverlay: id | null, sideRect: rect | null }.
+// { modes: { address: "side" | "center" | "full" }, arranged: [entry], peeks: { address: { pane, tab, parent } } }.
 export const VIEWS = "cswap.views";
-// The agents list asks a mounted pane header to open a side peek: { terminal, id }.
-export const OPEN = "cswap.views.open";
-// Park / placement / keep-as-tab jobs handled by cswap-agents (long-lived):
+// Park / placement / side-peek / keep-as-tab jobs handled by cswap-agents (long-lived):
 //   { id, kind: "place", terminal, target, beside, zone }
 //   { id, kind: "park", terminal, peek? }
+//   { id, kind: "sidePeek", terminal }
 //   { id, kind: "tab", terminal }
 export const PLACE = "cswap.place";
 export const ASLEEP = "cswap.asleep";
 export const WAKING = "cswap.waking";
 export const MODES = ["side", "center", "full"];
 
-const STALE = 10000;
 const LOG_MAX = 20;
 const ARRANGED_VER = 2;
 
@@ -246,19 +244,18 @@ const inRect = (pt, r) => Boolean(r && pt.x >= r.x && pt.x < r.x + r.w && pt.y >
 
 // Where a drop at `pt` (window px) would put `terminal`: the pane under the
 // pointer, the side (an edge splits, the center replaces) and the box it will
-// take. Null outside the panes area, over any overlay, when no pane header was
-// measured in this drag (`minAt`), and over the pane that shows it already.
+// take. Null outside the panes area, while an overlay terminal (center peek) is
+// focused over the panes, when no pane header was measured in this drag
+// (`minAt`), and over the pane that shows it already.
 export function zoneAt(pt, height, terminal, minAt = 0) {
   const vp = viewport();
   const h = height > 0 ? height : (vp?.height ?? 0);
   if (!(h > 0)) return null;
   const area = layoutArea(vp ? { width: vp.width, height: h } : null);
   if (!area || !inRect(pt, area)) return null;
-  const sideRect = SIDE?.rect ?? (shared(VIEWS)?.side ? shared(VIEWS)?.sideRect : null);
-  if (sideRect && inRect(pt, sideRect)) return null;
   // A center peek or other overlay terminal focused over the panes blocks drops.
   const f = focused();
-  if (f && f.pane == null && f.terminal && !SIDE && !shared(VIEWS)?.side) return null;
+  if (f && f.pane == null && f.terminal) return null;
   const ps = panes();
   const box = paneBoxes(h, ps, minAt).find(b => inRect(pt, b));
   if (!box || box.w < 1 || box.h < 1) return null;
@@ -303,9 +300,7 @@ function saveViews(change) {
   const next = {
     modes: { ...(v.modes ?? {}) },
     arranged: [...(v.arranged ?? [])],
-    side: v.side ?? null,
-    sideOverlay: v.sideOverlay ?? null,
-    sideRect: v.sideRect ?? null,
+    peeks: { ...(v.peeks ?? {}) },
   };
   change(next);
   next.arranged = next.arranged.filter(e => e?.v >= ARRANGED_VER);
@@ -313,8 +308,8 @@ function saveViews(change) {
   const live = new Set(terminals().filter(k => k.state === "live").map(k => k.address));
   if (live.size) {
     for (const a of Object.keys(next.modes)) if (!live.has(a)) delete next.modes[a];
+    for (const a of Object.keys(next.peeks)) if (!live.has(a)) delete next.peeks[a];
     next.arranged = next.arranged.filter(e => live.has(e.placed));
-    if (next.side && !live.has(next.side)) { next.side = null; next.sideOverlay = null; next.sideRect = null; }
   }
   next.arranged = next.arranged.slice(-LOG_MAX);
   setShared(VIEWS, next);
@@ -347,99 +342,19 @@ export function requestPlace(terminal, target, beside, zone) {
   setShared(PLACE, { id: nextId(shared(PLACE)), kind: "place", terminal, target, beside, zone });
 }
 
+// Hand a docked side-peek open request to cswap-agents (long-lived).
+export function requestSidePeek(address) {
+  setShared(PLACE, { id: nextId(shared(PLACE)), kind: "sidePeek", terminal: address });
+}
+
 // Hand a "full page / new tab" request to cswap-agents (long-lived) so the
 // terminal's name travels to the new tab after terminal.keep finishes.
 export function keepAsTab(address) {
-  if (SIDE?.terminal === address || shared(VIEWS)?.side === address) closeSide();
   setShared(PLACE, { id: nextId(shared(PLACE)), kind: "tab", terminal: address });
 }
 
-// ---- Side peek ---------------------------------------------------------------
-
-// One side peek at a time: a window over the right of the terminal area, with
-// a bar (this mod, props.peekBar) over the terminal. SIDE tracks only a live
-// window in this session; never trust a persisted shared `.side` without one.
-let SIDE = null;
-
-export function noteSide(terminal, overlay) {
-  const rect = SIDE?.overlay === overlay ? SIDE.rect : (shared(VIEWS)?.sideOverlay === overlay ? shared(VIEWS)?.sideRect ?? null : null);
-  SIDE = { overlay, terminal, rect };
-}
-
-export function noteSideBar(e) {
-  if (!SIDE) return;
-  const b = e?.bounds;
-  if (!b || !(b.width > 0)) return;
-  const h = SIDE.rect?.h ?? layoutArea()?.h ?? 0;
-  SIDE.rect = { x: b.x, y: b.y, w: b.width, h: h > 0 ? h : b.height };
-}
-
-export function closeSide(overlay) {
-  const cur = shared(VIEWS);
-  const target = overlay ?? SIDE?.overlay ?? cur?.sideOverlay;
-  if (target) closeOverlay(target);
-  if (!overlay || SIDE?.overlay === overlay) SIDE = null;
-  if (cur?.side || cur?.sideOverlay || cur?.sideRect) {
-    if (!overlay || cur.sideOverlay === overlay) {
-      saveViews(v => { v.side = null; v.sideOverlay = null; v.sideRect = null; });
-    }
-  }
-}
-
-// Called when a side-peek bar unmounts (terminal exit, layout switch, close).
-export function forgetSide(terminal, overlay) {
-  if (SIDE && (SIDE.overlay === overlay || SIDE.terminal === terminal)) SIDE = null;
-  const cur = shared(VIEWS);
-  if (cur?.side === terminal || (overlay && cur?.sideOverlay === overlay)) {
-    saveViews(v => { v.side = null; v.sideOverlay = null; v.sideRect = null; });
-  }
-}
-
-export function openSide(terminal) {
-  // Only focus in place if this session actually has an open side-peek window for it.
-  if (SIDE?.terminal === terminal) {
-    run("pane.focus", { terminal });
-    return;
-  }
-  const area = areaRect();
-  // Nowhere to put it beside: over the panes instead.
-  if (!area) { run("terminal.peek", { terminal }); return; }
-  closeSide();
-  const z = zoom();
-  const w = Math.min(area.w, Math.max(420 * z, area.w * 0.42));
-  const rect = { x: Math.round(area.x + area.w - w), y: Math.round(area.y), w: Math.round(w), h: Math.round(area.h) };
-  const overlay = openOverlay({
-    kind: "window",
-    at: { x: rect.x, y: rect.y },
-    width: Math.round(w / z),
-    height: Math.round(area.h / z),
-    layout: {
-      type: "column",
-      children: [
-        { type: "block", size: { px: 30 }, content: { mod: "cswap-pane", props: { peekBar: terminal } } },
-        { type: "block", content: { terminal } },
-      ],
-    },
-  });
-  SIDE = { overlay, terminal, rect };
-  saveViews(v => { v.side = terminal; v.sideOverlay = overlay; v.sideRect = rect; });
-  // A window overlay does not take keyboard focus on its own; focus its terminal.
-  run("pane.focus", { terminal });
-}
-
-// ---- Side-peek open requests from cswap-agents ------------------------------
-
-let TAKEN_OPEN = 0;
-
-// Called from pane headers' render; only checks the job id and spawns the
-// work outside render. If no header is mounted, cswap-agents handles it itself
-// after 300 ms.
-export function takeSideOpen(cx) {
-  const job = shared(OPEN);
-  if (!job?.terminal || !(job.id > TAKEN_OPEN)) return;
-  TAKEN_OPEN = job.id;
-  cx.spawn(async () => {
-    if (shared(OPEN)?.id === job.id) setShared(OPEN, null);
-    if (Date.now() - job.id <= STALE) openSide(job.terminal);
-  });
+export function isSidePeekPane(p, split) {
+  if (!split || !p?.terminal) return false;
+  const peek = shared(VIEWS)?.peeks?.[p.terminal];
+  return Boolean(peek && peek.tab === p.tab);
 }
