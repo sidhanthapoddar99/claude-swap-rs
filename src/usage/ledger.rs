@@ -1,24 +1,25 @@
 //! Scan local transcripts and aggregate usage by UTC day.
 
 mod attribution;
+mod packed;
 pub mod report;
 mod scan;
 
 pub use report::{report, Group, Range};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::prices::{Book, PRICE_SCALE};
 use super::spaces::Locations;
-use super::tokens::{Speed, Tokens, Turn};
+use super::tokens::{Kind, Speed, Tokens, Turn};
 use crate::{fsx, store::Registry};
 use attribution::Evidence;
-use scan::{Cache, FileState};
+use scan::{Cache, FileState, Inputs};
 
 const NO_VALUE: &str = "—";
 
@@ -87,59 +88,112 @@ pub struct Scan {
     pub skipped_records: u64,
 }
 
-fn unique_turns(files: &[FileState]) -> BTreeMap<(&str, &str, &str), (&FileState, &Turn)> {
-    let mut seen: BTreeMap<_, (&FileState, &Turn)> = BTreeMap::new();
-    for file in files {
-        for turn in &file.parsed.turns {
-            let session = if turn.agent == "claude" {
-                ""
+struct Record {
+    file: usize,
+    index: usize,
+    time: DateTime<Utc>,
+}
+
+/// Resolve cross-file collisions using exact IDs. Store only the winning
+/// location and timestamp during this pass. Aggregate after the index is gone.
+fn unique_turns(files: &[FileState]) -> Result<Vec<Vec<bool>>> {
+    let mut winners: Vec<_> = files.iter().map(|file| vec![true; file.requests]).collect();
+    let mut seen = HashMap::with_capacity(files.iter().map(|file| file.requests).sum());
+    for (file, state) in files.iter().enumerate() {
+        let mut count = 0;
+        for (index, turn) in state.turns().enumerate() {
+            let turn = turn?;
+            anyhow::ensure!(index < state.requests, "usage ledger has too many requests");
+            count += 1;
+            let key = if state.kind == Kind::Claude {
+                turn.turn_id.into_boxed_str()
             } else {
-                &turn.session_id
+                format!(
+                    "{}:{}{}",
+                    turn.session_id.len(),
+                    turn.session_id,
+                    turn.turn_id
+                )
+                .into_boxed_str()
             };
-            let key = (turn.agent.as_str(), session, turn.turn_id.as_str());
-            if let Some((prior_file, prior)) = seen.get(&key) {
-                if !std::ptr::eq(*prior_file, file) && prior.time > turn.time {
-                    continue;
+            let entry = seen.entry((state.kind, key));
+            match entry {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let previous: &Record = slot.get();
+                    if previous.file != file && previous.time > turn.time {
+                        winners[file][index] = false;
+                        continue;
+                    }
+                    winners[previous.file][previous.index] = false;
+                    slot.insert(Record {
+                        file,
+                        index,
+                        time: turn.time,
+                    });
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(Record {
+                        file,
+                        index,
+                        time: turn.time,
+                    });
                 }
             }
-            seen.insert(key, (file, turn));
+        }
+        anyhow::ensure!(count == state.requests, "missing requests in usage ledger");
+    }
+    Ok(winners)
+}
+
+fn add_turn(
+    file: &FileState,
+    turn: &Turn,
+    evidence: &Evidence<'_>,
+    spaces: &Locations,
+    book: &Book,
+    rows: &mut BTreeMap<DayKey, Amount>,
+) -> Result<()> {
+    if turn.tokens.total() == 0 {
+        return Ok(());
+    }
+    let attributed = evidence.for_turn(file, turn, spaces);
+    let key = DayKey {
+        day: turn.time.date_naive(),
+        agent: turn.agent.clone(),
+        account: attributed
+            .account
+            .unwrap_or_else(|| format!("{} (account unknown)", turn.agent)),
+        model: turn.model.clone(),
+        project: attributed.cwd.unwrap_or_else(|| NO_VALUE.to_owned()),
+        space: attributed.space.unwrap_or_else(|| NO_VALUE.to_owned()),
+        speed: turn.speed.reporting(),
+    };
+    let amount = rows.entry(key).or_default();
+    amount.tokens += turn.tokens;
+    match book.charge(turn, attributed.requests.as_deref()) {
+        Some(price) => {
+            amount.priced = amount
+                .priced
+                .checked_add(price)
+                .context("usage price exceeds ledger capacity")?;
+        }
+        None => {
+            amount.unpriced.insert(turn.model.clone());
         }
     }
-    seen
+    Ok(())
 }
 
 fn daily(registry: &Registry, files: &[FileState], dir: &Path) -> Result<Vec<DailyRow>> {
     let book = Book::load(dir);
     let spaces = Locations::load(dir)?;
-    let evidence = Evidence::collect(registry, files);
+    let evidence = Evidence::collect(registry, files)?;
+    let winners = unique_turns(files)?;
     let mut rows = BTreeMap::<DayKey, Amount>::new();
-    for (file, turn) in unique_turns(files).into_values() {
-        if turn.tokens.total() == 0 {
-            continue;
-        }
-        let attributed = evidence.for_turn(file, turn, &spaces);
-        let key = DayKey {
-            day: turn.time.date_naive(),
-            agent: turn.agent.clone(),
-            account: attributed
-                .account
-                .unwrap_or_else(|| format!("{} (account unknown)", turn.agent)),
-            model: turn.model.clone(),
-            project: attributed.cwd.unwrap_or_else(|| NO_VALUE.to_owned()),
-            space: attributed.space.unwrap_or_else(|| NO_VALUE.to_owned()),
-            speed: turn.speed.reporting(),
-        };
-        let amount = rows.entry(key).or_default();
-        amount.tokens += turn.tokens;
-        match book.charge(turn, attributed.requests.as_deref()) {
-            Some(price) => {
-                amount.priced = amount
-                    .priced
-                    .checked_add(price)
-                    .context("usage price exceeds ledger capacity")?
-            }
-            None => {
-                amount.unpriced.insert(turn.model.clone());
+    for (file, winners) in files.iter().zip(winners) {
+        for (turn, keep) in file.turns().zip(winners) {
+            if keep {
+                add_turn(file, &turn?, &evidence, &spaces, &book, &mut rows)?;
             }
         }
     }
@@ -152,18 +206,22 @@ fn daily(registry: &Registry, files: &[FileState], dir: &Path) -> Result<Vec<Dai
 fn refresh(dir: &Path, registry: &Registry, force: bool) -> Result<(Vec<DailyRow>, Scan)> {
     fsx::with_lock(&dir.join("ledger-lock"), || {
         let path = dir.join("ledger.json");
-        let mut cache = if force {
-            Cache::default()
+        let (mut cache, blocks) = if force {
+            (Cache::default(), None)
         } else {
             Cache::load(&path)?
         };
-        let (changed, files_read) = cache.update(registry, force)?;
-        let rows = daily(registry, &cache.files, dir)?;
-        if changed || rows != cache.daily {
-            cache.daily = rows;
+        let inventory = scan::inventory(registry)?;
+        let inputs = Inputs::read(dir, registry)?;
+        let mut files_read = 0;
+        if force || !cache.matches(&inventory) || cache.inputs != inputs {
+            if let Some(blocks) = blocks {
+                cache.load_blocks(blocks)?;
+            }
+            files_read = cache.update(inventory)?;
+            cache.daily = daily(registry, &cache.files, dir)?;
+            cache.inputs = inputs;
             cache.save(&path)?;
-        } else {
-            cache.daily = rows;
         }
         let summary = Scan {
             files_seen: cache.files.len(),

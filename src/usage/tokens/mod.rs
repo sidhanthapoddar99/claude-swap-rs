@@ -136,14 +136,13 @@ impl Entry {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Parsed {
-    pub turns: Vec<Turn>,
     codex: codex::State,
     pub grok: GrokLog,
     pub workspaces: Vec<Workspace>,
 }
 
 impl Parsed {
-    pub fn line(&mut self, kind: Kind, path: &Path, line: &[u8]) -> Result<()> {
+    pub fn line(&mut self, kind: Kind, path: &Path, line: &[u8]) -> Result<Option<Turn>> {
         let turn = match kind {
             Kind::Claude => claude::parse(path, line)?,
             Kind::Codex => self.codex.parse(line)?,
@@ -154,19 +153,18 @@ impl Parsed {
             }
             Kind::GrokUsage | Kind::AgyMetadata => unreachable!("whole JSON documents"),
         };
-        if let Some(turn) = turn.filter(|t| kind == Kind::Claude || t.tokens.total() > 0) {
-            self.turns.push(turn);
-        }
-        Ok(())
+        Ok(turn.filter(|t| kind == Kind::Claude || t.tokens.total() > 0))
     }
 
-    pub fn document(&mut self, kind: Kind, path: &Path, bytes: &[u8]) -> Result<()> {
+    pub fn document(&mut self, kind: Kind, path: &Path, bytes: &[u8]) -> Result<Vec<Turn>> {
         match kind {
-            Kind::GrokUsage => self.turns = grok::usage(path, bytes)?,
-            Kind::AgyMetadata => self.workspaces = agy::metadata(bytes)?,
+            Kind::GrokUsage => grok::usage(path, bytes),
+            Kind::AgyMetadata => {
+                self.workspaces = agy::metadata(bytes)?;
+                Ok(Vec::new())
+            }
             _ => unreachable!("JSONL source"),
         }
-        Ok(())
     }
 
     pub fn codex_account(&self) -> Option<&str> {

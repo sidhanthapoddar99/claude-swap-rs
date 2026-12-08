@@ -2899,7 +2899,9 @@ fn usage_incremental_and_full_scans_agree_after_log_changes() {
     };
     let initial = claude_event("message-1", 2, 1);
     let helper = claude_event("helper", 1, 1);
-    fs::write(&log, format!("{initial}\n")).unwrap();
+    // The two files share a message ID, and the parent's next version of
+    // message-1 arrives after this distinct message.
+    fs::write(&log, format!("{initial}\n{helper}\n")).unwrap();
     fs::write(subagents.join("agent-1.jsonl"), format!("{helper}\n")).unwrap();
 
     let rollout = codex.join("rollout-fixture.jsonl");
@@ -2917,9 +2919,19 @@ fn usage_incremental_and_full_scans_agree_after_log_changes() {
     let context = serde_json::json!({"type":"turn_context","payload":{"model":"gpt-6.2-sol"}});
     let count = codex_count(1, 100, 50, 20);
     fs::write(&rollout, format!("{meta}\n{context}\n{count}\n")).unwrap();
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    fs::write(&ledger, r#"{"version":1,"files":[],"daily":[]}"#).unwrap();
     let first = usage_json(&env, "agent");
     assert_eq!(first["totals"]["total_tokens"], 413);
-    assert!(ledger.is_file());
+    let first_state = fs::metadata(&ledger).unwrap();
+    assert!(fs::read(&ledger)
+        .unwrap()
+        .starts_with(b"cswap usage ledger 3\n"));
+    assert_eq!(first, usage_json(&env, "agent"));
+    assert_eq!(
+        first_state.modified().unwrap(),
+        fs::metadata(&ledger).unwrap().modified().unwrap()
+    );
 
     let updated = claude_event("message-1", 4, 2).to_string();
     let middle = updated.len() / 2;
@@ -3045,6 +3057,21 @@ fn usage_reports_account_evidence_and_matches_grok_request_sizes() {
         "/work here"
     );
     assert_eq!(usage_json(&env, "space")["rows"][0]["label"], "Design");
+    // New herdr evidence applies to saved requests without changing the logs.
+    let mut new_place = where_seen.clone();
+    new_place["space"] = "Engineering".into();
+    new_place["first_seen"] = 3.into();
+    new_place["last_seen"] = 4.into();
+    fs::write(
+        usage_dir.join("spaces.jsonl"),
+        format!("{where_seen}\n{new_place}\n"),
+    )
+    .unwrap();
+    let moved = usage_json(&env, "space");
+    assert_eq!(moved["rows"][0]["label"], "Engineering");
+    env.ok(&["usage", "scan"]);
+    assert_eq!(moved, usage_json(&env, "space"));
+
     assert!(env
         .fails(&["usage", "report", "--days", "3", "--since", "2026-01-01"])
         .contains("cannot be used"));

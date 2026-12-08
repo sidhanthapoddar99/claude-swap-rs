@@ -15,7 +15,7 @@ use super::tokens::{Speed, Tokens, Turn};
 use crate::fsx;
 
 pub const PRICE_SCALE: f64 = 1_000_000_000_000.0;
-const SNAPSHOT: &str = "2026-12-08";
+pub(super) const SNAPSHOT: &str = "2026-12-08";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

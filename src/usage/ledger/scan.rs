@@ -1,6 +1,6 @@
 //! Cache the completed part of each log along with its parser state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Metadata};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -11,17 +11,17 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::usage::tokens::{self, Kind, Parsed, Source};
+use crate::usage::tokens::{self, Kind, Parsed, Source, Turn};
 
-use super::DailyRow;
+use super::{packed, DailyRow};
 use crate::{fsx, store::Registry};
 
-const VERSION: u32 = 1;
+const FORMAT: &[u8] = b"cswap usage ledger 3\n";
 const ANCHOR_BYTES: u64 = 4096;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Cache {
-    version: u32,
+    pub inputs: Inputs,
     pub files: Vec<FileState>,
     pub daily: Vec<DailyRow>,
 }
@@ -35,12 +35,16 @@ pub(super) struct FileState {
     offset: u64,
     anchor: [u8; 32],
     pub parsed: Parsed,
+    pub requests: usize,
+    packed_size: usize,
+    #[serde(skip)]
+    packed: Vec<u8>,
     #[serde(default)]
     pub skipped_records: u64,
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
-struct Stamp {
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Stamp {
     identity: Option<(u64, u64)>,
     size: u64,
     modified: SystemTime,
@@ -63,6 +67,96 @@ impl Stamp {
     }
 }
 
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Inputs {
+    prices: Option<Stamp>,
+    spaces: Option<Stamp>,
+    identities: Vec<(String, String)>,
+    pricing_snapshot: String,
+}
+
+impl Inputs {
+    pub fn read(dir: &Path, registry: &Registry) -> Result<Self> {
+        let stamp =
+            |name| metadata(&dir.join(name)).and_then(|m| m.as_ref().map(Stamp::of).transpose());
+        let identities = registry
+            .of(crate::harness::Harness::Codex)
+            .filter_map(|account| Some((account.key(), account.meta.identity.account_id.clone()?)))
+            .collect();
+        Ok(Self {
+            prices: stamp("prices.json")?,
+            spaces: stamp("spaces.jsonl")?,
+            identities,
+            pricing_snapshot: crate::usage::prices::SNAPSHOT.to_owned(),
+        })
+    }
+}
+
+fn metadata(path: &Path) -> Result<Option<Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+pub(super) type Inventory = BTreeMap<(PathBuf, Kind), (Source, Stamp)>;
+
+pub(super) fn inventory(registry: &Registry) -> Result<Inventory> {
+    let mut files = Inventory::new();
+    for ((path, kind), source) in tokens::discover(registry)? {
+        if let Some(meta) = metadata(&path)? {
+            files.insert((path, kind), (source, Stamp::of(&meta)?));
+        }
+    }
+    Ok(files)
+}
+
+impl FileState {
+    pub fn turns(&self) -> impl Iterator<Item = Result<Turn>> + '_ {
+        packed::turns(self.kind, &self.packed)
+    }
+
+    fn set_turns(&mut self, turns: &[Turn]) -> Result<()> {
+        self.packed = packed::encode(turns)?;
+        self.packed_size = self.packed.len();
+        self.requests = turns.len();
+        Ok(())
+    }
+}
+
+/// Keep every distinct Claude message within one file, including the last
+/// version of a message that reappears after another message. Other vendors
+/// already emit one entry per request, or replace a whole snapshot.
+struct Requests {
+    turns: Vec<Turn>,
+    claude: Option<HashMap<String, usize>>,
+}
+
+impl Requests {
+    fn new(kind: Kind, turns: impl Iterator<Item = Result<Turn>>) -> Result<Self> {
+        let mut requests = Self {
+            turns: Vec::new(),
+            claude: (kind == Kind::Claude).then(HashMap::new),
+        };
+        for turn in turns {
+            requests.push(turn?);
+        }
+        Ok(requests)
+    }
+
+    fn push(&mut self, turn: Turn) {
+        if let Some(keys) = &mut self.claude {
+            if let Some(&index) = keys.get(&turn.turn_id) {
+                self.turns[index] = turn;
+                return;
+            }
+            keys.insert(turn.turn_id.clone(), self.turns.len());
+        }
+        self.turns.push(turn);
+    }
+}
+
 fn anchor(file: &mut File, end: u64) -> Result<[u8; 32]> {
     let count = end.min(ANCHOR_BYTES);
     file.seek(SeekFrom::Start(end - count))?;
@@ -71,7 +165,12 @@ fn anchor(file: &mut File, end: u64) -> Result<[u8; 32]> {
     Ok(Sha256::digest(&bytes[..count as usize]).into())
 }
 
-fn read_jsonl(file: &mut File, state: &mut FileState, size: u64) -> Result<()> {
+fn read_jsonl(
+    file: &mut File,
+    state: &mut FileState,
+    size: u64,
+    turns: &mut Requests,
+) -> Result<()> {
     file.seek(SeekFrom::Start(state.offset))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file.take(size - state.offset));
     let mut line = Vec::new();
@@ -81,18 +180,18 @@ fn read_jsonl(file: &mut File, state: &mut FileState, size: u64) -> Result<()> {
         if !line.ends_with(b"\n") {
             break;
         }
-        if let Err(error) = state.parsed.line(state.kind, &state.path, &line) {
-            match error.downcast_ref::<serde_json::Error>() {
+        match state.parsed.line(state.kind, &state.path, &line) {
+            Ok(Some(turn)) => turns.push(turn),
+            Ok(None) => {}
+            Err(error) => match error.downcast_ref::<serde_json::Error>() {
                 Some(json) if json.is_syntax() || json.is_eof() => {
-                    // Agents can leave broken complete lines in old logs.
-                    // Count them so neither scan nor report hides the gap.
                     state.skipped_records += 1;
                 }
                 _ => {
                     return Err(error)
                         .with_context(|| format!("invalid usage record at byte {}", state.offset))
                 }
-            }
+            },
         }
         state.offset += count as u64;
     }
@@ -141,17 +240,24 @@ impl Job {
                 anchor: [0; 32],
                 parsed: Parsed::default(),
                 skipped_records: 0,
+                requests: 0,
+                packed_size: 0,
+                packed: Vec::new(),
             },
         };
-        if kind.document() {
+        let turns = if kind.document() {
             let mut bytes = Vec::new();
             file.take(stamp.size).read_to_end(&mut bytes)?;
-            state.parsed.document(kind, &state.path, &bytes)?;
+            let turns = state.parsed.document(kind, &state.path, &bytes)?;
             state.offset = stamp.size;
+            turns
         } else {
-            read_jsonl(&mut file, &mut state, stamp.size)?;
+            let mut turns = Requests::new(kind, state.turns())?;
+            read_jsonl(&mut file, &mut state, stamp.size, &mut turns)?;
             state.anchor = anchor(&mut file, state.offset)?;
-        }
+            turns.turns
+        };
+        state.set_turns(&turns)?;
         state.stamp = stamp;
         Ok(Some(state))
     }
@@ -172,11 +278,11 @@ fn batch(queue: Queue) -> Result<Vec<FileState>> {
 }
 
 fn run(jobs: Vec<Job>) -> Result<Vec<FileState>> {
-    // Multiple independent logs can be scanned at once. A report with only
-    // one changed file doesn't create a pool.
+    // Limit the number of simultaneous transcript buffers. A report with
+    // only one changed file doesn't create a pool.
     let threads = thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(6)
+        .min(2)
         .min(jobs.len());
     if threads < 2 {
         return batch(jobs);
@@ -213,36 +319,70 @@ fn run(jobs: Vec<Job>) -> Result<Vec<FileState>> {
 }
 
 impl Cache {
-    pub fn load(path: &Path) -> Result<Self> {
-        Ok(fsx::read_json::<Self>(path)?
-            .filter(|cache| cache.version == VERSION)
-            .unwrap_or_default())
+    /// Read only the manifest. Never deserialize the request blocks on an
+    /// unchanged report. The old all-JSON ledger is rebuilt from source logs.
+    pub fn load(path: &Path) -> Result<(Self, Option<BufReader<File>>)> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Self::default(), None)),
+            Err(e) => return Err(e).context("cannot open usage ledger"),
+        };
+        let mut reader = BufReader::new(file);
+        let mut format = [0; FORMAT.len()];
+        match reader.read_exact(&mut format) {
+            Ok(()) if format == FORMAT => {}
+            Ok(()) => return Ok((Self::default(), None)),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok((Self::default(), None)),
+            Err(e) => return Err(e).context("cannot read usage ledger header"),
+        }
+        let mut length = [0; 8];
+        reader.read_exact(&mut length)?;
+        let length = u64::from_le_bytes(length);
+        let mut manifest = Vec::new();
+        reader.by_ref().take(length).read_to_end(&mut manifest)?;
+        anyhow::ensure!(
+            manifest.len() as u64 == length,
+            "truncated usage ledger manifest"
+        );
+        let cache = packed::read_manifest(&manifest).context("invalid usage ledger manifest")?;
+        Ok((cache, Some(reader)))
     }
 
-    pub fn update(&mut self, registry: &Registry, force: bool) -> Result<(bool, usize)> {
-        let mut prior = BTreeMap::new();
-        if !force {
-            prior.extend(
-                self.files
-                    .drain(..)
-                    .map(|state| ((state.path.clone(), state.kind), state)),
+    pub fn matches(&self, inventory: &Inventory) -> bool {
+        self.files.len() == inventory.len()
+            && self
+                .files
+                .iter()
+                .zip(inventory)
+                .all(|(file, ((path, kind), (source, stamp)))| {
+                    (&file.path, file.kind, &file.source, &file.stamp)
+                        == (path, *kind, source, stamp)
+                })
+    }
+
+    pub fn load_blocks(&mut self, mut reader: impl Read) -> Result<()> {
+        for file in &mut self.files {
+            let limit = file.packed_size as u64;
+            let bytes = reader.by_ref().take(limit).read_to_end(&mut file.packed)?;
+            anyhow::ensure!(
+                bytes == file.packed_size,
+                "truncated usage ledger request block"
             );
-        } else {
-            self.files.clear();
         }
-        let mut changed = force;
+        Ok(())
+    }
+
+    pub fn update(&mut self, inventory: Inventory) -> Result<usize> {
+        let mut prior: BTreeMap<_, _> = self
+            .files
+            .drain(..)
+            .map(|state| ((state.path.clone(), state.kind), state))
+            .collect();
         let mut jobs = Vec::new();
-        for ((path, kind), source) in tokens::discover(registry)? {
-            let meta = match fs::metadata(&path) {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
-            };
-            let stamp = Stamp::of(&meta)?;
+        for ((path, kind), (source, stamp)) in inventory {
             let old = prior.remove(&(path.clone(), kind));
             match old {
                 Some(mut old) if old.stamp == stamp => {
-                    changed |= old.source != source;
                     old.source = source;
                     self.files.push(old);
                 }
@@ -256,16 +396,24 @@ impl Cache {
             }
         }
         let read = jobs.len();
-        changed |= !prior.is_empty() || read > 0;
+        drop(prior);
         jobs.sort_by_key(|job| std::cmp::Reverse(job.stamp.size));
         self.files.extend(run(jobs)?);
         self.files
             .sort_by(|a, b| (&a.path, a.kind).cmp(&(&b.path, b.kind)));
-        self.version = VERSION;
-        Ok((changed, read))
+        Ok(read)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        fsx::write_private(path, &serde_json::to_vec(self)?)
+        let manifest = packed::write_manifest(self)?;
+        let block_size: usize = self.files.iter().map(|file| file.packed_size).sum();
+        let mut data = Vec::with_capacity(FORMAT.len() + 8 + manifest.len() + block_size);
+        data.extend_from_slice(FORMAT);
+        data.extend_from_slice(&(manifest.len() as u64).to_le_bytes());
+        data.extend_from_slice(&manifest);
+        for file in &self.files {
+            data.extend_from_slice(&file.packed);
+        }
+        fsx::write_private(path, &data)
     }
 }

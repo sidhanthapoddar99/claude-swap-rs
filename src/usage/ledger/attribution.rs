@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use crate::store::Registry;
 use crate::usage::spaces::Locations;
-use crate::usage::tokens::{GrokCall, Tokens, Turn};
+use crate::usage::tokens::{GrokCall, Kind, Tokens, Turn};
 
 use super::scan::FileState;
 
@@ -27,11 +28,11 @@ pub(super) struct Evidence<'a> {
     codex_accounts: BTreeMap<&'a str, BTreeSet<String>>,
     agy: BTreeMap<&'a str, Claims<'a>>,
     grok: BTreeMap<&'a str, Vec<Call<'a>>>,
-    grok_ends: BTreeMap<&'a str, BTreeSet<DateTime<Utc>>>,
+    grok_ends: BTreeMap<String, BTreeSet<DateTime<Utc>>>,
 }
 
 impl<'a> Evidence<'a> {
-    pub fn collect(registry: &'a Registry, files: &'a [FileState]) -> Self {
+    pub fn collect(registry: &'a Registry, files: &'a [FileState]) -> Result<Self> {
         let mut evidence = Self {
             codex_accounts: BTreeMap::new(),
             agy: BTreeMap::new(),
@@ -61,18 +62,21 @@ impl<'a> Evidence<'a> {
                     .or_default()
                     .push(Call { data, account });
             }
-            for turn in file.parsed.turns.iter().filter(|turn| turn.agent == "grok") {
-                evidence
-                    .grok_ends
-                    .entry(&turn.session_id)
-                    .or_default()
-                    .insert(turn.time);
+            if file.kind == Kind::GrokUsage {
+                for turn in file.turns() {
+                    let turn = turn?;
+                    evidence
+                        .grok_ends
+                        .entry(turn.session_id)
+                        .or_default()
+                        .insert(turn.time);
+                }
             }
         }
         for session in evidence.grok.values_mut() {
             session.sort_by_key(|call| call.data.time);
         }
-        evidence
+        Ok(evidence)
     }
 
     fn grok_calls(&self, turn: &Turn) -> (Option<&str>, Option<Vec<Tokens>>) {

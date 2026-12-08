@@ -274,6 +274,7 @@ dependencies = [
  "base64",
  "chrono",
  "clap",
+ "flate2",
  "libc",
  "memchr",
  "ratatui",

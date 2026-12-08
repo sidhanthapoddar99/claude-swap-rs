@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{harness::Harness, store::Registry};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(in crate::usage) enum Kind {
     Claude,
     Codex,
@@ -19,6 +19,16 @@ pub(in crate::usage) enum Kind {
 }
 
 impl Kind {
+    pub fn agent(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("claude"),
+            Self::Codex => Some("codex"),
+            Self::Agy => Some("agy"),
+            Self::GrokUsage => Some("grok"),
+            Self::AgyMetadata | Self::GrokLog => None,
+        }
+    }
+
     pub fn document(self) -> bool {
         matches!(self, Self::GrokUsage | Self::AgyMetadata)
     }
