@@ -5,6 +5,28 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
 
 ## 1.10.0
 
+### The herdr layout: one sidebar list
+
+- The Spaces block is gone. Every space is a header in the agents list, empty ones too, with "empty · + new tab". Right-click a header for herdr's space menu.
+- A **Spaces** row in the footer opens every space, grouped by machine, with its agent count and status. A click jumps the list to that space. Drag to reorder.
+- With more than one machine, the agents list is grouped by machine, with a divider between them. A machine that cannot be reached stays, greyed, marked offline.
+- The accounts view keeps each agent's status. Rows end in fixed columns, so nothing shifts when a status changes, and the time moves to the tooltip.
+- A sub-agent you opened directly is listed once, under its parent. It was also listed on its own.
+- Settings › Look › Space marks: letters or colours.
+
+### The herdr layout: drag, split and peek
+
+- Drag an agent from the list onto the panes. A preview shows where it lands: the edge of a pane splits it, the middle replaces the agent there, which keeps running.
+- An agent in a split opens in that split, whichever of its rows you click.
+- The pane header's buttons are now side peek, center peek, full page and close. The choice sticks to the agent.
+- Settings › Look sets how agents open from the list: **Agents open as** (full page) and **Sub-agents open as** (center peek).
+- A quieter frame: the focused pane has a soft border instead of the accent colour, and the gaps are narrower.
+
+### The herdr layout: faster
+
+- The agents list reads herdr's lists once per draw instead of dozens of times, and keeps its rows until something changes.
+- Its timers stop while herdr's window is off screen. The save check slows to every 10 minutes then, instead of stopping, so a restore after a crash stays recent.
+
 ### Guided setup
 
 - A new command, `cswap setup`, does the guided part of an install. `install.sh` and `install.ps1` run it once the binary is in place, so both installers share one set of steps.
