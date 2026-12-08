@@ -8,7 +8,7 @@
 
 import { div } from "gpui-kit";
 import { props, closeOverlay, settings } from "herdr";
-import { zoneAt, requestPlace, pruneRects } from "./views.js";
+import { zoneAt, requestPlace, pruneRects, viewport } from "./views.js";
 
 const zoom = () => Number(settings()?.zoom) || 1;
 const INSET = 4;
@@ -16,11 +16,12 @@ const MOTION = { duration: 110, easing: "ease-out" };
 
 export function initDrop(view) {
   pruneRects();
+  view.dragStart = Date.now();
+  view.moved = false;
   view.zone = null;
   view.shown = null; // the last zone shown, kept while the preview fades out
   view.animate = false; // slide between targets, but snap on first appearance
   view.origin = { x: 0, y: 0 };
-  view.height = 0;
   view.closed = false;
 }
 
@@ -37,12 +38,11 @@ function same(a, b) {
 function moved(view, e, cx) {
   if (view.closed) return;
   if (e.pressed_button !== "left") { close(view); return; }
-  if (e.bounds) {
-    view.origin = { x: e.bounds.x, y: e.bounds.y };
-    if (e.bounds.height > 0) view.height = e.bounds.height;
-  }
-  const height = e.bounds?.height || view.height || 0;
-  const zone = zoneAt(e.position, height, props().drop);
+  if (e.bounds) view.origin = { x: e.bounds.x, y: e.bounds.y };
+  view.moved = true;
+  // Use the window's viewport height, never this 1x1 overlay's own bounds.
+  const height = viewport()?.height ?? 0;
+  const zone = zoneAt(e.position, height, props().drop, view.dragStart);
   if (same(zone, view.zone)) return;
   const prev = view.zone;
   view.zone = zone;
@@ -55,9 +55,11 @@ function moved(view, e, cx) {
 
 function released(view, e) {
   if (view.closed) return;
+  // Never place if no drag move was seen while this overlay was open.
+  if (!view.moved) { close(view); return; }
   // Where the release is, not where the last move was: outside cancels.
-  const height = e.bounds?.height || view.height || 0;
-  const zone = zoneAt(e.position, height, props().drop);
+  const height = viewport()?.height ?? 0;
+  const zone = zoneAt(e.position, height, props().drop, view.dragStart);
   const terminal = props().drop;
   if (zone) requestPlace(terminal, zone.pane, zone.terminal, zone.side);
   close(view);
@@ -75,7 +77,6 @@ export function renderDrop(view, t) {
     .size_full()
     .relative()
     .cursor_grabbing()
-    .on_size_change((size) => { if (size.height > 0) view.height = size.height; })
     .on_window_mouse_move((e, cx) => moved(view, e, cx))
     .on_window_mouse_up("left", (e) => released(view, e))
     .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); close(view); })

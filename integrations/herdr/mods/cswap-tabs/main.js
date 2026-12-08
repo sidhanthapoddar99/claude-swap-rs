@@ -61,7 +61,13 @@ export default class Tabs extends View {
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const tabName = (c) => {
-      const program = panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
+      const mine = panes().filter(p => p.tab === c.id);
+      const program = mine.find(p => p.program?.agent)?.program ?? mine[0]?.program;
+      if (c.named && c.name && !/^\d+$/.test(c.name) && c.name !== program?.name) return c.name;
+      if (mine.length === 1 && mine[0].terminal) {
+        const saved = shared("cswap.names")?.[mine[0].terminal];
+        if (saved) return saved;
+      }
       return /^\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
     };
     const item = (c, i) => {

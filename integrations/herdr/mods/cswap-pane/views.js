@@ -7,13 +7,14 @@
 
 import { panes, terminals, spaces, focused, layout, layoutOptions, settings, shared, setShared, run, notify, openOverlay, closeOverlay } from "herdr";
 
-// { modes: { address: "side" | "center" | "full" }, arranged: [entry], side: address | null, sideOverlay: id | null }.
+// { modes: { address: "side" | "center" | "full" }, arranged: [entry], side: address | null, sideOverlay: id | null, sideRect: rect | null }.
 export const VIEWS = "cswap.views";
 // The agents list asks a mounted pane header to open a side peek: { terminal, id }.
 export const OPEN = "cswap.views.open";
-// Park / placement jobs handled by cswap-agents (long-lived):
+// Park / placement / keep-as-tab jobs handled by cswap-agents (long-lived):
 //   { id, kind: "place", terminal, target, beside, zone }
-//   { id, kind: "park", terminal }
+//   { id, kind: "park", terminal, peek? }
+//   { id, kind: "tab", terminal }
 export const PLACE = "cswap.place";
 export const ASLEEP = "cswap.asleep";
 export const WAKING = "cswap.waking";
@@ -84,9 +85,10 @@ export function noteRect(pane, e) {
   const w = b?.width;
   const h = b?.height ?? 30 * zoom();
   if (!(w > 0)) return;
+  const at = Date.now();
   const r = RECTS.get(pane);
-  if (r && r.x === x && r.y === y && r.w === w && r.h === h) return;
-  RECTS.set(pane, { x, y, w, h });
+  if (r && r.x === x && r.y === y && r.w === w && r.h === h) { r.at = at; return; }
+  RECTS.set(pane, { x, y, w, h, at });
 }
 
 // If a header's laid-out width changed without a pointer move (e.g. keyboard
@@ -135,8 +137,11 @@ function paneGap(root = layout()) {
 
 // Each shown pane's box: for top headers, down to the next header below or
 // areaBottom; for bottom headers, up to the next header above or areaTop.
-export function paneBoxes(height, ps = panes()) {
-  const list = shownPanes(ps).map(p => ({ p, r: RECTS.get(p.pane) })).filter(x => x.r);
+// When minAt > 0, only headers measured at or after minAt (this drag) count.
+export function paneBoxes(height, ps = panes(), minAt = 0) {
+  const list = shownPanes(ps)
+    .map(p => ({ p, r: RECTS.get(p.pane) }))
+    .filter(x => x.r && (!minAt || x.r.at >= minAt));
   if (!list.length) return [];
   const root = layout();
   const gap = paneGap(root);
@@ -162,6 +167,25 @@ export function paneBoxes(height, ps = panes()) {
   });
 }
 
+// The live panes area from the layout tree alone (excludes sidebar, top bar,
+// right panel, status bar and work-body padding). Used to fence drop zones so
+// a pointer over chrome or the sidebar never maps onto a pane.
+export function layoutArea(vp = viewport(), root = layout()) {
+  if (!vp || !(vp.width > 0) || !(vp.height > 0)) return null;
+  const z = zoom();
+  const sidebar = find(root, "sidebar");
+  const tabs = find(root, "tabs");
+  const body = find(root, "work-body");
+  const panel = find(root, "panel");
+  const pad = padOf(body);
+  const x = ((shownNode(sidebar) ? (sidebar.size?.px ?? 0) + (root?.divider?.width ?? 0) : 0) + pad) * z;
+  const y = ((shownNode(tabs) ? tabs.size?.px ?? 0 : 0) + pad) * z;
+  const right = vp.width - (pad + (shownNode(panel) ? (panel.size?.px ?? 0) + (body?.gap ?? 0) : 0)) * z;
+  const bottom = areaBottom(vp.height, root);
+  if (right <= x || bottom <= y) return null;
+  return { x, y, w: right - x, h: bottom - y };
+}
+
 // The terminal area in window px, or null when it cannot be told. From the
 // measured panes when there are any, else from the layout's own sizes.
 export function areaRect(ps = panes()) {
@@ -177,17 +201,7 @@ export function areaRect(ps = panes()) {
     const end = Math.max(bottom, ...boxes.map(b => b.y + b.h));
     if (right > x && end > y) return { x, y, w: right - x, h: end - y };
   }
-  const z = zoom();
-  const sidebar = find(root, "sidebar");
-  const tabs = find(root, "tabs");
-  const body = find(root, "work-body");
-  const panel = find(root, "panel");
-  const pad = padOf(body);
-  const x = ((shownNode(sidebar) ? (sidebar.size?.px ?? 0) + (root?.divider?.width ?? 0) : 0) + pad) * z;
-  const y = ((shownNode(tabs) ? tabs.size?.px ?? 0 : 0) + pad) * z;
-  const right = vp.width - (pad + (shownNode(panel) ? (panel.size?.px ?? 0) + (body?.gap ?? 0) : 0)) * z;
-  if (right <= x || bottom <= y) return null;
-  return { x, y, w: right - x, h: bottom - y };
+  return layoutArea(vp, root);
 }
 
 // ---- Drop zones (9.1, 9.2) -------------------------------------------------
@@ -227,13 +241,25 @@ export function hasLiveDescendants(address, all = terminals()) {
   return false;
 }
 
+const inRect = (pt, r) => Boolean(r && pt.x >= r.x && pt.x < r.x + r.w && pt.y >= r.y && pt.y < r.y + r.h);
+
 // Where a drop at `pt` (window px) would put `terminal`: the pane under the
 // pointer, the side (an edge splits, the center replaces) and the box it will
-// take. Null outside the panes, and over the pane that shows it already.
-export function zoneAt(pt, height, terminal) {
+// take. Null outside the panes area, over any overlay, when no pane header was
+// measured in this drag (`minAt`), and over the pane that shows it already.
+export function zoneAt(pt, height, terminal, minAt = 0) {
+  const vp = viewport();
+  const h = height > 0 ? height : (vp?.height ?? 0);
+  if (!(h > 0)) return null;
+  const area = layoutArea(vp ? { width: vp.width, height: h } : null);
+  if (!area || !inRect(pt, area)) return null;
+  const sideRect = SIDE?.rect ?? (shared(VIEWS)?.side ? shared(VIEWS)?.sideRect : null);
+  if (sideRect && inRect(pt, sideRect)) return null;
+  // A center peek or other overlay terminal focused over the panes blocks drops.
+  const f = focused();
+  if (f && f.pane == null && f.terminal && !SIDE && !shared(VIEWS)?.side) return null;
   const ps = panes();
-  const h = height > 0 ? height : (viewport()?.height ?? 0);
-  const box = paneBoxes(h, ps).find(b => pt.x >= b.x && pt.x < b.x + b.w && pt.y >= b.y && pt.y < b.y + b.h);
+  const box = paneBoxes(h, ps, minAt).find(b => inRect(pt, b));
   if (!box || box.w < 1 || box.h < 1) return null;
   if (box.pane.terminal === terminal) return null;
   const fx = (pt.x - box.x) / box.w;
@@ -278,6 +304,7 @@ function saveViews(change) {
     arranged: [...(v.arranged ?? [])],
     side: v.side ?? null,
     sideOverlay: v.sideOverlay ?? null,
+    sideRect: v.sideRect ?? null,
   };
   change(next);
   // Nothing outlives its terminal.
@@ -285,7 +312,7 @@ function saveViews(change) {
   if (live.size) {
     for (const a of Object.keys(next.modes)) if (!live.has(a)) delete next.modes[a];
     next.arranged = next.arranged.filter(e => live.has(e.placed));
-    if (next.side && !live.has(next.side)) { next.side = null; next.sideOverlay = null; }
+    if (next.side && !live.has(next.side)) { next.side = null; next.sideOverlay = null; next.sideRect = null; }
   }
   next.arranged = next.arranged.slice(-LOG_MAX);
   setShared(VIEWS, next);
@@ -318,21 +345,11 @@ export function requestPlace(terminal, target, beside, zone) {
   setShared(PLACE, { id: nextId(shared(PLACE)), kind: "place", terminal, target, beside, zone });
 }
 
-// A pane-less terminal as a tab of its own: in the space it was last shown
-// in, else the shown one, on its own machine.
+// Hand a "full page / new tab" request to cswap-agents (long-lived) so the
+// terminal's name travels to the new tab after terminal.keep finishes.
 export function keepAsTab(address) {
   if (SIDE?.terminal === address || shared(VIEWS)?.side === address) closeSide();
-  const k = terminals().find(x => x.address === address);
-  const machine = address.includes("/") ? address.split("/")[0] : null;
-  const all = spaces().filter(s => (s.machine ?? null) === machine);
-  if (!all.length) {
-    notify({ title: `No space on ${machine ?? "this computer"}`, body: `Open a space on ${machine ?? "this computer"} first to give ${address} a tab.`, level: "warning", timeout: 5000 });
-    return;
-  }
-  const where = (k?.labels?.where ?? "").split(" / ")[0];
-  const space = (where && all.find(s => s.name === where)) || all.find(s => s.active) || all[0];
-  if (space && !space.active) run("space.select", { id: space.id });
-  run("terminal.keep", { terminal: address, place: "tab" });
+  setShared(PLACE, { id: nextId(shared(PLACE)), kind: "tab", terminal: address });
 }
 
 // ---- Side peek ---------------------------------------------------------------
@@ -343,7 +360,16 @@ export function keepAsTab(address) {
 let SIDE = null;
 
 export function noteSide(terminal, overlay) {
-  SIDE = { overlay, terminal };
+  const rect = SIDE?.overlay === overlay ? SIDE.rect : (shared(VIEWS)?.sideOverlay === overlay ? shared(VIEWS)?.sideRect ?? null : null);
+  SIDE = { overlay, terminal, rect };
+}
+
+export function noteSideBar(e) {
+  if (!SIDE) return;
+  const b = e?.bounds;
+  if (!b || !(b.width > 0)) return;
+  const h = SIDE.rect?.h ?? layoutArea()?.h ?? 0;
+  SIDE.rect = { x: b.x, y: b.y, w: b.width, h: h > 0 ? h : b.height };
 }
 
 export function closeSide(overlay) {
@@ -351,9 +377,9 @@ export function closeSide(overlay) {
   const target = overlay ?? SIDE?.overlay ?? cur?.sideOverlay;
   if (target) closeOverlay(target);
   if (!overlay || SIDE?.overlay === overlay) SIDE = null;
-  if (cur?.side || cur?.sideOverlay) {
+  if (cur?.side || cur?.sideOverlay || cur?.sideRect) {
     if (!overlay || cur.sideOverlay === overlay) {
-      saveViews(v => { v.side = null; v.sideOverlay = null; });
+      saveViews(v => { v.side = null; v.sideOverlay = null; v.sideRect = null; });
     }
   }
 }
@@ -363,7 +389,7 @@ export function forgetSide(terminal, overlay) {
   if (SIDE && (SIDE.overlay === overlay || SIDE.terminal === terminal)) SIDE = null;
   const cur = shared(VIEWS);
   if (cur?.side === terminal || (overlay && cur?.sideOverlay === overlay)) {
-    saveViews(v => { v.side = null; v.sideOverlay = null; });
+    saveViews(v => { v.side = null; v.sideOverlay = null; v.sideRect = null; });
   }
 }
 
@@ -379,9 +405,10 @@ export function openSide(terminal) {
   closeSide();
   const z = zoom();
   const w = Math.min(area.w, Math.max(420 * z, area.w * 0.42));
+  const rect = { x: Math.round(area.x + area.w - w), y: Math.round(area.y), w: Math.round(w), h: Math.round(area.h) };
   const overlay = openOverlay({
     kind: "window",
-    at: { x: Math.round(area.x + area.w - w), y: Math.round(area.y) },
+    at: { x: rect.x, y: rect.y },
     width: Math.round(w / z),
     height: Math.round(area.h / z),
     layout: {
@@ -392,8 +419,8 @@ export function openSide(terminal) {
       ],
     },
   });
-  SIDE = { overlay, terminal };
-  saveViews(v => { v.side = terminal; v.sideOverlay = overlay; });
+  SIDE = { overlay, terminal, rect };
+  saveViews(v => { v.side = terminal; v.sideOverlay = overlay; v.sideRect = rect; });
   // A window overlay does not take keyboard focus on its own; focus its terminal.
   run("pane.focus", { terminal });
 }

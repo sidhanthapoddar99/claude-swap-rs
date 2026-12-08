@@ -13,7 +13,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, terminals, props, run, theme, home, layout, notify } from "herdr";
+import { panes, terminals, props, shared, run, theme, home, layout, notify } from "herdr";
 import { paneFrame, viewport, noteRect, noteSize, forgetRect, takeSideOpen, modeOf, setMode, requestPark, onlyPane, noteSide, forgetSide, isWaking, hasLiveDescendants, ASLEEP } from "./views.js";
 import { initDrop, renderDrop } from "./drop.js";
 import { renderBar } from "./bar.js";
@@ -104,7 +104,7 @@ export default class Pane extends View {
     const k = p.terminal ? all.find((x) => x.address === p.terminal) : null;
     const asleep = Boolean(k?.labels?.[ASLEEP]);
     const waking = isWaking(p.terminal);
-    const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
+    const name = p.name || (p.terminal ? shared("cswap.names")?.[p.terminal] : null) || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;

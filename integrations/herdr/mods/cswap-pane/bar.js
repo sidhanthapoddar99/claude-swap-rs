@@ -5,8 +5,8 @@
 
 import { div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { terminals, agents, panes, shared, props, run, theme } from "herdr";
-import { closeSide, setMode, keepAsTab, ASLEEP } from "./views.js";
+import { terminals, agents, shared, props, run, theme } from "herdr";
+import { closeSide, setMode, keepAsTab, noteSideBar, ASLEEP } from "./views.js";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -43,6 +43,7 @@ export function renderBar(t) {
   const asleep = Boolean(k?.labels?.[ASLEEP]);
   return h_flex()
     .id("cswap-side-bar")
+    .on_window_mouse_move((e) => noteSideBar(e))
     .size_full()
     .px(10)
     .gap(8)
@@ -68,9 +69,7 @@ export function renderBar(t) {
     .child(button(t, "side-full", "mods/cswap-pane/full-page.svg", "Full page: give it a tab of its own", () => {
       closeSide(overlay);
       setMode(address, "full");
-      const existing = panes().find(p => p.terminal === address);
-      if (existing) run("pane.focus", { pane: existing.pane });
-      else keepAsTab(address);
+      keepAsTab(address);
     }))
     .child(button(t, "side-close", "mods/pane/close.svg", "Close the peek. It keeps running.", () => closeSide(overlay)));
 }
