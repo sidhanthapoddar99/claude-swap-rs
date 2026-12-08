@@ -115,6 +115,17 @@ enum SectionCmd {
 }
 
 #[derive(Subcommand)]
+enum UsagePricesCmd {
+    /// Download a fresh copy of the public price catalog
+    Update {
+        #[arg(long, hide = true)]
+        background: bool,
+        #[arg(long, hide = true, requires = "background")]
+        directory: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum SkillCmd {
     /// Link the skill into each installed agent's skills folder
     Install {
@@ -298,6 +309,28 @@ enum UsageCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Report token use and API list prices for this computer
+    Report {
+        /// Number of local days, including today (default: 30)
+        #[arg(long, conflicts_with = "since")]
+        days: Option<u32>,
+        /// First local day to include (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<chrono::NaiveDate>,
+        /// Group rows by this field
+        #[arg(long, value_enum, default_value = "model")]
+        by: usage::ledger::Group,
+        /// Print JSON, including the chart and activity series
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebuild the local usage ledger from the agent logs
+    Scan,
+    /// Manage the public API price catalog
+    Prices {
+        #[command(subcommand)]
+        what: UsagePricesCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -364,7 +397,7 @@ enum Cmd {
         json: bool,
     },
 
-    /// Limits, pace, sampling and reset history
+    /// Limits, pace, resets and this computer's token use
     #[command(
         subcommand_precedence_over_arg = true,
         args_conflicts_with_subcommands = true
@@ -635,6 +668,10 @@ fn help(p: &Paint) -> String {
                 ),
                 ("usage service", "manage the background quota sampler"),
                 ("usage resets", "show observed quota resets and cycles"),
+                (
+                    "usage report",
+                    "tokens and API list prices for this computer",
+                ),
                 ("resets", "spare resets and what resets when (view only)"),
                 ("suggest [agent]", "which account to use next, and why"),
             ],
@@ -920,6 +957,33 @@ fn run() -> Result<ExitCode> {
             }
             Some(UsageCmd::Resets { account, json }) => {
                 usage::resets_cmd(account.as_deref(), json)?
+            }
+            Some(UsageCmd::Report {
+                days,
+                since,
+                by,
+                json,
+            }) => {
+                let range = since.map_or(
+                    usage::ledger::Range::Days(days.unwrap_or(30)),
+                    usage::ledger::Range::Since,
+                );
+                cli::usage_report(range, by, json)?;
+            }
+            Some(UsageCmd::Scan) => cli::usage_scan()?,
+            Some(UsageCmd::Prices {
+                what:
+                    UsagePricesCmd::Update {
+                        background,
+                        directory,
+                    },
+            }) => {
+                let directory = directory.unwrap_or_else(paths::usage_dir);
+                if let Some(count) = usage::prices::update(&directory, background)? {
+                    if !background {
+                        println!("Updated prices for {count} models.");
+                    }
+                }
             }
         },
         Cmd::Resets => cli::resets()?,

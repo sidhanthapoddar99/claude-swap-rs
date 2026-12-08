@@ -554,6 +554,37 @@ update                     install the latest release         (--check)
 
 `cswap -h` prints this with examples. `cswap <command> -h` explains one command.
 
+## Local tokens and API list value
+
+```bash
+cswap usage report
+cswap usage report --days 90 --by account
+cswap usage report --since 2026-12-01 --by space --json
+cswap usage scan
+cswap usage prices update
+```
+
+The report reads this computer's Claude Code, Codex, Antigravity and Grok
+Build logs. It shows token counts and the estimated value at API list prices.
+The estimate is separate from subscription limits and bills. The default
+range is 30 local calendar days, including today. Group by model, account, agent, space,
+project or day. JSON includes the days with usage, 365 activity days, streaks
+and the busiest day. Today's streak can still continue from yesterday.
+
+Some agents share their logs between accounts. cswap shows an unknown account
+when it lacks evidence of the login used. `cswap herdr save` records the
+conversation's space and tab. A conversation with no recorded space shows
+`—`. Usage that cannot be priced still counts toward token totals. The report
+lists the models with unpriced usage and shows what it could price. The
+report shows a skipped-record count if it finds broken lines in the logs.
+
+The report updates its private ledger in `~/.cswap/usage/`. `cswap usage scan`
+rebuilds it from the available logs. The report starts a weekly price refresh
+in the background. `cswap usage prices update` fetches prices on demand. The
+request downloads LiteLLM's public catalog without sending session or account
+data. `CSWAP_NO_UPDATE_CHECK=1` disables automatic refresh. `CSWAP_OFFLINE=1`
+disables network requests.
+
 ## What each agent reports
 
 | | Limits | Spare resets | Plan | Renewal date |
@@ -577,7 +608,7 @@ The plan is read again whenever usage is fetched and whenever the dashboard open
 - It **never installs an agent** unless you ask, and then only with the vendor's own command, shown to you first.
 - It writes **one line into a shell's rc file**, and only when you save a selection for that shell in Settings, or say yes to it in the installer. The line is added at the end and nothing else in the file is touched.
 - It writes **one `PATH` line into your login files** only when you turn PATH shims on, and takes it out again when you turn them off.
-- It calls **only the endpoints the vendor's own CLI calls** for usage: `api.anthropic.com`, `chatgpt.com` and `cli-chat-proxy.grok.com`, each with that account's own login. For Antigravity it runs `agy` itself. Claude lists spare resets only to its CLI, so cswap identifies as the CLI for that one read. Turn that off per agent in Settings (`cli_identity`) and the reset details are skipped.
+- It calls **only the endpoints the vendor's own CLI calls** for account limits: `api.anthropic.com`, `chatgpt.com` and `cli-chat-proxy.grok.com`, each with that account's own login. For Antigravity it runs `agy` itself. Claude lists spare resets only to its CLI, so cswap identifies as the CLI for that one read. Turn that off per agent in Settings (`cli_identity`) and the reset details are skipped.
 - It contacts `api.github.com` once a day to look for a new release, unless you turn that off.
 - No telemetry.
 

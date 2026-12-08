@@ -300,6 +300,86 @@ pub fn root(as_json: bool) -> Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------------ local usage
+
+pub fn usage_report(
+    range: crate::usage::ledger::Range,
+    by: crate::usage::ledger::Group,
+    json: bool,
+) -> Result<()> {
+    use crate::usage::ledger::Totals;
+    let dir = paths::usage_dir();
+    let registry = Registry::load()?;
+    let report = crate::usage::ledger::report(&dir, &registry, Utc::now(), range, by)?;
+    crate::usage::prices::maybe_update(&dir);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let cost = |totals: &Totals| match totals.dollars {
+        Some(dollars) => format!("${dollars:.2}"),
+        None if totals.priced_dollars > 0.0 => format!("${:.2} priced", totals.priced_dollars),
+        None => "—".to_owned(),
+    };
+    announce_usage_gaps(report.skipped_records);
+    let totals = &report.totals;
+    let t = totals.tokens;
+    println!("Local usage, {} through {}", report.since, report.through);
+    println!(
+        "{} tokens · {} API list value",
+        totals.total_tokens,
+        cost(totals)
+    );
+    println!(
+        "{} input · {} output ({} reasoning) · {} cache read",
+        t.input, t.output, t.reasoning, t.cache_read
+    );
+    println!(
+        "Cache writes  {} (5m) · {} (1h) · {} (30m) · {} (12h) · {} (TTL unknown)",
+        t.cache_write_5m,
+        t.cache_write_1h,
+        t.cache_write_30m,
+        t.cache_write_12h,
+        t.cache_write_unspecified
+    );
+    if !totals.unpriced_models.is_empty() {
+        println!("Unpriced usage for {}", totals.unpriced_models.join(", "));
+    }
+    for row in &report.rows {
+        println!(
+            "{:>13} tokens   {:>14}   {}",
+            row.totals.total_tokens,
+            cost(&row.totals),
+            row.label
+        );
+    }
+    println!(
+        "Activity streak  {} current / {} longest",
+        report.streaks.current, report.streaks.longest
+    );
+    if let Some(day) = report.busiest_day {
+        println!("Busiest day  {} · {} tokens", day.day, day.tokens);
+    }
+    Ok(())
+}
+
+fn announce_usage_gaps(skipped: u64) {
+    if skipped != 0 {
+        eprintln!("cswap: skipped {skipped} malformed usage records. Totals may be incomplete.");
+    }
+}
+
+pub fn usage_scan() -> Result<()> {
+    let scan = crate::usage::ledger::scan(&paths::usage_dir(), &Registry::load()?, true)?;
+    println!(
+        "Scanned {} files into {} daily rows.",
+        scan.files_read, scan.daily_rows
+    );
+    announce_usage_gaps(scan.skipped_records);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------- usage
 
 /// The keys to act on: one named account, or every signed-in login once. A

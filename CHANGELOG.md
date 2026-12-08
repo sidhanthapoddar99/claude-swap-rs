@@ -8,6 +8,12 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
 - Keep quota observations for every reported window and read older usage history. The default retention is one year.
 - Use `cswap usage sample` to fetch due accounts and import attributable Codex quota observations. Use `cswap usage service` or Settings → General → Usage to run it in the background.
 - Use `cswap usage resets` to see when quota reset, usage before the reset and how complete each cycle's measurements are.
+- `cswap usage report` shows this computer's tokens and API list value for
+  Claude Code, Codex, Antigravity and Grok Build. Group by model, account,
+  agent, project, herdr space or day. JSON includes daily usage, a year of
+  activity and streaks.
+- `cswap usage scan` rebuilds the local ledger. `cswap usage prices update`
+  updates list prices. `cswap herdr save` records where each conversation ran.
 
 ## 1.10.0
 
