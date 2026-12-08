@@ -9,7 +9,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, machines, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, settings, hc, notify, exec, home, nextCommand } from "herdr";
+import { agents, terminals, panes, focused, spaces, machines, checking, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, settings, hc, notify, exec, home, nextCommand } from "herdr";
 import { GOTO, spaceMark, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight } from "./spaces.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
@@ -43,6 +43,7 @@ const SLEEP = "cswap.sleep";
 const VIEWS = "cswap.views";
 const VIEWS_OPEN = "cswap.views.open";
 const PLACE = "cswap.place";
+const WAKING = "cswap.waking";
 const MODES = ["side", "center", "full"];
 const MODE_LABELS = { side: "Side peek", center: "Center peek", full: "Full page" };
 const LOG_MAX = 20;
@@ -107,7 +108,14 @@ function arrangedFor(address, ps = panes()) {
   }
   return null;
 }
+function closeSideIf(address) {
+  const cur = shared(VIEWS);
+  if (!cur || cur.side !== address) return;
+  if (cur.sideOverlay) closeOverlay(cur.sideOverlay);
+  saveViews((v) => { v.side = null; v.sideOverlay = null; });
+}
 function keepAsTab(address) {
+  closeSideIf(address);
   const k = terminals().find((x) => x.address === address);
   const machine = termMachine(address);
   const all = spaces().filter((s) => (s.machine ?? null) === machine);
@@ -153,7 +161,6 @@ function areaRectFallback() {
 }
 function openSideFallback(terminal) {
   const cur = shared(VIEWS);
-  if (cur?.side === terminal) { run("pane.focus", { terminal }); return; }
   const area = areaRectFallback();
   if (!area) { run("terminal.peek", { terminal }); return; }
   if (cur?.sideOverlay) closeOverlay(cur.sideOverlay);
@@ -342,6 +349,14 @@ export default class Agents extends View {
     this.wakingAgent = new Map();
     this.placeQueue = [];
     this.placing = false;
+    // Clear stale session-only shared state (side peek window & waking set) on start.
+    if (!checking()) {
+      cx.spawn(() => {
+        const cur = shared(VIEWS);
+        if (cur?.side || cur?.sideOverlay) saveViews((v) => { v.side = null; v.sideOverlay = null; });
+        if (shared(WAKING)?.length) setShared(WAKING, []);
+      });
+    }
     // Hidden agents (no pane, still running) show greyed under their space;
     // the eye in the header leaves them out. Kept across restarts.
     this.showHidden = localStorage.getItem("showHidden") !== "false";
@@ -1292,7 +1307,10 @@ export default class Agents extends View {
 
   async runPlaceJob(job, cx) {
     if (job.kind === "park") {
-      await this.parkAndKeep(job.terminal, cx, true);
+      const parked = await this.parkAndKeep(job.terminal, cx, true);
+      if (!parked) return;
+      if (job.peek === "center") run("terminal.peek", { terminal: job.terminal });
+      else if (job.peek === "side") this.requestSidePeek(job.terminal, cx);
       return;
     }
     const ps = panes();
@@ -1309,10 +1327,11 @@ export default class Agents extends View {
       notify({ title: `${job.terminal} stays in its pane`, body: "It is the only pane in this space; moving it out would close the space.", level: "info", timeout: 5000 });
       return;
     }
-    // Unzoom a zoomed target pane before placing beside it.
-    if (target.zoomed) {
-      run("pane.zoom", { pane: target.pane });
-      await waitUntil(cx, () => !panes().find((p) => p.pane === target.pane)?.zoomed, 2000);
+    // Unzoom whichever pane in the target tab is zoomed before placing beside it.
+    const zoomed = ps.find((p) => p.tab === target.tab && p.zoomed);
+    if (zoomed) {
+      run("pane.zoom", { pane: zoomed.pane });
+      await waitUntil(cx, () => !panes().some((p) => p.tab === target.tab && p.zoomed), 2000);
     }
     const wasTop = own ? !isSubTerm(job.terminal) : false;
     if (own) {
@@ -1329,6 +1348,8 @@ export default class Agents extends View {
       notify({ title: `${job.terminal} was not placed`, body: "The pane it was dropped on is gone.", level: "warning" });
       return;
     }
+    // Close any open side peek for this terminal now that it is getting a pane.
+    closeSideIf(job.terminal);
     run("pane.focus", { pane: liveTarget.pane });
     run("terminal.keep", { terminal: job.terminal, place: job.zone === "top" || job.zone === "bottom" ? "down" : "right" });
     const placed = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === job.terminal && p.tab === liveTarget.tab)), PLACE_TIMEOUT);
@@ -1342,7 +1363,7 @@ export default class Agents extends View {
       run("pane.swap", { pane: newPane.pane, target: liveTarget.pane });
     }
     if (job.zone === "center" && liveTarget.terminal) {
-      await this.parkAndKeep(liveTarget.terminal, cx, false);
+      await this.parkAndKeep(liveTarget.terminal, cx, true);
     }
     // Record the tab's terminals after any center-replace park has resolved.
     const tabTerms = panes().filter((p) => p.tab === liveTarget.tab && p.terminal).map((p) => p.terminal);
@@ -1358,22 +1379,9 @@ export default class Agents extends View {
     });
   }
 
-  // Open a terminal by its pane, its open side peek, its arranged split, or its mode.
-  // For side peek, ask a mounted cswap-pane header first; if none takes it
-  // within 300 ms (e.g. hover-only headers), open it directly from here.
-  openView(address, cx) {
-    const ps = panes();
-    const pane = ps.find((p) => p.terminal === address);
-    if (pane) { run("pane.focus", { pane: pane.pane }); return; }
-    if (shared(VIEWS)?.side === address) { run("pane.focus", { terminal: address }); return; }
-    const back = arrangedFor(address, ps);
-    if (back) {
-      this.enqueuePlace({ id: nextId(), kind: "place", terminal: address, target: back.pane, beside: back.beside, zone: back.zone }, cx);
-      return;
-    }
-    const mode = modeOf(address);
-    if (mode === "center") { run("terminal.peek", { terminal: address }); return; }
-    if (mode === "full") { keepAsTab(address); return; }
+  // Ask a mounted cswap-pane copy to open (or focus an already-open) side peek;
+  // if none consumes the job within 300 ms, open a fresh side peek directly.
+  requestSidePeek(address, cx) {
     const id = nextId(shared(VIEWS_OPEN));
     setShared(VIEWS_OPEN, { terminal: address, id });
     cx.spawn(async (cx) => {
@@ -1382,6 +1390,24 @@ export default class Agents extends View {
       setShared(VIEWS_OPEN, null);
       openSideFallback(address);
     });
+  }
+
+  // Open a terminal by its pane, its arranged split, or its mode. Side peek
+  // always goes through requestSidePeek so a live peek window is focused and a
+  // stale persisted `.side` opens a new window instead of doing nothing.
+  openView(address, cx) {
+    const ps = panes();
+    const pane = ps.find((p) => p.terminal === address);
+    if (pane) { run("pane.focus", { pane: pane.pane }); return; }
+    const back = arrangedFor(address, ps);
+    if (back) {
+      this.enqueuePlace({ id: nextId(), kind: "place", terminal: address, target: back.pane, beside: back.beside, zone: back.zone }, cx);
+      return;
+    }
+    const mode = modeOf(address);
+    if (mode === "center") { run("terminal.peek", { terminal: address }); return; }
+    if (mode === "full") { keepAsTab(address); return; }
+    this.requestSidePeek(address, cx);
   }
 
   // Put one agent to sleep and say how it went. The row reads "falling
@@ -1412,6 +1438,13 @@ export default class Agents extends View {
     this.openView(address, cx);
   }
 
+  syncWaking() {
+    const next = [...this.waking.keys()].sort();
+    const prev = shared(WAKING);
+    if (Array.isArray(prev) && prev.length === next.length && prev.every((x, i) => x === next[i])) return;
+    setShared(WAKING, next);
+  }
+
   // Wake a sleeping agent and show it. cswap presses Enter in its terminal
   // and waits for the agent to start; the row keeps "waking…" until the agent
   // reports a status or 20 s elapses, even after the asleep label clears.
@@ -1426,10 +1459,12 @@ export default class Agents extends View {
     this.waking.set(address, startedAt);
     const agentKind = this.lsAsleep?.get(address)?.agent;
     if (agentKind) this.wakingAgent.set(address, agentKind);
+    this.syncWaking();
     cx.timer.after(WAKE_MAX_MS, (cx) => {
       if (this.waking.get(address) !== startedAt) return;
       this.waking.delete(address);
       this.wakingAgent.delete(address);
+      this.syncWaking();
       cx.notify();
     });
     cx.notify();
@@ -1454,6 +1489,7 @@ export default class Agents extends View {
       if (failed && this.waking.get(address) === startedAt) {
         this.waking.delete(address);
         this.wakingAgent.delete(address);
+        this.syncWaking();
       }
       cx.notify();
     });
@@ -1468,13 +1504,17 @@ export default class Agents extends View {
     const shown = new Map();
     const labelled = [];
     const progs = new Map();
+    let wakingChanged = false;
+    const liveAddrs = new Set();
     for (const k of all) {
       if (k.state !== "live") continue;
+      liveAddrs.add(k.address);
       if (k.program?.agent && k.program.icon) progs.set(k.program.icon, k.program);
       if (REPORTED.has(k.status)) {
         if (this.waking.has(k.address)) {
           this.waking.delete(k.address);
           this.wakingAgent.delete(k.address);
+          wakingChanged = true;
         }
         continue;
       }
@@ -1487,9 +1527,18 @@ export default class Agents extends View {
       if (wokeAt != null && !stillWaking) {
         this.waking.delete(k.address);
         this.wakingAgent.delete(k.address);
+        wakingChanged = true;
       }
       if (seen || fresh || stillWaking) shown.set(k.address, at ?? 0);
     }
+    for (const address of [...this.waking.keys()]) {
+      if (!liveAddrs.has(address)) {
+        this.waking.delete(address);
+        this.wakingAgent.delete(address);
+        wakingChanged = true;
+      }
+    }
+    if (wakingChanged) cx.spawn(() => this.syncWaking());
     // A label that went away was a wake: cswap's older look no longer counts for it.
     for (const address of this.labelled ?? []) if (!labelled.includes(address)) this.lsAsleep?.delete(address);
     this.labelled = labelled;
@@ -1886,7 +1935,10 @@ export default class Agents extends View {
           || (g.tabs ?? []).some((tb) => tb.space.id === job.space)
           || (g.hidden ?? []).some((k) => spaceOf(k, sp)?.id === job.space));
       }
-      if (at >= 0) this.scroll.scroll_to_item(at);
+      if (at >= 0) {
+        if (!collapsed && m.groups[at]?.id) this.folded.delete(m.groups[at].id);
+        this.scroll.scroll_to_item(at);
+      }
       cx.notify();
     });
   }
@@ -1953,26 +2005,34 @@ export default class Agents extends View {
     // An agent that ended is no longer selected.
     for (const address of this.selected) if (!liveSet.has(address)) this.selected.delete(address);
     this.migratePins(all, cx);
-    // A name outlives nothing: drop the ones of terminals that are gone (outside render).
+    // A name outlives nothing: drop the ones of terminals that are gone (re-read inside spawn).
     const names = shared(NAMES);
-    if (names && all.length) {
-      const left = Object.fromEntries(Object.entries(names).filter(([a]) => liveSet.has(a)));
-      if (Object.keys(left).length !== Object.keys(names).length) {
-        const sig = Object.keys(left).sort().join(",");
-        if (sig !== this.lastNamesSig) {
-          this.lastNamesSig = sig;
-          cx.spawn(() => setShared(NAMES, left));
+    if (names && all.length && !this.pruningNames && Object.keys(names).some((a) => !liveSet.has(a))) {
+      this.pruningNames = true;
+      cx.spawn(() => {
+        try {
+          const curNames = shared(NAMES);
+          if (!curNames) return;
+          const liveNow = new Set(terminals().filter((k) => k.state === "live").map((k) => k.address));
+          if (!liveNow.size) return;
+          const left = Object.fromEntries(Object.entries(curNames).filter(([a]) => liveNow.has(a)));
+          if (Object.keys(left).length !== Object.keys(curNames).length) setShared(NAMES, left);
+        } finally {
+          this.pruningNames = false;
         }
-      }
+      });
     }
-    // Herdr's Spaces list colored new spaces; this layout has none, so the list does (outside render).
-    const nextCols = nextColors(data.sp);
-    if (nextCols) {
-      const sig = JSON.stringify(nextCols);
-      if (sig !== this.lastColorsSig) {
-        this.lastColorsSig = sig;
-        cx.spawn(() => setShared("space.colors", nextCols));
-      }
+    // Herdr's Spaces list colored new spaces; this layout has none, so the list does (re-read inside spawn).
+    if (!this.updatingColors && nextColors(data.sp)) {
+      this.updatingColors = true;
+      cx.spawn(() => {
+        try {
+          const kept = nextColors(spaces());
+          if (kept) setShared("space.colors", kept);
+        } finally {
+          this.updatingColors = false;
+        }
+      });
     }
     const shown = focused()?.agent;
     const now = Date.now();

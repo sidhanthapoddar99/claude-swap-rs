@@ -213,7 +213,7 @@ export function spacesMenu(view, t) {
       cx.notify();
     })
     .on_window_mouse_move((e, cx) => { if (e.pressed_button !== "left") cancelDrag(cx); })
-    .on_window_mouse_up("left", (_e, cx) => cancelDrag(cx))
+    .on_window_mouse_up("left", (_e, cx) => { if (view.pressed !== null) cx.spawn((cx) => cancelDrag(cx)); })
     .on_mouse_up("left", (_e, cx) => cancelDrag(cx))
     .child(h_flex().h(28).px(8).gap(8).flex_none().items_center().text_size(11).text_color(t.dim)
       .child(div().flex_1().child("Spaces"))

@@ -14,7 +14,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, terminals, props, run, theme, home, layout, notify } from "herdr";
-import { paneFrame, viewport, noteRect, forgetRect, takeSideOpen, modeOf, setMode, requestPark, onlyPane, openSide, forgetSide, ASLEEP } from "./views.js";
+import { paneFrame, viewport, noteRect, noteSize, forgetRect, takeSideOpen, modeOf, setMode, requestPark, onlyPane, noteSide, forgetSide, isWaking, hasLiveDescendants, ASLEEP } from "./views.js";
 import { initDrop, renderDrop } from "./drop.js";
 import { renderBar } from "./bar.js";
 
@@ -32,7 +32,9 @@ function folder(cwd) {
 export default class Pane extends View {
   init() {
     this.hovered = false;
-    if (props()?.drop) initDrop(this);
+    const p = props();
+    if (p?.drop) initDrop(this);
+    if (p?.peekBar) noteSide(p.peekBar, p.overlay);
   }
 
   async close() {
@@ -57,18 +59,16 @@ export default class Pane extends View {
       .child(svg(file).size(14));
   }
 
-  // Side or center peek from a pane: it becomes how the agent opens, and the
-  // agent leaves the pane for the peek. The last pane of a space stays, since
-  // taking it away would close the space; its choice still holds next time.
+  // Side or center peek from a pane: it becomes how the agent opens, and one
+  // queued job in cswap-agents parks the pane first and opens the peek only
+  // after the park succeeds. The last pane of a space stays untouched.
   peekFrom(p, mode) {
     setMode(p.terminal, mode);
     if (onlyPane(p)) {
       notify({ title: `${p.terminal} stays in its pane`, body: `It is the only pane in this space. From now on it opens as a ${mode} peek.`, level: "info", timeout: 5000 });
       return;
     }
-    requestPark(p.terminal);
-    if (mode === "side") openSide(p.terminal);
-    else run("terminal.peek", { terminal: p.terminal });
+    requestPark(p.terminal, mode);
   }
 
   // Full page: the agent takes the whole terminal area. Split, that is a
@@ -78,8 +78,8 @@ export default class Pane extends View {
     if (split || p.zoomed) run("pane.zoom", { pane: p.pane });
   }
 
-  // Hide an agent or a terminal with live sub-agents: its pane goes and it
-  // keeps running. Never parks the last pane of a space.
+  // Hide an agent (awake, asleep or waking): its pane goes and it keeps
+  // running. Never parks the last pane of a space.
   hideButton(t, p) {
     return this.button(t, `ph-x-${p.pane}`, "mods/pane/close.svg", "Hide: it keeps running, greyed in the agents list", false, () => {
       if (onlyPane(p)) {
@@ -94,7 +94,7 @@ export default class Pane extends View {
     const t = theme();
     viewport();
     if (props()?.drop) return renderDrop(this, t);
-    if (props()?.peekBar) return renderBar(t);
+    if (props()?.peekBar) { takeSideOpen(cx); return renderBar(t); }
     takeSideOpen(cx);
     // Read panes() and terminals() once per render.
     const ps = panes();
@@ -103,13 +103,13 @@ export default class Pane extends View {
     const all = terminals();
     const k = p.terminal ? all.find((x) => x.address === p.terminal) : null;
     const asleep = Boolean(k?.labels?.[ASLEEP]);
-    const hasKids = Boolean(p.terminal && all.some((x) => x.state === "live" && x.parent === p.terminal));
+    const waking = isWaking(p.terminal);
     const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;
-    const agent = Boolean(p.terminal && (p.program?.agent || asleep));
-    const keepAlive = agent || hasKids;
+    const agent = Boolean(p.terminal && (p.program?.agent || asleep || waking));
+    const hasKids = !agent && hasLiveDescendants(p.terminal, all);
     const split = ps.filter(x => x.tab === p.tab).length > 1;
     const mode = agent ? modeOf(p.terminal, all) : null;
     const bottom = paneFrame(layout())?.header?.position === "bottom";
@@ -126,6 +126,7 @@ export default class Pane extends View {
       .text_size(12)
       // herdr gives no pane geometry; the header spans its pane, so its box
       // is where the pane is. The drop overlay and the side peek read it.
+      .on_size_change((size) => noteSize(pane, size))
       .on_window_mouse_move((e) => noteRect(pane, e))
       .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
       .on_click(() => run("pane.focus", { pane }))
@@ -136,7 +137,8 @@ export default class Pane extends View {
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
-      .when(asleep && !st, el => el.child(div().flex_none().text_size(10.5).child("\u{1F4A4}")))
+      .when(waking && !st, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.dim).spin(900)))
+      .when(asleep && !waking && !st, el => el.child(div().flex_none().text_size(10.5).child("\u{1F4A4}")))
       .when(this.hovered && agent, el => el
         .child(this.button(t, `ph-side-${pane}`, "mods/cswap-pane/side-peek.svg", "Side peek: open it in a panel at the right", mode === "side", () => this.peekFrom(p, "side")))
         .child(this.button(t, `ph-center-${pane}`, "mods/cswap-pane/center-peek.svg", "Center peek: open it over the panes", mode === "center", () => this.peekFrom(p, "center"))))
@@ -145,8 +147,12 @@ export default class Pane extends View {
           p.zoomed ? "Back to the split" : split ? "Full page: fill the terminal area" : "Full page: how it opens",
           mode === "full" && !split, () => this.fullFrom(p, split, agent))))
       .when(this.hovered, el => el
-        .child(keepAlive
+        .child(agent
           ? this.hideButton(t, p)
-          : this.button(t, `ph-x-${pane}`, "mods/pane/close.svg", "Close", false, () => run("pane.close", { pane }))));
+          : hasKids
+            ? this.button(t, `ph-x-${pane}`, "mods/pane/close.svg", "Close blocked: sub-agents are running", false, () => {
+                notify({ title: `${name} has sub-agents running`, body: "Close them first, or use Close agent tree.", level: "warning", timeout: 6000 });
+              })
+            : this.button(t, `ph-x-${pane}`, "mods/pane/close.svg", "Close", false, () => run("pane.close", { pane }))));
   }
 }

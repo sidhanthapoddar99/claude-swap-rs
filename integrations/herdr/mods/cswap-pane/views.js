@@ -16,6 +16,7 @@ export const OPEN = "cswap.views.open";
 //   { id, kind: "park", terminal }
 export const PLACE = "cswap.place";
 export const ASLEEP = "cswap.asleep";
+export const WAKING = "cswap.waking";
 export const MODES = ["side", "center", "full"];
 
 const STALE = 10000;
@@ -86,6 +87,14 @@ export function noteRect(pane, e) {
   const r = RECTS.get(pane);
   if (r && r.x === x && r.y === y && r.w === w && r.h === h) return;
   RECTS.set(pane, { x, y, w, h });
+}
+
+// If a header's laid-out width changed without a pointer move (e.g. keyboard
+// panel toggle or window resize), drop stale boxes so areaRect falls back to
+// live layout sizes until the next pointer move re-measures the headers.
+export function noteSize(pane, size) {
+  const r = RECTS.get(pane);
+  if (r && size?.width > 0 && Math.abs(r.w - size.width) > 1) RECTS.clear();
 }
 
 export function forgetRect(pane) {
@@ -191,6 +200,33 @@ export function isAsleep(address, all = terminals()) {
   return Boolean(all.find(x => x.address === address)?.labels?.[ASLEEP]);
 }
 
+export function isWaking(address) {
+  if (!address) return false;
+  const list = shared(WAKING);
+  return Array.isArray(list) && list.includes(address);
+}
+
+// True when `address` has any live descendant terminal (walking through exited parents).
+export function hasLiveDescendants(address, all = terminals()) {
+  if (!address) return false;
+  const kidsOf = new Map();
+  for (const k of all) {
+    if (!k.parent) continue;
+    if (!kidsOf.has(k.parent)) kidsOf.set(k.parent, []);
+    kidsOf.get(k.parent).push(k);
+  }
+  const stack = [...(kidsOf.get(address) ?? [])];
+  const seen = new Set([address]);
+  while (stack.length) {
+    const k = stack.pop();
+    if (seen.has(k.address)) continue;
+    seen.add(k.address);
+    if (k.state === "live") return true;
+    for (const child of kidsOf.get(k.address) ?? []) stack.push(child);
+  }
+  return false;
+}
+
 // Where a drop at `pt` (window px) would put `terminal`: the pane under the
 // pointer, the side (an edge splits, the center replaces) and the box it will
 // take. Null outside the panes, and over the pane that shows it already.
@@ -203,9 +239,9 @@ export function zoneAt(pt, height, terminal) {
   const fx = (pt.x - box.x) / box.w;
   const fy = (pt.y - box.y) / box.h;
   const near = [["left", fx], ["right", 1 - fx], ["top", fy], ["bottom", 1 - fy]].sort((a, b) => a[1] - b[1])[0];
-  // Only an agent's pane (awake or asleep) is replaced: a shell or a panel
-  // would have nowhere to go, so the middle of one splits too.
-  const replaceable = Boolean(box.pane.terminal && (box.pane.program?.agent || isAsleep(box.pane.terminal)));
+  // Only an agent's pane (awake, asleep or waking) is replaced: a shell or a
+  // panel would have nowhere to go, so the middle of one splits too.
+  const replaceable = Boolean(box.pane.terminal && (box.pane.program?.agent || isAsleep(box.pane.terminal) || isWaking(box.pane.terminal)));
   const side = near[1] < EDGE || !replaceable ? near[0] : "center";
   const half = { left: [0, 0, 0.5, 1], right: [0.5, 0, 0.5, 1], top: [0, 0, 1, 0.5], bottom: [0, 0.5, 1, 0.5], center: [0, 0, 1, 1] }[side];
   return {
@@ -271,9 +307,10 @@ export function onlyPane(p, ps = panes(), sp = spaces()) {
   return (space?.tabs.length ?? 0) <= 1 && ps.filter(x => x.tab === p.tab).length <= 1;
 }
 
-// Hand park + `hc keep` to cswap-agents (the list, which outlives this pane).
-export function requestPark(address) {
-  setShared(PLACE, { id: nextId(shared(PLACE)), kind: "park", terminal: address });
+// Hand park + `hc keep` (and an optional peek to open after parking) to
+// cswap-agents (the list, which outlives this pane).
+export function requestPark(address, peek = null) {
+  setShared(PLACE, { id: nextId(shared(PLACE)), kind: "park", terminal: address, peek });
 }
 
 // Hand a drop placement to cswap-agents (the list, which outlives the overlay and panes).
@@ -284,6 +321,7 @@ export function requestPlace(terminal, target, beside, zone) {
 // A pane-less terminal as a tab of its own: in the space it was last shown
 // in, else the shown one, on its own machine.
 export function keepAsTab(address) {
+  if (SIDE?.terminal === address || shared(VIEWS)?.side === address) closeSide();
   const k = terminals().find(x => x.address === address);
   const machine = address.includes("/") ? address.split("/")[0] : null;
   const all = spaces().filter(s => (s.machine ?? null) === machine);
@@ -300,8 +338,13 @@ export function keepAsTab(address) {
 // ---- Side peek ---------------------------------------------------------------
 
 // One side peek at a time: a window over the right of the terminal area, with
-// a bar (this mod, props.peekBar) over the terminal.
+// a bar (this mod, props.peekBar) over the terminal. SIDE tracks only a live
+// window in this session; never trust a persisted shared `.side` without one.
 let SIDE = null;
+
+export function noteSide(terminal, overlay) {
+  SIDE = { overlay, terminal };
+}
 
 export function closeSide(overlay) {
   const cur = shared(VIEWS);
@@ -325,8 +368,8 @@ export function forgetSide(terminal, overlay) {
 }
 
 export function openSide(terminal) {
-  // Already open in side peek: focus it instead of recreating the window.
-  if (SIDE?.terminal === terminal || shared(VIEWS)?.side === terminal) {
+  // Only focus in place if this session actually has an open side-peek window for it.
+  if (SIDE?.terminal === terminal) {
     run("pane.focus", { terminal });
     return;
   }
