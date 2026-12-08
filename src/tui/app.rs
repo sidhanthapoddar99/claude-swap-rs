@@ -200,8 +200,9 @@ pub enum Action {
     /// Restart herdr's core with cswap's shims first on its PATH.
     FixHerdrPath,
     /// Run an agent's installer or update command, in the terminal the
-    /// dashboard steps away from. Asked for on its row in Settings.
-    InstallAgent(Harness),
+    /// dashboard steps away from. Carries the confirmed plan so what runs
+    /// matches what was shown.
+    InstallAgent(Harness, crate::agent_install::Plan),
     /// One step back: from the page to the menu, from the menu out.
     Back,
 }
@@ -391,8 +392,8 @@ pub enum Suspend {
         key: String,
         created: bool,
     },
-    /// An agent's own installer or update command.
-    Install(Harness),
+    /// An agent's own installer or update command, with the confirmed plan.
+    Install(Harness, crate::agent_install::Plan),
 }
 
 /// What to do after the dashboard closes.
@@ -425,6 +426,8 @@ pub struct Derived {
     pub instructions: crate::instructions::Status,
     /// The main instruction file's text.
     pub instructions_text: Option<String>,
+    /// Why the main instruction file could not be read as text, if reading failed.
+    pub instructions_error: Option<String>,
 }
 
 pub struct App {
@@ -600,7 +603,16 @@ impl App {
         d.checks = health::run(&self.all, &self.live);
         let _ = crate::instructions::refresh_backup();
         d.instructions = crate::instructions::status(&self.all);
-        d.instructions_text = crate::instructions::read_main();
+        match crate::instructions::try_read_main() {
+            Ok(text) => {
+                d.instructions_text = text;
+                d.instructions_error = None;
+            }
+            Err(err) => {
+                d.instructions_text = None;
+                d.instructions_error = Some(format!("{err:#}"));
+            }
+        }
         d.shells = crate::shell::all(&self.settings, &self.hs);
         // What the last check stored. The check itself runs on its own thread.
         d.newer = crate::update::enabled(&self.settings)
@@ -994,7 +1006,7 @@ impl App {
             "and comes back when it ends.".to_string(),
             format!("Source: {}", ai::installer(h).source),
         ];
-        self.confirm(&title, body, yes, false, Action::InstallAgent(h));
+        self.confirm(&title, body, yes, false, Action::InstallAgent(h, plan));
     }
 
     /// The installer has ended and the dashboard is back.
@@ -1127,7 +1139,16 @@ impl App {
     fn load_instructions(&mut self) {
         let _ = crate::instructions::refresh_backup();
         self.derived.instructions = crate::instructions::status(&self.all);
-        self.derived.instructions_text = crate::instructions::read_main();
+        match crate::instructions::try_read_main() {
+            Ok(text) => {
+                self.derived.instructions_text = text;
+                self.derived.instructions_error = None;
+            }
+            Err(err) => {
+                self.derived.instructions_text = None;
+                self.derived.instructions_error = Some(format!("{err:#}"));
+            }
+        }
     }
 
     fn move_row(&mut self, delta: i64) {
@@ -1892,9 +1913,9 @@ impl App {
                     );
                 }
             }
-            Action::InstallAgent(h) => {
+            Action::InstallAgent(h, plan) => {
                 self.modal = None;
-                self.suspend = Some(Suspend::Install(h));
+                self.suspend = Some(Suspend::Install(h, plan));
             }
             Action::InstructionsOpen => self.instructions_open(),
             Action::InstructionsMenu(h) => self.instructions_menu(h),
@@ -2398,7 +2419,14 @@ impl App {
     /// the block there is from another cswap.
     fn section_menu(&mut self) {
         use crate::instructions::{self as ins, Section};
-        let text = self.derived.instructions_text.clone().unwrap_or_default();
+        if let Some(err) = self.derived.instructions_error.clone() {
+            self.say(Tone::Bad, err);
+            return;
+        }
+        let Some(text) = self.derived.instructions_text.clone() else {
+            self.say(Tone::Bad, "There is no main instructions file yet.");
+            return;
+        };
         match ins::section_state(&text) {
             Ok(Section::Off) => self.dispatch(Action::InstructionsAsk(InstrOp::Section(true))),
             Ok(Section::On { current: true }) => {

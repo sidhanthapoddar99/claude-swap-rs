@@ -106,7 +106,7 @@ fn main_loop(
                 let result = hand_off(term, mouse, || sign_in(&key)).and_then(|r| r);
                 app.after_login(&key, created, result);
             }
-            Some(Suspend::Install(h)) => match hand_off(term, mouse, || install(h)) {
+            Some(Suspend::Install(h, plan)) => match hand_off(term, mouse, || install(h, &plan)) {
                 Ok(outcome) => app.after_install(h, outcome),
                 Err(e) => app.fail(e),
             },
@@ -143,23 +143,25 @@ fn hand_off<T>(
 
 /// Run an agent's installer or update command, check that the agent
 /// answers, and leave what it printed on screen until it has been read.
-fn install(h: crate::harness::Harness) -> crate::agent_install::Outcome {
+fn install(
+    h: crate::harness::Harness,
+    plan: &crate::agent_install::Plan,
+) -> crate::agent_install::Outcome {
     use crate::agent_install as ai;
-    let plan = ai::plan(h);
     let mut out = stdout();
     let _ = writeln!(
         out,
         "\ncswap · running {}'s own {}:\n  {}\n  Ctrl-C stops it.\n",
         h.name(),
-        if plan == ai::Plan::Install {
+        if *plan == ai::Plan::Install {
             "installer"
         } else {
             "update"
         },
-        ai::command_text(h, &plan)
+        ai::command_text(h, plan)
     );
     let _ = out.flush();
-    let outcome = ai::check(h, ai::run(h, &plan));
+    let outcome = ai::check(h, ai::run(h, plan));
     let _ = writeln!(
         out,
         "\ncswap · {}\nPress Enter to go back.",

@@ -170,10 +170,15 @@ fn automatic(old: Option<&Snapshot>, seen: &Seen, minutes: u64) -> Wrote {
     }
 }
 
-/// The agent `pid` on `acc` in the terminal `term`, as a save writes it.
-pub(crate) fn entry_of(term: &Terminal, pid: u32, acc: &Account) -> Result<Entry> {
-    let talk = sessions::talk(acc.harness, pid, &acc.config_dir());
-    let (session, resume) = match &talk {
+/// The agent `pid` on `acc` in the terminal `term`, as a save writes it,
+/// using a conversation already determined for `pid`.
+pub(crate) fn entry_of_talk(
+    term: &Terminal,
+    pid: u32,
+    acc: &Account,
+    talk: &Talk,
+) -> Result<Entry> {
+    let (session, resume) = match talk {
         Talk::Open { id, resume } => (Some(id.clone()), resume.clone()),
         _ => (None, Vec::new()),
     };
@@ -198,6 +203,12 @@ pub(crate) fn entry_of(term: &Terminal, pid: u32, acc: &Account) -> Result<Entry
         notify: term.notify,
         asleep: false,
     })
+}
+
+/// The agent `pid` on `acc` in the terminal `term`, as a save writes it.
+pub(crate) fn entry_of(term: &Terminal, pid: u32, acc: &Account) -> Result<Entry> {
+    let talk = sessions::talk(acc.harness, pid, &acc.config_dir());
+    entry_of_talk(term, pid, acc, &talk)
 }
 
 /// A sleeping agent as a save writes it: what its sleeper holds, with the
@@ -274,20 +285,87 @@ pub fn save(c: &Ctx, auto: bool) -> Result<Saved> {
         saved_at: now,
         terminals: taken(c)?,
     };
-    // A save by hand, or the one after a restore, replaces a file that may
-    // list more than runs now: that one stays within reach.
-    if !auto
-        && old
-            .as_ref()
-            .is_some_and(|o| o.terminals != snapshot.terminals)
-    {
-        fsx::write_json(&file(true), &old)?;
-    }
-    fsx::write_json(&file(false), &snapshot)?;
+    write_snapshot(old.as_ref(), &snapshot, !auto)?;
     Ok(Saved {
         snapshot: Some(snapshot),
         wrote,
     })
+}
+
+fn write_snapshot(old: Option<&Snapshot>, snapshot: &Snapshot, keep_prev: bool) -> Result<()> {
+    // A save by hand, or the one after a restore, replaces a file that may
+    // list more than runs now: that one stays within reach.
+    if keep_prev && old.is_some_and(|o| o.terminals != snapshot.terminals) {
+        fsx::write_json(&file(true), &old)?;
+    }
+    fsx::write_json(&file(false), snapshot)
+}
+
+/// Merge restored entries into the live scan when their terminal is not yet
+/// visible in `/proc` (e.g. a sleeper just launched by `hc run --bg`).
+fn merge_restored(terminals: &mut Vec<Entry>, extra: Vec<Entry>) {
+    for entry in extra {
+        if !terminals.iter().any(|t| t.terminal == entry.terminal) {
+            terminals.push(entry);
+        }
+    }
+}
+
+/// Save after a restore, reloading live processes and merging in every agent
+/// or sleeper that this restore just launched.
+fn save_after_restore(done: &[Outcome], how: How) -> Result<()> {
+    let c = Ctx::load()?;
+    let now = c.now.timestamp();
+    core_started(now)?;
+    let old = read_snapshot(&file(false))?;
+    let mut terminals = taken(&c)?;
+    let mut moved: HashMap<String, String> = HashMap::new();
+    for o in done {
+        if let Did::Run { address } = &o.did {
+            if !address.is_empty() {
+                moved.insert(o.entry.terminal.clone(), address.clone());
+            }
+        }
+    }
+    let mut extra = Vec::new();
+    for o in done {
+        let address = match &o.did {
+            Did::Typed { started: true } => o.entry.terminal.clone(),
+            Did::Run { address } if !address.is_empty() => address.clone(),
+            _ => continue,
+        };
+        let asleep = how.asleep || o.entry.asleep;
+        let entry = match Terminal::get(&address) {
+            Ok(term) if asleep => asleep_entry(&term, &o.entry),
+            Ok(term) => Entry {
+                terminal: term.address,
+                name: term.name,
+                parent: term.parent,
+                keep: term.keep,
+                outlive: term.outlive,
+                notify: term.notify,
+                asleep: false,
+                ..o.entry.clone()
+            },
+            Err(_) => Entry {
+                terminal: address,
+                parent: o
+                    .entry
+                    .parent
+                    .as_ref()
+                    .map(|p| moved.get(p).cloned().unwrap_or_else(|| p.clone())),
+                asleep,
+                ..o.entry.clone()
+            },
+        };
+        extra.push(entry);
+    }
+    merge_restored(&mut terminals, extra);
+    let snapshot = Snapshot {
+        saved_at: now,
+        terminals,
+    };
+    write_snapshot(old.as_ref(), &snapshot, true)
 }
 
 /// How a restore is to go about it.
@@ -399,6 +477,9 @@ fn restore_one(c: &Ctx, e: &Entry, moved: &HashMap<String, String>, how: How) ->
         return skip(format!("its folder is gone: {cwd}"));
     }
     let asleep = how.asleep || e.asleep;
+    if asleep && !cfg!(target_os = "linux") {
+        return skip("sleeping agents are supported on Linux only".to_string());
+    }
     let words = if asleep {
         match herdr_sleep::sleeper_words(&Entry {
             asleep: true,
@@ -511,6 +592,9 @@ fn restore_one(c: &Ctx, e: &Entry, moved: &HashMap<String, String>, how: How) ->
 
 /// Bring the saved agents back. `only` picks some by address or name.
 pub fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>)> {
+    if how.asleep && !cfg!(target_os = "linux") {
+        bail!("herdr restore --asleep is supported on Linux only: cswap needs /proc to track sleeping agents");
+    }
     let path = file(how.previous);
     let snapshot = read_snapshot(&path)?.with_context(|| {
         format!(
@@ -661,9 +745,11 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
     let failed = |d: &Did| matches!(d, Did::Failed(_) | Did::Typed { started: false });
     let ok = how.dry_run || !done.iter().any(|o| failed(&o.did));
     // What runs now is the list to keep from here on. The file that was
-    // restored from stays as the previous one.
+    // restored from stays as the previous one. Merge in the entries just
+    // restored so a sleeper started with `hc run --bg` is not dropped if it
+    // has not finished exec'ing when `/proc` is scanned.
     if !how.dry_run && only.is_empty() && !how.previous {
-        save(&c, false)?;
+        save_after_restore(&done, how)?;
     }
     if as_json {
         let rows: Vec<Value> = done
@@ -795,6 +881,20 @@ mod tests {
             notify: true,
             asleep: false,
         }
+    }
+
+    #[test]
+    fn merge_restored_keeps_sleepers_not_yet_seen_by_proc_scan() {
+        let mut live = vec![entry("t1", None)];
+        let mut r1 = entry("t1", None);
+        r1.asleep = true;
+        let mut r2 = entry("t9", Some("t1"));
+        r2.asleep = true;
+        merge_restored(&mut live, vec![r1, r2.clone()]);
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0].terminal, "t1");
+        assert!(!live[0].asleep, "already-seen live entry is kept");
+        assert_eq!(live[1], r2);
     }
 
     /// A file written at second 1000.

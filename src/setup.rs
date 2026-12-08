@@ -73,13 +73,19 @@ pub fn run(o: Options) -> Result<()> {
     }
     let ask = Asker { auto };
     let p = Paint::stdout();
-    let wanted: Vec<Harness> = o
+    let mut wanted: Vec<Harness> = Vec::new();
+    for raw in o
         .agents
         .iter()
         .flat_map(|list| list.split(','))
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| crate::cli::harness(s.trim()))
-        .collect::<Result<_>>()?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let h = crate::cli::harness(raw)?;
+        if !wanted.contains(&h) {
+            wanted.push(h);
+        }
+    }
     if let Some(profile) = &o.profile {
         let profile = profile.clone();
         Settings::update(|s| s.powershell_profile = Some(profile))?;
@@ -90,14 +96,15 @@ pub fn run(o: Options) -> Result<()> {
     );
 
     let mut changed: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     let mut wired = false;
     if !o.no_shell {
         wired = shells(&ask, &p, &mut changed)?;
     }
     let installed = agents(&ask, &p, &wanted, &mut changed)?;
     shims(&ask, &p, &mut changed)?;
-    skills(&ask, &p, &mut changed)?;
-    summary(&p, &o, &changed, wired, installed);
+    skills(&ask, &p, &mut changed, &mut notes)?;
+    summary(&p, &o, &changed, &notes, wired, installed);
     Ok(())
 }
 
@@ -121,7 +128,12 @@ fn shells(ask: &Asker, p: &Paint, changed: &mut Vec<String>) -> Result<bool> {
     println!("{}", p.bold("Shells"));
     let offers = shell_offers();
     if offers.is_empty() {
-        println!("  No shell rc file found. Start agents as `cswap claude` and so on.");
+        if cfg!(windows) {
+            println!("  No PowerShell profile path is known yet. Add this line to your PowerShell profile:");
+            println!("    {}", shell::line("powershell"));
+        } else {
+            println!("  No shell rc file found. Start agents as `cswap claude` and so on.");
+        }
         return Ok(false);
     }
     let mut todo = Vec::new();
@@ -219,7 +231,11 @@ fn agents(ask: &Asker, p: &Paint, wanted: &[Harness], changed: &mut Vec<String>)
         let mut out = Vec::new();
         for word in reply.split([' ', ',']).filter(|w| !w.is_empty()) {
             match Harness::from_id(word) {
-                Some(h) if missing.contains(&h) => out.push(h),
+                Some(h) if missing.contains(&h) => {
+                    if !out.contains(&h) {
+                        out.push(h);
+                    }
+                }
                 Some(h) => println!("  {} is installed already.", h.name()),
                 None => println!("  '{word}' is not an agent; skipped."),
             }
@@ -228,12 +244,17 @@ fn agents(ask: &Asker, p: &Paint, wanted: &[Harness], changed: &mut Vec<String>)
     };
     let mut any = false;
     for h in chosen {
+        let cmd = agent_install::command_text(h, &Plan::Install);
         println!();
-        println!(
-            "  Installing {}: {}",
-            h.name(),
-            agent_install::command_text(h, &Plan::Install)
-        );
+        if !wanted.is_empty() && !ask.auto {
+            println!("  {}'s official installer: {cmd}", h.name());
+            if !ask.yes_no(&format!("Install {} now?", h.name()), true)? {
+                println!("  Skipped {}.", h.name());
+                continue;
+            }
+        } else {
+            println!("  Installing {}: {cmd}", h.name());
+        }
         let outcome = agent_install::check(h, agent_install::run(h, &Plan::Install));
         let line = agent_install::outcome_text(h, &outcome);
         match outcome {
@@ -303,7 +324,12 @@ fn shims(ask: &Asker, p: &Paint, changed: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn skills(ask: &Asker, p: &Paint, changed: &mut Vec<String>) -> Result<()> {
+fn skills(
+    ask: &Asker,
+    p: &Paint,
+    changed: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
     println!();
     println!("{}", p.bold("cswap skill"));
     let free: Vec<skill::Target> = skill::targets()
@@ -315,8 +341,16 @@ fn skills(ask: &Asker, p: &Paint, changed: &mut Vec<String>) -> Result<()> {
             .iter()
             .any(|t| skill::state(t) == skill::State::Linked);
         if linked {
-            skill::refresh_copy()?;
-            println!("  {} linked already", p.ok("✓"));
+            match skill::refresh_copy() {
+                Ok(_) => println!("  {} linked already", p.ok("✓")),
+                Err(err) => {
+                    println!(
+                        "  {} could not refresh the cswap skill: {err:#}",
+                        p.bad("✗")
+                    );
+                    notes.push(format!("cswap skill was not refreshed: {err:#}"));
+                }
+            }
         } else {
             println!("  No agent is installed to give it to. Later: cswap skill install");
         }
@@ -330,18 +364,34 @@ fn skills(ask: &Asker, p: &Paint, changed: &mut Vec<String>) -> Result<()> {
         println!("  Left alone. Later: cswap skill install");
         return Ok(());
     }
-    let done = skill::install()?;
-    for l in done.linked {
-        println!("  {} linked {}", p.ok("✓"), paths::tilde(&l));
-        changed.push(format!("linked the cswap skill at {}", paths::tilde(&l)));
-    }
-    for (l, s) in done.left {
-        println!("  {} {}: {}", p.warn("▲"), paths::tilde(&l), s.word());
+    match skill::install() {
+        Ok(done) => {
+            for l in done.linked {
+                println!("  {} linked {}", p.ok("✓"), paths::tilde(&l));
+                changed.push(format!("linked the cswap skill at {}", paths::tilde(&l)));
+            }
+            for (l, s) in done.left {
+                println!("  {} {}: {}", p.warn("▲"), paths::tilde(&l), s.word());
+            }
+        }
+        Err(err) => {
+            println!("  {} could not link the cswap skill: {err:#}", p.bad("✗"));
+            notes.push(format!(
+                "cswap skill was not linked: {err:#} (retry later with: cswap skill install)"
+            ));
+        }
     }
     Ok(())
 }
 
-fn summary(p: &Paint, o: &Options, changed: &[String], wired: bool, installed: bool) {
+fn summary(
+    p: &Paint,
+    o: &Options,
+    changed: &[String],
+    notes: &[String],
+    wired: bool,
+    installed: bool,
+) {
     println!();
     if changed.is_empty() {
         println!("{}", p.bold("Nothing needed changing."));
@@ -357,6 +407,13 @@ fn summary(p: &Paint, o: &Options, changed: &[String], wired: bool, installed: b
                 "{}",
                 p.dim("Agents stay installed; remove one with its vendor's own steps.")
             );
+        }
+    }
+    if !notes.is_empty() {
+        println!();
+        println!("{}", p.warn("Needs attention"));
+        for n in notes {
+            println!("  {n}");
         }
     }
     if wired {

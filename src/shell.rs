@@ -232,6 +232,11 @@ pub fn wire(shell: &str) -> Result<Saved> {
     Ok(saved)
 }
 
+/// Does `bytes` look like UTF-16 (LE/BE BOM or embedded NULs)?
+fn is_utf16(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) || bytes.contains(&0)
+}
+
 /// Append the cswap line to an rc file. It is added to the end and nothing
 /// else is touched; a file reached through a link stays a link.
 fn add_line(rc: &Path, shell: &str) -> Result<()> {
@@ -243,6 +248,13 @@ fn add_line(rc: &Path, shell: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
+    if is_utf16(&before) {
+        bail!(
+            "{} is encoded as UTF-16, which cswap does not edit. Save it as UTF-8, or add this line by hand: {}",
+            paths::tilde(rc),
+            line(shell)
+        );
+    }
     let mut text = String::new();
     if !before.is_empty() {
         if !before.ends_with(b"\n") {
@@ -270,7 +282,18 @@ pub fn remove_line(shell: &str) -> Result<bool> {
     let Some(rc) = rc_file(shell) else {
         return Ok(false);
     };
-    let Ok(before) = fs::read_to_string(&rc) else {
+    let bytes = match fs::read(&rc) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", rc.display())),
+    };
+    if is_utf16(&bytes) {
+        bail!(
+            "{} is encoded as UTF-16, so cswap cannot edit it. Remove the `cswap shell-init` line by hand.",
+            paths::tilde(&rc)
+        );
+    }
+    let Ok(before) = String::from_utf8(bytes) else {
         return Ok(false);
     };
     let ours = [line(shell), guarded_line(shell)];
@@ -424,6 +447,20 @@ mod tests {
             "{text}"
         );
         assert_eq!(loaded("fish"), Some(true));
+    }
+
+    #[test]
+    fn utf16_rc_files_are_refused_without_being_corrupted() {
+        let _sb = Sandbox::new();
+        let rc = rc_file("bash").unwrap();
+        let utf16 = [0xFFu8, 0xFE, b'#', 0, b'\n', 0];
+        fs::write(&rc, utf16).unwrap();
+        let err = add_line(&rc, "bash").unwrap_err();
+        assert!(err.to_string().contains("UTF-16"), "{err:#}");
+        assert_eq!(fs::read(&rc).unwrap(), utf16);
+        let err = remove_line("bash").unwrap_err();
+        assert!(err.to_string().contains("UTF-16"), "{err:#}");
+        assert_eq!(fs::read(&rc).unwrap(), utf16);
     }
 
     #[test]

@@ -54,6 +54,9 @@ pub(crate) fn recorded_options(h: Harness, pid: u32) -> Result<Vec<String>> {
         return Ok(options);
     }
     let old_args = sessions::command_line(pid);
+    if old_args.is_empty() {
+        bail!("cannot read the command line of process {pid}");
+    }
     launch::legacy_options(h, old_args.get(1..).unwrap_or_default())
 }
 

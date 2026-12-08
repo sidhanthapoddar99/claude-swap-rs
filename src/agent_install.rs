@@ -10,8 +10,9 @@
 //! the real binary, so an install made another way (npm, brew) updates the
 //! way it was made.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,8 +22,11 @@ use crate::store::HarnessSettings;
 
 /// One vendor's documented install.
 pub struct Installer {
-    /// The command for Linux and macOS, run by `sh -c`.
-    pub unix: &'static str,
+    /// The install script URL for Linux and macOS, downloaded with `curl -fsSL`
+    /// to a temp file and checked before running.
+    pub unix_url: &'static str,
+    /// The shell that runs the downloaded Unix installer (`bash` or `sh`).
+    pub unix_shell: &'static str,
     /// The command for Windows, run by PowerShell.
     pub windows: &'static str,
     /// The agent's own update command, run on the real binary.
@@ -34,25 +38,29 @@ pub struct Installer {
 pub fn installer(h: Harness) -> &'static Installer {
     match h {
         Harness::Claude => &Installer {
-            unix: "curl -fsSL https://claude.ai/install.sh | bash",
+            unix_url: "https://claude.ai/install.sh",
+            unix_shell: "bash",
             windows: "irm https://claude.ai/install.ps1 | iex",
             update: &["update"],
             source: "https://code.claude.com/docs/en/setup",
         },
         Harness::Codex => &Installer {
-            unix: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            unix_url: "https://chatgpt.com/codex/install.sh",
+            unix_shell: "sh",
             windows: "irm https://chatgpt.com/codex/install.ps1 | iex",
             update: &["update"],
             source: "https://learn.chatgpt.com/docs/codex/cli",
         },
         Harness::Agy => &Installer {
-            unix: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            unix_url: "https://antigravity.google/cli/install.sh",
+            unix_shell: "bash",
             windows: "irm https://antigravity.google/cli/install.ps1 | iex",
             update: &["update"],
             source: "https://antigravity.google/docs/cli",
         },
         Harness::Grok => &Installer {
-            unix: "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
+            unix_url: "https://x.ai/cli/unified/install.sh",
+            unix_shell: "bash",
             windows: "irm https://x.ai/cli/unified/install.ps1 | iex",
             update: &["update"],
             source: "https://docs.grok.com/build/agents-window/help/getting-started/install.md",
@@ -75,14 +83,25 @@ pub fn plan(h: Harness) -> Plan {
     }
 }
 
+fn override_command(h: Harness) -> Option<String> {
+    let var = format!("CSWAP_INSTALL_{}", h.id().to_uppercase());
+    std::env::var(var).ok().filter(|cmd| !cmd.is_empty())
+}
+
 /// The install command for this system. `CSWAP_INSTALL_<ID>` replaces it,
 /// so tests run a fake installer and never a real one.
 pub fn install_command(h: Harness) -> String {
-    let var = format!("CSWAP_INSTALL_{}", h.id().to_uppercase());
-    match std::env::var(var) {
-        Ok(cmd) if !cmd.is_empty() => cmd,
-        _ if cfg!(windows) => installer(h).windows.to_string(),
-        _ => installer(h).unix.to_string(),
+    if let Some(cmd) = override_command(h) {
+        return cmd;
+    }
+    let i = installer(h);
+    if cfg!(windows) {
+        i.windows.to_string()
+    } else {
+        format!(
+            "curl -fsSL {} -o <temp> && {} <temp>",
+            i.unix_url, i.unix_shell
+        )
     }
 }
 
@@ -98,53 +117,109 @@ pub fn command_text(h: Harness, plan: &Plan) -> String {
     }
 }
 
-/// The command a plan runs.
-fn command(h: Harness, plan: &Plan) -> Result<Command> {
-    match plan {
-        Plan::Install => {
-            let text = install_command(h);
-            let mut cmd = if cfg!(windows) {
-                let mut c = Command::new("powershell");
-                c.args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    &text,
-                ]);
-                c
-            } else {
-                let mut c = Command::new("sh");
-                c.args(["-c", &text]);
-                c
-            };
-            cmd.stdin(Stdio::inherit());
-            Ok(cmd)
-        }
-        Plan::Update => {
-            // The real binary, never a shim: an update is about the program.
-            let bin = manage::find_bin(h, &HarnessSettings::load(h)?)?;
-            let mut cmd = Command::new(bin);
-            cmd.args(installer(h).update);
-            Ok(cmd)
-        }
+fn powershell_command() -> Command {
+    if crate::fsx::which("pwsh", None).is_some() {
+        Command::new("pwsh")
+    } else {
+        Command::new("powershell")
+    }
+}
+
+/// Build a command to run an agent binary, wrapping `.ps1` scripts on Windows
+/// with PowerShell so `CreateProcess` can launch them.
+fn bin_command(bin: &Path) -> Command {
+    if cfg!(windows)
+        && bin
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+    {
+        let mut cmd = powershell_command();
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(bin);
+        cmd
+    } else {
+        Command::new(bin)
     }
 }
 
 /// Run a plan in the foreground, on this terminal. Ctrl-C stops the
 /// installer and comes back here.
 pub fn run(h: Harness, plan: &Plan) -> Result<ExitStatus> {
-    let mut cmd = command(h, plan)?;
-    crate::platform::run_foreground(&mut cmd)
-        .with_context(|| format!("cannot start: {}", command_text(h, plan)))
+    match plan {
+        Plan::Install => {
+            if let Some(text) = override_command(h) {
+                let mut cmd = if cfg!(windows) {
+                    let mut c = powershell_command();
+                    c.args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        &text,
+                    ]);
+                    c
+                } else {
+                    let mut c = Command::new("sh");
+                    c.args(["-c", &text]);
+                    c
+                };
+                cmd.stdin(Stdio::inherit());
+                return crate::platform::run_foreground(&mut cmd)
+                    .with_context(|| format!("cannot start: {text}"));
+            }
+            let i = installer(h);
+            if cfg!(windows) {
+                let mut cmd = powershell_command();
+                cmd.args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    i.windows,
+                ]);
+                cmd.stdin(Stdio::inherit());
+                return crate::platform::run_foreground(&mut cmd)
+                    .with_context(|| format!("cannot start: {}", i.windows));
+            }
+            // Download to a temp file and verify curl succeeded before running
+            // the script, so a failed download never exits 0 behind a pipe.
+            let script = tempfile::Builder::new()
+                .prefix("cswap-install-")
+                .suffix(".sh")
+                .tempfile()
+                .context("cannot create a temporary file for the installer")?
+                .into_temp_path();
+            let mut dl = Command::new("curl");
+            dl.args(["-fsSL", i.unix_url, "-o"]).arg(&script);
+            dl.stdin(Stdio::inherit());
+            let dl_status = crate::platform::run_foreground(&mut dl)
+                .with_context(|| format!("cannot start curl to download {}", i.unix_url))?;
+            if !dl_status.success() {
+                return Ok(dl_status);
+            }
+            let mut exec = Command::new(i.unix_shell);
+            exec.arg(&script).stdin(Stdio::inherit());
+            crate::platform::run_foreground(&mut exec)
+                .with_context(|| format!("cannot start {} for {}", i.unix_shell, i.unix_url))
+        }
+        Plan::Update => {
+            // The real binary, never a shim: an update is about the program.
+            let bin = manage::find_bin(h, &HarnessSettings::load(h)?)?;
+            let mut cmd = bin_command(&bin);
+            cmd.args(installer(h).update);
+            crate::platform::run_foreground(&mut cmd)
+                .with_context(|| format!("cannot start: {}", command_text(h, plan)))
+        }
+    }
 }
 
 /// The first line `<agent> --version` prints, or `None` when the agent is
-/// not installed or does not answer within a few seconds.
+/// not installed, exits non-zero, or does not answer within a few seconds.
 pub fn version(h: Harness) -> Option<String> {
     let hs = HarnessSettings::load(h).ok()?;
     let bin = manage::find_bin(h, &hs).ok()?;
-    let mut child = Command::new(bin)
+    let mut child = bin_command(&bin)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -158,9 +233,9 @@ pub fn version(h: Harness) -> Option<String> {
         s
     });
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > Duration::from_secs(8) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -169,6 +244,9 @@ pub fn version(h: Harness) -> Option<String> {
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
             Err(_) => return None,
         }
+    };
+    if !status.success() {
+        return None;
     }
     let text = reader.join().ok()?;
     first_line(&text)
@@ -188,20 +266,23 @@ pub enum Outcome {
     Ready(String),
     /// The installer ended well, but the agent is not on this `PATH` yet.
     NotOnPath,
-    /// The installer failed, and no agent answers.
+    /// The installer failed, or the command could not start.
     Failed(String),
 }
 
-/// What is true after a run that ended with `status`.
+/// What is true after a run that ended with `status`. Always honours `status`:
+/// a failed update or download is never masked by an already-installed binary.
 pub fn check(h: Harness, status: Result<ExitStatus>) -> Outcome {
-    match (version(h), status) {
-        (Some(v), _) => Outcome::Ready(v),
-        (None, Ok(s)) if s.success() => Outcome::NotOnPath,
-        (None, Ok(s)) => Outcome::Failed(match s.code() {
+    match status {
+        Ok(s) if s.success() => match version(h) {
+            Some(v) => Outcome::Ready(v),
+            None => Outcome::NotOnPath,
+        },
+        Ok(s) => Outcome::Failed(match s.code() {
             Some(code) => format!("the installer ended with code {code}"),
             None => "the installer was stopped".to_string(),
         }),
-        (None, Err(e)) => Outcome::Failed(format!("{e:#}")),
+        Err(e) => Outcome::Failed(format!("{e:#}")),
     }
 }
 
@@ -269,7 +350,7 @@ pub fn install_cmd(agent: &str, yes: bool, ask: impl Fn(&str) -> Result<bool>) -
     let outcome = check(h, run(h, &plan));
     let line = outcome_text(h, &outcome);
     match outcome {
-        Outcome::Failed(_) => bail!("{line}"),
+        Outcome::Failed(_) => anyhow::bail!("{line}"),
         _ => println!("{line}"),
     }
     Ok(())
@@ -283,7 +364,8 @@ mod tests {
     fn every_agent_has_an_installer_from_its_vendor() {
         for h in Harness::ALL {
             let i = installer(h);
-            assert!(i.unix.starts_with("curl -fsSL https://"), "{}", i.unix);
+            assert!(i.unix_url.starts_with("https://"), "{}", i.unix_url);
+            assert!(matches!(i.unix_shell, "bash" | "sh"), "{}", i.unix_shell);
             assert!(i.windows.starts_with("irm https://"), "{}", i.windows);
             assert!(i.source.starts_with("https://"));
             assert!(!i.update.is_empty());
@@ -297,5 +379,36 @@ mod tests {
             Some("2.1.3 (Claude Code)")
         );
         assert_eq!(first_line("  \n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_exit_status_is_never_masked_by_an_installed_binary_and_nonzero_version_is_ignored()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = crate::testutil::Sandbox::new();
+        sb.fake_agents();
+        // Claude is installed and answers `--version`, yet a failed update
+        // must still report `Outcome::Failed`.
+        let fail = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .map_err(anyhow::Error::from);
+        assert_eq!(
+            check(Harness::Claude, fail),
+            Outcome::Failed("the installer ended with code 7".to_string())
+        );
+        assert!(matches!(
+            check(Harness::Claude, Err(anyhow::anyhow!("boom"))),
+            Outcome::Failed(msg) if msg.contains("boom")
+        ));
+
+        // A binary that prints text to stdout but exits non-zero must not
+        // count as a valid version.
+        let broken = sb.root().join("bin/grok");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, "#!/bin/sh\necho 'error: broken'\nexit 1\n").unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(version(Harness::Grok), None);
     }
 }

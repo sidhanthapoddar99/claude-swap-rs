@@ -27,9 +27,17 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --yes) ASSUME="yes" ;;
     --server) ASSUME="server" ;;
-    --agents) shift; SETUP_ARGS+=(--agents "$1") ;;
+    --agents)
+      if [ $# -lt 2 ]; then echo "--agents needs a value (such as: claude,codex)" >&2; exit 1; fi
+      shift; SETUP_ARGS+=(--agents "$1")
+      ;;
+    --agents=*) SETUP_ARGS+=(--agents "${1#*=}") ;;
     --no-modify-rc) SETUP_ARGS+=(--no-shell) ;;
-    --dir) shift; INSTALL_DIR="$1" ;;
+    --dir)
+      if [ $# -lt 2 ]; then echo "--dir needs a path" >&2; exit 1; fi
+      shift; INSTALL_DIR="$1"
+      ;;
+    --dir=*) INSTALL_DIR="${1#*=}" ;;
     *) echo "unknown flag: $1" >&2; exit 1 ;;
   esac
   shift

@@ -31,14 +31,30 @@ pub fn copy_dir() -> PathBuf {
     paths::root().join("skills").join("cswap")
 }
 
-/// Write the copy when it differs from the text built in. True when it wrote.
+/// Marker file inside a fallback copied skill directory (used on Windows when
+/// neither a junction nor a symlink can be created).
+const MANAGED_MARKER: &str = ".cswap-managed";
+
+/// Write the copy when it differs from the text built in, and keep any
+/// fallback copies in sync. True when the main copy was written.
 pub fn refresh_copy() -> Result<bool> {
     let file = copy_dir().join("SKILL.md");
-    if fs::read(&file).is_ok_and(|b| b == TEXT.as_bytes()) {
-        return Ok(false);
+    let wrote = if fs::read(&file).is_ok_and(|b| b == TEXT.as_bytes()) {
+        false
+    } else {
+        fsx::write_private(&file, TEXT.as_bytes())?;
+        true
+    };
+    for t in targets() {
+        let link = t.link();
+        if is_managed_copy(&link) {
+            let dest = link.join("SKILL.md");
+            if !fs::read(&dest).is_ok_and(|b| b == TEXT.as_bytes()) {
+                let _ = fsx::write_private(&dest, TEXT.as_bytes());
+            }
+        }
     }
-    fsx::write_private(&file, TEXT.as_bytes())?;
-    Ok(true)
+    Ok(wrote)
 }
 
 /// One skills folder and the agents that read it.
@@ -112,9 +128,34 @@ impl State {
     }
 }
 
+#[cfg(not(windows))]
+fn same_target(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
+#[cfg(windows)]
+fn same_target(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let strip = |p: &Path| {
+        p.to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| p.to_path_buf())
+    };
+    strip(a) == strip(b)
+}
+
+fn is_managed_copy(link: &Path) -> bool {
+    fs::symlink_metadata(link).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && link.join(MANAGED_MARKER).is_file()
+}
+
 fn is_ours(link: &Path) -> bool {
-    fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink())
-        && fs::read_link(link).is_ok_and(|t| t == copy_dir())
+    (fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::read_link(link).is_ok_and(|t| same_target(&t, &copy_dir())))
+        || is_managed_copy(link)
 }
 
 pub fn state(t: &Target) -> State {
@@ -154,8 +195,19 @@ pub fn install() -> Result<Done> {
             State::Free => {
                 fs::create_dir_all(&t.dir)
                     .with_context(|| format!("cannot make {}", t.dir.display()))?;
-                platform::symlink(&copy_dir(), &t.link())
-                    .with_context(|| format!("cannot make the link {}", t.link().display()))?;
+                if let Err(err) = platform::dir_link(&copy_dir(), &t.link()) {
+                    if cfg!(windows) {
+                        fs::create_dir_all(t.link()).with_context(|| {
+                            format!("cannot make the skill copy {}", t.link().display())
+                        })?;
+                        fsx::write_private(&t.link().join("SKILL.md"), TEXT.as_bytes())?;
+                        fsx::write_private(&t.link().join(MANAGED_MARKER), b"cswap\n")?;
+                    } else {
+                        return Err(err).with_context(|| {
+                            format!("cannot make the link {}", t.link().display())
+                        });
+                    }
+                }
                 done.linked.push(t.link());
             }
             State::NoAgent => {}
@@ -165,12 +217,17 @@ pub fn install() -> Result<Done> {
     Ok(done)
 }
 
-/// Remove every link cswap made. Returns the ones it removed.
+/// Remove every link (or managed copy) cswap made. Returns the ones it removed.
 pub fn remove() -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for t in targets() {
         let link = t.link();
-        if is_ours(&link) {
+        if is_managed_copy(&link) {
+            let _ = fs::remove_file(link.join("SKILL.md"));
+            let _ = fs::remove_file(link.join(MANAGED_MARKER));
+            let _ = fs::remove_dir(&link);
+            out.push(link);
+        } else if is_ours(&link) {
             platform::remove_link(&link)
                 .with_context(|| format!("cannot remove {}", link.display()))?;
             out.push(link);
@@ -181,9 +238,8 @@ pub fn remove() -> Result<Vec<PathBuf>> {
 
 // ------------------------------------------------------------- the command
 
-/// `cswap skill`: where the skill is linked.
+/// `cswap skill`: where the skill is linked. Read-only: does not write files.
 pub fn status_cmd() -> Result<()> {
-    refresh_copy()?;
     let p = crate::text::Paint::stdout();
     println!(
         "The cswap skill: {}",
@@ -298,5 +354,12 @@ mod tests {
         assert_eq!(remove().unwrap(), vec![claude.clone()]);
         assert!(fs::symlink_metadata(&claude).is_err());
         assert!(own.is_dir());
+    }
+
+    #[test]
+    fn status_is_read_only_and_does_not_create_the_skill_copy() {
+        let _sb = Sandbox::new();
+        status_cmd().unwrap();
+        assert!(!copy_dir().exists());
     }
 }

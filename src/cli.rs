@@ -1595,7 +1595,7 @@ pub fn instructions_take(agent: &str) -> Result<()> {
 
 /// `cswap instructions section`: where cswap's own block stands.
 pub fn instructions_section_status() -> Result<()> {
-    let Some(text) = instructions::read_main() else {
+    let Some(text) = instructions::try_read_main()? else {
         println!(
             "There is no main instructions file yet. Set it up first: cswap instructions sync"
         );
@@ -1622,15 +1622,11 @@ pub fn instructions_section_status() -> Result<()> {
 
 /// `cswap instructions section on|off|update`.
 pub fn instructions_section(on: bool, update_only: bool) -> Result<()> {
-    if update_only {
-        let text = instructions::read_main().context(
-            "there is no main instructions file yet. Set it up first: cswap instructions sync",
-        )?;
-        if instructions::section_state(&text)? == instructions::Section::Off {
-            bail!("the cswap section is off, so there is nothing to update. Turn it on with: cswap instructions section on");
-        }
-    }
-    let done = instructions::set_section(on)?;
+    let done = if update_only {
+        instructions::update_section()?
+    } else {
+        instructions::set_section(on)?
+    };
     let main = paths::tilde(&instructions::main_file());
     match (done.unchanged, on) {
         (true, true) => println!("The cswap section in {main} is up to date. Nothing to do."),

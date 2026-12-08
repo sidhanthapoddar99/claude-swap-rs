@@ -64,7 +64,8 @@ Start other agents as `cswap <agent>`, not by their bare name. A bare
 ## Leave these to the user
 
 - `add`, `login`, `remove`, `rename`, `alias`, `use`, `update`, `uninstall`,
-  `shims on|off`, `install-agent <agent>`, `herdr install`: they change logins,
-  defaults or installed programs. Ask first.
+  `setup`, `shims on|off`, `install-agent <agent>`, `skill install`,
+  `instructions section on|off`, `herdr install`: they change logins,
+  defaults, setup or installed programs. Ask first.
 - Never read, print or copy files under `~/.cswap/accounts/`. They hold logins.
 - `cswap refresh` and `cswap usage -r` ask the vendors. Do not run them in a loop.

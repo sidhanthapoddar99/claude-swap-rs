@@ -130,11 +130,15 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                 ),
             },
             Row::Section => {
-                let (glyph, color, state) = match section(app) {
-                    Ok(ins::Section::On { current: true }) => (DOT, t.ok(), "on"),
-                    Ok(ins::Section::On { current: false }) => (WARN, t.warn(), "out of date"),
-                    Ok(ins::Section::Off) => (RING, t.faint(), "off"),
-                    Err(_) => (WARN, t.bad(), "broken markers"),
+                let (glyph, color, state) = if app.derived.instructions_error.is_some() {
+                    (WARN, t.bad(), "unreadable")
+                } else {
+                    match section(app) {
+                        Ok(ins::Section::On { current: true }) => (DOT, t.ok(), "on"),
+                        Ok(ins::Section::On { current: false }) => (WARN, t.warn(), "out of date"),
+                        Ok(ins::Section::Off) => (RING, t.faint(), "off"),
+                        Err(_) => (WARN, t.bad(), "broken markers"),
+                    }
                 };
                 (
                     " cswap section".to_string(),
@@ -340,6 +344,9 @@ fn main_pane(f: &mut Frame, area: Rect, app: &App) {
 
 /// Where cswap's own block stands in the main file.
 fn section(app: &App) -> anyhow::Result<ins::Section> {
+    if let Some(err) = &app.derived.instructions_error {
+        anyhow::bail!("{err}");
+    }
     ins::section_state(app.derived.instructions_text.as_deref().unwrap_or(""))
 }
 
@@ -352,17 +359,21 @@ fn section_pane(f: &mut Frame, area: Rect, app: &App) {
         text("It sits between <!-- cswap:begin … --> and <!-- cswap:end --> in the main file. It is the only text cswap writes there, and only while it is on."),
         Line::default(),
     ];
-    let (state, hint) = match section(app) {
-        Ok(ins::Section::Off) => ("Off.", "⏎ add it at the end of the main file"),
-        Ok(ins::Section::On { current: true }) => ("On.", "⏎ take it out"),
-        Ok(ins::Section::On { current: false }) => (
-            "On, from another cswap version.",
-            "⏎ bring it up to date, or take it out",
-        ),
-        Err(_) => (
-            "Its markers are broken, so cswap cannot tell which text is its own.",
-            "Fix them by hand in your editor.",
-        ),
+    let (state, hint) = if let Some(err) = &app.derived.instructions_error {
+        (err.as_str(), "Fix or replace the file in your editor.")
+    } else {
+        match section(app) {
+            Ok(ins::Section::Off) => ("Off.", "⏎ add it at the end of the main file"),
+            Ok(ins::Section::On { current: true }) => ("On.", "⏎ take it out"),
+            Ok(ins::Section::On { current: false }) => (
+                "On, from another cswap version.",
+                "⏎ bring it up to date, or take it out",
+            ),
+            Err(_) => (
+                "Its markers are broken, so cswap cannot tell which text is its own.",
+                "Fix them by hand in your editor.",
+            ),
+        }
     };
     lines.push(text(state));
     lines.push(Line::from(Span::styled(hint.to_string(), t.s_faint())));

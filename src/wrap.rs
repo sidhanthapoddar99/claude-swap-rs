@@ -231,7 +231,8 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
         .filter(|first| h.spec().own_args.contains(&first.as_str()))
         .and_then(|_| reg.of(h).find(|a| a.is_native()))
     {
-        return launch(native.clone(), &hs, &rest, Via::Default, None, &settings);
+        return launch(native.clone(), &hs, &rest, Via::Default, None, &settings)
+            .map(|never| match never {});
     }
     // Nothing was named: the agent's default.
     let (sel, via) = match (sel, via) {
@@ -259,7 +260,17 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
-    launch(acc.clone(), &hs, &rest, via, note.as_deref(), &settings)
+    launch(acc.clone(), &hs, &rest, via, note.as_deref(), &settings).map(|never| match never {})
+}
+
+/// Launch `acc` directly with `args` in-process, without re-parsing `--cswap`
+/// flags. Used by `herdr_sleep` so every pre-exec check (binary, login, sync,
+/// settings) fails inside the sleeper and preserves any queued wake message.
+pub fn launch_account(acc: Account, mut args: Vec<String>) -> Result<std::convert::Infallible> {
+    let mut hs = HarnessSettings::load(acc.harness)?;
+    crate::harness::launch::restore_defaults(&mut hs, &mut args);
+    let settings = Settings::load()?;
+    launch(acc, &hs, &args, Via::Flag, None, &settings)
 }
 
 fn launch(
@@ -269,7 +280,7 @@ fn launch(
     via: Via,
     note: Option<&str>,
     settings: &Settings,
-) -> Result<()> {
+) -> Result<std::convert::Infallible> {
     let h = acc.harness;
     let bin = manage::find_bin(h, hs)?;
     if !acc.is_native() {
@@ -328,7 +339,7 @@ fn launch(
     cmd.env(crate::shim::GUARD, format!("{}:{now}", depth + 1));
     crate::harness::launch::apply(&mut cmd, &acc, hs, args)?;
     sessions::register(&acc.key());
-    match platform::become_program(cmd)? {}
+    platform::become_program(cmd)
 }
 
 #[cfg(test)]

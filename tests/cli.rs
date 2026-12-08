@@ -1602,13 +1602,22 @@ fn next_is_a_sleeper(env: &Env, next: u32) {
     fs::write(h.join(format!("hc/argv-{next}")), argv).unwrap();
 }
 
-/// The JSON a typed sleeper line holds.
+/// The JSON a typed sleeper line holds (URL-safe base64, no shell quotes).
 fn held_by(line: &str) -> Value {
-    let quoted = line
+    use base64::Engine;
+    let payload = line
         .strip_prefix("cswap herdr sleeper ")
         .unwrap_or_else(|| panic!("not a sleeper: {line}"));
-    let inner = &quoted[1..quoted.len() - 1];
-    serde_json::from_str(&inner.replace(r"'\''", "'")).unwrap()
+    assert!(
+        payload
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+        "sleeper payload must need no shell quoting: {payload}"
+    );
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 #[test]
@@ -1704,7 +1713,7 @@ fn an_idle_agent_sleeps_in_its_terminal_and_wakes_there() {
     assert_eq!(up["resumed"], true);
     assert_eq!(up["account"], "root");
     let log = fs::read_to_string(h.join("hc/log")).unwrap();
-    assert_eq!(log.lines().last(), Some("keys t7 enter"));
+    assert_eq!(log.lines().last(), Some("keys t7 ctrl+w"));
     let err = env.fails(&["herdr", "wake", "t7"]);
     assert!(err.contains("t7 is not asleep"), "{err}");
 
@@ -1765,7 +1774,7 @@ fn a_restore_brings_the_saved_agents_back_asleep() {
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines[0], "keys t7 ctrl+c");
     assert!(
-        lines[1].starts_with("send t7 cswap herdr sleeper '"),
+        lines[1].starts_with("send t7 cswap herdr sleeper ") && !lines[1].contains('\''),
         "{log}"
     );
     // What runs now is saved: the agent, asleep, so an automatic save does
@@ -1792,7 +1801,10 @@ fn a_restore_brings_the_saved_agents_back_asleep() {
     .unwrap();
     let line = plan["terminals"][0]["line"].as_str().unwrap();
     assert!(line.starts_with("hc run --bg --json"), "{line}");
-    assert!(line.contains(" cswap herdr sleeper '"), "{line}");
+    assert!(
+        line.contains(" cswap herdr sleeper ") && !line.contains("sleeper '"),
+        "{line}"
+    );
 
     let _ = Command::new("kill").arg(sleeper.to_string()).status();
 }
@@ -2793,4 +2805,51 @@ fn install_agent_runs_the_installer_shown_and_checks_the_version() {
 
     // Installed now, so the plan is its own update command.
     assert!(env.ok(&["install-agent"]).contains("grok update"));
+}
+
+#[test]
+fn setup_agents_without_yes_asks_and_install_sh_validates_flags() {
+    let env = Env::new();
+    let count_file = env.home().join("install-count");
+    let installer = format!(
+        "echo run >> {c} && printf '#!/bin/sh\\necho \"grok 9.9.9\"\\n' > {g} && chmod +x {g}",
+        c = count_file.display(),
+        g = env.home().join("bin/grok").display()
+    );
+    // Without --yes and without a terminal, `--agents grok` must refuse and run nothing.
+    let out = env
+        .cmd(&["setup", "--agents", "grok"])
+        .env("CSWAP_INSTALL_GROK", &installer)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!count_file.exists());
+
+    // Duplicate agent names in `--agents` run the installer only once.
+    let out = env
+        .cmd(&["setup", "--yes", "--no-shell", "--agents", "grok,grok"])
+        .env("CSWAP_INSTALL_GROK", &installer)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+    // `install.sh` rejects `--agents` / `--dir` without values cleanly.
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
+    for flag in ["--agents", "--dir"] {
+        let out = Command::new("bash")
+            .arg(&script)
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{flag} should fail without a value");
+        let err = text(&out.stderr);
+        assert!(err.contains("needs a"), "{flag}: {err}");
+        assert!(!err.contains("unbound variable"), "{flag}: {err}");
+    }
 }

@@ -2740,6 +2740,9 @@ fn the_cswap_section_switch_and_an_agents_install_row_ask_first() {
     key(&mut app, KeyCode::Char('y'));
     assert!(matches!(
         app.suspend,
-        Some(Suspend::Install(Harness::Codex))
+        Some(Suspend::Install(
+            Harness::Codex,
+            crate::agent_install::Plan::Update
+        ))
     ));
 }
