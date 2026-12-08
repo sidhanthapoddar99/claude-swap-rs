@@ -58,6 +58,28 @@ pub fn truncate(s: &str, w: usize) -> String {
     format!("{head}…")
 }
 
+/// Keep the end when a name exceeds the available cells: `…` and as much of
+/// the end as fits, counted in cells.
+pub fn truncate_start(s: &str, w: usize) -> String {
+    let s = replace_controls(s);
+    if width(&s) <= w {
+        return s.into_owned();
+    }
+    let Some(room) = w.checked_sub(1) else {
+        return String::new();
+    };
+    let mut used = 0;
+    let mut tail = s.len();
+    for (i, grapheme) in s.grapheme_indices(true).rev() {
+        used += grapheme_width(grapheme);
+        if used > room {
+            break;
+        }
+        tail = i;
+    }
+    format!("…{}", &s[tail..])
+}
+
 /// Preserve both ends when a name exceeds the available cells.
 pub fn truncate_middle(s: &str, w: usize) -> String {
     let s = replace_controls(s);

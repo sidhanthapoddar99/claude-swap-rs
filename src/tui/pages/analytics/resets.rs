@@ -3,7 +3,7 @@
 //! got, whether the reset came on time or early, and what this computer used
 //! in it. The arrows pick the account.
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -39,6 +39,9 @@ struct Row {
     peak: Option<f64>,
     kind: Kind,
     computer: Option<Sum>,
+    /// Started and reset on one local day: the ledger's whole days cannot
+    /// say what this computer spent in it.
+    same_day: bool,
 }
 
 enum Kind {
@@ -124,7 +127,7 @@ fn rows(app: &App, acc: &Account, now: DateTime<Utc>) -> Vec<Row> {
         .unwrap_or(&[]);
     let usage = d.and_then(|d| d.usage.as_ref().ok());
     let computer = |start: DateTime<Utc>, end: Option<DateTime<Utc>>| {
-        let within = data::cycle_days(start, end);
+        let within = data::cycle_days(start, end)?;
         usage.map(|u| data::sum(&u.entries, |e| e.account == key && within(e)))
     };
     let mut out = Vec::new();
@@ -135,11 +138,7 @@ fn rows(app: &App, acc: &Account, now: DateTime<Utc>) -> Vec<Row> {
         .filter(|_| signed_in)
         .and_then(data::followed)
     {
-        let start = w
-            .resets_at
-            .zip(w.window_secs)
-            .map(|(at, secs)| at - Duration::seconds(secs))
-            .or_else(|| cycles.last().map(|c| c.end));
+        let start = super::overview::week_start(app, acc, now);
         let left = match w.resets_at {
             Some(at) if at > now => format!("in {}", crate::model::until(at, now)),
             _ => "now".to_string(),
@@ -151,6 +150,7 @@ fn rows(app: &App, acc: &Account, now: DateTime<Utc>) -> Vec<Row> {
             peak: None,
             kind: Kind::Now(left),
             computer: start.and_then(|s| computer(s, None)),
+            same_day: false,
         });
     }
     for c in cycles.iter().rev() {
@@ -161,6 +161,7 @@ fn rows(app: &App, acc: &Account, now: DateTime<Utc>) -> Vec<Row> {
             peak: c.peak,
             kind: Kind::Closed(c.kind),
             computer: computer(c.start, Some(c.end)),
+            same_day: data::cycle_days(c.start, Some(c.end)).is_none(),
         });
     }
     out
@@ -215,6 +216,10 @@ fn line(app: &App, row: &Row, c: &Cols, selected: bool) -> Line<'static> {
     spans.push(Span::styled(fit(&kind, KIND), style));
     spans.push(Span::raw(" ".repeat(GAP)));
     match &row.computer {
+        _ if row.same_day => spans.push(Span::styled(
+            fit_right("within one day", c.computer_w()),
+            t.s_faint(),
+        )),
         Some(s) if s.tokens > 0 => {
             spans.push(fmt::tokens_cell(t, s.tokens, TOK));
             spans.push(Span::raw(" "));
@@ -275,11 +280,14 @@ fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
 fn picker(f: &mut Frame, area: Rect, app: &App, acc: &Account, sel: usize, hits: &mut Hits) {
     let t = &app.theme;
     let n = app.reg.accounts.len();
+    // A long name is cut so the ▸ stays on screen and under the mouse.
+    let agent = format!("  {}", acc.harness.name());
+    let room = (area.width as usize).saturating_sub(1 + 2 + 2 + widgets::width(&agent) + 2);
     let mut spans = vec![
         Span::styled("◂ ", t.s_accent()),
         dot(app, acc),
-        Span::styled(acc.title(), t.s_bold()),
-        Span::styled(format!("  {}", acc.harness.name()), t.s_dim()),
+        Span::styled(widgets::truncate(&acc.title(), room.max(4)), t.s_bold()),
+        Span::styled(agent, t.s_dim()),
         Span::styled(" ▸", t.s_accent()),
     ];
     let lead = widgets::line_width(&Line::from(spans.clone()));
@@ -449,8 +457,13 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             a
         });
     let unpriced_h = u16::from(!total.unpriced.is_empty());
-    let note_h = 1;
     let table_want = list.len() as u16 + 4 + unpriced_h;
+    // A second note says how the days are counted, when there is room.
+    let note_h = if body.height >= table_want + 1 + 2 + 10 {
+        2
+    } else {
+        1
+    };
     // A short screen drops the chart: the list says the same in numbers.
     let chart_h = if body.height < 18 {
         0
@@ -500,7 +513,8 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let rows_h = inner
         .height
         .saturating_sub(2 + u16::from(unpriced.is_some())) as usize;
-    for (k, row) in list.iter().take(rows_h).enumerate() {
+    let first = app.analytics.cycles.min(list.len().saturating_sub(rows_h));
+    for (k, row) in list.iter().skip(first).take(rows_h).enumerate() {
         let rect = Rect::new(inner.x, inner.y + 2 + k as u16, inner.width, 1);
         if matches!(row.kind, Kind::Now(_)) {
             paint_row(f, rect, Style::default().bg(t.raised()));
@@ -508,7 +522,8 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         f.render_widget(Paragraph::new(line(app, row, &c, false)), rect);
     }
     if list.len() > rows_h {
-        range_note(f, table, app, 1, rows_h, list.len());
+        let last = (first + rows_h).min(list.len());
+        range_note(f, table, app, first + 1, last, list.len());
     }
     if let Some(line) = unpriced {
         f.render_widget(
@@ -526,13 +541,36 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     } else {
         short
     };
+    let mut notes = vec![note];
+    if note_h > 1 {
+        notes.push(
+            " Tokens and value count whole local days; a reset's day goes to the week it starts.",
+        );
+    }
+    let notes: Vec<Line> = notes
+        .into_iter()
+        .map(|n| {
+            Line::from(Span::styled(
+                widgets::truncate(n, area.width as usize),
+                t.s_faint(),
+            ))
+        })
+        .collect();
+    let h = notes.len() as u16;
     f.render_widget(
-        Paragraph::new(Span::styled(
-            widgets::truncate(note, area.width as usize),
-            t.s_faint(),
-        )),
-        Rect::new(area.x, table.y + table.height, area.width, 1),
+        Paragraph::new(notes),
+        Rect::new(area.x, table.y + table.height, area.width, h),
     );
+}
+
+/// How many cycle rows the selected account has, for scrolling.
+pub fn rows_len(app: &App) -> usize {
+    let n = app.reg.accounts.len();
+    if n == 0 {
+        return 0;
+    }
+    let acc = &app.reg.accounts[app.row().min(n - 1)];
+    rows(app, acc, Utc::now()).len()
 }
 
 #[cfg(test)]

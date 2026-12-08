@@ -34,7 +34,7 @@ pub struct Reset {
 }
 
 impl Reset {
-    fn estimated_time(&self) -> DateTime<Utc> {
+    pub(crate) fn estimated_time(&self) -> DateTime<Utc> {
         self.expected_reset
             .filter(|t| self.kind == Some(ResetKind::Scheduled) && *t > self.after && *t <= self.by)
             .unwrap_or(self.by)

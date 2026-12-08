@@ -79,6 +79,33 @@ fn window_id(snap: &Snapshot, w: &Window) -> WindowId {
     }
 }
 
+/// [`load`], with a panic turned into a load that failed, so the page
+/// always hears back and never waits on a read that died.
+pub fn load_caught(now: DateTime<Utc>) -> Data {
+    caught(now, || load(now))
+}
+
+fn caught(now: DateTime<Utc>, read: impl FnOnce() -> Data + std::panic::UnwindSafe) -> Data {
+    std::panic::catch_unwind(read).unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "the read stopped unexpectedly".to_string());
+        failed(now, format!("cswap failed while reading: {why}"))
+    })
+}
+
+/// A load that read nothing, and why.
+pub fn failed(now: DateTime<Utc>, why: String) -> Data {
+    Data {
+        loaded_at: now,
+        today: now.with_timezone(&chrono::Local).date_naive(),
+        usage: Err(why),
+        quotas: HashMap::new(),
+    }
+}
+
 /// Read everything. Slow: it brings the token ledger up to date, which can
 /// mean reading the agents' new logs. Run it on its own thread.
 pub fn load(now: DateTime<Utc>) -> Data {
@@ -133,8 +160,42 @@ fn quota(key: &str, snap: Option<&Snapshot>, settings: &Settings) -> Quota {
     }
 }
 
+/// When an account's current week began, or `None` when that is not
+/// known. From the followed window: before its reset time, one length
+/// before it; after it (a snapshot older than the reset), at that reset if
+/// it was less than one length ago. Without a window, the end of the last
+/// cycle seen, if that cycle could still be running. Never before the last
+/// reset seen, so a week does not reach back into a closed cycle.
+pub fn week_start(
+    w: Option<&Window>,
+    last: Option<&Cycle>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let from_window = match w.and_then(|w| Some((w.resets_at?, w.window_secs?))) {
+        Some((at, secs)) => {
+            let len = Duration::seconds(secs);
+            if at > now {
+                Some(at - len)
+            } else if now - at < len {
+                Some(at)
+            } else {
+                // Rolled over more than a week ago: the week is unknown.
+                return None;
+            }
+        }
+        None => None,
+    };
+    let last_end = last.map(|c| c.end);
+    match (from_window, last) {
+        (Some(s), _) => Some(last_end.map_or(s, |e| s.max(e))),
+        (None, Some(c)) if now - c.end < (c.end - c.start).max(Duration::days(1)) => Some(c.end),
+        _ => None,
+    }
+}
+
 /// The cycles of one window, oldest first, each with how its reset came.
-/// Without a snapshot to name the window, the account-wide week is used.
+/// Without a snapshot to name the window, the account's longest-lived
+/// window that has cycles is used: weekly, a weekly quota group, monthly.
 pub fn weekly_cycles(
     window: Option<&WindowId>,
     resets: &[resets::Reset],
@@ -143,14 +204,20 @@ pub fn weekly_cycles(
     use crate::model::WindowKind;
     let wanted = match window {
         Some(w) => resets::identity(w),
-        None => match cycles
-            .iter()
-            .map(|c| resets::identity(&c.window))
-            .find(|w| w.kind == WindowKind::Weekly)
-        {
-            Some(w) => w,
-            None => return Vec::new(),
-        },
+        None => {
+            let ids: Vec<WindowId> = cycles.iter().map(|c| resets::identity(&c.window)).collect();
+            let pick = [
+                WindowKind::Weekly,
+                WindowKind::WeeklyScoped,
+                WindowKind::Monthly,
+            ]
+            .into_iter()
+            .find_map(|k| ids.iter().find(|w| w.kind == k));
+            match pick {
+                Some(w) => w.clone(),
+                None => return Vec::new(),
+            }
+        }
     };
     let mut out: Vec<Cycle> = cycles
         .iter()
@@ -160,11 +227,12 @@ pub fn weekly_cycles(
             end: c.end,
             used: c.used_at_end,
             peak: c.peak_used,
-            // A cycle ends at the reset that bounds it.
+            // A cycle ends exactly when the reset that closes it is put;
+            // several resets inferred in one gap share their bracket.
             kind: resets
                 .iter()
                 .filter(|r| resets::identity(&r.window) == wanted)
-                .find(|r| c.end > r.after && c.end <= r.by)
+                .find(|r| r.estimated_time() == c.end)
                 .and_then(|r| r.kind),
         })
         .collect();
@@ -186,7 +254,7 @@ pub struct Sum {
 
 impl Sum {
     pub fn add(&mut self, e: &Entry) {
-        self.tokens += e.totals.total_tokens;
+        self.tokens = self.tokens.saturating_add(e.totals.total_tokens);
         self.detail += e.totals.tokens;
         self.priced += e.totals.priced_dollars;
         self.unpriced
@@ -194,7 +262,7 @@ impl Sum {
     }
 
     pub fn merge(&mut self, other: &Sum) {
-        self.tokens += other.tokens;
+        self.tokens = self.tokens.saturating_add(other.tokens);
         self.detail += other.detail;
         self.priced += other.priced;
         self.unpriced.extend(other.unpriced.iter().cloned());
@@ -361,18 +429,182 @@ pub const NONE: &str = "—";
 
 /// The days of a cycle as the ledger counts them: from the local day it
 /// started up to the day it reset. The day of a reset counts toward the
-/// cycle it starts, since the ledger keeps whole days.
-pub fn cycle_days(start: DateTime<Utc>, end: Option<DateTime<Utc>>) -> impl Fn(&Entry) -> bool {
+/// cycle it starts, since the ledger keeps whole days. `None` for a cycle
+/// that started and ended on one day: its share of that day is unknown.
+pub fn cycle_days(
+    start: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
+) -> Option<impl Fn(&Entry) -> bool> {
     let local = |t: DateTime<Utc>| t.with_timezone(&chrono::Local).date_naive();
     let from = local(start);
     let to = end.map(local);
-    move |e: &Entry| e.day >= from && to.is_none_or(|to| e.day < to)
+    if to.is_some_and(|to| to <= from) {
+        return None;
+    }
+    Some(move |e: &Entry| e.day >= from && to.is_none_or(|to| e.day < to))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::WindowKind;
     use crate::usage::ledger::Totals;
+
+    fn window(resets_at: DateTime<Utc>) -> Window {
+        Window {
+            kind: WindowKind::Weekly,
+            label: "week".into(),
+            used_pct: 40.0,
+            resets_at: Some(resets_at),
+            window_secs: Some(7 * 86_400),
+        }
+    }
+
+    fn closed(start: DateTime<Utc>, end: DateTime<Utc>) -> Cycle {
+        Cycle {
+            start,
+            end,
+            used: Some(50.0),
+            peak: None,
+            kind: None,
+        }
+    }
+
+    #[test]
+    fn the_week_starts_where_the_reset_put_it() {
+        let now = Utc::now();
+        let h = Duration::hours;
+        // Before the reset: one week before it.
+        let w = window(now + h(24));
+        assert_eq!(
+            week_start(Some(&w), None, now),
+            Some(now + h(24) - Duration::weeks(1))
+        );
+        // A snapshot from before a reset two hours ago: the week began then,
+        // not a week earlier.
+        let w = window(now - h(2));
+        assert_eq!(week_start(Some(&w), None, now), Some(now - h(2)));
+        // Rolled over more than a week ago: unknown, never a month of days.
+        let w = window(now - Duration::days(9));
+        assert_eq!(week_start(Some(&w), None, now), None);
+        // An early reset seen after the window's start moves the start up.
+        let w = window(now + h(24));
+        let c = closed(now - Duration::days(10), now - h(30));
+        assert_eq!(week_start(Some(&w), Some(&c), now), Some(now - h(30)));
+        // No window: the last reset, while its cycle could still be running.
+        let c = closed(now - Duration::days(9), now - Duration::days(2));
+        assert_eq!(week_start(None, Some(&c), now), Some(c.end));
+        let c = closed(now - Duration::days(30), now - Duration::days(23));
+        assert_eq!(week_start(None, Some(&c), now), None);
+    }
+
+    #[test]
+    fn a_cycle_within_one_day_has_no_days_of_its_own() {
+        let local = |d: NaiveDate, h: u32| {
+            d.and_hms_opt(h, 0, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let d = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        assert!(cycle_days(local(d, 9), Some(local(d, 18))).is_none());
+        let within = cycle_days(local(d, 9), Some(local(d + Duration::days(7), 9))).unwrap();
+        assert!(within(&entry(d, "m", 1, Some(0.0))));
+        assert!(!within(&entry(d + Duration::days(7), "m", 1, Some(0.0))));
+    }
+
+    fn wid(kind: WindowKind, group: Option<&str>) -> WindowId {
+        WindowId {
+            kind,
+            label: "week".into(),
+            quota_group: group.map(str::to_string),
+        }
+    }
+
+    fn raw_cycle(window: WindowId, start: DateTime<Utc>, end: DateTime<Utc>) -> resets::Cycle {
+        resets::Cycle {
+            window,
+            start,
+            end,
+            peak_used: Some(60.0),
+            used_at_end: Some(55.0),
+            samples: 10,
+            complete: true,
+        }
+    }
+
+    fn reset(
+        window: WindowId,
+        after: DateTime<Utc>,
+        by: DateTime<Utc>,
+        expected: Option<DateTime<Utc>>,
+        kind: Option<ResetKind>,
+    ) -> resets::Reset {
+        resets::Reset {
+            window,
+            after,
+            by,
+            expected_reset: expected,
+            kind,
+            gap_secs: (by - after).num_seconds(),
+            used_before: Some(55.0),
+            peak_used: Some(60.0),
+        }
+    }
+
+    #[test]
+    fn an_account_without_a_snapshot_keeps_its_quota_group_history() {
+        let now = Utc::now();
+        let id = wid(WindowKind::WeeklyScoped, Some("Gemini"));
+        let c = raw_cycle(id, now - Duration::weeks(2), now - Duration::weeks(1));
+        assert_eq!(weekly_cycles(None, &[], &[c]).len(), 1);
+        let m = wid(WindowKind::Monthly, None);
+        let c = raw_cycle(m, now - Duration::days(60), now - Duration::days(30));
+        assert_eq!(weekly_cycles(None, &[], &[c]).len(), 1);
+    }
+
+    #[test]
+    fn resets_inferred_in_one_gap_tag_their_own_cycles() {
+        // The computer slept for three weeks: two resets inferred in one
+        // gap share its bracket, and the second came early.
+        let now = Utc::now();
+        let id = wid(WindowKind::Weekly, None);
+        let (after, by) = (now - Duration::weeks(3), now);
+        let t1 = now - Duration::weeks(2);
+        let resets = [
+            reset(id.clone(), after, by, Some(t1), Some(ResetKind::Scheduled)),
+            reset(id.clone(), after, by, None, Some(ResetKind::Early)),
+        ];
+        let cycles = [
+            raw_cycle(id.clone(), now - Duration::weeks(4), t1),
+            raw_cycle(id.clone(), t1, by),
+        ];
+        let out = weekly_cycles(Some(&id), &resets, &cycles);
+        let kinds: Vec<_> = out.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![Some(ResetKind::Scheduled), Some(ResetKind::Early)]
+        );
+    }
+
+    #[test]
+    fn a_read_that_panics_still_answers() {
+        let now = Utc::now();
+        let d = caught(now, || panic!("boom"));
+        assert_eq!(
+            d.usage.err().as_deref(),
+            Some("cswap failed while reading: boom")
+        );
+    }
+
+    #[test]
+    fn sums_saturate_instead_of_wrapping() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let e = entry(d, "m", u64::MAX - 1, Some(1.0));
+        let s = sum(&[e.clone(), e], |_| true);
+        assert_eq!(s.tokens, u64::MAX);
+    }
 
     pub fn entry(day: NaiveDate, model: &str, tokens: u64, dollars: Option<f64>) -> Entry {
         Entry {

@@ -34,6 +34,7 @@ mod tests;
 mod tokens;
 
 pub use data::{GroupBy, Range};
+pub use resets::rows_len as cycles_len;
 pub use spaces::folders_len;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,6 +100,8 @@ pub struct State {
     pub pick: usize,
     /// The first folder shown on the Spaces tab.
     pub scroll: usize,
+    /// The first cycle shown on the Resets tab.
+    pub cycles: usize,
 }
 
 impl State {

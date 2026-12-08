@@ -93,6 +93,10 @@ fn keys() -> Vec<Section> {
                     "↑ ↓",
                     "Resets: another account · Spaces: scroll the folders",
                 ),
+                (
+                    "PgUp / PgDn",
+                    "Resets: older cycles · Spaces: eight folders at a time",
+                ),
                 ("← →", "Tokens: pick a day (a week over 90 days)"),
                 (
                     "r",

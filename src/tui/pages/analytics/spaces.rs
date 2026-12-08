@@ -191,7 +191,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             .unwrap_or(shortest);
         notes.push(Line::from(Span::styled(text, t.s_faint())));
     }
-    if let Some(line) = fmt::unpriced_line(t, &total, body.width as usize - 1) {
+    if let Some(line) = fmt::unpriced_line(t, &total, (body.width as usize).saturating_sub(1)) {
         let mut spans = vec![Span::raw(" ")];
         spans.extend(line.spans);
         notes.push(Line::from(spans));

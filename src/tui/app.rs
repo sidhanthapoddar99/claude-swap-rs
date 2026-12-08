@@ -693,6 +693,17 @@ impl App {
 
     /// Read what the Analytics page shows, on a thread: the agents' logs
     /// can take seconds. The page keeps showing the last load meanwhile.
+    /// How long the main loop may sleep: a second when nothing runs, a
+    /// tenth while a fetch or a read of the logs is under way, so the spinner
+    /// turns and the result shows as soon as it lands.
+    pub fn poll_ms(&self) -> u64 {
+        if self.busy.is_empty() && !self.analytics.loading {
+            1000
+        } else {
+            100
+        }
+    }
+
     pub fn load_analytics(&mut self) {
         if self.analytics.loading {
             return;
@@ -707,8 +718,9 @@ impl App {
         let tx = self.tx.clone();
         self.workers.retain(|w| !w.is_finished());
         self.workers.push(std::thread::spawn(move || {
-            let data = pages::analytics::data::load(Utc::now());
-            let _ = tx.send(Msg::Analytics(Box::new(data)));
+            let _ = tx.send(Msg::Analytics(Box::new(
+                pages::analytics::data::load_caught(Utc::now()),
+            )));
         }));
     }
 
@@ -963,6 +975,11 @@ impl App {
             Msg::Refreshed { key, error } => {
                 self.busy.remove(&key);
                 self.reload();
+                // A fetch adds a sample and may show a reset: the Overview
+                // and Resets tabs read them once the last fetch is in.
+                if self.page == Page::Analytics && self.busy.is_empty() {
+                    self.load_analytics();
+                }
                 if let Some(e) = error {
                     // Only speak up for a failure the user asked about; the
                     // page itself shows the state of every account.
@@ -1357,6 +1374,15 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') if tab == Tab::Spaces => self.scroll_folders(1),
             KeyCode::PageUp if tab == Tab::Spaces => self.scroll_folders(-8),
             KeyCode::PageDown if tab == Tab::Spaces => self.scroll_folders(8),
+            KeyCode::Home if tab == Tab::Spaces => self.analytics.scroll = 0,
+            KeyCode::End if tab == Tab::Spaces => self.scroll_folders(i64::from(u16::MAX)),
+            // On Resets ↑↓ pick the account; the pages keys scroll its cycles.
+            KeyCode::PageUp if tab == Tab::Resets => self.scroll_cycles(-8),
+            KeyCode::PageDown if tab == Tab::Resets => self.scroll_cycles(8),
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if tab == Tab::Resets => {
+                self.analytics.cycles = 0;
+                return false;
+            }
             // These tabs show no account, so the keys that move through
             // accounts do nothing there rather than move one out of sight.
             KeyCode::Up
@@ -1375,6 +1401,12 @@ impl App {
     fn scroll_folders(&mut self, delta: i64) {
         let len = pages::analytics::folders_len(self) as i64;
         let s = &mut self.analytics.scroll;
+        *s = (*s as i64 + delta).clamp(0, (len - 1).max(0)) as usize;
+    }
+
+    fn scroll_cycles(&mut self, delta: i64) {
+        let len = pages::analytics::cycles_len(self) as i64;
+        let s = &mut self.analytics.cycles;
         *s = (*s as i64 + delta).clamp(0, (len - 1).max(0)) as usize;
     }
 
@@ -1466,11 +1498,16 @@ impl App {
         };
         if let Some((n, sel)) = list {
             *sel = (*sel as i64 + delta).clamp(0, (n as i64 - 1).max(0)) as usize;
-        } else if self.modal.is_none()
-            && self.page == Page::Analytics
-            && self.analytics.tab == pages::analytics::Tab::Spaces
-        {
-            self.scroll_folders(delta);
+        } else if self.modal.is_none() && self.page == Page::Analytics {
+            // The wheel scrolls the tab's list; it never moves an account
+            // the tab does not show.
+            use pages::analytics::Tab;
+            match self.analytics.tab {
+                Tab::Spaces => self.scroll_folders(delta),
+                Tab::Resets => self.scroll_cycles(delta),
+                Tab::Overview => self.move_row(delta),
+                Tab::Tokens | Tab::Activity => {}
+            }
         } else if self.modal.is_none() {
             self.move_row(delta);
         }
@@ -2127,6 +2164,7 @@ impl App {
             }
             Action::AnalyticsAccount(i) => {
                 self.sel[Page::Analytics.index()] = i;
+                self.analytics.cycles = 0;
                 self.clamp();
             }
             Action::AnalyticsReload => self.load_analytics(),

@@ -189,7 +189,7 @@ fn draw_loaded(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, 
             t.s_dim(),
         )));
     }
-    if let Some(line) = fmt::unpriced_line(t, &total, area.width as usize - 1) {
+    if let Some(line) = fmt::unpriced_line(t, &total, (area.width as usize).saturating_sub(1)) {
         let mut spans = vec![Span::raw(" ")];
         spans.extend(line.spans);
         lines.push(Line::from(spans));
@@ -225,7 +225,10 @@ fn draw_loaded(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, 
         chart(f, rest, app, hits, &series, &slots, picked, d, true);
     } else {
         let per_line = (rest.width as usize / STRIP_ITEM).max(1);
-        let lines = slots[picked].len().div_ceil(per_line).clamp(1, 3) as u16;
+        // The chart keeps the rows it needs; the strip gets what is left.
+        let chart_min = 6 + u16::from(roomy);
+        let most = rest.height.saturating_sub(chart_min + 2).min(3);
+        let lines = (slots[picked].len().div_ceil(per_line).max(1) as u16).min(most);
         let strip_h = 1 + lines;
         rest.height = rest.height.saturating_sub(strip_h + 1);
         let strip = Rect::new(rest.x, rest.y + rest.height + 1, rest.width, strip_h);
@@ -261,7 +264,7 @@ fn chart(
     let x0 = area.x + AXIS + plot_w.saturating_sub(used_w) / 2;
     let totals: Vec<u64> = slots
         .iter()
-        .map(|g| g.iter().map(|(_, s)| s.tokens).sum())
+        .map(|g| g.iter().fold(0u64, |a, (_, s)| a.saturating_add(s.tokens)))
         .collect();
     let top = nice(totals.iter().copied().max().unwrap_or(0));
     let floor = area.y + 1 + bars_h;
@@ -292,12 +295,7 @@ fn chart(
         let total = totals[i];
         let h8 = ((total as f64 / top as f64) * bars_h as f64 * 8.0).round() as u64;
         // Where each group ends, in eighths of a cell from the floor.
-        let mut ends = Vec::with_capacity(parts.len());
-        let mut acc = 0u64;
-        for p in &parts {
-            acc += p;
-            ends.push((acc * h8).checked_div(total).unwrap_or(0));
-        }
+        let ends = segment_ends(&parts, h8, total);
         let color_at = |e: u64| {
             let j = ends
                 .iter()
@@ -340,8 +338,7 @@ fn chart(
         if every && total > 0 {
             let label = fmt::tokens(total);
             let lw = widgets::width(&label) as u16;
-            let painted = h8.div_ceil(8) as u16;
-            let ly = floor - 1 - painted.min(bars_h);
+            let ly = label_row(floor, h8, bars_h);
             let lx = (x + bw / 2 + 1)
                 .saturating_sub(lw.div_ceil(2))
                 .clamp(area.x + AXIS, (area.x + area.width).saturating_sub(lw));
@@ -641,6 +638,28 @@ fn drop_shared_start(names: Vec<String>, w: usize) -> Vec<String> {
     names.into_iter().map(|n| n[cut..].to_string()).collect()
 }
 
+/// Where each stacked part of a bar ends, in eighths of a cell from the
+/// floor, for a bar `h8` eighths tall. Wide enough for any token count.
+fn segment_ends(parts: &[u64], h8: u64, total: u64) -> Vec<u64> {
+    let mut acc = 0u128;
+    parts
+        .iter()
+        .map(|p| {
+            acc += u128::from(*p);
+            (acc * u128::from(h8))
+                .checked_div(u128::from(total))
+                .map_or(0, |v| v.min(u128::from(h8)) as u64)
+        })
+        .collect()
+}
+
+/// The row of a bar's total: just above its top, which for a day too small
+/// to reach an eighth is the `▁` drawn on the floor.
+fn label_row(floor: u16, h8: u64, bars_h: u16) -> u16 {
+    let painted = h8.div_ceil(8).max(1) as u16;
+    floor - 1 - painted.min(bars_h)
+}
+
 /// The width of one group in the strip under a narrow chart.
 const STRIP_ITEM: usize = 36;
 
@@ -675,12 +694,8 @@ fn under_panel(
     let per_line = (w / STRIP_ITEM).max(1);
     let item_w = w / per_line;
     let lines_room = (area.height as usize).saturating_sub(1);
-    let fits = lines_room * per_line;
-    let shown = if groups.len() > fits {
-        fits.saturating_sub(1)
-    } else {
-        groups.len()
-    };
+    // "and N more" goes in the header line, so every row holds groups.
+    let shown = groups.len().min(lines_room * per_line);
     if shown < groups.len() {
         head.push(Span::styled(
             format!("   and {} more", groups.len() - shown),
@@ -712,6 +727,22 @@ fn under_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_counts_stack_without_overflow() {
+        let big = 1_000_000_000_000_000_000u64;
+        assert_eq!(segment_ends(&[big, big], 160, 2 * big), vec![80, 160]);
+        assert_eq!(segment_ends(&[5], 10, 0), vec![0]);
+    }
+
+    #[test]
+    fn a_tiny_day_keeps_its_floor_mark_under_its_label() {
+        // Floor at row 20: a bar too small to paint shows ▁ on row 19, so
+        // its total goes on row 18.
+        assert_eq!(label_row(20, 0, 10), 18);
+        assert_eq!(label_row(20, 16, 10), 17);
+        assert_eq!(label_row(20, 400, 10), 9);
+    }
 
     #[test]
     fn shared_starts_give_way_to_what_differs() {

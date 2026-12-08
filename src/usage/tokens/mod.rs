@@ -76,17 +76,20 @@ impl Tokens {
     }
 }
 
+/// Saturating, so a corrupt or absurd log line cannot wrap a total.
 impl AddAssign for Tokens {
     fn add_assign(&mut self, rhs: Self) {
-        self.input += rhs.input;
-        self.output += rhs.output;
-        self.cache_read += rhs.cache_read;
-        self.cache_write_5m += rhs.cache_write_5m;
-        self.cache_write_1h += rhs.cache_write_1h;
-        self.cache_write_30m += rhs.cache_write_30m;
-        self.cache_write_12h += rhs.cache_write_12h;
-        self.cache_write_unspecified += rhs.cache_write_unspecified;
-        self.reasoning += rhs.reasoning;
+        self.input = self.input.saturating_add(rhs.input);
+        self.output = self.output.saturating_add(rhs.output);
+        self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(rhs.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(rhs.cache_write_1h);
+        self.cache_write_30m = self.cache_write_30m.saturating_add(rhs.cache_write_30m);
+        self.cache_write_12h = self.cache_write_12h.saturating_add(rhs.cache_write_12h);
+        self.cache_write_unspecified = self
+            .cache_write_unspecified
+            .saturating_add(rhs.cache_write_unspecified);
+        self.reasoning = self.reasoning.saturating_add(rhs.reasoning);
     }
 }
 

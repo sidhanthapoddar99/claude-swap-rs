@@ -30,18 +30,36 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-/// `$0.42`, `$12.40`, `$1,234`, `$123k`; `?` when part of it has no price.
+/// `$0.42`, `$12.40`, `$1,234`, `$123k`, `$4.2M`, `$12M`, `$1.3B`: at
+/// most seven cells. `?` when part of it has no price. Each form is chosen
+/// by the value as it rounds, so `$999.996` reads `$1,000`, not `$1000.00`.
 pub fn dollars(v: Option<f64>) -> String {
     let Some(v) = v else {
         return "?".to_string();
     };
-    if v < 1000.0 {
-        format!("${v:.2}")
-    } else if v < 100_000.0 {
-        let whole = v.round() as u64;
-        format!("${},{:03}", whole / 1000, whole % 1000)
+    let v = v.max(0.0);
+    if (v * 100.0).round() < 100_000.0 {
+        return format!("${v:.2}");
+    }
+    let whole = v.round();
+    if whole < 100_000.0 {
+        let whole = whole as u64;
+        return format!("${},{:03}", whole / 1000, whole % 1000);
+    }
+    if (v / 1e3).round() < 1000.0 {
+        return format!("${:.0}k", v / 1e3);
+    }
+    let short = |x: f64, unit: &str| {
+        if (x * 10.0).round() < 100.0 {
+            format!("${x:.1}{unit}")
+        } else {
+            format!("${x:.0}{unit}")
+        }
+    };
+    if (v / 1e6).round() < 1000.0 {
+        short(v / 1e6, "M")
     } else {
-        format!("${:.0}k", v / 1000.0)
+        short(v / 1e9, "B")
     }
 }
 
@@ -139,13 +157,7 @@ pub fn folder(path: &str, w: usize) -> String {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
         _ => path.to_string(),
     };
-    if width(&short) <= w {
-        return fit(&short, w);
-    }
-    let chars: Vec<char> = short.chars().collect();
-    let keep = w.saturating_sub(1);
-    let tail: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
-    fit(&format!("…{tail}"), w)
+    fit(&crate::text::truncate_start(&short, w), w)
 }
 
 /// The label over a group of columns, with a rule to its end: the first
@@ -256,6 +268,20 @@ mod tests {
         assert_eq!(dollars(Some(1234.4)), "$1,234");
         assert_eq!(dollars(Some(123_456.0)), "$123k");
         assert_eq!(dollars(None), "?");
+        // Each form is picked as the value rounds, and none passes 7 cells.
+        assert_eq!(dollars(Some(999.996)), "$1,000");
+        assert_eq!(dollars(Some(99_999.6)), "$100k");
+        assert_eq!(dollars(Some(999_600.0)), "$1.0M");
+        assert_eq!(dollars(Some(123_456_789.0)), "$123M");
+        assert_eq!(dollars(Some(4.2e12)), "$4200B");
+        let mut v = 0.001;
+        while v < 1e12 {
+            for x in [v, v * 0.9995, v * 0.99995] {
+                let s = dollars(Some(x));
+                assert!(width(&s) <= 7, "{x}: {s}");
+            }
+            v *= 1.37;
+        }
     }
 
     #[test]
@@ -268,5 +294,13 @@ mod tests {
             "{out}"
         );
         assert_eq!(folder(NONE, 12).trim_end(), "— no folder");
+        // Wide characters are counted by cells, and the end still shows.
+        let wide = folder("/srv/work/プロジェクト名がとても長いフォルダ", 20);
+        assert!(width(&wide) == 20, "{wide}");
+        assert!(
+            wide.starts_with('…') && wide.trim_end().ends_with("フォルダ"),
+            "{wide}"
+        );
+        assert_eq!(wide.matches('…').count(), 1, "{wide}");
     }
 }

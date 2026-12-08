@@ -96,25 +96,28 @@ impl Cols {
     }
 }
 
-/// When the account's current week began: from its reset time and length,
-/// else the last reset seen.
-fn week_start(app: &App, acc: &Account) -> Option<DateTime<Utc>> {
-    let from_window = acc
-        .snapshot()
-        .and_then(data::followed)
-        .and_then(|w| Some(w.resets_at? - Duration::seconds(w.window_secs?)));
-    from_window.or_else(|| {
-        let d = app.analytics.data.as_ref()?;
-        d.quotas.get(&acc.key())?.cycles.last().map(|c| c.end)
-    })
+/// When the account's current week began, for a signed-in account: a
+/// signed-out one's saved snapshot says nothing about this week.
+pub(super) fn week_start(app: &App, acc: &Account, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let key = acc.key();
+    if !app.derived.logged_in.contains(&key) {
+        return None;
+    }
+    let last = app
+        .analytics
+        .data
+        .as_ref()
+        .and_then(|d| d.quotas.get(&key))
+        .and_then(|q| q.cycles.last());
+    data::week_start(acc.snapshot().and_then(data::followed), last, now)
 }
 
 /// This computer's tokens and dollars on `acc` since its week began.
 pub fn this_week(app: &App, acc: &Account) -> Option<Sum> {
     let usage = app.analytics.data.as_ref()?.usage.as_ref().ok()?;
-    let start = week_start(app, acc)?;
+    let start = week_start(app, acc, Utc::now())?;
     let key = acc.key();
-    let within = data::cycle_days(start, None);
+    let within = data::cycle_days(start, None)?;
     Some(data::sum(&usage.entries, |e| e.account == key && within(e)))
 }
 
@@ -563,16 +566,17 @@ fn about(app: &App, acc: &Account, now: DateTime<Utc>, w: usize) -> Vec<Line<'st
     {
         Some(q) if !q.cycles.is_empty() => {
             let known: Vec<f64> = q.cycles.iter().filter_map(|c| c.used).collect();
-            let avg = known.iter().sum::<f64>() / known.len().max(1) as f64;
             let early = q
                 .cycles
                 .iter()
                 .filter(|c| c.kind == Some(crate::usage::resets::ResetKind::Early))
                 .count();
-            let mut text = format!(
-                "{} resets seen · {avg:.0}% used before a reset on average",
-                q.cycles.len()
-            );
+            let mut text = format!("{} resets seen", q.cycles.len());
+            // No average when no cycle's end was measured.
+            if !known.is_empty() {
+                let avg = known.iter().sum::<f64>() / known.len() as f64;
+                text.push_str(&format!(" · {avg:.0}% used before a reset on average"));
+            }
             if early > 0 {
                 text.push_str(&format!(" · {early} came early"));
             }

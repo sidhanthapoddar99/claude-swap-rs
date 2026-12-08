@@ -468,3 +468,168 @@ fn analytics_tabs_switch_with_tab_and_the_number_keys_still_change_page() {
     assert_eq!(app.analytics.tab, Tab::Tokens);
     assert!(!app.analytics.loading);
 }
+
+// ------------------------------------------------------- review findings
+
+#[test]
+fn analytics_a_signed_out_account_has_no_week_on_this_computer() {
+    let (_sb, app) = demo(false);
+    let out = app
+        .reg
+        .accounts
+        .iter()
+        .find(|a| !app.derived.logged_in.contains(&a.key()))
+        .expect("the demo has a signed-out account");
+    assert!(super::overview::this_week(&app, out).is_none());
+    // A signed-in one still has its week.
+    let signed = app
+        .reg
+        .accounts
+        .iter()
+        .find(|a| a.key() == "claude-1")
+        .expect("claude-1");
+    assert!(super::overview::this_week(&app, signed).is_some());
+}
+
+#[test]
+fn analytics_no_average_when_no_cycle_was_measured() {
+    let (_sb, mut app) = demo(false);
+    if let Some(d) = &mut app.analytics.data {
+        for c in &mut d.quotas.get_mut("claude-1").unwrap().cycles {
+            c.used = None;
+        }
+    }
+    let text = screen(&mut app, 120, 40);
+    assert!(text.contains("6 resets seen"), "{text}");
+    assert!(!text.contains("used before a reset on average"), "{text}");
+}
+
+#[test]
+fn analytics_a_cycle_within_one_day_says_so() {
+    let (_sb, mut app) = demo(false);
+    let now = Utc::now();
+    let local_noon = now
+        .with_timezone(&chrono::Local)
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .unwrap()
+        .with_timezone(&Utc)
+        - Duration::weeks(8);
+    if let Some(d) = &mut app.analytics.data {
+        d.quotas.get_mut("claude-1").unwrap().cycles.insert(
+            0,
+            Cycle {
+                start: local_noon - Duration::hours(2),
+                end: local_noon + Duration::hours(2),
+                used: Some(30.0),
+                peak: Some(30.0),
+                kind: Some(ResetKind::Early),
+            },
+        );
+    }
+    on(&mut app, Tab::Resets);
+    key(&mut app, KeyCode::PageDown);
+    let text = screen(&mut app, 120, 40);
+    assert!(text.contains("within one day"), "{text}");
+}
+
+#[test]
+fn analytics_resets_scrolls_older_cycles_with_page_keys() {
+    let (_sb, mut app) = demo(false);
+    // Twenty more weeks of history than the list can show.
+    if let Some(d) = &mut app.analytics.data {
+        let cycles = &mut d.quotas.get_mut("claude-1").unwrap().cycles;
+        let first = cycles[0].start;
+        for i in 1..=20 {
+            let end = first - Duration::weeks(i - 1);
+            cycles.insert(
+                0,
+                Cycle {
+                    start: end - Duration::weeks(1),
+                    end,
+                    used: Some(50.0),
+                    peak: Some(55.0),
+                    kind: Some(ResetKind::Scheduled),
+                },
+            );
+        }
+    }
+    on(&mut app, Tab::Resets);
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("–now"), "{text}");
+    key(&mut app, KeyCode::PageDown);
+    let text = screen(&mut app, 100, 30);
+    assert!(!text.contains("–now") && text.contains("9–"), "{text}");
+    // Picking another account starts its list from the top.
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Up);
+    assert_eq!(app.analytics.cycles, 0);
+}
+
+#[test]
+fn analytics_a_long_account_name_keeps_the_picker_arrow() {
+    let (_sb, mut app) = demo(false);
+    app.reg.accounts[0].meta.label = "a-very-long-account-name-".repeat(6);
+    on(&mut app, Tab::Resets);
+    for (w, h) in SIZES {
+        let text = screen(&mut app, w, h);
+        let line = text.lines().find(|l| l.contains('◂')).expect("the picker");
+        assert!(line.contains('▸'), "{w}x{h}\n{text}");
+    }
+}
+
+#[test]
+fn analytics_the_wheel_moves_no_hidden_account() {
+    use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    let (_sb, mut app) = demo(false);
+    let wheel = |app: &mut App| {
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 60,
+            row: 15,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    for tab in [Tab::Tokens, Tab::Activity] {
+        on(&mut app, tab);
+        let _ = screen(&mut app, 120, 40);
+        let before = app.row();
+        wheel(&mut app);
+        assert_eq!(app.row(), before, "{tab:?}");
+    }
+    // Home and End reach the ends of the folders on Spaces.
+    on(&mut app, Tab::Spaces);
+    let _ = screen(&mut app, 120, 40);
+    key(&mut app, KeyCode::End);
+    assert_eq!(app.analytics.scroll, super::folders_len(&app) - 1);
+    key(&mut app, KeyCode::Home);
+    assert_eq!(app.analytics.scroll, 0);
+}
+
+#[test]
+fn analytics_the_tokens_chart_survives_a_short_screen_with_unpriced_use() {
+    let (_sb, mut app) = demo(true);
+    on(&mut app, Tab::Tokens);
+    app.analytics.group = GroupBy::Account;
+    let text = screen(&mut app, 84, 22);
+    show("analytics tokens 84x22 unpriced by account", &text);
+    assert!(text.contains('▲') && text.contains('─'), "{text}");
+}
+
+#[test]
+fn analytics_a_usage_refresh_reads_the_page_again() {
+    let (_sb, mut app) = demo(false);
+    app.analytics.data = None;
+    app.on_msg(crate::tui::app::Msg::Refreshed {
+        key: "claude-1".into(),
+        error: None,
+    });
+    assert!(app.analytics.data.is_some());
+    // The loop wakes often while the logs are read, so the result shows at
+    // once; at rest it sleeps a second.
+    assert_eq!(app.poll_ms(), 1000);
+    app.analytics.loading = true;
+    assert_eq!(app.poll_ms(), 100);
+}
