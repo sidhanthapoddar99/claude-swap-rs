@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use super::samples::{self, Sample, SampleSource};
 use crate::harness::{codex, Harness};
-use crate::model::{Credits, Snapshot};
-use crate::store::Registry;
+use crate::model::Snapshot;
+use crate::store::{Account, Registry};
 use crate::{fsx, paths};
 
 #[derive(Default)]
@@ -51,7 +51,7 @@ struct RateLimits {
     secondary: Option<LogWindow>,
     limit_id: Option<String>,
     limit_name: Option<String>,
-    credits: Option<LogCredits>,
+    credits: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -59,15 +59,6 @@ struct LogWindow {
     used_percent: f64,
     window_minutes: Option<i64>,
     resets_at: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct LogCredits {
-    #[serde(default)]
-    has_credits: bool,
-    #[serde(default)]
-    unlimited: bool,
-    balance: Option<serde_json::Value>,
 }
 
 fn sample(line: &[u8]) -> Option<Sample> {
@@ -94,15 +85,7 @@ fn sample(line: &[u8]) -> Option<Sample> {
         .collect();
     let mut snap = Snapshot::new(windows);
     snap.fetched_at = event.timestamp;
-    snap.credits = limits.credits.map(|c| Credits {
-        enabled: c.has_credits || c.unlimited,
-        balance: c.balance.as_ref().and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str()?.parse::<f64>().ok().filter(|n| n.is_finite()))
-        }),
-        unit: "credits".into(),
-        ..Credits::default()
-    });
+    snap.credits = limits.credits.as_ref().and_then(codex::quota_credits);
     if snap.windows.is_empty() && snap.credits.is_none() {
         return None;
     }
@@ -189,17 +172,18 @@ pub(super) fn forget(key: &str) -> Result<()> {
 }
 
 fn import_dir(
-    key: &str,
+    account: &Account,
     dir: &Path,
     now: DateTime<Utc>,
     days: u32,
     report: &mut Import,
 ) -> Result<()> {
-    let cursor_file = cursor_file(key);
+    let key = account.key();
+    let cursor_file = cursor_file(&key);
     let old: BTreeMap<PathBuf, Cursor> = fsx::read_json(&cursor_file)?.unwrap_or_default();
     let mut updated = BTreeMap::new();
     let mut files = Vec::new();
-    let cutoff = now - chrono::Duration::days(i64::from(days));
+    let cutoff = samples::cutoff(now, days);
     rollouts(dir, &mut files)?;
     files.sort();
     let mut batch = Vec::new();
@@ -224,11 +208,11 @@ fn import_dir(
             }
         }
         if batch.len() >= 1024 {
-            report.samples += samples::write(key, std::mem::take(&mut batch), now, days)?;
+            report.samples += samples::write(account, std::mem::take(&mut batch), now, days)?;
         }
     }
     if !batch.is_empty() {
-        report.samples += samples::write(key, batch, now, days)?;
+        report.samples += samples::write(account, batch, now, days)?;
     }
     // Advance only after storing samples; timestamp deduplication makes retries safe.
     if updated.len() != old.len()
@@ -240,7 +224,7 @@ fn import_dir(
             })
         })
     {
-        fsx::write_json(&cursor_file, &updated)?;
+        samples::with_account(account, || fsx::write_json(&cursor_file, &updated))?;
     }
     Ok(())
 }
@@ -292,7 +276,8 @@ pub fn import(registry: &Registry, now: DateTime<Utc>, days: u32) -> Result<Impo
             continue;
         }
         let key = keys.first().expect("session directory has an account");
-        if let Err(e) = import_dir(key, &dir, now, days, &mut report) {
+        let account = registry.get(key).expect("session owner is in the registry");
+        if let Err(e) = import_dir(account, &dir, now, days, &mut report) {
             report.errors.push(format!("{key}: {e:#}"));
         }
     }
@@ -318,6 +303,28 @@ mod tests {
                 }
             }
         }).to_string()
+    }
+
+    #[test]
+    fn usage_codex_ignores_inactive_zero_credit_events() {
+        let mut record: serde_json::Value = serde_json::from_str(&line(Utc::now())).unwrap();
+        let limits = &mut record["payload"]["rate_limits"];
+        limits["credits"] =
+            serde_json::json!({"has_credits": false, "unlimited": false, "balance": "0"});
+        let with_windows = sample(&serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(with_windows.credits.is_none());
+        let limits = &mut record["payload"]["rate_limits"];
+        limits["primary"] = serde_json::Value::Null;
+        limits["secondary"] = serde_json::Value::Null;
+        assert!(sample(&serde_json::to_vec(&record).unwrap()).is_none());
+        record["payload"]["rate_limits"]["credits"]["has_credits"] = true.into();
+        assert!(
+            sample(&serde_json::to_vec(&record).unwrap())
+                .unwrap()
+                .credits
+                .unwrap()
+                .enabled
+        );
     }
 
     #[test]

@@ -105,11 +105,8 @@ pub const MIN_REFRESH_MINUTES: u64 = 2;
 impl Settings {
     fn clamp_intervals(&mut self) {
         self.refresh_minutes = self.refresh_minutes.max(MIN_REFRESH_MINUTES);
-        self.usage_sample_minutes = self.usage_sample_minutes.clamp(MIN_REFRESH_MINUTES, 60);
-        self.usage_near_reset_minutes =
-            self.usage_near_reset_minutes.clamp(MIN_REFRESH_MINUTES, 15);
-        self.usage_near_reset_hours = self.usage_near_reset_hours.clamp(1, 24);
-        self.history_days = self.history_days.clamp(1, 365);
+        self.usage_sample_minutes = self.usage_sample_minutes.max(MIN_REFRESH_MINUTES);
+        self.usage_near_reset_minutes = self.usage_near_reset_minutes.max(MIN_REFRESH_MINUTES);
     }
 
     pub fn load() -> Result<Settings> {

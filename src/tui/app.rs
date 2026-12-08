@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -460,6 +460,7 @@ pub struct App {
     pub settings_tab: usize,
     pub usage_service: Option<Result<crate::usage::service::Status, String>>,
     pub usage_service_busy: bool,
+    usage_service_exe: Option<PathBuf>,
     /// Where the herdr integration stands, read when its page is opened.
     pub integration: crate::integration::State,
     /// An install is running on its thread.
@@ -522,10 +523,11 @@ fn end_of_day(date: NaiveDate) -> DateTime<Utc> {
         .unwrap_or_else(|| naive.and_utc())
 }
 
-fn run_usage_service(
+pub(super) fn run_usage_service(
+    exe: &Path,
     action: crate::usage::service::Action,
 ) -> Result<crate::usage::service::Status> {
-    let output = std::process::Command::new(std::env::current_exe()?)
+    let output = std::process::Command::new(exe)
         .args(["usage", "service", action.word(), "--json"])
         .output()?;
     if !output.status.success() {
@@ -557,6 +559,9 @@ impl App {
             settings_tab: 0,
             usage_service: None,
             usage_service_busy: false,
+            // Keep the installed path while the dashboard is open. On Linux
+            // current_exe() follows the old inode after an in-place update.
+            usage_service_exe: std::env::current_exe().ok(),
             update: UpdateCheck::default(),
             integration: crate::integration::State::NotInstalled,
             installing: false,
@@ -810,11 +815,15 @@ impl App {
         if self.usage_service_busy || cfg!(test) {
             return;
         }
+        let Some(exe) = self.usage_service_exe.clone() else {
+            self.say(Tone::Warn, "Cannot find the cswap executable.");
+            return;
+        };
         let tx = self.tx.clone();
         self.usage_service_busy = true;
         self.workers.retain(|w| !w.is_finished());
         self.workers.push(std::thread::spawn(move || {
-            let result = run_usage_service(action);
+            let result = run_usage_service(&exe, action);
             let _ = tx.send(Msg::UsageService(result.map_err(|e| format!("{e:#}"))));
         }));
     }
@@ -917,7 +926,16 @@ impl App {
             Msg::UsageService(result) => {
                 self.usage_service_busy = false;
                 if let Err(error) = &result {
-                    self.say(Tone::Warn, error);
+                    self.say(
+                        Tone::Warn,
+                        error
+                            .lines()
+                            .next()
+                            .unwrap_or("Usage service command failed."),
+                    );
+                    if matches!(self.usage_service, Some(Ok(_))) {
+                        return;
+                    }
                 }
                 self.usage_service = Some(result);
             }

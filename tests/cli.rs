@@ -46,7 +46,13 @@ exit "${CSWAP_FAKE_EXIT:-0}"
 // Keep setup and uninstall away from the host's real scheduler.
 const FAKE_SCHEDULER: &str = r#"#!/bin/sh
 case "$*" in
-  "--user show --property=Version --value"|"--user daemon-reload"|"--user stop cswap-usage.service") exit 0 ;;
+  "--user show --property=Version --value"|"--user daemon-reload") exit 0 ;;
+  "--user stop cswap-usage.timer"|"--user stop cswap-usage.service")
+    case "${CSWAP_FAKE_USAGE_STOP:-}" in
+      unknown) echo "Unit not loaded" >&2; exit 5 ;;
+      error) echo "Scheduler refused to stop" >&2; exit 1 ;;
+    esac
+    rm -f "$HOME/usage-enabled" ;;
   "--user enable --now cswap-usage.timer") touch "$HOME/usage-enabled" ;;
   "--user is-enabled cswap-usage.timer") test -f "$HOME/usage-enabled" ;;
   "--user disable --now cswap-usage.timer") rm -f "$HOME/usage-enabled" ;;
@@ -57,6 +63,18 @@ case "$*" in
   *) exit 1 ;;
 esac
 "#;
+
+// Open and close script files in a child. Concurrent forks in this test
+// process cannot inherit a writable descriptor to one of these executables.
+fn write_executable(path: &Path, script: &str) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not create {}", path.display());
+}
 
 struct Env {
     home: TempDir,
@@ -73,13 +91,11 @@ impl Env {
         fs::create_dir_all(&bin).unwrap();
         for name in ["claude", "codex"] {
             let path = bin.join(name);
-            fs::write(&path, FAKE_AGENT).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&path, FAKE_AGENT);
         }
         for name in ["systemctl", "launchctl"] {
             let path = bin.join(name);
-            fs::write(&path, FAKE_SCHEDULER).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&path, FAKE_SCHEDULER);
         }
         fs::create_dir_all(h.join("proc")).unwrap();
 
@@ -227,8 +243,7 @@ impl Env {
     /// Put a fake agy and its signed-in profile in this home.
     fn add_agy(&self) {
         let bin = self.home().join("bin/agy");
-        fs::write(&bin, FAKE_AGENT).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&bin, FAKE_AGENT);
         fs::create_dir_all(self.home().join(".gemini/antigravity-cli")).unwrap();
         let account = self.account_dir("agy-1");
         let private = account.join("config_dir/antigravity-cli");
@@ -1074,8 +1089,7 @@ fn a_corrupt_agy_account_does_not_prevent_other_launches_or_listing() {
     let live: Value = serde_json::from_str(&check(env.run(&["herdr", "ls", "--json"]))).unwrap();
     assert_eq!(live, serde_json::json!([]));
     let hc = env.home().join("bin/hc");
-    fs::write(&hc, "#!/bin/sh\nprintf '%s\\n' '{\"uptime_ms\":0}'\n").unwrap();
-    fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&hc, "#!/bin/sh\nprintf '%s\\n' '{\"uptime_ms\":0}'\n");
     let save: Value = serde_json::from_str(&check(env.run(&["herdr", "save", "--json"]))).unwrap();
     assert_eq!(save["wrote"], "yes");
     assert_eq!(fs::read(corrupt).unwrap(), b"{not JSON");
@@ -1152,8 +1166,7 @@ fn herdr_terminal(env: &Env, cmdline: &str) -> u32 {
     env.add_claude("work", "work@example.com");
     let h = env.home();
     let hc = h.join("bin/hc");
-    fs::write(&hc, FAKE_HC).unwrap();
-    fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&hc, FAKE_HC);
 
     let (old, next) = (orphan(), orphan());
     let proc_of = |dir: PathBuf, environ: &str, cmdline: &str| {
@@ -2202,8 +2215,7 @@ fn a_sub_agent_in_herdr_starts_on_its_agents_default() {
     let h = env.home();
     // herdr is never asked about the terminal above: this one would fail.
     let hc = h.join("bin/hc");
-    fs::write(&hc, "#!/bin/sh\necho asked >> \"$HOME/hc-asked\"\nexit 1\n").unwrap();
-    fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&hc, "#!/bin/sh\necho asked >> \"$HOME/hc-asked\"\nexit 1\n");
     env.log();
 
     // In a terminal an agent on `work` started: the default, `side`.
@@ -2782,8 +2794,7 @@ fn instructions_sync_links_every_installed_agent_and_makes_a_missing_folder() {
     // Codex is installed and has a folder; Antigravity is installed and has
     // never run, so it has none; Grok is not installed.
     let agy = env.home().join("bin/agy");
-    fs::write(&agy, FAKE_AGENT).unwrap();
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&agy, FAKE_AGENT);
     let gemini = env.home().join(".gemini");
     assert!(!gemini.exists());
 
@@ -2809,6 +2820,97 @@ fn instructions_sync_links_every_installed_agent_and_makes_a_missing_folder() {
 }
 
 // ---------------------------------------------------------- setup and skill
+
+#[cfg(target_os = "linux")]
+#[test]
+fn usage_service_off_cleans_partial_units_and_dangling_timer_links() {
+    let env = Env::new();
+    let dir = env.home().join(".config/systemd/user");
+    let wants = dir.join("timers.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    let timer = dir.join("cswap-usage.timer");
+    let service = dir.join("cswap-usage.service");
+    let link = wants.join("cswap-usage.timer");
+    for units in [true, false] {
+        if units {
+            fs::write(&timer, "partial").unwrap();
+            fs::write(&service, "partial").unwrap();
+        }
+        std::os::unix::fs::symlink(&timer, &link).unwrap();
+        let out = env
+            .cmd(&["usage", "service", "off"])
+            .env("CSWAP_FAKE_USAGE_STOP", "unknown")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!timer.exists() && !service.exists() && link.symlink_metadata().is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn usage_uninstall_continues_after_scheduler_error() {
+    let env = Env::new();
+    env.ok(&["setup", "--yes"]);
+    let rc = env.home().join(".bashrc");
+    assert!(fs::read_to_string(&rc).unwrap().contains("cswap"));
+    let out = env
+        .cmd(&["uninstall", "-y"])
+        .env("CSWAP_FAKE_USAGE_STOP", "error")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("could not fully remove the background usage service"));
+    assert!(!fs::read_to_string(rc).unwrap().contains("cswap"));
+    assert!(env
+        .home()
+        .join(".claude/skills/cswap")
+        .symlink_metadata()
+        .is_err());
+    assert!(!env
+        .home()
+        .join(".config/systemd/user/cswap-usage.timer")
+        .exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn usage_service_status_and_changes_survive_a_corrupt_history_line() {
+    let env = Env::new();
+    let dir = env.cswap_home().join("usage/samples/claude-0");
+    fs::create_dir_all(&dir).unwrap();
+    let time = chrono::Utc::now();
+    let sample = serde_json::json!({"t": time, "source": "background", "windows": []});
+    fs::write(
+        dir.join(format!("{}.jsonl", time.date_naive())),
+        format!("not JSON\n{sample}\n"),
+    )
+    .unwrap();
+    for (action, enabled) in [("on", true), ("status", true), ("off", false)] {
+        let out = env.ok(&["usage", "service", action, "--json"]);
+        let state: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(state["enabled"], enabled, "{out}");
+        assert_eq!(state["last_run"], sample["t"], "{out}");
+        assert!(state["history_warning"]
+            .as_str()
+            .unwrap()
+            .contains("1 invalid quota sample"));
+    }
+}
+
+#[test]
+fn usage_cli_executables_are_ready_after_parallel_fixture_creation() {
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                for _ in 0..4 {
+                    let env = Env::new();
+                    env.add_claude("work", "work@example.com");
+                }
+            });
+        }
+    });
+}
 
 #[test]
 fn setup_yes_wires_the_shell_links_the_skill_and_uninstall_undoes_it() {

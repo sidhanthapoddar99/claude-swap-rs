@@ -65,6 +65,17 @@ pub fn refresh_local(acc: &mut Account) -> anyhow::Result<()> {
     acc.update(|m| merge(m, &local))
 }
 
+fn update_fetch(acc: &mut Account, f: impl FnOnce(&mut AccountMeta)) -> anyhow::Result<()> {
+    if acc.is_native() {
+        acc.update(f)
+    } else {
+        // Only protect the disk mutation. A slow fetch must not block
+        // account removal, and its result must not reach a reused ID.
+        let observed = acc.clone();
+        samples::with_account(&observed, || acc.update(f))
+    }
+}
+
 /// Fetch usage for one account and record the outcome, success or not.
 fn refresh_account(acc: &mut Account) -> Result<(), FetchError> {
     let native = acc.is_native();
@@ -72,7 +83,7 @@ fn refresh_account(acc: &mut Account) -> Result<(), FetchError> {
     let result = acc.harness.fetch(&dir, native, acc.snapshot());
     let now = Utc::now();
     let stored = match &result {
-        Ok(fetched) => acc.update(|m| {
+        Ok(fetched) => update_fetch(acc, |m| {
             merge(m, &fetched.local);
             m.refresh.last_attempt = Some(now);
             m.refresh.last_success = Some(now);
@@ -83,7 +94,7 @@ fn refresh_account(acc: &mut Account) -> Result<(), FetchError> {
         }),
         Err(e) => {
             let local = acc.harness.local(&dir, native);
-            acc.update(|m| {
+            update_fetch(acc, |m| {
                 merge(m, &local);
                 m.refresh.last_attempt = Some(now);
                 m.refresh.error = Some(e.text.clone());
@@ -216,7 +227,7 @@ pub fn round(
 fn claim(acc: &mut Account, schedule: Schedule<'_>, now: DateTime<Utc>) -> anyhow::Result<bool> {
     let mut current = acc.clone();
     let mut mine = false;
-    acc.update(|m| {
+    update_fetch(acc, |m| {
         current.meta = m.clone();
         if eligible(&current, schedule, now, true) {
             m.refresh.last_attempt = Some(now);
@@ -246,7 +257,7 @@ pub fn fetch(
     let fetched = refresh_account(acc).map_err(|e| e.text);
     let done = acc.clone();
     let snap = done.snapshot().filter(|_| fetched.is_ok());
-    let mut saved = snap.map_or(Ok(()), |s| samples::record(key, s, source, days));
+    let mut saved = snap.map_or(Ok(()), |s| samples::record(&done, s, source, days));
     // A dead login says nothing about the root login's own.
     if !done.is_native() && !done.meta.refresh.needs_user {
         for root in reg
@@ -265,9 +276,7 @@ pub fn fetch(
                     merge(m, &local);
                     m.refresh = refresh;
                 })
-                .and_then(|()| {
-                    snap.map_or(Ok(()), |s| samples::record(&root.key(), s, source, days))
-                });
+                .and_then(|()| snap.map_or(Ok(()), |s| samples::record(root, s, source, days)));
             saved = saved.and(mirrored);
         }
     }

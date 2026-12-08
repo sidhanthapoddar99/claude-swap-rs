@@ -290,7 +290,7 @@ impl Sandbox {
             snap.fetched_at = now - Duration::hours(hours_ago);
             snap.windows[1].resets_at = Some(reset);
             crate::usage::samples::record(
-                &work.key(),
+                &work,
                 &snap,
                 crate::usage::samples::SampleSource::Dashboard,
                 365,

@@ -198,14 +198,14 @@ fn antigravity_analytics_keeps_the_same_quota_when_the_headline_changes() {
     let mut unlabelled = snap(18, 5.0, 6.0);
     unlabelled.quota_groups.clear();
     crate::usage::samples::record(
-        &agy.key(),
+        &agy,
         &unlabelled,
         crate::usage::samples::SampleSource::Dashboard,
         365,
     )
     .unwrap();
     crate::usage::samples::record(
-        &agy.key(),
+        &agy,
         &snap(12, 40.0, 39.0),
         crate::usage::samples::SampleSource::Dashboard,
         365,
@@ -214,7 +214,7 @@ fn antigravity_analytics_keeps_the_same_quota_when_the_headline_changes() {
     let current = snap(0, 41.0, 97.0);
     assert_eq!(current.weekly().unwrap().label, "Claude & GPT");
     crate::usage::samples::record(
-        &agy.key(),
+        &agy,
         &current,
         crate::usage::samples::SampleSource::Dashboard,
         365,
@@ -923,6 +923,7 @@ fn usage_settings_cycle_and_show_scheduler_state() {
             enabled: true,
             last_run: None,
             notice: None,
+            history_warning: None,
         },
     )));
     let rows = rows(&app);
@@ -937,6 +938,64 @@ fn usage_settings_cycle_and_show_scheduler_state() {
         .group
         .as_ref()
         .is_some_and(|(title, _)| title == "Usage")));
+}
+
+#[test]
+fn usage_service_keeps_known_state_when_a_toggle_fails() {
+    use super::app::Msg;
+    use crate::tui::pages::settings::{rows, Id};
+    let _sandbox = Sandbox::new();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Settings));
+    app.on_msg(Msg::UsageService(Ok(crate::usage::service::Status {
+        installed: true,
+        enabled: true,
+        last_run: None,
+        notice: None,
+        history_warning: None,
+    })));
+    app.usage_service_busy = true;
+    app.on_msg(Msg::UsageService(Err(
+        "Scheduler busy.\nSome more details.".into(),
+    )));
+    assert!(!app.usage_service_busy);
+    assert_eq!(app.toast.as_ref().unwrap().text, "Scheduler busy.");
+    assert_eq!(
+        rows(&app)
+            .iter()
+            .find(|r| r.id == Some(Id::UsageService))
+            .unwrap()
+            .value,
+        "on"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_service_invokes_the_replacement_at_the_saved_executable_path() {
+    use crate::usage::service::Action;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir.path().join("cswap");
+    std::fs::write(&installed, "#!/bin/sh\nexit 1\n").unwrap();
+    let saved_path = installed.canonicalize().unwrap();
+    let old = std::fs::File::open(&installed).unwrap();
+    std::fs::remove_file(&installed).unwrap();
+    std::fs::write(
+        &installed,
+        r#"#!/bin/sh
+test "$*" = 'usage service status --json' || exit 2
+echo '{"enabled":true,"installed":true,"last_run":null,"notice":null}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        super::app::run_usage_service(&saved_path, Action::Status)
+            .unwrap()
+            .enabled
+    );
+    drop(old);
 }
 
 #[test]

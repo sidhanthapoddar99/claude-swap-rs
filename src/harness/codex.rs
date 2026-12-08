@@ -336,30 +336,30 @@ pub(crate) fn parse(body: &Value) -> Snapshot {
         )
     });
 
-    let credits = body.get("credits").and_then(|c| {
-        let has = c
-            .get("has_credits")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let unlimited = c.get("unlimited").and_then(Value::as_bool).unwrap_or(false);
-        // The balance is a decimal in a string.
-        let balance = c.get("balance").and_then(|b| match b {
-            Value::String(s) => s.parse::<f64>().ok(),
-            other => other.as_f64(),
-        });
-        (has || unlimited || balance.is_some_and(|b| b > 0.0)).then(|| Credits {
-            enabled: has || unlimited,
-            used: None,
-            limit: None,
-            balance,
-            unit: "credits".to_string(),
-            resets_at: None,
-        })
-    });
-
     let mut snapshot = Snapshot::new(windows);
-    snapshot.credits = credits;
+    snapshot.credits = body.get("credits").and_then(quota_credits);
     snapshot
+}
+
+pub(crate) fn quota_credits(c: &Value) -> Option<Credits> {
+    let has = c
+        .get("has_credits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unlimited = c.get("unlimited").and_then(Value::as_bool).unwrap_or(false);
+    // The balance is a decimal in a string.
+    let balance = c.get("balance").and_then(|b| match b {
+        Value::String(s) => s.parse::<f64>().ok().filter(|n| n.is_finite()),
+        other => other.as_f64(),
+    });
+    (has || unlimited || balance.is_some_and(|b| b > 0.0)).then(|| Credits {
+        enabled: has || unlimited,
+        used: None,
+        limit: None,
+        balance,
+        unit: "credits".to_string(),
+        resets_at: None,
+    })
 }
 
 /// The available reset credits, grouped by expiry so two grants that run out

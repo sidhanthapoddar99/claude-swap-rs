@@ -1262,9 +1262,14 @@ pub fn uninstall(yes: bool) -> Result<()> {
         println!("Nothing was changed.");
         return Ok(());
     }
-    if crate::usage::service::off()? {
-        println!("Background usage service: removed.");
-    }
+    let service_error = match crate::usage::service::off() {
+        Ok(true) => {
+            println!("Background usage service: removed.");
+            None
+        }
+        Ok(false) => None,
+        Err(e) => Some(e),
+    };
     if crate::shim::supported() {
         let saved = crate::shim::set(&[])?;
         println!("PATH shims: removed.");
@@ -1316,6 +1321,9 @@ pub fn uninstall(yes: bool) -> Result<()> {
         "{}",
         p.dim("Open terminals keep the wrappers until they are closed. The agents' own folders were never changed.")
     );
+    if let Some(error) = service_error {
+        return Err(error.context("could not fully remove the background usage service"));
+    }
     Ok(())
 }
 

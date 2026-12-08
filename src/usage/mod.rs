@@ -21,22 +21,30 @@ pub fn cycles(key: &str, window: &WindowId) -> anyhow::Result<Vec<resets::Cycle>
     Ok(resets::cycles(&samples(key, None)?, window, &settings))
 }
 
-pub(crate) fn forget_account(
-    key: &str,
-    remove_account: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    // Block rollout imports until the removed account and its cursor are gone.
-    crate::fsx::with_lock(&crate::paths::usage_dir().join("sampler"), || {
-        samples::forget(key, || {
-            match std::fs::remove_file(crate::paths::history_file(key)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            codex_logs::forget(key)?;
-            remove_account()
-        })
-    })
+pub(crate) fn forget_account(key: &str) -> anyhow::Result<()> {
+    samples::forget(key)?;
+    match std::fs::remove_file(crate::paths::history_file(key)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    codex_logs::forget(key)
+}
+
+fn window_name(window: &WindowId) -> String {
+    use crate::model::WindowKind::*;
+    let period = match window.kind {
+        Session | SessionScoped => "5h",
+        Weekly | WeeklyScoped => "week",
+        Daily => "day",
+        Monthly => "month",
+        Other => return window.label.clone(),
+    };
+    if window.quota_group.is_some() || matches!(window.kind, WeeklyScoped | SessionScoped) {
+        format!("{} ({period})", window.label)
+    } else {
+        window.label.clone()
+    }
 }
 
 pub fn resets_cmd(account: Option<&str>, json: bool) -> anyhow::Result<()> {
@@ -86,7 +94,10 @@ pub fn resets_cmd(account: Option<&str>, json: bool) -> anyhow::Result<()> {
             };
             println!(
                 "  {} reset between {} and {} · {timing} · {used} used before · {}s gap",
-                reset.window.label, reset.after, reset.by, reset.gap_secs,
+                window_name(&reset.window),
+                reset.after,
+                reset.by,
+                reset.gap_secs,
             );
         }
         for cycle in account.cycles {
@@ -98,7 +109,7 @@ pub fn resets_cmd(account: Option<&str>, json: bool) -> anyhow::Result<()> {
                 .map_or_else(|| "unknown".into(), |n| format!("{n:.1}%"));
             println!(
                 "  {} cycle {} to {} · {peak} peak · {end} at end · {} samples{}",
-                cycle.window.label,
+                window_name(&cycle.window),
                 cycle.start,
                 cycle.end,
                 cycle.samples,
@@ -107,4 +118,22 @@ pub fn resets_cmd(account: Option<&str>, json: bool) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::WindowKind;
+
+    #[test]
+    fn usage_reset_text_distinguishes_each_window_in_a_quota_group() {
+        let mut window = WindowId {
+            kind: WindowKind::SessionScoped,
+            label: "Gemini".into(),
+            quota_group: Some("Gemini".into()),
+        };
+        assert_eq!(window_name(&window), "Gemini (5h)");
+        window.kind = WindowKind::WeeklyScoped;
+        assert_eq!(window_name(&window), "Gemini (week)");
+    }
 }

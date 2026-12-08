@@ -15,8 +15,13 @@ pub fn interval(
     now: DateTime<Utc>,
     weekly_reset: Option<DateTime<Utc>>,
 ) -> Duration {
-    let near = weekly_reset.is_some_and(|t| {
-        t >= now && t - now <= Duration::hours(settings.usage_near_reset_hours as i64)
+    let near = weekly_reset.is_some_and(|reset| {
+        let horizon = i64::try_from(settings.usage_near_reset_hours)
+            .ok()
+            .and_then(Duration::try_hours)
+            .unwrap_or(Duration::MAX);
+        let since = reset - now;
+        since >= Duration::zero() && since <= horizon
     });
     let normal = settings.usage_sample_minutes;
     let minutes = if near {
@@ -24,21 +29,34 @@ pub fn interval(
     } else {
         normal
     };
-    Duration::minutes(minutes.max(MIN_REFRESH_MINUTES) as i64)
+    // Leave room for the cycle check, which compares gaps to twice this value.
+    i64::try_from(minutes.max(MIN_REFRESH_MINUTES))
+        .ok()
+        .and_then(Duration::try_minutes)
+        .unwrap_or(Duration::MAX / 2)
+        .min(Duration::MAX / 2)
 }
 
 pub fn account_interval(settings: &Settings, account: &Account, now: DateTime<Utc>) -> Duration {
-    let reset = account
-        .snapshot()
-        .and_then(|snap| {
-            let week = snap.selection_weekly()?;
-            if !matches!(week.kind, WindowKind::Weekly | WindowKind::WeeklyScoped) {
-                return None;
-            }
-            week.resets_at.filter(|t| *t >= snap.fetched_at)
-        })
-        .map(|t| t.max(now));
-    // Keep the short interval until one observation passes the deadline.
+    let reset = account.snapshot().and_then(|snap| {
+        let week = snap.selection_weekly()?;
+        if !matches!(week.kind, WindowKind::Weekly | WindowKind::WeeklyScoped) {
+            return None;
+        }
+        week.resets_at.filter(|t| *t >= snap.fetched_at)
+    });
+    // Use the short interval for one attempt just past the deadline. If
+    // that poll fails, its recorded attempt takes us back to normal cadence.
+    let reset = reset.map(|t| {
+        let last = account.meta.refresh.last_attempt;
+        let post_reset = last.is_some_and(|last| last >= t);
+        let until = interval(settings, t, Some(t));
+        if t < now && !post_reset && now - t <= until {
+            now
+        } else {
+            t
+        }
+    });
     interval(settings, now, reset)
 }
 
@@ -161,8 +179,9 @@ mod tests {
             usage_near_reset_minutes: 0,
             ..Settings::default()
         };
-        let mut snapshot = crate::testutil::week(0.0, 0.0, -1);
-        snapshot.fetched_at = now - Duration::hours(2);
+        let mut snapshot = crate::testutil::week(0.0, 0.0, 0);
+        snapshot.fetched_at = now - Duration::minutes(10);
+        snapshot.windows[1].resets_at = Some(now - Duration::minutes(1));
         let mut account = Account {
             harness: Harness::Claude,
             meta: crate::store::AccountMeta {
@@ -177,7 +196,11 @@ mod tests {
             account_interval(&settings, &account, now),
             Duration::minutes(MIN_REFRESH_MINUTES as i64)
         );
-        account.meta.refresh.data.as_mut().unwrap().fetched_at = now;
+        assert_eq!(
+            account_interval(&settings, &account, now + Duration::days(3)),
+            Duration::minutes(30)
+        );
+        account.meta.refresh.last_attempt = Some(now);
         assert_eq!(
             account_interval(&settings, &account, now),
             Duration::minutes(30)

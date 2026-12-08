@@ -42,6 +42,8 @@ pub struct SampleWindow {
 pub struct Sample {
     pub t: DateTime<Utc>,
     pub source: SampleSource,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_observed_by: Vec<SampleSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_quota_group: Option<String>,
     pub windows: Vec<SampleWindow>,
@@ -54,6 +56,7 @@ impl Sample {
         Self {
             t: snap.fetched_at,
             source,
+            also_observed_by: Vec::new(),
             preferred_quota_group: snap.preferred_quota_group().map(str::to_owned),
             windows: snap
                 .windows
@@ -75,6 +78,37 @@ impl Sample {
                 .collect(),
             credits: snap.credits.clone(),
         }
+    }
+
+    fn observed_by(&self, source: SampleSource) -> bool {
+        self.source == source || self.also_observed_by.contains(&source)
+    }
+
+    fn merge(&mut self, other: Self) -> bool {
+        let mut changed = false;
+        for source in std::iter::once(other.source).chain(other.also_observed_by) {
+            if !self.observed_by(source) {
+                self.also_observed_by.push(source);
+                changed = true;
+            }
+        }
+        if other.source != SampleSource::Legacy {
+            if self.preferred_quota_group.is_none() && other.preferred_quota_group.is_some() {
+                self.preferred_quota_group = other.preferred_quota_group;
+                changed = true;
+            }
+            for window in other.windows {
+                if !self.windows.iter().any(|w| w.id == window.id) {
+                    self.windows.push(window);
+                    changed = true;
+                }
+            }
+            if self.credits.is_none() && other.credits.is_some() {
+                self.credits = other.credits;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(super) fn weekly_reset(&self) -> Option<DateTime<Utc>> {
@@ -124,13 +158,17 @@ fn files(dir: &Path) -> Result<BTreeMap<NaiveDate, PathBuf>> {
     Ok(out)
 }
 
+fn read_text(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 fn read_day(path: &Path) -> Result<Vec<Sample>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
-    };
-    text.lines()
+    read_text(path)?
+        .lines()
         .enumerate()
         .map(|(i, line)| {
             serde_json::from_str(line).with_context(|| {
@@ -144,6 +182,31 @@ fn read_day(path: &Path) -> Result<Vec<Sample>> {
         .collect()
 }
 
+#[derive(Default)]
+struct Observations {
+    samples: Vec<Sample>,
+    times: HashMap<DateTime<Utc>, usize>,
+}
+
+impl Observations {
+    fn add(&mut self, sample: Sample) -> bool {
+        if let Some(&index) = self.times.get(&sample.t) {
+            return self.samples[index].merge(sample);
+        }
+        self.times.insert(sample.t, self.samples.len());
+        self.samples.push(sample);
+        true
+    }
+
+    fn from_samples(samples: impl IntoIterator<Item = Sample>) -> Self {
+        let mut out = Self::default();
+        for sample in samples {
+            out.add(sample);
+        }
+        out
+    }
+}
+
 fn write_day(path: &Path, samples: &[Sample]) -> Result<()> {
     let mut data = Vec::new();
     for sample in samples {
@@ -153,21 +216,37 @@ fn write_day(path: &Path, samples: &[Sample]) -> Result<()> {
     fsx::write_private(path, &data)
 }
 
-pub fn record(key: &str, snap: &Snapshot, source: SampleSource, days: u32) -> Result<()> {
-    write(key, [Sample::from_snapshot(snap, source)], Utc::now(), days)?;
+pub(super) fn cutoff(now: DateTime<Utc>, days: u32) -> DateTime<Utc> {
+    now.checked_sub_signed(Duration::days(i64::from(days)))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+pub fn record(
+    account: &store::Account,
+    snap: &Snapshot,
+    source: SampleSource,
+    days: u32,
+) -> Result<()> {
+    write(
+        account,
+        [Sample::from_snapshot(snap, source)],
+        Utc::now(),
+        days,
+    )?;
     Ok(())
 }
 
 /// Persist batches under the same lock for API and log observations. A
 /// replay after an interrupted import can only add previously unseen times.
 pub fn write(
-    key: &str,
+    account: &store::Account,
     samples: impl IntoIterator<Item = Sample>,
     now: DateTime<Utc>,
     days: u32,
 ) -> Result<usize> {
-    let dir = account_dir(key)?;
-    let cutoff = now - Duration::days(i64::from(days));
+    let key = account.key();
+    let dir = account_dir(&key)?;
+    let cutoff = cutoff(now, days);
     let mut batches = BTreeMap::<_, Vec<_>>::new();
     for sample in samples {
         if sample.t >= cutoff {
@@ -180,12 +259,7 @@ pub fn write(
     if batches.is_empty() && !dir.is_dir() {
         return Ok(0);
     }
-    let added = fsx::with_lock(&dir, || {
-        let (_, id) = store::parse_key(key).expect("validated account key");
-        anyhow::ensure!(
-            id == 0 || paths::account_dir(key).join("settings.json").is_file(),
-            "{key} no longer exists"
-        );
+    let added = with_account(account, || {
         for (day, path) in files(&dir)? {
             if day < cutoff.date_naive() {
                 fs::remove_file(path)?;
@@ -201,59 +275,55 @@ pub fn write(
         let mut added = 0;
         for (day, batch) in batches {
             let file = dir.join(format!("{day}.jsonl"));
-            let mut existing = read_day(&file)?;
+            let existing = read_day(&file)?;
             let before = existing.len();
-            existing.retain(|sample| sample.t >= cutoff);
-            let retained = existing.len();
-            let mut codex_times: HashMap<_, _> = existing
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.source == SampleSource::CodexLog)
-                .map(|(i, s)| (s.t, i))
-                .collect();
-            let mut changed = false;
-            for mut sample in batch {
-                if sample.source == SampleSource::CodexLog {
-                    if let Some(index) = codex_times.get(&sample.t) {
-                        let previous = &mut existing[*index];
-                        // Coincident copies count once. Preserve any additional
-                        // windows carried by a separate event at that instant.
-                        for window in sample.windows {
-                            if !previous.windows.iter().any(|w| w.id == window.id) {
-                                previous.windows.push(window);
-                                changed = true;
-                            }
-                        }
-                        if previous.credits.is_none() && sample.credits.is_some() {
-                            previous.credits = sample.credits.take();
-                            changed = true;
-                        }
-                        continue;
-                    }
-                    codex_times.insert(sample.t, existing.len());
-                }
-                existing.push(sample);
-                added += 1;
-                changed = true;
+            let mut observations =
+                Observations::from_samples(existing.into_iter().filter(|s| s.t >= cutoff));
+            let retained = observations.samples.len();
+            let mut changed = before != retained;
+            for sample in batch {
+                changed |= observations.add(sample);
             }
-            if changed || retained != before {
-                write_day(&file, &existing)?;
+            added += observations.samples.len() - retained;
+            if changed {
+                write_day(&file, &observations.samples)?;
             }
         }
-        history::prune(key, cutoff)?;
+        history::prune(&key, cutoff)?;
         Ok(added)
     })?;
     Ok(added)
 }
 
-pub(super) fn forget(key: &str, finish: impl FnOnce() -> Result<()>) -> Result<()> {
-    let dir = account_dir(key)?;
-    fsx::with_lock(&dir, || {
-        for file in files(&dir)?.into_values() {
-            fs::remove_file(file)?;
-        }
-        finish()
+/// A managed account can be deleted and its numeric ID reused. Protect
+/// writes with the same short registry lock that creates and removes IDs.
+pub(crate) fn with_account<T>(
+    account: &store::Account,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if account.is_native() {
+        return fsx::with_lock(&account_dir(&account.key())?, f);
+    }
+    fsx::with_lock(&paths::accounts_dir(), || {
+        let current: Option<store::AccountMeta> =
+            fsx::read_json(&account.dir().join("settings.json"))?;
+        anyhow::ensure!(
+            current.is_some_and(|m| m.created_at == account.meta.created_at),
+            "{} no longer exists or has been replaced",
+            account.key()
+        );
+        f()
     })
+}
+
+/// Called with the registry lock held. An account with no observations
+/// leaves no empty sample or sampler directories when it is removed.
+pub(super) fn forget(key: &str) -> Result<()> {
+    let dir = account_dir(key)?;
+    for file in files(&dir)?.into_values() {
+        fs::remove_file(file)?;
+    }
+    Ok(())
 }
 
 fn from_legacy(sample: history::Sample) -> Sample {
@@ -283,6 +353,7 @@ fn from_legacy(sample: history::Sample) -> Sample {
     Sample {
         t: sample.t,
         source: SampleSource::Legacy,
+        also_observed_by: Vec::new(),
         preferred_quota_group: sample.quota_group,
         windows,
         credits: None,
@@ -292,32 +363,31 @@ fn from_legacy(sample: history::Sample) -> Sample {
 /// All known observations for an account, in time order. `since` is inclusive.
 pub fn samples(key: &str, since: Option<DateTime<Utc>>) -> Result<Vec<Sample>> {
     let dir = account_dir(key)?;
-    let mut out: Vec<_> = history::read(key)?.into_iter().map(from_legacy).collect();
+    let mut out = Observations::default();
     for (day, path) in files(&dir)? {
         if since.is_none_or(|time| day >= time.date_naive()) {
-            out.extend(read_day(&path)?);
+            for sample in read_day(&path)? {
+                out.add(sample);
+            }
         }
     }
-    out.retain(|s| since.is_none_or(|time| s.t >= time));
-    out.sort_by_key(|s| s.t);
-    Ok(out)
-}
-
-fn last_in(dir: &Path, matches: impl Fn(&Sample) -> bool) -> Result<Option<Sample>> {
-    for path in files(dir)?.values().rev() {
-        if let Some(sample) = read_day(path)?
-            .into_iter()
-            .filter(&matches)
-            .max_by_key(|s| s.t)
-        {
-            return Ok(Some(sample));
-        }
+    for sample in history::read(key)? {
+        out.add(from_legacy(sample));
     }
-    Ok(None)
+    out.samples.retain(|s| since.is_none_or(|time| s.t >= time));
+    out.samples.sort_by_key(|s| s.t);
+    Ok(out.samples)
 }
 
 pub fn latest(key: &str) -> Result<Option<Sample>> {
-    let current = last_in(&account_dir(key)?, |_| true)?;
+    let mut current = None;
+    for path in files(&account_dir(key)?)?.values().rev() {
+        let observations = Observations::from_samples(read_day(path)?);
+        current = observations.samples.into_iter().max_by_key(|s| s.t);
+        if current.is_some() {
+            break;
+        }
+    }
     let legacy = history::read(key)?
         .into_iter()
         .max_by_key(|s| s.t)
@@ -325,16 +395,28 @@ pub fn latest(key: &str) -> Result<Option<Sample>> {
     Ok(legacy.into_iter().chain(current).max_by_key(|s| s.t))
 }
 
-pub fn last_background(accounts: &[store::Account]) -> Result<Option<DateTime<Utc>>> {
+pub fn last_background(accounts: &[store::Account]) -> Result<(Option<DateTime<Utc>>, usize)> {
     let mut latest = None;
+    let mut invalid = 0;
     for account in accounts {
-        if let Some(sample) = last_in(&account_dir(&account.key())?, |s| {
-            s.source == SampleSource::Background
-        })? {
-            latest = latest.max(Some(sample.t));
+        for path in files(&account_dir(&account.key())?)?.values().rev() {
+            let mut day_latest = None;
+            for line in read_text(path)?.lines() {
+                match serde_json::from_str::<Sample>(line) {
+                    Ok(s) if s.observed_by(SampleSource::Background) => {
+                        day_latest = day_latest.max(Some(s.t));
+                    }
+                    Ok(_) => {}
+                    Err(_) => invalid += 1,
+                }
+            }
+            if day_latest.is_some() {
+                latest = latest.max(day_latest);
+                break;
+            }
         }
     }
-    Ok(latest)
+    Ok((latest, invalid))
 }
 
 #[cfg(test)]
@@ -346,6 +428,10 @@ mod tests {
     fn usage_history_reads_legacy_and_prunes_by_exact_cutoff() {
         let _sandbox = Sandbox::new();
         let key = "claude-0";
+        let account = store::Account {
+            harness: crate::harness::Harness::Claude,
+            meta: Default::default(),
+        };
         let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let old = at - Duration::days(365);
         let new = at + Duration::seconds(1);
@@ -353,7 +439,7 @@ mod tests {
         snapshot.fetched_at = old;
         assert_eq!(
             write(
-                key,
+                &account,
                 [Sample::from_snapshot(&snapshot, SampleSource::Dashboard)],
                 at,
                 365
@@ -386,7 +472,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             write(
-                key,
+                &account,
                 [Sample::from_snapshot(&snapshot, SampleSource::Refresh)],
                 new,
                 365
@@ -405,17 +491,133 @@ mod tests {
     }
 
     #[test]
+    fn usage_shared_claude_cache_is_one_observation_with_all_sources() {
+        let _sandbox = Sandbox::new();
+        let account = crate::manage::create(crate::harness::Harness::Claude, "work").unwrap();
+        let snap = crate::testutil::week(10.0, 20.0, 1);
+        for source in [
+            SampleSource::Dashboard,
+            SampleSource::Refresh,
+            SampleSource::Dashboard,
+            SampleSource::Background,
+        ] {
+            record(&account, &snap, source, 365).unwrap();
+        }
+        let saved = samples(&account.key(), None).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].source, SampleSource::Dashboard);
+        assert_eq!(
+            saved[0].also_observed_by,
+            [SampleSource::Refresh, SampleSource::Background]
+        );
+        assert_eq!(
+            last_background(std::slice::from_ref(&account)).unwrap(),
+            (Some(snap.fetched_at), 0)
+        );
+        assert_eq!(
+            history::for_snapshot(&account.key(), Some(&snap))
+                .unwrap()
+                .len(),
+            1
+        );
+        let path = account_dir(&account.key())
+            .unwrap()
+            .join(format!("{}.jsonl", snap.fetched_at.date_naive()));
+        assert_eq!(read_day(&path).unwrap().len(), 1);
+        write_day(
+            &path,
+            &[
+                Sample::from_snapshot(&snap, SampleSource::Dashboard),
+                Sample::from_snapshot(&snap, SampleSource::Background),
+            ],
+        )
+        .unwrap();
+        // Older builds already wrote some repeated snapshots. Reads also
+        // deduplicate so the chart does not change until the next fetch.
+        assert_eq!(samples(&account.key(), None).unwrap().len(), 1);
+        assert!(latest(&account.key())
+            .unwrap()
+            .unwrap()
+            .observed_by(SampleSource::Background));
+    }
+
+    #[test]
+    fn usage_saved_longer_retention_and_sampling_intervals_are_preserved() {
+        let _sandbox = Sandbox::new();
+        fsx::write_json(
+            &paths::settings_file(),
+            &serde_json::json!({
+                "history_days": 730,
+                "usage_sample_minutes": 120,
+                "usage_near_reset_minutes": 40,
+                "usage_near_reset_hours": 48,
+            }),
+        )
+        .unwrap();
+        let settings = store::Settings::update(|s| s.mouse = false).unwrap();
+        assert_eq!(settings.history_days, 730);
+        assert_eq!(settings.usage_sample_minutes, 120);
+        assert_eq!(settings.usage_near_reset_minutes, 40);
+        assert_eq!(settings.usage_near_reset_hours, 48);
+        let account = crate::manage::create(crate::harness::Harness::Claude, "work").unwrap();
+        let mut snap = crate::testutil::week(10.0, 20.0, 1);
+        snap.fetched_at -= Duration::days(400);
+        record(
+            &account,
+            &snap,
+            SampleSource::Dashboard,
+            settings.history_days,
+        )
+        .unwrap();
+        record(
+            &account,
+            &crate::testutil::week(12.0, 25.0, 1),
+            SampleSource::Refresh,
+            settings.history_days,
+        )
+        .unwrap();
+        assert_eq!(samples(&account.key(), None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn usage_account_removal_does_not_wait_for_the_sampler_or_create_storage() {
+        let _sandbox = Sandbox::new();
+        let agent = crate::harness::Harness::Codex;
+        let abandoned = crate::manage::create(agent, "abandoned").unwrap();
+        crate::manage::remove(&abandoned, &crate::sessions::Live::new()).unwrap();
+        assert!(!paths::usage_dir().exists());
+
+        let account = crate::manage::create(agent, "remove").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let result = fsx::with_lock(&paths::usage_dir().join("sampler"), || {
+                scope.spawn(move || {
+                    tx.send(crate::manage::remove(
+                        &account,
+                        &crate::sessions::Live::new(),
+                    ))
+                    .ok();
+                });
+                Ok(rx.recv_timeout(std::time::Duration::from_secs(2)))
+            })
+            .unwrap();
+            result.expect("removal blocked on the sampler").unwrap();
+        });
+    }
+
+    #[test]
     fn usage_removed_account_history_does_not_leak_to_a_reused_id() {
         let _sandbox = Sandbox::new();
         let agent = crate::harness::Harness::Claude;
         let first = crate::manage::create(agent, "first").unwrap();
         let key = first.key();
         let snap = crate::testutil::week(10.0, 20.0, 1);
-        record(&key, &snap, SampleSource::Dashboard, 365).unwrap();
+        record(&first, &snap, SampleSource::Dashboard, 365).unwrap();
         crate::manage::remove(&first, &crate::sessions::Live::new()).unwrap();
-        assert!(record(&key, &snap, SampleSource::Dashboard, 365).is_err());
+        assert!(record(&first, &snap, SampleSource::Dashboard, 365).is_err());
         let second = crate::manage::create(agent, "second").unwrap();
         assert_eq!(second.key(), key);
+        assert!(record(&first, &snap, SampleSource::Dashboard, 365).is_err());
         assert!(samples(&key, None).unwrap().is_empty());
     }
 }

@@ -95,40 +95,68 @@ fn series(samples: &[Sample]) -> BTreeMap<WindowId, Vec<Observation<'_>>> {
     by_window
 }
 
-fn boundaries(a: Observation<'_>, b: Observation<'_>) -> Vec<Option<DateTime<Utc>>> {
+impl Observation<'_> {
+    fn current(self, settled: Option<DateTime<Utc>>) -> bool {
+        self.window
+            .resets_at
+            .is_none_or(|t| t > self.t && settled.is_none_or(|passed| (t - passed).abs() > JITTER))
+    }
+}
+
+fn boundaries(
+    a: Observation<'_>,
+    b: Observation<'_>,
+    settled: Option<DateTime<Utc>>,
+) -> Vec<Option<DateTime<Utc>>> {
     let old = a.window.resets_at;
     let new = b.window.resets_at;
-    let crossed = old.is_some_and(|t| a.t < t && t <= b.t);
+    let current = a.current(settled);
+    let crossed = current && old.is_some_and(|t| t <= b.t);
     let moved = old.zip(new).is_some_and(|(old, new)| new - old > JITTER);
-    let dropped = a.window.used_pct - b.window.used_pct >= DROP;
-    if !(crossed || moved || dropped) {
-        return Vec::new();
+    let dropped = b.current(settled) && a.window.used_pct - b.window.used_pct >= DROP;
+    let mut found = Vec::new();
+    // An expired deadline belongs to a cycle already crossed. A replacement
+    // anchor or a delayed drop cannot count that boundary again.
+    if crossed || current && (moved || dropped) {
+        found.push(old);
     }
-
-    let mut found = vec![old];
-    // A later deadline on the same cadence can establish how many
-    // scheduled boundaries fit in the gap. A shifted anchor cannot.
     if let (Some(old), Some(new), Some(secs)) = (old, new, a.window.window_secs) {
-        if crossed
-            && b.window.window_secs == Some(secs)
-            && secs > JITTER.num_seconds() * 2
-            && new > b.t
-        {
-            let delta = (new - old).num_seconds();
-            let remainder = delta.rem_euclid(secs);
-            if remainder.min(secs - remainder) <= JITTER.num_seconds() {
-                let Some(period) = Duration::try_seconds(secs) else {
-                    return found;
-                };
-                let mut next = old.checked_add_signed(period);
-                while let Some(t) = next.filter(|t| *t <= b.t && *t < new - JITTER) {
-                    found.push(Some(t));
-                    next = t.checked_add_signed(period);
-                }
-            }
+        if old <= b.t && new > b.t && b.window.window_secs == Some(secs) {
+            infer_scheduled(&mut found, a.t, b.t, old, new, secs);
         }
     }
     found
+}
+
+fn infer_scheduled(
+    found: &mut Vec<Option<DateTime<Utc>>>,
+    after: DateTime<Utc>,
+    by: DateTime<Utc>,
+    old: DateTime<Utc>,
+    new: DateTime<Utc>,
+    secs: i64,
+) {
+    if secs <= JITTER.num_seconds() * 2 {
+        return;
+    }
+    let delta = (new - old).num_seconds();
+    let periods = (delta + secs / 2) / secs;
+    if periods < 2 || (delta - periods * secs).abs() > JITTER.num_seconds() {
+        return;
+    }
+    // Count backwards from the observed new deadline so a small advance
+    // that lands inside the bracket is visible. Only include complete steps.
+    let mut inferred = Vec::new();
+    for index in 1..periods {
+        let t = new - Duration::seconds(index * secs);
+        if t <= after {
+            break;
+        }
+        if t <= by {
+            inferred.push(Some(t));
+        }
+    }
+    found.extend(inferred.into_iter().rev());
 }
 
 pub fn detect(samples: &[Sample]) -> Vec<Reset> {
@@ -159,17 +187,29 @@ pub fn cycles(samples: &[Sample], window: &WindowId, settings: &Settings) -> Vec
 }
 
 #[derive(Default)]
-struct Measurements {
+struct Measurements<'a> {
     peak: Option<f64>,
     count: usize,
+    last: Option<Observation<'a>>,
     gap: bool,
 }
 
-impl Measurements {
-    fn add(&mut self, value: f64) {
+impl<'a> Measurements<'a> {
+    fn add(&mut self, observation: Observation<'a>) {
+        let value = observation.window.used_pct;
         self.peak = Some(self.peak.map_or(value, |p| p.max(value)));
         self.count += 1;
+        self.last = Some(observation);
     }
+}
+
+fn long_gap(
+    settings: Option<&Settings>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    weekly_reset: Option<DateTime<Utc>>,
+) -> bool {
+    settings.is_some_and(|s| end - start > super::sampler::interval(s, start, weekly_reset) * 2)
 }
 
 fn analyse(
@@ -179,56 +219,68 @@ fn analyse(
 ) -> (Vec<Reset>, Vec<Cycle>) {
     let mut resets: Vec<Reset> = Vec::new();
     let mut cycles = Vec::new();
-    let Some(first) = observations.first() else {
+    let Some(first) = observations.first().copied() else {
         return (resets, cycles);
     };
     let mut observed = Measurements::default();
-    observed.add(first.window.used_pct);
+    let mut settled = None;
+    if first.current(settled) {
+        observed.add(first);
+    }
     for pair in observations.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        let gap = b.t - a.t;
-        let too_long = settings.is_some_and(|settings| {
-            gap > super::sampler::interval(settings, a.t, a.weekly_reset) * 2
-        });
-        observed.gap |= too_long;
-
-        for expected in boundaries(a, b) {
+        for expected in boundaries(a, b, settled) {
             let reset = Reset {
                 window: window.clone(),
                 after: a.t,
                 by: b.t,
                 expected_reset: expected,
                 kind: expected.map(|t| {
-                    if b.t >= t - JITTER {
+                    if b.t - t >= -JITTER {
                         ResetKind::Scheduled
                     } else {
                         ResetKind::Early
                     }
                 }),
-                gap_secs: gap.num_seconds(),
-                used_before: (observed.count > 0).then_some(a.window.used_pct),
+                gap_secs: (b.t - a.t).num_seconds(),
+                used_before: observed.last.map(|o| o.window.used_pct),
                 peak_used: observed.peak,
             };
-            if settings.is_some() {
-                if let Some(start) = resets.last() {
-                    cycles.push(Cycle {
-                        window: reset.window.clone(),
-                        start: start.estimated_time(),
-                        end: reset.estimated_time(),
-                        peak_used: observed.peak,
-                        used_at_end: reset.used_before,
-                        samples: observed.count,
-                        complete: observed.count > 0 && !observed.gap,
-                    });
-                }
+            let end = reset.estimated_time();
+            if let (Some(settings), Some(start)) = (settings, resets.last()) {
+                let closing_gap = observed
+                    .last
+                    .is_some_and(|last| long_gap(Some(settings), last.t, end, last.weekly_reset));
+                cycles.push(Cycle {
+                    window: window.clone(),
+                    start: start.estimated_time(),
+                    end,
+                    peak_used: observed.peak,
+                    used_at_end: reset.used_before,
+                    samples: observed.count,
+                    complete: observed.count > 0 && !observed.gap && !closing_gap,
+                });
             }
-            resets.push(reset);
+            let known_boundary = expected.is_some_and(|t| t == end && t > a.t);
             observed = Measurements {
-                gap: too_long,
+                gap: !known_boundary && long_gap(settings, a.t, b.t, a.weekly_reset),
                 ..Measurements::default()
             };
+            if reset.kind == Some(ResetKind::Scheduled) {
+                settled = expected;
+            }
+            resets.push(reset);
         }
-        observed.add(b.window.used_pct);
+        // An expired deadline can carry the previous cycle's usage. It
+        // locates the rollover but supplies no reading for the next cycle.
+        if b.current(settled) {
+            if let Some(last) = observed.last {
+                observed.gap |= long_gap(settings, last.t, b.t, last.weekly_reset);
+            } else if let Some(start) = resets.last() {
+                observed.gap |= long_gap(settings, start.estimated_time(), b.t, b.weekly_reset);
+            }
+            observed.add(b);
+        }
     }
     (resets, cycles)
 }
@@ -246,6 +298,7 @@ mod tests {
         Sample {
             t: time(at),
             source: SampleSource::Background,
+            also_observed_by: Vec::new(),
             preferred_quota_group: None,
             windows: vec![SampleWindow {
                 id: WindowId {
@@ -322,6 +375,69 @@ mod tests {
         ]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].used_before, Some(0.0));
+    }
+
+    #[test]
+    fn usage_stale_rollover_never_adds_a_second_reset_or_cycle() {
+        for (stale_use, b_time, c_time, new_deadline) in
+            [(0.0, 1500, 5100, 23000), (80.0, 1005, 1060, 19000)]
+        {
+            let samples = [
+                sample(900, 80.0, Some(1000)),
+                sample(b_time, stale_use, Some(1000)),
+                sample(c_time, 0.0, Some(new_deadline)),
+            ];
+            let (resets, cycles) = summarize(&samples, Some(&Settings::default()));
+            assert_eq!(resets.len(), 1);
+            assert_eq!(resets[0].used_before, Some(80.0));
+            assert!(cycles.is_empty());
+        }
+    }
+
+    #[test]
+    fn usage_stale_deadline_with_jitter_does_not_count_as_another_rollover() {
+        let samples = [
+            sample(900, 80.0, Some(1000)),
+            sample(1005, 80.0, Some(1010)),
+            sample(1120, 6.0, Some(19_000)),
+            sample(19_010, 1.0, Some(37_000)),
+        ];
+        let (resets, cycles) = summarize(&samples, Some(&Settings::default()));
+        assert_eq!(resets.len(), 2);
+        assert_eq!(resets[1].used_before, Some(6.0));
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].peak_used, Some(6.0));
+    }
+
+    #[test]
+    fn usage_a_long_gap_before_a_scheduled_reset_does_not_poison_the_next_cycle() {
+        let samples = [
+            sample(0, 45.0, Some(14_400)),
+            sample(14_520, 2.0, Some(18_000)),
+            sample(16_200, 5.0, Some(18_000)),
+            sample(18_120, 1.0, Some(36_000)),
+        ];
+        let (_, cycles) = summarize(&samples, Some(&Settings::default()));
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(
+            (cycles[0].start, cycles[0].end),
+            (time(14_400), time(18_000))
+        );
+        assert!(cycles[0].complete);
+    }
+
+    #[test]
+    fn usage_a_second_reset_with_negative_jitter_fits_before_the_last_reading() {
+        let samples = [
+            sample(0, 50.0, Some(100)),
+            sample(18_050, 3.0, Some(36_040)),
+        ];
+        let (resets, cycles) = summarize(&samples, Some(&Settings::default()));
+        assert_eq!(resets.len(), 2);
+        assert_eq!(resets[1].expected_reset, Some(time(18_040)));
+        assert_eq!(resets[1].used_before, None);
+        assert_eq!(cycles[0].end, time(18_040));
+        assert!(!cycles[0].complete);
     }
 
     #[test]

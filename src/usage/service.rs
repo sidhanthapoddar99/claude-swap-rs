@@ -34,6 +34,8 @@ pub struct Status {
     pub enabled: bool,
     pub last_run: Option<DateTime<Utc>>,
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_warning: Option<String>,
 }
 
 #[derive(Default)]
@@ -43,14 +45,31 @@ struct State {
     notice: Option<String>,
 }
 
+pub fn enabled() -> Result<bool> {
+    Ok(platform::state()?.enabled)
+}
+
 pub fn status() -> Result<Status> {
     let state = platform::state()?;
-    let registry = Registry::load()?;
+    let history =
+        Registry::load().and_then(|registry| samples::last_background(&registry.accounts));
+    let (last_run, history_warning) = match history {
+        Ok((time, 0)) => (time, None),
+        Ok((time, count)) => (
+            time,
+            Some(format!("Skipped {count} invalid quota sample lines.")),
+        ),
+        Err(e) => (
+            None,
+            Some(format!("Could not read background sample history: {e:#}")),
+        ),
+    };
     Ok(Status {
         installed: state.installed,
         enabled: state.enabled,
-        last_run: samples::last_background(&registry.accounts)?,
+        last_run,
         notice: state.notice,
+        history_warning,
     })
 }
 
@@ -89,7 +108,7 @@ pub fn command(action: Action, json: bool) -> Result<()> {
             .last_run
             .map_or_else(|| "no background samples yet".into(), |t| t.to_rfc3339());
         println!("Last background sample: {last}");
-        if let Some(note) = s.notice {
+        for note in s.notice.into_iter().chain(s.history_warning) {
             println!("{note}");
         }
     }
@@ -107,7 +126,7 @@ fn text_path(path: &Path) -> Result<&str> {
     Ok(text)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn scheduler_env() -> Result<Vec<(String, String)>> {
     // GUI and user schedulers can start with a different PATH. The usage
     // subprocess needs to find vendor CLIs and use the same cswap store.
@@ -139,13 +158,22 @@ fn checked(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn remove(path: &Path) -> Result<bool> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e).with_context(|| format!("cannot remove {}", path.display())),
     }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn unregister_with_launcher(path: &Path, unregister: impl FnOnce() -> Result<()>) -> Result<bool> {
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    unregister()?;
+    remove(path)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -175,7 +203,7 @@ fn systemd_units(exe: &str, vars: &[(String, String)]) -> (String, String) {
     );
     let minutes = SAMPLE_SECONDS / 60;
     let timer = format!(
-        "[Unit]\nDescription=Sample cswap usage every five minutes\n\n[Timer]\nOnStartupSec=1min\nOnCalendar=*-*-* *:0/{minutes}:00\nAccuracySec=1s\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+        "[Unit]\nDescription=Sample cswap usage every five minutes\n\n[Timer]\nOnStartupSec=1min\nOnCalendar=*-*-* *:0/{minutes}:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
     );
     (service, timer)
 }
@@ -226,7 +254,34 @@ fn launchd_plist(exe: &str, vars: &[(String, String)]) -> String {
 }
 
 #[cfg(any(windows, test))]
-fn windows_task(exe: &str) -> [String; 11] {
+fn windows_script(exe: &str, vars: &[(String, String)]) -> Vec<u8> {
+    let literal = |value: &str| {
+        serde_json::to_string(value)
+            .expect("strings are serializable")
+            .replace('\u{2028}', r"\u2028")
+            .replace('\u{2029}', r"\u2029")
+    };
+    let mut script = String::from(
+        "var shell = WScript.CreateObject(\"WScript.Shell\");\nvar env = shell.Environment(\"PROCESS\");\n",
+    );
+    for (name, value) in vars {
+        script.push_str(&format!("env({}) = {};\n", literal(name), literal(value)));
+    }
+    // Run expands environment variables in its command. Indirection
+    // preserves percent signs in the actual executable path.
+    script.push_str(&format!(
+        "env(\"CSWAP_SCHEDULED_EXE\") = {};\n",
+        literal(exe)
+    ));
+    script.push_str("WScript.Quit(shell.Run(\"\\\"%CSWAP_SCHEDULED_EXE%\\\" usage sample --quiet\", 0, true));\n");
+    std::iter::once(0xfeff_u16)
+        .chain(script.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn windows_task(host: &str, script: &str) -> [String; 11] {
     [
         "/Create".into(),
         "/SC".into(),
@@ -236,7 +291,7 @@ fn windows_task(exe: &str) -> [String; 11] {
         "/TN".into(),
         "cswap-usage".into(),
         "/TR".into(),
-        format!("\"{exe}\" usage sample --quiet"),
+        format!(r#""{host}" //B //Nologo "{script}""#),
         "/IT".into(),
         "/F".into(),
     ]
@@ -308,28 +363,54 @@ mod platform {
         checked("systemctl", &["--user", "enable", "--now", TIMER])
     }
 
+    fn stop(args: &[&str]) -> Result<()> {
+        let response = output("systemctl", args)?;
+        // systemctl uses LSB status 5 when the given unit is unknown.
+        if !response.status.success() && response.status.code() != Some(5) {
+            bail!(
+                "systemctl {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&response.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
     pub fn off() -> Result<bool> {
         let dir = dir();
         let (service, timer) = (dir.join(SERVICE), dir.join(TIMER));
-        if !service.exists() && !timer.exists() {
+        let wants = dir.join("timers.target.wants").join(TIMER);
+        if ![&service, &timer, &wants]
+            .iter()
+            .any(|p| p.symlink_metadata().is_ok())
+        {
             return Ok(false);
         }
         let available = available();
+        let mut errors = Vec::new();
+        // Stop live units when present, then clear the files this command owns
+        // even if a partial installation left the manager without a unit.
         if available {
-            if timer.exists() {
-                checked("systemctl", &["--user", "disable", "--now", TIMER])?;
+            for unit in [TIMER, SERVICE] {
+                if let Err(e) = stop(&["--user", "stop", unit]) {
+                    errors.push(format!("{e:#}"));
+                }
             }
-            if service.exists() {
-                checked("systemctl", &["--user", "stop", SERVICE])?;
-            }
-        } else {
-            remove(&dir.join("timers.target.wants").join(TIMER))?;
         }
-        let changed = remove(&timer)? | remove(&service)?;
+        for file in [&wants, &timer, &service] {
+            if let Err(e) = remove(file) {
+                errors.push(format!("{e:#}"));
+            }
+        }
         if available {
-            checked("systemctl", &["--user", "daemon-reload"])?;
+            if let Err(e) = checked("systemctl", &["--user", "daemon-reload"]) {
+                errors.push(format!("{e:#}"));
+            }
         }
-        Ok(changed)
+        if !errors.is_empty() {
+            bail!("{}", errors.join("\n"));
+        }
+        Ok(true)
     }
 }
 
@@ -391,14 +472,14 @@ mod platform {
     }
 
     pub fn off() -> Result<bool> {
-        let mut changed = false;
-        for domain in domains() {
-            if loaded(&domain)? {
-                checked("launchctl", &["bootout", &format!("{domain}/{LABEL}")])?;
-                changed = true;
+        unregister_with_launcher(&plist(), || {
+            for domain in domains() {
+                if loaded(&domain)? {
+                    checked("launchctl", &["bootout", &format!("{domain}/{LABEL}")])?;
+                }
             }
-        }
-        Ok(remove(&plist())? || changed)
+            Ok(())
+        })
     }
 }
 
@@ -435,18 +516,32 @@ mod platform {
         Ok(State::default())
     }
 
+    fn launcher() -> std::path::PathBuf {
+        crate::paths::usage_dir()
+            .join("service")
+            .join("run-usage.js")
+    }
+
     pub fn on(exe: &str) -> Result<()> {
-        let args = windows_task(exe);
+        let windows = std::env::var_os("SystemRoot").context("SystemRoot is missing")?;
+        let host = Path::new(&windows).join("System32").join("wscript.exe");
+        anyhow::ensure!(host.is_file(), "Windows Script Host is unavailable");
+        let launcher = std::path::absolute(launcher())?;
+        let args = windows_task(text_path(&host)?, text_path(&launcher)?);
+        crate::fsx::write_private(&launcher, &windows_script(exe, &scheduler_env()?))?;
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         checked("schtasks", &args)
     }
 
     pub fn off() -> Result<bool> {
-        if !state()?.installed {
-            return Ok(false);
-        }
-        checked("schtasks", &["/Delete", "/TN", NAME, "/F"])?;
-        Ok(true)
+        // The launcher is written before registering the task. In its absence
+        // a fresh install never registered a task.
+        unregister_with_launcher(&launcher(), || {
+            if state()?.installed {
+                checked("schtasks", &["/Delete", "/TN", NAME, "/F"])?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -482,7 +577,20 @@ mod tests {
         );
         assert!(timer.contains("OnCalendar=*-*-* *:0/5:00"));
         assert!(timer.contains("WantedBy=timers.target"));
+        assert!(!timer.contains("AccuracySec"));
         assert_eq!(cron(exe, &env), "*/5 * * * * CSWAP_HOME='/home/work data' '/home/space and '\\''quote'\\''/cswap\\%' usage sample --quiet");
+    }
+
+    #[test]
+    fn usage_service_never_queries_a_scheduler_without_its_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("launcher");
+        assert!(!unregister_with_launcher(&missing, || panic!("scheduler invoked")).unwrap());
+        std::fs::write(&missing, "").unwrap();
+        assert!(unregister_with_launcher(&missing, || bail!("scheduler busy")).is_err());
+        assert!(missing.is_file());
+        assert!(unregister_with_launcher(&missing, || Ok(())).unwrap());
+        assert!(!missing.exists());
     }
 
     #[test]
@@ -494,15 +602,37 @@ mod tests {
     }
 
     #[test]
-    fn usage_windows_task_quotes_the_executable_as_one_action() {
-        let args = windows_task(r"C:\Program Files\cswap.exe");
+    fn usage_windows_task_runs_a_hidden_launcher_with_the_configured_environment() {
+        let args = windows_task(
+            r"C:\Windows\System32\wscript.exe",
+            r"C:\Work path\run-usage.js",
+        );
         assert_eq!(
             &args[..7],
             ["/Create", "/SC", "MINUTE", "/MO", "5", "/TN", "cswap-usage"]
         );
         assert_eq!(
             args[8],
-            r#""C:\Program Files\cswap.exe" usage sample --quiet"#
+            r#""C:\Windows\System32\wscript.exe" //B //Nologo "C:\Work path\run-usage.js""#
         );
+        let vars = [
+            ("CSWAP_HOME".into(), r"C:\a path\配額".into()),
+            ("PATH".into(), r"C:\bin".into()),
+        ];
+        let bytes = windows_script(r"C:\Program Files\cswap.exe", &vars);
+        let words: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        assert_eq!(words[0], 0xfeff);
+        let script = String::from_utf16(&words[1..]).unwrap();
+        assert!(script.contains(r#"env("CSWAP_HOME") = "C:\\a path\\配額";"#));
+        assert!(script.contains(r#"env("PATH") = "C:\\bin";"#));
+        assert!(script.contains(r#"env("CSWAP_SCHEDULED_EXE") = "C:\\Program Files\\cswap.exe";"#));
+        assert!(script
+            .contains(r#"shell.Run("\"%CSWAP_SCHEDULED_EXE%\" usage sample --quiet", 0, true)"#));
     }
 }

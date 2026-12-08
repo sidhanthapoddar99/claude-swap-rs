@@ -396,7 +396,7 @@ fn usage_service(
 
     println!();
     println!("{}", p.bold("Background usage"));
-    if service::status().is_ok_and(|s| s.enabled) {
+    if service::enabled().unwrap_or(false) {
         println!("  {} already enabled", p.ok("✓"));
         return Ok(());
     }
