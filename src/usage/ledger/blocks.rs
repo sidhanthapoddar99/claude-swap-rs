@@ -1,6 +1,7 @@
 //! Request blocks live in small, immutable shards. Publish their new offsets
 //! in the atomic ledger manifest before removing the old shard generations.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -37,31 +38,103 @@ fn valid_name(name: &str) -> bool {
             .all(|ch| ch.is_ascii_hexdigit())
 }
 
-pub(super) struct Store(PathBuf);
+#[derive(Debug)]
+pub(super) struct ReadError(anyhow::Error);
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+pub(super) struct Store {
+    dir: PathBuf,
+    verified: RefCell<BTreeSet<u8>>,
+}
 
 impl Store {
     pub fn new(dir: &Path) -> Self {
-        Self(dir.join("request-blocks"))
+        Self {
+            dir: dir.join("request-blocks"),
+            verified: RefCell::default(),
+        }
+    }
+
+    pub fn check(&self, index: &Index, files: &[FileState]) -> Result<()> {
+        let mut lengths = BTreeMap::<u8, u64>::new();
+        for file in files.iter().filter(|file| file.packed_size != 0) {
+            let len = lengths.entry(shard(&file.path)).or_default();
+            *len = (*len).max(file.block_offset.saturating_add(file.packed_size as u64));
+        }
+        for (slot, expected) in lengths {
+            let id = index
+                .get(&slot)
+                .context("missing request shard ID in ledger.json")
+                .map_err(ReadError)?;
+            let path = self.shard_path(slot, id)?;
+            let meta = fs::metadata(&path)
+                .with_context(|| format!("cannot stat {}", path.display()))
+                .map_err(ReadError)?;
+            if !meta.is_file() || meta.len() != expected {
+                return Err(
+                    ReadError(anyhow::anyhow!("invalid request shard {}", path.display())).into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn shard_path(&self, slot: u8, id: &str) -> Result<PathBuf> {
+        let name = filename(slot, id);
+        if !valid_name(&name) {
+            return Err(
+                ReadError(anyhow::anyhow!("invalid request shard ID in ledger.json")).into(),
+            );
+        }
+        Ok(self.dir.join(name))
+    }
+
+    fn open_shard(&self, path: &Path, slot: u8, id: &str) -> Result<File> {
+        let mut file = File::open(path)?;
+        if !self.verified.borrow().contains(&slot) {
+            let mut digest = Sha256::new();
+            std::io::copy(&mut file, &mut digest)?;
+            anyhow::ensure!(
+                format!("{:x}", digest.finalize()) == id,
+                "checksum mismatch"
+            );
+            self.verified.borrow_mut().insert(slot);
+        }
+        Ok(file)
     }
 
     pub fn load(&self, index: &Index, files: &mut [FileState]) -> Result<()> {
         let mut handles = BTreeMap::<u8, File>::new();
         for file in files.iter_mut().filter(|file| file.packed_size != 0) {
             let slot = shard(&file.path);
-            let id = index.get(&slot).context("missing usage request shard")?;
-            let name = filename(slot, id);
-            anyhow::ensure!(valid_name(&name), "invalid usage request shard ID");
-            let handle = match handles.entry(slot) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                    File::open(self.0.join(name)).context("cannot open usage request shard")?,
-                ),
-            };
-            handle.seek(SeekFrom::Start(file.block_offset))?;
-            let bytes = handle
-                .take(file.packed_size as u64)
-                .read_to_end(&mut file.packed)?;
-            anyhow::ensure!(bytes == file.packed_size, "truncated usage request shard");
+            let id = index
+                .get(&slot)
+                .context("missing request shard ID in ledger.json")
+                .map_err(ReadError)?;
+            let path = self.shard_path(slot, id)?;
+            (|| {
+                let handle = match handles.entry(slot) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(self.open_shard(&path, slot, id)?)
+                    }
+                };
+                handle.seek(SeekFrom::Start(file.block_offset))?;
+                let bytes = handle
+                    .take(file.packed_size as u64)
+                    .read_to_end(&mut file.packed)?;
+                anyhow::ensure!(bytes == file.packed_size, "truncated request shard");
+                Ok(())
+            })()
+            .with_context(|| format!("cannot read {}", path.display()))
+            .map_err(ReadError)?;
         }
         Ok(())
     }
@@ -87,7 +160,7 @@ impl Store {
             }
             let id = format!("{:x}", Sha256::digest(&bytes));
             if index.get(&slot) != Some(&id) {
-                fsx::write_private(&self.0.join(filename(slot, &id)), &bytes)?;
+                fsx::write_private(&self.dir.join(filename(slot, &id)), &bytes)?;
                 index.insert(slot, id);
             }
         }
@@ -95,7 +168,7 @@ impl Store {
     }
 
     pub fn prune(&self, index: &Index) -> Result<()> {
-        let entries = match fs::read_dir(&self.0) {
+        let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),

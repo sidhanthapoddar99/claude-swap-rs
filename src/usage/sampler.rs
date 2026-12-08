@@ -72,16 +72,20 @@ pub fn run() -> Result<Round> {
     fsx::with_lock(&paths::usage_dir().join("sampler"), || {
         let settings = Settings::load()?;
         let mut registry = Registry::load()?;
+        let mut result = Round::default();
+        #[cfg(target_os = "linux")]
+        if let Err(e) = record_running(&registry, Utc::now()) {
+            result.errors.push(format!("Running conversations: {e:#}"));
+        }
         // Discover a root login that matches a profile before choosing which
         // account to ask, including on the first run after setup.
         crate::view::facts(&mut registry);
         let now = Utc::now();
-        let mut result = Round::default();
         match codex_logs::import(&registry, now, settings.history_days) {
             Ok(import) => {
                 result.imported = import.samples;
                 result.shared_codex_dirs = import.shared_dirs;
-                result.errors = import.errors;
+                result.errors.extend(import.errors);
             }
             Err(e) => result.errors.push(format!("Codex logs: {e:#}")),
         }
@@ -96,6 +100,26 @@ pub fn run() -> Result<Round> {
         }
         Ok(result)
     })
+}
+
+#[cfg(target_os = "linux")]
+fn record_running(registry: &Registry, now: DateTime<Utc>) -> Result<()> {
+    let time = now.timestamp();
+    super::spaces::record(
+        &paths::usage_dir(),
+        crate::sessions::launched_conversations(registry)
+            .into_iter()
+            .map(|conversation| super::spaces::Sighting {
+                agent: conversation.harness.id().to_owned(),
+                session_id: conversation.session,
+                account: conversation.account,
+                space: None,
+                tab: None,
+                account_only: true,
+                first_seen: time,
+                last_seen: time,
+            }),
+    )
 }
 
 pub fn command(quiet: bool, json: bool) -> Result<()> {

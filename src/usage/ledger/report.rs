@@ -135,7 +135,7 @@ pub fn report(
     let activity_start = today
         .checked_sub_days(Days::new(364))
         .context("activity window is out of range")?;
-    let (daily, scan) = refresh(dir, registry, false)?;
+    let (daily, scan) = refresh(dir, registry, false, None)?;
     let mut totals = Amount::default();
     let mut groups = BTreeMap::<String, Amount>::new();
     let mut days = BTreeMap::<NaiveDate, Amount>::new();

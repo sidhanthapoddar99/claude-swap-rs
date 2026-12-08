@@ -189,7 +189,10 @@ impl Book {
     }
 
     pub fn charge(&self, turn: &Turn, calls: Option<&[Tokens]>) -> Option<u64> {
-        let price = self.models.get(alias(&turn.model))?;
+        let price = self
+            .models
+            .get(&turn.model)
+            .or_else(|| self.models.get(alias(&turn.model)))?;
         match calls {
             Some(calls) => calls.iter().try_fold(0u64, |total, &tokens| {
                 total.checked_add(price.charge(tokens, turn.speed, Some(1))?)
@@ -202,9 +205,22 @@ impl Book {
 /// These CLI names use the named API SKU. Effort does not change Gemini's
 /// unit rates. Grok's Build SKU keeps its own context threshold and price.
 fn alias(model: &str) -> &str {
+    if let Some((base, effort)) = model.rsplit_once('-') {
+        // Google documents each of these as a thinking setting on one SKU.
+        // https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
+        let supported = match base {
+            "gemini-4-neon" | "gemini-4-hydrogen" => {
+                matches!(effort, "low" | "medium" | "high" | "xhigh")
+            }
+            "gemini-3.8-flash" => matches!(effort, "low" | "medium" | "high"),
+            "gemini-3.6-flash" => matches!(effort, "minimal" | "low" | "medium" | "high"),
+            _ => false,
+        };
+        if supported {
+            return base;
+        }
+    }
     match model {
-        "gemini-4-neon-high" | "gemini-4-neon-xhigh" => "gemini-4-neon",
-        "gemini-4-hydrogen-high" | "gemini-4-hydrogen-xhigh" => "gemini-4-hydrogen",
         "grok-4.7-latest" => "grok-4.7",
         "grok-4.6-latest" => "grok-4.6",
         "grok-4.5-latest" => "grok-4.5",
@@ -215,6 +231,62 @@ fn alias(model: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_effort_uses_the_base_price_only_when_the_catalog_has_no_exact_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let turn = Turn {
+            agent: "agy".into(),
+            account: None,
+            session_id: "example".into(),
+            turn_id: "request".into(),
+            time: Utc::now(),
+            cwd: None,
+            model: "gemini-3.8-flash-high".into(),
+            speed: Speed::Standard,
+            tokens: Tokens {
+                input: 100,
+                output: 20,
+                cache_read: 1000,
+                ..Tokens::default()
+            },
+            requests: Some(1),
+            subagent: false,
+        };
+        assert_eq!(
+            Book::load(dir.path()).charge(&turn, None),
+            Some(225_000_000)
+        );
+        let exact = Price {
+            base: Tier {
+                rates: Rates {
+                    input: Some(1.0),
+                    output: Some(5.0),
+                    cache_read: Some(0.2),
+                    ..Rates::default()
+                },
+                ..Tier::default()
+            },
+            ..Price::default()
+        };
+        let catalog = Download {
+            format: CATALOG_FORMAT,
+            fetched_at: DateTime::parse_from_rfc3339("2026-12-08T00:00:00Z")
+                .unwrap()
+                .to_utc(),
+            models: BTreeMap::from([(turn.model.clone(), exact)]),
+        };
+        fsx::write_json(&dir.path().join("prices.json"), &catalog).unwrap();
+        assert_eq!(
+            Book::load(dir.path()).charge(&turn, None),
+            Some(400_000_000)
+        );
+        let turn = Turn {
+            model: "unknown".into(),
+            ..turn
+        };
+        assert_eq!(Book::load(dir.path()).charge(&turn, None), None);
+    }
 
     #[test]
     fn usage_rates_use_request_context_and_fast_mode() {
@@ -251,6 +323,60 @@ mod tests {
             Some(600_000_000)
         );
         assert_eq!(Speed::Ultrafast.reporting(), Speed::Fast);
+    }
+
+    #[test]
+    fn published_gemini_thinking_levels_share_the_base_unit_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = Book::load(dir.path());
+        let charge = |model: &str| {
+            book.charge(
+                &Turn {
+                    agent: "agy".into(),
+                    account: None,
+                    session_id: "test".into(),
+                    turn_id: "test".into(),
+                    time: Utc::now(),
+                    cwd: None,
+                    model: model.to_owned(),
+                    speed: Speed::Standard,
+                    tokens: Tokens {
+                        input: 100,
+                        output: 50,
+                        cache_read: 200,
+                        ..Tokens::default()
+                    },
+                    requests: Some(1),
+                    subagent: false,
+                },
+                None,
+            )
+        };
+        for (model, supported) in [
+            ("gemini-4-neon", &["low", "medium", "high", "xhigh"][..]),
+            ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"][..]),
+            ("gemini-3.8-flash", &["low", "medium", "high"][..]),
+            (
+                "gemini-3.6-flash",
+                &["minimal", "low", "medium", "high"][..],
+            ),
+        ] {
+            let base = charge(model);
+            assert!(base.is_some(), "{model}");
+            for effort in ["minimal", "low", "medium", "high", "xhigh", "turbo"] {
+                let name = format!("{model}-{effort}");
+                assert_eq!(
+                    charge(&name),
+                    if supported.contains(&effort) {
+                        base
+                    } else {
+                        None
+                    },
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(charge("unlisted-gemini-model-low"), None);
     }
 
     #[test]

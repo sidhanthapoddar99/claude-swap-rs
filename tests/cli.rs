@@ -1108,8 +1108,28 @@ dir="$HOME/hc"
 old=$(cat "$dir/pid")
 case "$1" in
   server) printf '{"uptime_ms":%s}\n' "$(cat "$dir/uptime" 2>/dev/null || echo 86400000)" ;;
-  run) echo "$*" >> "$dir/log"; echo '{"address":"t9"}' ;;
+  run)
+    echo "$*" >> "$dir/log"
+    while [ -f "$dir/pause-run" ]; do sleep 0.02; done
+    if [ -d "$dir/launched" ]; then
+      address=t$(($(find "$dir/launched" -type f | wc -l) + 9))
+      parent=null
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --parent) parent="\"$2\""; shift ;;
+          --name)
+            if [ -f "$dir/fail-$2" ]; then echo "launch refused" >&2; exit 1; fi
+            shift ;;
+          cswap) break ;;
+        esac
+        shift
+      done
+      printf '{"address":"%s","state":"live","parent":%s}\n' "$address" "$parent" > "$dir/launched/$address"
+    else address=t9; fi
+    printf '{"address":"%s"}\n' "$address"
+    ;;
   get)
+    if [ -f "$dir/launched/$2" ]; then cat "$dir/launched/$2"; exit 0; fi
     if [ -f "$dir/gone" ]; then echo "no terminal" >&2; exit 3; fi
     if kill -0 "$old" 2>/dev/null; then front=$old
     elif [ -f "$dir/sent" ]; then front=$(cat "$dir/next")
@@ -1124,7 +1144,19 @@ case "$1" in
     printf '"foreground":{"pid":%s,"name":"%s","argv":%s}}\n' "$front" "$name" "$fargv"
     ;;
   ls)
-    if [ -f "$dir/ls" ]; then cat "$dir/ls"; else echo '{"terminals":[]}'; fi
+    if [ -f "$dir/pause-ls" ]; then
+      touch "$dir/listing"
+      while [ -f "$dir/pause-ls" ]; do sleep 0.02; done
+    fi
+    if [ -f "$dir/ls" ]; then cat "$dir/ls"
+    else
+      printf '{"terminals":['
+      comma=''
+      for record in "$dir/launched"/t*; do
+        if [ -f "$record" ]; then printf '%s%s' "$comma" "$(cat "$record")"; comma=','; fi
+      done
+      echo ']}'
+    fi
     ;;
   keys)
     echo "$*" >> "$dir/log"
@@ -1637,6 +1669,320 @@ fn a_saved_agent_whose_terminal_is_gone_gets_a_new_one() {
     );
 
     let _ = Command::new("kill").arg(next.to_string()).status();
+}
+
+/// An agent whose terminal ended after the last save, with its sub-agent:
+/// returns the home after writing that save, the agent's process gone.
+fn closed_agents(env: &Env) -> PathBuf {
+    let next = herdr_terminal(env, "claude\0");
+    let h = env.home();
+    let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+    let _ = Command::new("kill").arg(old.trim()).status();
+    let _ = Command::new("kill").arg(next.to_string()).status();
+    fs::remove_dir_all(h.join("proc").join(old.trim())).unwrap();
+    fs::write(h.join("hc/gone"), "").unwrap();
+    fs::create_dir(h.join("hc/launched")).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let entry = |terminal: &str, name: &str, session: &str, parent: Option<&str>| {
+        serde_json::json!({
+            "terminal": terminal, "name": name, "agent": "claude",
+            "account": "claude-0", "account_name": "root",
+            "conversation": "open", "session": session,
+            "resume": ["--resume", session], "options": [],
+            "cwd": h, "parent": parent, "keep": true, "outlive": false, "notify": true,
+            "space": "sp1", "place": "open-src / fastgate",
+        })
+    };
+    let saved = serde_json::json!({
+        "saved_at": now,
+        "terminals": [
+            entry("t7", "fastgate", SESSION, None),
+            entry("t8", "scout", "0b0c3d2e-1111-4222-8333-944455556666", Some("t7")),
+        ],
+    });
+    fs::create_dir_all(env.cswap_home()).unwrap();
+    fs::write(env.cswap_home().join("herdr-saved.json"), saved.to_string()).unwrap();
+    h.to_path_buf()
+}
+
+#[test]
+fn a_closed_agent_is_listed_and_reopens_with_its_sub_agent_asleep() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+
+    let list: Value = serde_json::from_str(&env.ok(&["herdr", "closed", "--json"])).unwrap();
+    let terms: Vec<&str> = list["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["terminal"].as_str().unwrap())
+        .collect();
+    assert_eq!(terms, ["t7", "t8"]);
+    assert_eq!(list["closed"][0]["place"], "open-src / fastgate");
+    assert_eq!(list["closed"][1]["parent"], "t7");
+    assert_eq!(list["closed"][1]["parent_key"], format!("claude:{SESSION}"));
+
+    // Picking the sub-agent brings its parent back first, awake.
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "reopen", "scout", "--json"])).unwrap();
+    assert_eq!(done["ok"], true);
+    assert_eq!(done["terminal"], "t7");
+    assert_eq!(done["address"], "t9");
+    assert_eq!(done["terminals"][1]["asleep"], true);
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    let runs: Vec<&str> = log.lines().filter(|l| l.starts_with("run ")).collect();
+    assert_eq!(runs.len(), 2, "{log}");
+    assert!(
+        runs[0].contains("--name fastgate")
+            && runs[0].contains(&format!("cswap claude --cswap=root --resume {SESSION}")),
+        "{log}"
+    );
+    assert!(
+        runs[1].contains("--name scout")
+            && runs[1].contains("--parent t9")
+            && runs[1].contains("cswap herdr sleeper "),
+        "{log}"
+    );
+
+    assert!(env
+        .fails(&["herdr", "reopen", "t99"])
+        .contains("not a closed agent"));
+}
+
+#[test]
+fn a_forgotten_agent_leaves_the_closed_list_with_its_sub_agents() {
+    let env = Env::new();
+    closed_agents(&env);
+    let gone: Value =
+        serde_json::from_str(&env.ok(&["herdr", "closed", "--forget", "fastgate", "--json"]))
+            .unwrap();
+    assert_eq!(gone["forgotten"].as_array().unwrap().len(), 2);
+    let list: Value = serde_json::from_str(&env.ok(&["herdr", "closed", "--json"])).unwrap();
+    assert_eq!(list["closed"], serde_json::json!([]));
+}
+
+fn wait_for_fake_hc(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() {
+        assert!(std::time::Instant::now() < deadline, "waiting for {path:?}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn assert_herdr_state_locked(env: &Env) {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(env.cswap_home().join("herdr-state-lock/.lock"))
+        .unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+}
+
+#[test]
+fn herdr_closed_concurrent_reopens_launch_the_family_once() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let pause = h.join("hc/pause-run");
+    fs::write(&pause, "").unwrap();
+    let key = format!("claude:{SESSION}");
+    let cmd = |selector: &str| {
+        env.cmd(&["herdr", "reopen", selector, "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = cmd(&key);
+    wait_for_fake_hc(&h.join("hc/log"));
+    assert_herdr_state_locked(&env);
+    let second = cmd("scout");
+    fs::remove_file(pause).unwrap();
+    let done = first.wait_with_output().unwrap();
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    let duplicate = second.wait_with_output().unwrap();
+    assert!(!duplicate.status.success());
+    assert!(text(&duplicate.stderr).contains("not a closed agent"));
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    let expected = if cfg!(target_os = "linux") { 2 } else { 1 };
+    assert_eq!(log.lines().count(), expected, "{log}");
+}
+
+#[test]
+fn herdr_closed_forget_survives_a_concurrent_save() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let pause = h.join("hc/pause-ls");
+    fs::write(&pause, "").unwrap();
+    let save = env
+        .cmd(&["herdr", "save", "--changed", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_fake_hc(&h.join("hc/listing"));
+    assert_herdr_state_locked(&env);
+    let forget = env
+        .cmd(&["herdr", "closed", "--forget", "live:t7", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::remove_file(pause).unwrap();
+    assert!(save.wait_with_output().unwrap().status.success());
+    let result = forget.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let forgotten: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(forgotten["forgotten"].as_array().unwrap().len(), 2);
+    let list: Value = serde_json::from_str(&env.ok(&["herdr", "closed", "--json"])).unwrap();
+    assert_eq!(list["closed"], serde_json::json!([]));
+}
+
+#[test]
+fn herdr_closed_failed_root_keeps_the_whole_tree_closed() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let path = env.cswap_home().join("herdr-saved.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["terminals"][0]["account"] = serde_json::json!("claude-99");
+    let before = snapshot.to_string();
+    fs::write(&path, &before).unwrap();
+    let listed = env.ok(&["herdr", "closed", "--json"]);
+    let result = env.run(&["herdr", "reopen", "scout", "--json"]);
+    assert!(!result.status.success());
+    let outcome: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(outcome["ok"], false);
+    assert_eq!(outcome["terminals"].as_array().unwrap().len(), 1);
+    assert_eq!(outcome["terminals"][0]["why"], "the account root is gone");
+    assert!(!h.join("hc/log").exists());
+    assert_eq!(fs::read_to_string(path).unwrap(), before);
+    let after = env.ok(&["herdr", "closed", "--json"]);
+    let rows = |s: &str| serde_json::from_str::<Value>(s).unwrap()["closed"].clone();
+    assert_eq!(rows(&after), rows(&listed));
+}
+
+fn add_closed_grandchild(snapshot: &mut Value) {
+    let mut grandchild = snapshot["terminals"][1].clone();
+    grandchild["terminal"] = serde_json::json!("t6");
+    grandchild["parent"] = serde_json::json!("t8");
+    grandchild["name"] = serde_json::json!("helper");
+    grandchild["session"] = serde_json::json!("0b0c3d2e-1111-4222-8333-944455556667");
+    grandchild["resume"][1] = grandchild["session"].clone();
+    snapshot["terminals"]
+        .as_array_mut()
+        .unwrap()
+        .push(grandchild);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn herdr_closed_failed_intermediary_does_not_launch_its_children() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let path = env.cswap_home().join("herdr-saved.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    add_closed_grandchild(&mut snapshot);
+    fs::write(path, snapshot.to_string()).unwrap();
+    fs::write(h.join("hc/fail-scout"), "").unwrap();
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "reopen", "helper", "--json"])).unwrap();
+    assert_eq!(done["ok"], true);
+    assert_eq!(done["terminals"][1]["did"], "failed");
+    assert_eq!(done["terminals"][2]["why"], "its parent did not reopen");
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert_eq!(log.lines().count(), 2, "{log}");
+    assert!(
+        log.contains("--name scout --cwd") && log.contains("--parent t9"),
+        "{log}"
+    );
+}
+
+#[test]
+fn herdr_closed_ending_a_grandchild_under_a_running_lead_does_not_resurface() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let path = env.cswap_home().join("herdr-saved.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    add_closed_grandchild(&mut snapshot);
+    fs::write(path, snapshot.to_string()).unwrap();
+    // The lead terminal is still live even if its process is between scans.
+    fs::write(
+        h.join("hc/ls"),
+        r#"{"terminals":[{"address":"t7","state":"live"}]}"#,
+    )
+    .unwrap();
+    let list = || serde_json::from_str::<Value>(&env.ok(&["herdr", "closed", "--json"])).unwrap();
+    assert_eq!(list()["closed"], serde_json::json!([]));
+    env.ok(&["herdr", "save", "--changed", "--json"]);
+    assert_eq!(list()["closed"], serde_json::json!([]));
+}
+
+#[test]
+fn herdr_closed_migrated_conversations_survive_address_reuse() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let path = env.cswap_home().join("herdr-saved.json");
+    let snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let now = snapshot["saved_at"].as_i64().unwrap();
+    let mut rows = snapshot["terminals"].as_array().unwrap().clone();
+    for row in &mut rows {
+        row["last_seen"] = serde_json::json!(now - 172_800);
+    }
+    let mut reused = rows[0].clone();
+    reused["name"] = serde_json::json!("other");
+    reused["session"] = serde_json::json!("0b0c3d2e-1111-4222-8333-944455556668");
+    reused["resume"][1] = reused["session"].clone();
+    reused["last_seen"] = serde_json::json!(now - 259_200);
+    let other = format!("claude:{}", reused["session"].as_str().unwrap());
+    rows.push(reused);
+    fs::write(
+        env.cswap_home().join("herdr-closed.json"),
+        serde_json::json!({ "closed": rows }).to_string(),
+    )
+    .unwrap();
+    fs::remove_file(path).unwrap();
+    // Another herdr run has recycled both addresses.
+    fs::write(
+        h.join("hc/ls"),
+        r#"{"terminals":[{"address":"t7","state":"live"},{"address":"t8","state":"live"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        h.join("hc/launched/t7"),
+        r#"{"address":"t7","state":"live","foreground":{"name":"bash"}}"#,
+    )
+    .unwrap();
+    let list = || serde_json::from_str::<Value>(&env.ok(&["herdr", "closed", "--json"])).unwrap();
+    let before = list();
+    assert_eq!(before["closed"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        before["closed"][1]["parent_key"],
+        format!("claude:{SESSION}")
+    );
+    let current: Value =
+        serde_json::from_str(&env.ok(&["herdr", "closed", "--forget", "live:t7", "--json"]))
+            .unwrap();
+    assert_eq!(current["forgotten"], serde_json::json!([]));
+    assert!(env
+        .fails(&["herdr", "reopen", "t7"])
+        .contains("several conversations"));
+    assert!(env
+        .fails(&["herdr", "closed", "--forget", "t7"])
+        .contains("several conversations"));
+    env.ok(&["herdr", "closed", "--forget", &format!("claude:{SESSION}")]);
+    let left = list();
+    assert_eq!(left["closed"].as_array().unwrap().len(), 1);
+    assert_eq!(left["closed"][0]["key"], other);
+    let reopened: Value =
+        serde_json::from_str(&env.ok(&["herdr", "reopen", &other, "--json"])).unwrap();
+    assert_eq!(reopened["key"], other);
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert!(
+        log.starts_with("run ") && log.contains("--no-parent") && !log.contains("send t7"),
+        "{log}"
+    );
 }
 
 /// A sub-agent reports to its parent by having herdr type into the parent's
@@ -3307,6 +3653,93 @@ fn usage_today() -> String {
 }
 
 #[test]
+fn usage_rebuilds_bad_manifests_and_keeps_readable_sightings() {
+    let env = Env::new();
+    let log = env.home().join(".claude/projects/proj-a/parent.jsonl");
+    usage_fixture(&log, &[usage_claude("message", &usage_today(), 71.into())]);
+    let usage = env.cswap_home().join("usage");
+    fs::create_dir_all(&usage).unwrap();
+    let where_seen = usage_sighting("parent", "claude-0", "Dev", 1, 2);
+    fs::write(
+        usage.join("spaces.jsonl"),
+        format!("[broken]\n{where_seen}\n{{interrupted"),
+    )
+    .unwrap();
+    for name in ["herdr-saved.json", "herdr-saved.prev.json"] {
+        fs::write(env.cswap_home().join(name), "{broken").unwrap();
+    }
+    let manifest = usage.join("ledger.json");
+    let corrupt = || {
+        let mut bytes = b"cswap usage ledger 4\n".to_vec();
+        bytes.extend_from_slice(&999u64.to_le_bytes());
+        bytes.extend_from_slice(b"truncated");
+        fs::write(&manifest, bytes).unwrap();
+    };
+    corrupt();
+    let scan = env.run(&["usage", "scan", "--force"]);
+    assert!(scan.status.success(), "{}", text(&scan.stderr));
+    for file in [
+        "ledger.json",
+        "spaces.jsonl",
+        "herdr-saved.json",
+        "herdr-saved.prev.json",
+    ] {
+        assert!(
+            text(&scan.stderr).contains(file),
+            "missing diagnostic for {file}"
+        );
+    }
+    assert!(text(&scan.stdout).contains("Scanned 1 files"));
+
+    corrupt();
+    let report = env.run(&[
+        "usage", "report", "--days", "365", "--by", "space", "--json",
+    ]);
+    assert!(report.status.success(), "{}", text(&report.stderr));
+    assert!(text(&report.stderr).contains("ledger.json"));
+    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["totals"]["total_tokens"], 71);
+    assert_eq!(report["rows"][0]["label"], "Dev");
+    assert_eq!(usage_json(&env, "space"), report);
+}
+
+#[test]
+fn usage_repairs_missing_truncated_and_corrupt_request_shards() {
+    let env = Env::new();
+    let log = env.home().join(".claude/projects/proj-a/parent.jsonl");
+    let row = usage_claude("first", &usage_today(), 41.into());
+    usage_fixture(&log, std::slice::from_ref(&row));
+    let blocks = env.cswap_home().join("usage/request-blocks");
+    assert_eq!(usage_json(&env, "model")["totals"]["total_tokens"], 41);
+    let shard = fs::read_dir(blocks)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&shard).unwrap();
+    fs::remove_file(&shard).unwrap();
+    assert_eq!(usage_json(&env, "model")["totals"]["total_tokens"], 41);
+    assert_eq!(fs::read(&shard).unwrap(), original);
+    fs::write(&shard, &original[..original.len() / 2]).unwrap();
+    assert_eq!(usage_json(&env, "model")["totals"]["total_tokens"], 41);
+    assert_eq!(fs::read(&shard).unwrap(), original);
+
+    let mut corrupt = original.clone();
+    corrupt[0] ^= 1;
+    fs::write(&shard, &corrupt).unwrap();
+    usage_fixture(
+        &log,
+        &[row, usage_claude("second", &usage_today(), 13.into())],
+    );
+    let report = env.run(&["usage", "report", "--by", "model", "--json"]);
+    assert!(report.status.success(), "{}", text(&report.stderr));
+    assert!(text(&report.stderr).contains("checksum mismatch"));
+    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["totals"]["total_tokens"], 54);
+}
+
+#[test]
 fn usage_discovers_workflow_subagents_and_places_them_in_the_parent_space() {
     let env = Env::new();
     let nested = env
@@ -3343,7 +3776,7 @@ fn usage_keeps_claude_charges_over_zero_copies_in_and_across_files() {
 }
 
 #[test]
-fn usage_uses_direct_account_evidence_and_limits_sightings_to_observed_times() {
+fn usage_uses_direct_account_evidence_and_attributes_entire_sighted_conversations() {
     use std::os::unix::fs::symlink;
     let env = Env::new();
     let today = usage_today();
@@ -3392,21 +3825,141 @@ fn usage_uses_direct_account_evidence_and_limits_sightings_to_observed_times() {
             usage_sighting("private", "claude-2", "Shared", now - 10, now + 10),
         ],
     );
-    let report = usage_json(&env, "account");
-    let rows = report["rows"].as_array().unwrap();
+    let totals = |report: Value| {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["label"].as_str().unwrap().to_owned(),
+                    r["total_tokens"].as_u64().unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
     assert_eq!(
-        rows.iter()
-            .map(|r| (
-                r["label"].as_str().unwrap(),
-                r["total_tokens"].as_u64().unwrap()
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("claude-1", 40),
-            ("claude-2", 29),
-            ("claude (account unknown)", 18)
-        ]
+        totals(usage_json(&env, "account")),
+        [("claude-1".into(), 40), ("claude-2".into(), 47)].into()
     );
+
+    // The previous save is older than the usage journal. Add its owner to
+    // the warm ledger: the request at now precedes the switch midpoint,
+    // while the one at now + 60 follows it.
+    fs::write(
+        env.cswap_home().join("herdr-saved.prev.json"),
+        serde_json::json!({
+            "saved_at": now - 10,
+            "terminals": [{"agent":"claude","account":"claude-1","session":"parent"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        totals(usage_json(&env, "account")),
+        [("claude-1".into(), 58), ("claude-2".into(), 29)].into()
+    );
+    // Rotating the backup does not erase evidence already recovered from it.
+    fs::write(
+        env.cswap_home().join("herdr-saved.prev.json"),
+        serde_json::json!({"saved_at": now + 100, "terminals": []}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        totals(usage_json(&env, "account")),
+        [("claude-1".into(), 58), ("claude-2".into(), 29)].into()
+    );
+}
+
+#[test]
+fn usage_attributes_shared_antigravity_brain_by_conversation_sightings() {
+    use std::os::unix::fs::symlink;
+
+    let env = Env::new();
+    let date = chrono::DateTime::parse_from_rfc3339(&usage_today()).unwrap();
+    let brain = env.home().join(".gemini/antigravity-cli/brain");
+    for key in ["agy-1", "agy-2"] {
+        let account = env.account_dir(key);
+        let cfg = account.join("config_dir/antigravity-cli");
+        fs::create_dir_all(cfg.join("cache")).unwrap();
+        fs::write(account.join("settings.json"), "{}").unwrap();
+        symlink(&brain, cfg.join("brain")).unwrap();
+        fs::write(
+            cfg.join("cache/conversation_metadata.json"),
+            r#"{"conversations":{"unseen":{"summary":{"WorkspaceURIs":["file:///project"]}}}}"#,
+        )
+        .unwrap();
+    }
+    let transcript = |session: &str, points: &[(i64, u64)]| {
+        let events: Vec<_> = points
+            .iter()
+            .enumerate()
+            .map(|(step, &(offset, tokens))| {
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE", "step_index": step,
+                    "created_at": (date + chrono::Duration::seconds(offset)).to_rfc3339(),
+                    "model": "gemini-3.8-flash-high", "input_tokens": tokens,
+                })
+            })
+            .collect();
+        usage_fixture(
+            &brain
+                .join(session)
+                .join(".system_generated/logs/transcript.jsonl"),
+            &events,
+        );
+    };
+    transcript("switched", &[(0, 10), (60, 20), (180, 40)]);
+    transcript("archive-only", &[(0, 7)]);
+    transcript("unseen", &[(0, 13)]);
+    let totals = |report: Value| {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["label"].as_str().unwrap().to_owned(),
+                    row["total_tokens"].as_u64().unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        totals(usage_json(&env, "account")),
+        [("agy (account unknown)".to_owned(), 90)].into(),
+    );
+
+    let saved = env.cswap_home().join("herdr-saved.prev.json");
+    fs::write(
+        &saved,
+        serde_json::json!({
+            "saved_at": date.timestamp() + 20,
+            "terminals": [
+                {"agent":"agy", "account":"agy-1", "session":"switched"},
+                {"agent":"agy", "account":"agy-2", "session":"archive-only"},
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    usage_fixture(
+        &env.cswap_home().join("usage/spaces.jsonl"),
+        &[serde_json::json!({
+            "agent":"agy", "account":"agy-2", "session_id":"switched",
+            "account_only": true,
+            "first_seen": date.timestamp() + 100, "last_seen": date.timestamp() + 100,
+        })],
+    );
+    let expected = [
+        ("agy-1".to_owned(), 10),
+        ("agy-2".to_owned(), 67),
+        ("agy (account unknown)".to_owned(), 13),
+    ]
+    .into();
+    assert_eq!(totals(usage_json(&env, "account")), expected);
+    fs::write(saved, r#"{"saved_at":0,"terminals":[]}"#).unwrap();
+    assert_eq!(totals(usage_json(&env, "account")), expected);
 }
 
 #[test]
@@ -3572,9 +4125,13 @@ fn usage_heartbeats_skip_regrouping_and_space_changes_reuse_request_shards() {
         &[
             first.clone(),
             usage_sighting("parent", "claude-0", "Dev", time - 10, time + 20),
+            serde_json::json!({
+                "agent": "claude", "account": "claude-0", "session_id": "parent",
+                "account_only": true, "first_seen": time, "last_seen": time,
+            }),
         ],
     );
-    usage_json(&env, "space");
+    assert_eq!(usage_json(&env, "space")["rows"][0]["label"], "Dev");
     assert_eq!(before, fs::metadata(&manifest).unwrap().modified().unwrap());
     usage_fixture(
         &locations,

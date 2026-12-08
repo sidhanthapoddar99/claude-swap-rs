@@ -539,6 +539,14 @@ mod tests {
     }
 
     #[test]
+    fn the_layout_carries_the_cswap_version() {
+        let dir = repo().join("herdr");
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
     fn an_install_writes_the_files_and_never_overwrites_the_users_own() {
         let _sb = Sandbox::new();
         let home = paths::home().join(".config").join("herdr-app");

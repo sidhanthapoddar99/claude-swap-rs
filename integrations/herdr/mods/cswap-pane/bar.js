@@ -5,7 +5,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { run } from "herdr";
-import { noteRect, noteSize, setMode, keepAsTab, requestPark } from "./views.js";
+import { noteRect, noteSize, leaveSplit, keepAsTab, requestPark } from "./views.js";
 
 function button(t, id, file, tip, action) {
   return div()
@@ -45,11 +45,11 @@ export function renderBar(t, { p, name, pic, st, asleep, waking, bottom }) {
     .when(waking && !st, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.dim).spin(900)))
     .when(asleep && !waking && !st, el => el.child(div().flex_none().text_size(10.5).child("\u{1F4A4}")))
     .child(button(t, `peek-center-${pane}`, "mods/cswap-pane/center-peek.svg", "Center peek: open it over the panes", () => {
-      setMode(address, "center");
+      leaveSplit(address);
       requestPark(address, "center");
     }))
     .child(button(t, `peek-full-${pane}`, "mods/cswap-pane/full-page.svg", "Full page: give it a tab of its own", () => {
-      setMode(address, "full");
+      leaveSplit(address);
       keepAsTab(address);
     }))
     .child(button(t, `peek-close-${pane}`, "mods/pane/close.svg", "Close from view: it keeps running", () => {

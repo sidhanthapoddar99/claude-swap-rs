@@ -17,6 +17,7 @@ mod fsx;
 mod harness;
 mod health;
 mod herdr;
+mod herdr_closed;
 mod herdr_path;
 mod herdr_saved;
 mod herdr_sleep;
@@ -218,6 +219,9 @@ enum HerdrCmd {
         /// Leave a save alone that herdr's last stop made worth keeping
         #[arg(long)]
         auto: bool,
+        /// As --auto, without waiting for the time between saves: an agent started
+        #[arg(long)]
+        changed: bool,
         /// Print JSON
         #[arg(long)]
         json: bool,
@@ -238,6 +242,23 @@ enum HerdrCmd {
         /// Bring every agent back asleep: nothing loads until it is woken
         #[arg(long)]
         asleep: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Agents whose terminal ended, which `reopen` brings back
+    Closed {
+        /// Keep these out of the list from now on, with their sub-agents
+        #[arg(long, num_args = 1..)]
+        forget: Vec<String>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a closed agent again in its conversation, sub-agents asleep
+    Reopen {
+        /// Its conversation key, or its old address or name if unique
+        key: String,
         /// Print JSON
         #[arg(long)]
         json: bool,
@@ -325,7 +346,11 @@ enum UsageCmd {
         json: bool,
     },
     /// Rebuild the local usage ledger from the agent logs
-    Scan,
+    Scan {
+        /// Rebuild from the logs, as scan does by default
+        #[arg(long)]
+        force: bool,
+    },
     /// Manage the public API price catalog
     Prices {
         #[command(subcommand)]
@@ -910,7 +935,11 @@ fn run() -> Result<ExitCode> {
             HerdrCmd::Wake { terminal, json } => herdr_sleep::wake_cmd(&terminal, json)?,
             HerdrCmd::SleepPolicy { json } => herdr_sleep::policy_cmd(json)?,
             HerdrCmd::Sleeper { data } => herdr_sleep::sleeper_cmd(&data)?,
-            HerdrCmd::Save { auto, json } => herdr_saved::save_cmd(auto, json)?,
+            HerdrCmd::Save {
+                auto,
+                changed,
+                json,
+            } => herdr_saved::save_cmd(auto, changed, json)?,
             HerdrCmd::Path { fix, auto, json } => {
                 let ask = match (fix, auto) {
                     (true, _) => herdr_path::Ask::Fix,
@@ -935,6 +964,8 @@ fn run() -> Result<ExitCode> {
                 };
                 ok = herdr_saved::restore_cmd(&terminals, how, json)?
             }
+            HerdrCmd::Closed { forget, json } => herdr_closed::closed_cmd(&forget, json)?,
+            HerdrCmd::Reopen { key, json } => ok = herdr_closed::reopen_cmd(&key, json)?,
             HerdrCmd::Install { show, json } => integration::install_cmd(show, json)?,
             HerdrCmd::Status { json } => ok = integration::status_cmd(json)?,
         },
@@ -970,7 +1001,7 @@ fn run() -> Result<ExitCode> {
                 );
                 cli::usage_report(range, by, json)?;
             }
-            Some(UsageCmd::Scan) => cli::usage_scan()?,
+            Some(UsageCmd::Scan { .. }) => cli::usage_scan()?,
             Some(UsageCmd::Prices {
                 what:
                     UsagePricesCmd::Update {

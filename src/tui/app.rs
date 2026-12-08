@@ -89,7 +89,7 @@ impl Page {
             Page::Resets => "what resets when, and the resets you hold · view only",
             Page::Sync => "what each account shares with the agent's own config dir",
             Page::Instructions => "one instruction file that every agent reads · view only",
-            Page::Analytics => "how much of each week went, and what this computer got from it",
+            Page::Analytics => "how much of each limit went, and what this computer got from it",
             Page::Health => "checks for the problems that are otherwise silent",
             Page::Integrations => {
                 "cswap inside other programs · fetched from GitHub when you install one"
@@ -182,12 +182,15 @@ pub enum Action {
     AnalyticsTab(usize),
     /// Pick the Tokens and Spaces tabs' range, by its place in the list.
     AnalyticsRange(usize),
+    /// Pick how far back the % usage chart looks, by its place in the list.
+    AnalyticsPeriod(usize),
+    /// Pick the Analytics selector's row from a list on a tab: a click picks
+    /// as on the selector, while the wheel over it scrolls the tab's list.
+    AnalyticsAccount(usize),
     /// Pick how the Tokens chart splits each day.
     AnalyticsGroup(usize),
     /// Pick a bar of the Tokens chart, counted back from the newest.
     AnalyticsPick(usize),
-    /// Show another account on the Resets tab of Analytics.
-    AnalyticsAccount(usize),
     /// Read the agents' logs and the samples again.
     AnalyticsReload,
     OpenSettingsPicker(usize),
@@ -769,9 +772,9 @@ impl App {
 
     pub fn rows_len(&self) -> usize {
         match self.page {
-            Page::Overview | Page::Usage | Page::Accounts | Page::Analytics => {
-                self.reg.accounts.len()
-            }
+            Page::Overview | Page::Usage | Page::Accounts => self.reg.accounts.len(),
+            // The Overview row, then every account.
+            Page::Analytics => self.reg.accounts.len() + 1,
             Page::Root => self.root_keys().len(),
             Page::Sessions => self.sessions.len(),
             Page::Sync => self.sync_keys().len(),
@@ -805,10 +808,8 @@ impl App {
             Page::Overview | Page::Usage | Page::Accounts => {
                 self.account_keys().get(self.row()).cloned()
             }
-            // Only the tabs that show one account act on it.
-            Page::Analytics if self.analytics.tab.has_account() => {
-                self.account_keys().get(self.row()).cloned()
-            }
+            // The Overview row is every account, so no one account's.
+            Page::Analytics => pages::analytics::picked_account(self, self.row()).map(|a| a.key()),
             Page::Sync => self.sync_keys().get(self.row()).cloned(),
             Page::Root => self.root_keys().get(self.row()).cloned(),
             _ => None,
@@ -1340,14 +1341,16 @@ impl App {
     }
 
     /// The Analytics page's own keys, while its content has the focus: Tab
-    /// steps through its tabs, and each tab has a few of its own. The
-    /// number keys still jump to pages. Says whether the key was used.
+    /// steps through its tabs, ↑↓ pick what they show, and each tab has a
+    /// few keys of its own. The number keys still jump to pages. Says
+    /// whether the key was used.
     fn analytics_key(&mut self, code: KeyCode) -> bool {
         use pages::analytics::Tab;
         if self.page != Page::Analytics || self.focus != Focus::Main {
             return false;
         }
         let tab = self.analytics.tab;
+        let scoped = self.selected_key().is_some();
         match code {
             KeyCode::Tab | KeyCode::Char(']') | KeyCode::Char('t') => {
                 self.dispatch(Action::AnalyticsTab(tab.step(1).index()))
@@ -1356,46 +1359,47 @@ impl App {
                 self.dispatch(Action::AnalyticsTab(tab.step(-1).index()))
             }
             KeyCode::Char('R') => self.dispatch(Action::AnalyticsReload),
+            KeyCode::Char('r') if tab == Tab::Usage => {
+                let next = self.analytics.period.next();
+                self.analytics.set_period(next);
+            }
             KeyCode::Char('r') if tab.has_range() => {
                 self.analytics.next_range();
             }
-            KeyCode::Char('g') if tab == Tab::Tokens => {
-                self.analytics.group = self.analytics.group.next();
-            }
-            KeyCode::Left | KeyCode::Char('h') if tab == Tab::Tokens => {
-                self.analytics.move_pick(-1)
-            }
-            KeyCode::Right | KeyCode::Char('l') if tab == Tab::Tokens => {
-                self.analytics.move_pick(1)
-            }
+            KeyCode::Char('g') if tab == Tab::Tokens => self.analytics.next_group(scoped),
+            // ←→ only: `h` is back to the sidebar and `l` signs in, on
+            // every page.
+            KeyCode::Left if tab == Tab::Tokens => self.analytics.move_pick(-1),
+            KeyCode::Right if tab == Tab::Tokens => self.analytics.move_pick(1),
             KeyCode::Home if tab == Tab::Tokens => self.analytics.move_pick(-1000),
             KeyCode::End if tab == Tab::Tokens => self.analytics.pick = 0,
-            KeyCode::Up | KeyCode::Char('k') if tab == Tab::Spaces => self.scroll_folders(-1),
-            KeyCode::Down | KeyCode::Char('j') if tab == Tab::Spaces => self.scroll_folders(1),
+            // With an account picked, ←→ walk the chart's crosshair.
+            KeyCode::Left if tab == Tab::Usage && scoped => self.analytics.move_cursor(-1),
+            KeyCode::Right if tab == Tab::Usage && scoped => self.analytics.move_cursor(1),
+            KeyCode::Home if tab == Tab::Usage && scoped => self.analytics.move_cursor(-10_000),
+            KeyCode::End if tab == Tab::Usage && scoped => self.analytics.move_cursor(10_000),
+            // The page keys scroll the tab's long list.
             KeyCode::PageUp if tab == Tab::Spaces => self.scroll_folders(-8),
             KeyCode::PageDown if tab == Tab::Spaces => self.scroll_folders(8),
-            KeyCode::Home if tab == Tab::Spaces => self.analytics.scroll = 0,
-            KeyCode::End if tab == Tab::Spaces => self.scroll_folders(i64::from(u16::MAX)),
-            // On Resets ↑↓ pick the account; the pages keys scroll its cycles.
-            KeyCode::PageUp if tab == Tab::Resets => self.scroll_cycles(-8),
-            KeyCode::PageDown if tab == Tab::Resets => self.scroll_cycles(8),
-            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if tab == Tab::Resets => {
-                self.analytics.cycles = 0;
-                return false;
-            }
-            // These tabs show no account, so the keys that move through
-            // accounts do nothing there rather than move one out of sight.
-            KeyCode::Up
-            | KeyCode::Down
-            | KeyCode::Char('j' | 'k' | 'g' | 'G')
-            | KeyCode::PageUp
-            | KeyCode::PageDown
-            | KeyCode::Home
-            | KeyCode::End
-                if !tab.has_account() => {}
+            KeyCode::PageUp if tab == Tab::Usage => self.scroll_cycles(-8),
+            KeyCode::PageDown if tab == Tab::Usage => self.scroll_cycles(8),
+            // ↑↓ pick the row above on every tab; its lists start again.
+            KeyCode::Up | KeyCode::Char('k') => self.pick_analytics(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.pick_analytics(1),
+            KeyCode::Home | KeyCode::Char('g') => self.pick_analytics(-10_000),
+            KeyCode::End | KeyCode::Char('G') => self.pick_analytics(10_000),
             _ => return false,
         }
         true
+    }
+
+    /// Move the Analytics pick; the lists of the new pick start at the top.
+    fn pick_analytics(&mut self, delta: i64) {
+        let before = self.row();
+        self.move_row(delta);
+        if self.row() != before {
+            self.analytics.picked();
+        }
     }
 
     fn scroll_folders(&mut self, delta: i64) {
@@ -1413,8 +1417,10 @@ impl App {
     /// Keys that mean something only on some pages.
     fn page_key(&mut self, c: char) {
         let key = self.selected_key();
-        let on_account = matches!(self.page, Page::Overview | Page::Usage | Page::Accounts)
-            || (self.page == Page::Analytics && self.analytics.tab.has_account());
+        let on_account = matches!(
+            self.page,
+            Page::Overview | Page::Usage | Page::Accounts | Page::Analytics
+        );
         match (c, key) {
             ('s', _) if self.page == Page::Sync => self.dispatch(Action::SyncAll),
             ('R', Some(k)) if self.page == Page::Sync => self.dispatch(Action::Repair(k)),
@@ -1476,13 +1482,23 @@ impl App {
                     None => {}
                 }
             }
-            MouseEventKind::ScrollDown => self.scroll(1),
-            MouseEventKind::ScrollUp => self.scroll(-1),
+            MouseEventKind::ScrollDown => self.scroll_at(1, ev.column, ev.row),
+            MouseEventKind::ScrollUp => self.scroll_at(-1, ev.column, ev.row),
             _ => {}
         }
     }
 
     fn scroll(&mut self, delta: i64) {
+        self.scroll_with(delta, None);
+    }
+
+    /// The wheel at a cell: what is under it can decide what scrolls.
+    fn scroll_at(&mut self, delta: i64, x: u16, y: u16) {
+        let at = self.hits.at(x, y);
+        self.scroll_with(delta, at);
+    }
+
+    fn scroll_with(&mut self, delta: i64, at: Option<Action>) {
         let list = match &mut self.modal {
             Some(Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. }) => {
                 Some((items.len(), sel))
@@ -1499,14 +1515,15 @@ impl App {
         if let Some((n, sel)) = list {
             *sel = (*sel as i64 + delta).clamp(0, (n as i64 - 1).max(0)) as usize;
         } else if self.modal.is_none() && self.page == Page::Analytics {
-            // The wheel scrolls the tab's list; it never moves an account
-            // the tab does not show.
+            // Over the selector the wheel moves the pick; over a tab it
+            // scrolls the tab's list, and moves nothing on a tab with none.
             use pages::analytics::Tab;
+            let over_rows = matches!(at, Some(Action::Row(_)));
             match self.analytics.tab {
+                _ if over_rows => self.pick_analytics(delta),
                 Tab::Spaces => self.scroll_folders(delta),
-                Tab::Resets => self.scroll_cycles(delta),
-                Tab::Overview => self.move_row(delta),
-                Tab::Tokens | Tab::Activity => {}
+                Tab::Usage => self.scroll_cycles(delta),
+                _ => {}
             }
         } else if self.modal.is_none() {
             self.move_row(delta);
@@ -1792,8 +1809,12 @@ impl App {
                     let p = self.page.index();
                     self.sel[p] = i;
                     self.clamp();
+                    if self.page == Page::Analytics {
+                        self.analytics.picked();
+                    }
                 }
             }
+            Action::AnalyticsAccount(i) => self.dispatch(Action::Row(i)),
             Action::Activate => match self.page {
                 Page::Overview | Page::Usage | Page::Accounts | Page::Analytics => {
                     if let Some(k) = self.selected_key() {
@@ -2155,17 +2176,17 @@ impl App {
                     self.analytics.scroll = 0;
                 }
             }
+            Action::AnalyticsPeriod(i) => {
+                use pages::analytics::Period;
+                self.analytics
+                    .set_period(Period::ALL[i.min(Period::ALL.len() - 1)]);
+            }
             Action::AnalyticsGroup(i) => {
                 use pages::analytics::GroupBy;
                 self.analytics.group = GroupBy::ALL[i.min(GroupBy::ALL.len() - 1)];
             }
             Action::AnalyticsPick(back) => {
                 self.analytics.pick = back.min(self.analytics.range.slots() - 1);
-            }
-            Action::AnalyticsAccount(i) => {
-                self.sel[Page::Analytics.index()] = i;
-                self.analytics.cycles = 0;
-                self.clamp();
             }
             Action::AnalyticsReload => self.load_analytics(),
 

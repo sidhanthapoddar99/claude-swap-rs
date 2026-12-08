@@ -112,6 +112,8 @@ pub(crate) struct Terminal {
     /// Does it carry the label that marks a sleeping agent?
     pub(crate) asleep_label: bool,
     pub(crate) where_label: Option<String>,
+    /// The herdr space it was last shown in, by id, from its labels.
+    pub(crate) space: Option<String>,
 }
 
 impl Terminal {
@@ -171,6 +173,7 @@ impl Terminal {
             inner_working,
             asleep_label: v["labels"][crate::herdr_sleep::LABEL].is_string(),
             where_label: text(&v["labels"]["where"]),
+            space: text(&v["labels"]["herdr.space"]),
         }
     }
 
@@ -204,6 +207,14 @@ fn listed() -> Result<Vec<Listed>> {
         .context("hc ls listed no terminals")?
         .iter()
         .filter_map(|t| Some((text(&t["address"])?, text(&t["parent"]), text(&t["status"]))))
+        .collect())
+}
+
+/// The address of every live terminal herdr has.
+pub(crate) fn live_addresses() -> Result<Vec<String>> {
+    Ok(listed()?
+        .into_iter()
+        .map(|(address, _, _)| address)
         .collect())
 }
 

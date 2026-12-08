@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::usage::tokens::{self, Kind, Parsed, Source, Turn};
 
-use super::{blocks, calendar::Timezone, packed, Daily};
+use super::{
+    attribution::sightings::SavedByAgent, blocks, calendar::Timezone, packed, CycleTotals, Daily,
+};
 use crate::{fsx, store::Registry};
 
 const FORMAT: &[u8] = b"cswap usage ledger 4\n";
@@ -25,6 +27,10 @@ pub(super) struct Cache {
     pub files: Vec<FileState>,
     pub daily: Daily,
     pub blocks: blocks::Index,
+    #[serde(default)]
+    pub cycle_totals: Option<CycleTotals>,
+    #[serde(default)]
+    pub saved_sightings: SavedByAgent,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +86,10 @@ pub(super) struct Inputs {
     timezone: Timezone,
     identities: Vec<(String, String)>,
     pricing_snapshot: String,
+    #[serde(default)]
+    attribution_version: u8,
+    #[serde(default)]
+    price_rules: u8,
 }
 
 impl Inputs {
@@ -94,6 +104,8 @@ impl Inputs {
             timezone: Timezone::local()?,
             identities,
             pricing_snapshot: crate::usage::prices::SNAPSHOT.to_owned(),
+            attribution_version: 2,
+            price_rules: 1,
         })
     }
 }
@@ -343,8 +355,7 @@ impl Cache {
         let mut format = [0; FORMAT.len()];
         match reader.read_exact(&mut format) {
             Ok(()) if format == FORMAT => {}
-            Ok(()) => return Ok(Self::default()),
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(Self::default()),
+            Ok(()) => anyhow::bail!("unrecognized usage ledger format"),
             Err(e) => return Err(e).context("cannot read usage ledger header"),
         }
         let mut length = [0; 8];

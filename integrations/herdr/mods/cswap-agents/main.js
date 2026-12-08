@@ -83,7 +83,7 @@ const CLEAR = "cswap.clear";
 // Sleep: a menu's request to put an agent to sleep or wake it, `{ id,
 // address, wake }`. The list does the work, as with a switch.
 const SLEEP = "cswap.sleep";
-// Views & placement: `{ modes, arranged, peeks }` and park/place/sidePeek/tab
+// Views & placement: `{ pinned, arranged, peeks }` and park/place/sidePeek/tab
 // jobs run by this long-lived list.
 const VIEWS = "cswap.views";
 const PLACE = "cswap.place";
@@ -110,7 +110,7 @@ const isSubTerm = (address, all = terminals()) => {
   return Boolean(k?.parent && all.some((p) => p.address === k.parent && p.state === "live"));
 };
 function modeOf(address, all = terminals()) {
-  const own = shared(VIEWS)?.modes?.[address];
+  const own = shared(VIEWS)?.pinned?.[address];
   if (MODES.includes(own)) return own;
   const sub = isSubTerm(address, all);
   const chosen = layoutOptions()[sub ? "subagents_open_as" : "agents_open_as"];
@@ -119,7 +119,7 @@ function modeOf(address, all = terminals()) {
 function saveViews(change) {
   const v = shared(VIEWS) ?? {};
   const next = {
-    modes: { ...(v.modes ?? {}) },
+    pinned: { ...(v.pinned ?? {}) },
     arranged: [...(v.arranged ?? [])],
     peeks: { ...(v.peeks ?? {}) },
   };
@@ -127,20 +127,27 @@ function saveViews(change) {
   next.arranged = next.arranged.filter((e) => e?.v >= ARRANGED_VER);
   const live = new Set(terminals().filter((k) => k.state === "live").map((k) => k.address));
   if (live.size) {
-    for (const a of Object.keys(next.modes)) if (!live.has(a)) delete next.modes[a];
+    for (const a of Object.keys(next.pinned)) if (!live.has(a)) delete next.pinned[a];
     for (const a of Object.keys(next.peeks)) if (!live.has(a)) delete next.peeks[a];
     next.arranged = next.arranged.filter((e) => live.has(e.placed));
   }
   next.arranged = next.arranged.slice(-LOG_MAX);
   setShared(VIEWS, next);
 }
+// Pin how an agent opens (its Open as menu); null unpins it, so it follows
+// the setting again. Pinning also leaves any split it was arranged in.
 function setMode(address, mode) {
-  if (!MODES.includes(mode)) throw new Error(`Unknown view mode: ${mode}`);
+  if (mode !== null && !MODES.includes(mode)) throw new Error(`Unknown view mode: ${mode}`);
   saveViews((v) => {
-    v.modes[address] = mode;
+    if (mode === null) delete v.pinned[address];
+    else v.pinned[address] = mode;
     v.arranged = v.arranged.filter((e) => e.placed !== address);
   });
 }
+const pinnedMode = (address) => {
+  const own = shared(VIEWS)?.pinned?.[address];
+  return MODES.includes(own) ? own : null;
+};
 // The split a terminal was last arranged in; stops at a replace (`center`).
 function arrangedFor(address, ps = panes()) {
   const log = shared(VIEWS)?.arranged ?? [];
@@ -200,6 +207,14 @@ async function waitUntil(cx, pred, timeoutMs = PLACE_TIMEOUT) {
 // The label a sleeping agent's terminal carries: the time it fell asleep, in
 // seconds since 1970. cswap sets and clears it; the list only reads it.
 const ASLEEP = "cswap.asleep";
+// Where each agent's tab last sat: { address: { space, index, tab, at } }, so
+// an agent whose terminal ended goes back to its place when it is reopened.
+const PLACES = "cswap.places";
+const PLACES_MAX = 300;
+const closedPlaceHint = (row, places) => {
+  const hint = places[row.terminal];
+  return hint?.at < (row.last_seen + 1) * 1000 ? hint : null;
+};
 const REPORTED = new Set(["working", "blocked", "done", "idle", "error"]);
 const asleepSince = (k) => {
   const v = k?.labels?.[ASLEEP];
@@ -356,6 +371,13 @@ export default class Agents extends View {
     this.wakingAgent = new Map();
     this.placeQueue = [];
     this.placing = false;
+    // Agents whose terminal ended (`cswap herdr closed`), listed where they
+    // were until reopened or forgotten, and the ones being reopened now.
+    this.closed = [];
+    this.closedKey = "";
+    this.reopening = new Set();
+    this.lastAgents = null;
+    if (!checking()) this.loadClosed(cx);
     this.justDraggedAt = 0;
     this.knownNames = new Map();
     this.syncingNames = false;
@@ -1046,16 +1068,23 @@ export default class Agents extends View {
     const address = this.menuAddress();
     closeOverlay(props().overlay);
     openOverlay({
-      mod: "cswap-agents", kind: "popup", width: 240, height: 137,
+      mod: "cswap-agents", kind: "popup", width: 240, height: 168,
       props: { agentAddress: address, openAsMenu: true },
     });
   }
 
   openAsMenu(t) {
     const address = this.menuAddress();
-    const current = modeOf(address);
-    const choose = (mode) => {
-      setMode(address, mode);
+    // "default" follows Settings > Look; the others pin a mode to this agent.
+    const choices = ["default", ...MODES];
+    const pinned = pinnedMode(address);
+    const current = pinned ?? "default";
+    const sub = isSubTerm(address);
+    const fallback = layoutOptions()[sub ? "subagents_open_as" : "agents_open_as"];
+    const setting = MODE_LABELS[MODES.includes(fallback) ? fallback : sub ? "center" : "full"];
+    const labelOf = (c) => (c === "default" ? `Default \u00b7 ${setting}` : MODE_LABELS[c]);
+    const choose = (c) => {
+      setMode(address, c === "default" ? null : c);
       closeOverlay(props().overlay);
     };
     return v_flex()
@@ -1063,27 +1092,27 @@ export default class Agents extends View {
       .track_focus(this.menuHandle)
       .w_full().p(4).bg(t.popover).text_size(12.8)
       .on_key_down((e, cx) => {
-        if (e.key === "down") this.menuIndex = (this.menuIndex + 1) % MODES.length;
-        else if (e.key === "up") this.menuIndex = this.menuIndex <= 0 ? MODES.length - 1 : this.menuIndex - 1;
+        if (e.key === "down") this.menuIndex = (this.menuIndex + 1) % choices.length;
+        else if (e.key === "up") this.menuIndex = this.menuIndex <= 0 ? choices.length - 1 : this.menuIndex - 1;
         else if (e.key === "enter" || e.key === "space") {
-          const mode = MODES[this.menuIndex];
-          if (mode) choose(mode);
+          const c = choices[this.menuIndex];
+          if (c) choose(c);
         } else if (e.key === "escape") closeOverlay(props().overlay);
         else return;
         cx.stop_propagation();
         cx.notify();
       })
       .child(div().h(28).px(8).flex().items_center().text_size(11).text_color(t.dim).child(`Open ${address} as`))
-      .children(MODES.map((mode, index) => h_flex()
-        .id(`open-as-${mode}`)
+      .children(choices.map((c, index) => h_flex()
+        .id(`open-as-${c}`)
         .h(31).px(8).gap(8).rounded(4).items_center()
         .text_color(t.foreground).cursor_pointer()
-        .hover((s) => s.bg(t.hover))
+        .hover((st) => st.bg(t.hover))
         .when(this.menuIndex === index, (el) => el.bg(t.hover))
-        .on_click((_e, cx) => { cx.stop_propagation(); choose(mode); })
+        .on_click((_e, cx) => { cx.stop_propagation(); choose(c); })
         .child(h_flex().w(14).flex_none().items_center().justify_center()
-          .when(current === mode, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(13).text_color(t.foreground))))
-        .child(div().flex_1().child(MODE_LABELS[mode]))));
+          .when(current === c, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(13).text_color(t.foreground))))
+        .child(div().flex_1().truncate().child(labelOf(c)))));
   }
 
   copyAgentId(cx) {
@@ -1182,6 +1211,13 @@ export default class Agents extends View {
         const live = new Set(records.filter(r => r.state === "live").map(r => r.address));
         const roots = props().group ? props().group.filter(a => live.has(a)) : [address];
         const addresses = [...new Set(roots.flatMap(root => this.closingTree(root, records)))];
+        if (addresses.length) {
+          // Save the forget before killing the terminals, while they still
+          // belong to the live tree.
+          const selectors = addresses.map((address) => `live:${address}`);
+          const result = await cswap(["herdr", "closed", "--forget", ...selectors, "--json"], 60000);
+          if (result.code !== 0) throw new Error(complaint(result));
+        }
         // Native commands queue the shutdown work independently of this popup.
         for (const terminal of addresses) run("terminal.kill", { terminal });
         if (props().group) setShared(CLEAR, Date.now());
@@ -1218,7 +1254,7 @@ export default class Agents extends View {
     const ps = panes();
     const here = ps.some(p => p.terminal === this.menuAddress() && p.focused);
     const shownNow = ps.some(p => p.terminal === this.menuAddress());
-    const openAsLabel = MODE_LABELS[modeOf(this.menuAddress())];
+    const openAsLabel = pinnedMode(this.menuAddress()) ? MODE_LABELS[modeOf(this.menuAddress())] : "Default";
     const restartNote = !this.account ? (this.accountError ?? "\u2026") : this.account.why_not ? "in a turn" : below ? `${below} working below` : "";
     // Sleep or Wake, beside Restart agent.
     const asleep = Boolean(props().asleep);
@@ -1490,6 +1526,11 @@ export default class Agents extends View {
   }
 
   async runPlaceJob(job, cx) {
+    if (job.kind === "reopen") {
+      try { await this.placeReopened(job, cx); }
+      finally { for (const key of job.reopening) this.reopening.delete(key); }
+      return;
+    }
     if (job.kind === "sidePeek") {
       await this.openDockedSidePeek(job.terminal, cx);
       return;
@@ -1729,6 +1770,43 @@ export default class Agents extends View {
     });
   }
 
+  // A reopened agent's terminal gets a tab again: in its old space, under its
+  // old name, at its old place among the tabs; then it is shown.
+  async placeReopened(job, cx) {
+    const live = await waitUntil(cx, () => terminals().some((k) => k.address === job.terminal && k.state === "live"), PLACE_TIMEOUT);
+    if (!live) return;
+    const local = spaces().filter((s) => !s.machine);
+    const target = local.find((s) => s.id === job.space)
+      ?? (job.spaceName ? local.find((s) => s.name === job.spaceName) : null)
+      ?? local.find((s) => s.active) ?? local[0];
+    if (!target) return;
+    if (!target.active) {
+      run("space.select", { id: target.id });
+      await waitUntil(cx, () => Boolean(spaces().find((s) => s.id === target.id)?.active), PLACE_TIMEOUT);
+    }
+    run("terminal.keep", { terminal: job.terminal, place: "tab" });
+    const kept = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === job.terminal)), PLACE_TIMEOUT);
+    const created = kept ? panes().find((p) => p.terminal === job.terminal) : null;
+    if (!created) {
+      notify({ title: `${job.name ?? job.terminal} has no tab yet`, body: "It runs in its conversation. Click its row to show it.", level: "warning", timeout: 6000 });
+      return;
+    }
+    if (job.name) {
+      run("tab.rename", { id: created.tab, name: job.name });
+      await waitUntil(cx, () => spaces().flatMap((s) => s.tabs).find((tb) => tb.id === created.tab)?.name === job.name, 2000);
+    }
+    if (Number.isFinite(job.index)) {
+      const s = spaces().find((x) => x.id === target.id);
+      const cur = s ? s.tabs.findIndex((tb) => tb.id === created.tab) : -1;
+      const want = s ? Math.max(1, Math.min(job.index + 1, s.tabs.length)) : 1;
+      if (cur !== -1 && cur + 1 !== want) {
+        run("tab.move", { id: created.tab, index: want });
+        await waitUntil(cx, () => spaces().find((x) => x.id === target.id)?.tabs[want - 1]?.id === created.tab, 2000);
+      }
+    }
+    run("pane.focus", { pane: created.pane });
+  }
+
   // Open a terminal by its pane, its arranged split, or its mode.
   openView(address, cx) {
     const ps = panes();
@@ -1907,6 +1985,212 @@ export default class Agents extends View {
       if (window()?.visible === false) return;
       this.loadAccounts(cx);
     });
+  }
+
+  // ------------------------------------------------------------ closed agents
+  // cswap's list of agents whose terminal ended: read at start, a moment
+  // after an agent ends, and after a reopen or a forget. One read at a time.
+  loadClosed(cx) {
+    if (this.closedBusy) { this.closedAgain = true; return; }
+    this.closedBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await cswap(["herdr", "closed", "--json"], 60000);
+        if (r.code === 0 && r.stdout.trim()) this.setClosed(JSON.parse(r.stdout).closed ?? []);
+      } catch {}
+      this.closedBusy = false;
+      if (this.closedAgain) { this.closedAgain = false; this.loadClosed(cx); }
+      cx.notify();
+    });
+  }
+
+  setClosed(list) {
+    this.closed = list;
+    this.closedKey = JSON.stringify(list);
+  }
+
+  loadClosedSoon(cx) {
+    if (this.closedTimer) return;
+    this.closedTimer = cx.timer.after(2500, (cx) => { this.closedTimer = null; this.loadClosed(cx); });
+  }
+
+  // A save a moment after an agent starts, so it can be reopened even if it
+  // ends before the next timed save.
+  saveSoon(cx) {
+    if (this.saveTimer) return;
+    this.saveTimer = cx.timer.after(5000, () => {
+      this.saveTimer = null;
+      cx.spawn(async () => { try { await cswap(["herdr", "save", "--changed", "--json"], 60000); } catch {} });
+    });
+  }
+
+  // Read once per render: which agents ended or started since the last one,
+  // and where each agent's tab sits, remembered so a closed one goes back
+  // where it was.
+  noteClosed(all, ps, sp, cx) {
+    if (checking()) return;
+    const agentsNow = new Set(all.filter((k) => k.state === "live" && (k.program?.agent || this.asleep.has(k.address))).map((k) => k.address));
+    if (this.lastAgents) {
+      if ([...this.lastAgents].some((a) => !agentsNow.has(a))) this.loadClosedSoon(cx);
+      if ([...agentsNow].some((a) => !this.lastAgents.has(a))) this.saveSoon(cx);
+    }
+    this.lastAgents = agentsNow;
+    const tabAt = new Map(sp.filter((s) => !s.machine).flatMap((s) => s.tabs.map((tb, i) => [tb.id, { space: s.id, index: i, tab: tb.named ? tb.name?.trim() || null : null }])));
+    const now = {};
+    for (const p of ps) {
+      if (!p.terminal || !agentsNow.has(p.terminal)) continue;
+      const at = tabAt.get(p.tab);
+      if (at) now[p.terminal] = at;
+    }
+    const sig = JSON.stringify(now);
+    if (sig === this.placesSig) return;
+    this.placesSig = sig;
+    cx.spawn(() => {
+      const kept = { ...(shared(PLACES) ?? {}) };
+      const stamp = Date.now();
+      let changed = false;
+      for (const [address, at] of Object.entries(now)) {
+        const was = kept[address];
+        if (was && was.space === at.space && was.index === at.index && was.tab === at.tab) continue;
+        kept[address] = { ...at, at: stamp };
+        changed = true;
+      }
+      if (!changed) return;
+      const keys = Object.keys(kept);
+      if (keys.length > PLACES_MAX) {
+        keys.sort((a, b) => (kept[a].at ?? 0) - (kept[b].at ?? 0)).slice(0, keys.length - PLACES_MAX).forEach((k) => delete kept[k]);
+      }
+      setShared(PLACES, kept);
+    });
+  }
+
+  // A closed agent and its closed sub-agents at any depth, from the root down.
+  closedFamily(c) {
+    const list = this.closed ?? [];
+    const byKey = new Map(list.map((k) => [k.key, k]));
+    let root = c;
+    for (let n = 0; root.parent_key && byKey.has(root.parent_key) && n < 32; n++) root = byKey.get(root.parent_key);
+    const family = [root.key];
+    for (let i = 0; i < family.length; i++) {
+      for (const k of list) if (k.parent_key === family[i] && !family.includes(k.key)) family.push(k.key);
+    }
+    return { root, family };
+  }
+
+  // Bring a closed agent back in its conversation: cswap starts it again,
+  // its closed sub-agents asleep under it, then it gets its old tab back in
+  // its old space, under its old name, and is shown. A sub-agent's row
+  // brings its parent back with it.
+  reopen(c, cx) {
+    const { root, family } = this.closedFamily(c);
+    if (family.some((key) => this.reopening.has(key))) return;
+    for (const x of family) this.reopening.add(x);
+    const place = closedPlaceHint(root, shared(PLACES) ?? {});
+    const parts = (root.place ?? "").split(" / ");
+    const oldTab = parts.length > 1 ? parts.slice(1).join(" / ").trim() : "";
+    const name = place?.tab || (oldTab && !isAutoName(oldTab, null) ? oldTab : null) || root.name || null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let placing = false;
+      try {
+        const r = await cswap(["herdr", "reopen", root.key, "--json"], 120000);
+        const out = r.stdout.trim() ? JSON.parse(r.stdout) : null;
+        if (!out?.ok || !out.address) {
+          notify({ title: `${name ?? root.terminal} did not reopen`, body: out?.terminals?.[0]?.why ?? complaint(r), level: "error" });
+        } else {
+          if (name) rememberName(out.address, name);
+          // Its row gives way to the agent's own at once, not at the next read.
+          const back = new Set((out.terminals ?? []).filter((x) => x.now).map((x) => x.key));
+          this.setClosed((this.closed ?? []).filter((k) => !back.has(k.key)));
+          this.enqueuePlace({
+            id: nextId(shared(PLACE)), kind: "reopen", terminal: out.address, name, reopening: family,
+            space: place?.space ?? root.space ?? null, spaceName: parts[0]?.trim() || null,
+            index: Number.isFinite(place?.index) ? place.index : null,
+          }, cx);
+          placing = true;
+          const asleep = (out.terminals ?? []).filter((x) => x.asleep && x.now).length;
+          notify({
+            title: `${name ?? root.terminal} is back`,
+            body: asleep ? `In its conversation, with ${asleep} sub-agent${asleep === 1 ? "" : "s"} asleep under it.` : "In its conversation.",
+            level: "success", timeout: 5000,
+          });
+        }
+      } catch (error) {
+        notify({ title: `${name ?? root.terminal} did not reopen`, body: String(error?.message ?? error), level: "error" });
+      }
+      if (!placing) for (const x of family) this.reopening.delete(x);
+      this.loadClosed(cx);
+      cx.notify();
+    });
+  }
+
+  // Take a closed agent, and its sub-agents, off the list for good.
+  forgetClosed(c, cx) {
+    const { family } = this.closedFamily(c);
+    const drop = new Set(family);
+    this.setClosed((this.closed ?? []).filter((k) => !drop.has(k.key)));
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await cswap(["herdr", "closed", "--forget", c.key, "--json"]);
+        if (r.code !== 0) notify({ title: `${c.name ?? c.terminal} was not forgotten`, body: complaint(r), level: "error" });
+      } catch (error) {
+        notify({ title: `${c.name ?? c.terminal} was not forgotten`, body: String(error?.message ?? error), level: "error" });
+      }
+      this.loadClosed(cx);
+    });
+  }
+
+  // A closed agent's row: dimmed like a sleeping one, with the time since it
+  // was last seen. A click reopens it in its conversation; hovered, the
+  // status column offers ✕ to forget it.
+  closedRow(t, c, { lines = null, where = null, subs = [] } = {}) {
+    const sub = Boolean(lines);
+    const id = c.key;
+    const prog = this.sleeperProgram(c.agent);
+    const pic = icon(prog, sub ? 14 : 16, t.foreground);
+    const name = c.name || prog?.name || c.terminal;
+    const reopening = this.reopening.has(id);
+    const hoverKey = `closed:${id}`;
+    const hovered = this.hovered === hoverKey;
+    const ago = c.last_seen ? duration(Math.max(0, Date.now() - c.last_seen * 1000)) : "";
+    const cell = (child) => h_flex().w(14).flex_none().items_center().justify_center().child(child);
+    const status = reopening
+      ? cell(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
+      : hovered && !sub
+        ? h_flex().id(`forget-${id}`).w(14).h(14).flex_none().items_center().justify_center().rounded(4).cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip("Forget this agent")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.forgetClosed(c, cx); })
+          .child(svg("mods/workspace-chrome/x.svg").size(11).text_color(t.foreground))
+        : cell(svg("mods/workspace-chrome/minus.svg").size(11).text_color(t.dim));
+    return h_flex()
+      .id(`closed-${id}`)
+      .when(sub, (el) => el.pl(TREE_X).pr(8).h(SUB_H).gap(0))
+      .when(!sub, (el) => el.px(8).mt(GROUP_GAP).h(ROW_H).gap(9))
+      .flex_none()
+      .rounded(8)
+      .items_center()
+      .opacity(reopening ? 0.85 : 0.45)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).opacity(0.85))
+      .tooltip(reopening ? "Reopening…" : `Closed${ago ? `, last seen ${ago} ago` : ""}. Click to reopen it in its conversation${sub ? ", with the agent it ran under" : ""}.`)
+      .on_hover((on, cx) => {
+        if (on) this.hovered = hoverKey;
+        else if (this.hovered === hoverKey) this.hovered = null;
+        cx.notify();
+      })
+      .on_click((_e, cx) => this.reopen(c, cx))
+      .when(sub, (el) => el.children(treeLines(t, lines)))
+      .child(pic ? (sub ? div().mr(8).child(pic) : pic) : div().size(sub ? 0 : 16).flex_none())
+      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+        .child(div().min_w(0).truncate().text_color(t.muted).child(where ? `${where} · ${name}` : name))
+        .when(reopening && !sub, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("reopening…"))))
+      .when(!sub && subs.length > 0, (el) => el.child(this.foldButton(t, id, subs.map((s) => ({ t: { address: s.c.key } })))))
+      .when(!sub, (el) => el.child(h_flex().w(26).flex_none().items_center().justify_end()
+        .child(div().text_size(11).text_color(t.dim).child(ago))))
+      .child(status.when(sub, (el) => el.ml(9)));
   }
 
   // The program a sleeper holds, for its icon and name: a live agent of the
@@ -2155,8 +2439,10 @@ export default class Agents extends View {
     const namesObj = shared(NAMES) ?? {};
     const namesKey = Object.keys(namesObj).sort().map(k => `${k}=${namesObj[k]}`).join("\u0001");
     const sig = (xs, f) => xs.map(f).join("\u0002");
+    const places = shared(PLACES) ?? {};
+    const closedSig = JSON.stringify((this.closed ?? []).map((c) => closedPlaceHint(c, places)));
     const key = [
-      collapsed, byPriority, this.showHidden, this.changedRev ?? 0, this.held?.address, this.held?.rank, this.asleepKey, namesKey,
+      collapsed, byPriority, this.showHidden, this.changedRev ?? 0, this.held?.address, this.held?.rank, this.asleepKey, namesKey, this.closedKey, closedSig,
       sig(ags, a => [a.address, a.status, a.pinned, a.focused, a.pane, a.tab, a.space, a.space_name, a.title, a.seq, a.program?.key].join("\u0001")),
       sig(all, k => [k.address, k.parent, k.state, k.status, k.name, k.title, k.labels?.where, k.program?.key, k.program?.agent].join("\u0001")),
       sig(ps, p => [p.pane, p.tab, p.terminal, p.focused, p.name, p.title, p.program?.key].join("\u0001")),
@@ -2184,6 +2470,32 @@ export default class Agents extends View {
     const withPane = new Set(ps.map((p) => p.terminal).filter(Boolean));
     const hidden = [...live.values()].filter((k) => (k.program?.agent || this.asleep.has(k.address)) && !withPane.has(k.address) && !(k.parent && live.has(k.parent)));
     const shownHidden = this.showHidden ? hidden : [];
+    // Agents whose terminal ended. One with no closed parent is a row in the
+    // space it was in, at its old tab's place; its closed sub-agents sit under it.
+    const closedAll = this.closed ?? [];
+    const closedSet = new Set(closedAll.map((c) => c.key));
+    const closedKids = new Map();
+    for (const c of closedAll) {
+      if (!c.parent_key || !closedSet.has(c.parent_key)) continue;
+      if (!closedKids.has(c.parent_key)) closedKids.set(c.parent_key, []);
+      closedKids.get(c.parent_key).push(c);
+    }
+    const closedRoots = closedAll.filter((c) => !closedSet.has(c.parent_key));
+    const closedTree = (key, lead = [], depth = 0) => {
+      const mine = depth > 32 ? [] : closedKids.get(key) ?? [];
+      return mine.flatMap((c, i) => {
+        const last = i === mine.length - 1;
+        return [{ c, lines: [...lead, last ? "\u2514" : "\u251c"] }, ...closedTree(c.key, [...lead, last ? "" : "\u2502"], depth + 1)];
+      });
+    };
+    const local = sp.filter((s) => !s.machine);
+    const closedPlace = (c) => {
+      const p = closedPlaceHint(c, places);
+      const byName = (c.place ?? "").split(" / ")[0].trim();
+      const s = local.find((x) => x.id === p?.space) ?? local.find((x) => x.id === c.space) ?? (byName ? local.find((x) => x.name === byName) : null) ?? null;
+      return { c, space: s, index: s && p?.space === s.id && Number.isFinite(p.index) ? p.index : Infinity };
+    };
+    const closedPlaced = closedRoots.map(closedPlace);
     const tabById = new Map(sp.flatMap((s) => s.tabs.map((tb) => [tb.id, tb])));
     const spaceByTab = new Map(sp.flatMap((s) => s.tabs.map((tb) => [tb.id, s])));
     const panesOf = new Map();
@@ -2293,6 +2605,7 @@ export default class Agents extends View {
       if (topSleep.length || plain.length || shownHidden.length) {
         groups.push({ id: "terminals", label: "Terminals", status: null, members: [], sleepers: topSleep, tabs: plain, hidden: shownHidden });
       }
+      if (closedPlaced.length) groups.push({ id: "closed", label: "Closed", status: null, members: [], closed: closedPlaced });
     } else {
       // Every space has a header, an empty one too. Hidden agents go under
       // the space they were last in, or under "No space".
@@ -2314,9 +2627,16 @@ export default class Agents extends View {
         if (!hiddenIn.has(s.id)) hiddenIn.set(s.id, []);
         hiddenIn.get(s.id).push(k);
       }
+      const closedIn = new Map();
+      const closedHomeless = [];
+      for (const e of closedPlaced) {
+        if (!e.space) { closedHomeless.push(e); continue; }
+        if (!closedIn.has(e.space.id)) closedIn.set(e.space.id, []);
+        closedIn.get(e.space.id).push(e);
+      }
       const spaceGroup = (s) => ({
         id: `sp-${s.id}`, label: s.name, space: s.id, info: s, status: null,
-        members: bySpace.get(s.id) ?? [], sleepers: sleepBySpace.get(s.id) ?? [], tabs: plainOf(s), hidden: hiddenIn.get(s.id) ?? [],
+        members: bySpace.get(s.id) ?? [], sleepers: sleepBySpace.get(s.id) ?? [], tabs: plainOf(s), hidden: hiddenIn.get(s.id) ?? [], closed: closedIn.get(s.id) ?? [],
         onlySubs: s.tabs.some((tb) => nestedTabs.has(tb.id)),
         onlyPinned: pinnedSpaces.has(s.id),
       });
@@ -2325,11 +2645,11 @@ export default class Agents extends View {
       const body = ms.length > 1
         ? ms.flatMap((m, i) => [{ id: `machine-${m.name ?? "local"}`, machine: m, first: i === 0 }, ...sp.filter((s) => (s.machine ?? null) === m.name).map(spaceGroup)])
         : sp.map(spaceGroup);
-      groups = [...groups, ...body, ...(homeless.length ? [{ id: "elsewhere", label: "No space", status: null, members: [], hidden: homeless }] : [])];
+      groups = [...groups, ...body, ...(homeless.length || closedHomeless.length ? [{ id: "elsewhere", label: "No space", status: null, members: [], hidden: homeless, closed: closedHomeless }] : [])];
     }
 
     this.modelKey = key;
-    this.cached = { list, order, listed, paneOf, treeOf, labelOf, detail, groups, hidden, headed: groups.some((g) => g.machine) };
+    this.cached = { list, order, listed, paneOf, treeOf, closedTree, labelOf, detail, groups, hidden, headed: groups.some((g) => g.machine) };
     return this.cached;
   }
 
@@ -2452,6 +2772,7 @@ export default class Agents extends View {
     const data = { ags: agents(), all: terminals(), ps: panes(), sp: spaces() };
     const all = data.all;
     this.noteAsleep(all, data.ps, cx);
+    this.noteClosed(all, data.ps, data.sp, cx);
     const liveSet = new Set(all.filter((k) => k.state === "live").map((k) => k.address));
     // An agent that ended is no longer selected.
     for (const address of this.selected) if (!liveSet.has(address)) this.selected.delete(address);
@@ -2739,7 +3060,7 @@ export default class Agents extends View {
     const header = (g) => {
       const open = !this.folded.has(g.id);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
-      const total = g.members.length + (g.sleepers?.length ?? 0) + (g.tabs?.length ?? 0) + (g.hidden?.length ?? 0);
+      const total = g.members.length + (g.sleepers?.length ?? 0) + (g.tabs?.length ?? 0) + (g.hidden?.length ?? 0) + (g.closed?.length ?? 0);
       const dropHere = VIEW_PRESS?.mode === "list" && Boolean(g.space) && VIEW_PRESS.over?.kind === "space" && VIEW_PRESS.over.space === g.space;
       return h_flex()
         .id(g.id)
@@ -2821,6 +3142,11 @@ export default class Agents extends View {
         ...(g.hidden ?? []).map((k) => ({ at: Infinity, rows: () => [
           this.hiddenRow(t, k, byPriority, data.sp, now, m.treeOf(k.address)),
           ...kidsOf(k.address),
+        ] })),
+        // A closed agent goes just before the tab that took its old place.
+        ...(g.closed ?? []).map(({ c, index }) => ({ at: index - 0.5, rows: () => [
+          this.closedRow(t, c, { where: byPriority ? (c.place ?? "").split(" / ")[0].trim() || null : null, subs: m.closedTree(c.key) }),
+          ...(this.folded.has(c.key) ? [] : m.closedTree(c.key).map(({ c: k, lines }) => this.closedRow(t, k, { lines }))),
         ] })),
       ];
       // The priority view orders by urgency; a space orders by its tabs.

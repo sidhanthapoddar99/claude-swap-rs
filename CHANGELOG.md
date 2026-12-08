@@ -3,6 +3,76 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.12.0
+
+### Analytics
+
+- The Analytics page is two blocks. On top, one table of accounts, its
+  first row "Overview" for every account together. It is as tall as the
+  accounts need, up to about 40% of the page, never fewer than four
+  accounts, and scrolls with ↑↓. Under it, the tabs show the row picked:
+  Summary, % usage, Tokens, Spaces and Activity.
+- The account table has no per-agent groups: the agent is a dot and a
+  column. It drops the last-four-cycles column, the pace sentence and the
+  footnote; the column groups say whose numbers are whose.
+- The table says "weekly cycle" only when every cycle is a week. When they
+  differ, each row names its own, such as month for a Codex Free account.
+- Tokens, Spaces and Activity show only the picked account's use on this
+  computer. Summary adds an account's limits, and a 30-day split by
+  account or by model.
+- The Resets tab is now **% usage**, a chart of an account's percent used
+  over time. The line is drawn in braille, green under 50%, yellow to 80%
+  and red from 80%, with a soft fill under it, the percent at the right
+  and the dates under it. Each reset is a straight drop with a mark that
+  says how it came: planned, early, or restored, when the vendor gave usage
+  back within the cycle. Where readings stop for long enough to see at
+  the zoom, the line stops too, and faint grey dots bridge the gap; a
+  shorter gap, such as a night on the 4-week view, is drawn through. A
+  dotted line in the pace's colour runs from now to the reset, toward
+  where the pace lands, or says "used up" or "runs out". ←→ move a
+  crosshair that reads the time, the percent, the cycle and its restores
+  so far; Home and End jump to the ends. `r` picks 1, 4 or 12 weeks, or
+  every reading.
+- Under the chart, the account's cycles: a short bar of how full each got,
+  its peak, what it gained, how it ended (↺ counts restores), this
+  computer's tokens and value, the value per point gained, and the model
+  that took most of its tokens. Gained adds up every rise, so restores can
+  take a cycle past 100%; with readings missing it is the least it was.
+- For Overview, % usage puts every account on one time axis: a sparkline
+  of its percent, where it is now, a cycle's average at its end and its
+  gain, and how many resets of each kind the range holds. A click on a row
+  picks the account.
+- The account table's cycle bar is now the same short bar of `⁝` as the
+  cycles under the % usage chart. The share bars of Summary and Spaces,
+  and the Limits card, keep their long `━` bars.
+- The projection at the reset is marked `~` and waits until enough of the
+  cycle has passed. A stale or expired reading shows "stale" with no
+  percentage or countdown. This computer's tokens and value count requests
+  between the cycle's own boundaries, not whole days.
+- Claude Code usage is matched to its account for the whole conversation
+  whenever cswap's herdr saves saw it running on that account, and split
+  between accounts when it was switched. Conversations cswap never saw
+  stay "account unknown"; they cannot be matched afterwards. Antigravity
+  conversations are matched the same way.
+- On Linux, every background usage sample also notes which account each
+  running agent uses, so agents started outside herdr, or ones that end
+  between herdr saves, are matched too. Only agents cswap launched are
+  counted, and only when their account and conversation can be read.
+- Gemini Neon, Hydrogen, Flash 3.8 and Flash 3.6 use the base model price
+  for documented thinking levels. Steps whose log names no model stay unpriced.
+- Partly unpriced totals show the priced part as a floor, such as
+  `$26,804+`, and name the unpriced models.
+- Fixes: a monthly limit's tokens counted requests from before its reset;
+  idle accounts showed resets that never happened; the 90-day range was 91
+  days; the Codex login in the home folder could be taken for a managed
+  account.
+
+### herdr
+
+- An agent whose terminal ends (Ctrl+C, `/exit`, a tab closed by mistake) stays in the sidebar as a closed row in its place, with its sub-agents. A click reopens it in its conversation; ✕ forgets it. New commands: `cswap herdr closed` and `cswap herdr reopen`.
+- The pane header's side peek, center peek and full page change that view only. Before, each click pinned the agent to that mode, so it ignored Settings › Look from then on. Pins are now set only in an agent's Open as menu, which gains **Default** (follow the setting). Every earlier pin is cleared.
+- `cswap herdr install` reports the layout's real version. It said 1.10.0 in 1.11.0.
+
 ## 1.11.0
 
 ### Analytics
