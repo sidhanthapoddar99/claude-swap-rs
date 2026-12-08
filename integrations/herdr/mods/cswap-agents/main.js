@@ -382,6 +382,7 @@ export default class Agents extends View {
     this.wakingAgent = new Map();
     this.placeQueue = [];
     this.placing = false;
+    this.justDraggedAt = 0;
     this.knownNames = new Map();
     this.syncingNames = false;
     this.sidebarWidthReady = false;
@@ -535,6 +536,7 @@ export default class Agents extends View {
   // `extra`: more props for the menu, such as `asleep` for a sleeping agent.
   openAgentMenu(address, cx, extra = null) {
     cx.stop_propagation();
+    viewDragEnd();
     if (this.selected.size > 1 && this.selected.has(address)) {
       openOverlay({ mod: "cswap-agents", kind: "popup", width: 264, height: 173, props: { agentAddress: address, group: [...this.selected] } });
       return;
@@ -1397,6 +1399,116 @@ export default class Agents extends View {
       else if (job.peek === "side") this.requestSidePeek(job.terminal, cx);
       return;
     }
+    if (job.kind === "moveTab") {
+      const ps = panes();
+      const sp = spaces();
+      const all = terminals();
+      const fromSp = sp.find((s) => s.id === job.fromSpace);
+      const targetSp = sp.find((s) => s.id === job.targetSpace);
+      if (!fromSp || !targetSp) return;
+      const tab = fromSp.tabs.find((tb) => tb.id === job.fromTab);
+      if (!tab) return;
+      if ((fromSp.machine ?? null) !== (targetSp.machine ?? null)) {
+        notify({ title: `Cannot move ${job.terminal} across machines`, body: "Agents can only move between spaces on the same machine.", level: "warning", timeout: 5000 });
+        return;
+      }
+      if (fromSp.id === targetSp.id) {
+        const fromIdx = fromSp.tabs.findIndex((tb) => tb.id === job.fromTab);
+        if (fromIdx < 0) return;
+        let rawGap = 0;
+        if (job.edge !== "first" && job.targetTab) {
+          const tIdx = fromSp.tabs.findIndex((tb) => tb.id === job.targetTab);
+          if (tIdx < 0) return;
+          rawGap = job.edge === "bottom" ? tIdx + 1 : tIdx;
+        }
+        const finalZero = fromIdx < rawGap ? rawGap - 1 : rawGap;
+        if (finalZero === fromIdx) return;
+        run("tab.move", { id: job.fromTab, index: finalZero + 1 });
+        return;
+      }
+      // Across spaces on the same machine.
+      const tabPanes = ps.filter((p) => p.tab === job.fromTab);
+      if (tabPanes.length > 1) {
+        notify({ title: "Move a split's agents one at a time", body: "Split tabs can be reordered within a space, not moved whole to another space.", level: "warning", timeout: 5000 });
+        return;
+      }
+      const own = tabPanes[0];
+      if (!own?.terminal) return;
+      if (onlyPane(own, ps, sp)) {
+        notify({ title: `${own.terminal} stays in ${fromSp.name}`, body: "It is the only pane in this space; moving it out would close the space.", level: "info", timeout: 5000 });
+        return;
+      }
+      let rawGap = 0;
+      if (job.edge !== "first" && job.targetTab) {
+        const tIdx = targetSp.tabs.findIndex((tb) => tb.id === job.targetTab);
+        rawGap = tIdx < 0 ? targetSp.tabs.length : (job.edge === "bottom" ? tIdx + 1 : tIdx);
+      }
+      const targetIndex = rawGap + 1;
+      const wasFocused = Boolean(own.focused || focused()?.pane === own.pane || focused()?.terminal === own.terminal);
+      const activeSpace = sp.find((s) => s.active);
+      const prevSpace = activeSpace?.id ?? null;
+      const prevTab = activeSpace?.tabs.find((tb) => tb.active)?.id ?? null;
+      const rememberedTabName = tab.named && tab.name?.trim() && tab.name.trim() !== own.program?.name ? tab.name.trim() : null;
+      const finalName = rememberedTabName || shownNameOf(own.terminal, ps, sp, all);
+      if (finalName) rememberName(own.terminal, finalName);
+      if ((shared(VIEWS)?.arranged ?? []).some((e) => e.placed === own.terminal)) {
+        saveViews((v) => { v.arranged = v.arranged.filter((e) => e.placed !== own.terminal); });
+      }
+      closeSideIf(own.terminal);
+      const wasTop = !isSubTerm(own.terminal, all);
+      run("terminal.park", { terminal: own.terminal });
+      const parked = await waitUntil(cx, () => !panes().some((p) => p.terminal === own.terminal), PLACE_TIMEOUT);
+      if (!parked) {
+        notify({ title: `${own.terminal} was not moved`, body: "herdr did not detach the pane in time.", level: "warning" });
+        return;
+      }
+      const liveTargetSp = spaces().find((s) => s.id === targetSp.id);
+      if (!liveTargetSp) {
+        if (wasTop) { try { await hc(["keep", own.terminal]); } catch {} }
+        notify({ title: `${own.terminal} was not moved`, body: `${targetSp.name} is gone. The agent is still running.`, level: "warning" });
+        return;
+      }
+      if (!liveTargetSp.active) {
+        run("space.select", { id: targetSp.id });
+        const selected = await waitUntil(cx, () => Boolean(spaces().find((s) => s.id === targetSp.id)?.active), PLACE_TIMEOUT);
+        if (!selected) {
+          if (wasTop) { try { await hc(["keep", own.terminal]); } catch {} }
+          notify({ title: `${own.terminal} was not moved`, body: `Could not switch to ${targetSp.name}. The agent is still running.`, level: "warning" });
+          return;
+        }
+      }
+      run("terminal.keep", { terminal: own.terminal, place: "tab" });
+      const kept = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === own.terminal)), PLACE_TIMEOUT);
+      if (!kept) {
+        if (wasTop) { try { await hc(["keep", own.terminal]); } catch {} }
+        notify({ title: `${own.terminal} was not moved`, body: `herdr did not create a tab in ${targetSp.name} in time. The agent is still running.`, level: "warning" });
+        return;
+      }
+      const created = panes().find((p) => p.terminal === own.terminal);
+      if (created && finalName) {
+        run("tab.rename", { id: created.tab, name: finalName });
+        await waitUntil(cx, () => spaces().flatMap((s) => s.tabs).find((tb) => tb.id === created.tab)?.name === finalName, 2000);
+      }
+      if (created) {
+        const afterSp = spaces().find((s) => s.id === targetSp.id);
+        const curIdx = afterSp ? afterSp.tabs.findIndex((tb) => tb.id === created.tab) : -1;
+        const clamped = afterSp ? Math.max(1, Math.min(targetIndex, afterSp.tabs.length)) : 1;
+        if (curIdx !== -1 && curIdx + 1 !== clamped) {
+          run("tab.move", { id: created.tab, index: clamped });
+          await waitUntil(cx, () => spaces().find((s) => s.id === targetSp.id)?.tabs[clamped - 1]?.id === created.tab, 2000);
+        }
+      }
+      if (wasFocused) {
+        if (created) run("pane.focus", { pane: created.pane });
+      } else if (prevSpace && prevSpace !== targetSp.id && spaces().some((s) => s.id === prevSpace)) {
+        run("space.select", { id: prevSpace });
+        await waitUntil(cx, () => Boolean(spaces().find((s) => s.id === prevSpace)?.active), 2000);
+        if (prevTab && prevTab !== job.fromTab && spaces().find((s) => s.id === prevSpace)?.tabs.some((tb) => tb.id === prevTab)) {
+          run("tab.select", { id: prevTab });
+        }
+      }
+      return;
+    }
     if (job.kind === "tab") {
       const ps = panes();
       const sp = spaces();
@@ -1723,7 +1835,7 @@ export default class Agents extends View {
   // wakes it and shows it; a right-click opens the agent menu with Wake in
   // it. `lines`: a sub-agent's tree lines, for a sub-agent row. `label`: its
   // tab's name. `where`: its space, in views with no space header.
-  sleepRow(t, k, { lines = null, label = null, where = null } = {}) {
+  sleepRow(t, k, { lines = null, label = null, where = null, dragMeta = null, sp = null } = {}) {
     const address = k.address;
     const sub = Boolean(lines);
     const prog = this.sleeperProgram(this.lsAsleep?.get(address)?.agent ?? this.wakingAgent?.get(address));
@@ -1732,20 +1844,36 @@ export default class Agents extends View {
     const waking = this.waking.has(address);
     const at = this.asleep.get(address);
     const slept = at ? duration(Date.now() - at * 1000) : "";
+    const listDragging = VIEW_PRESS?.mode === "list";
+    const overEdge = listDragging && !sub && VIEW_PRESS.over?.kind === "row" && VIEW_PRESS.over.address === address ? VIEW_PRESS.over.edge : null;
     return h_flex()
       .id(`asleep-${address}`)
+      .relative()
       .when(sub, el => el.pl(39).pr(8).h(26).gap(0).text_size(12.5))
       .when(!sub, el => el.px(8).h(30).gap(9))
       .flex_none()
       .rounded(8)
       .items_center()
-      .opacity(waking ? 0.85 : 0.5)
-      .cursor_pointer()
+      .opacity(listDragging && VIEW_PRESS.address === address ? 0.35 : waking ? 0.85 : 0.5)
+      .when(!listDragging, (el) => el.cursor_pointer())
       .hover((s) => s.bg(t.hover).opacity(0.85))
       .tooltip(waking ? "Waking up…" : `Asleep${slept ? ` for ${slept}` : ""}. Click to wake it in its conversation.`)
-      .on_click((e, cx) => { viewDragEnd(); if (!(e?.modifiers?.control || e?.modifiers?.platform)) this.wake(address, cx); })
-      .on_mouse_down("left", (e) => viewPress(address, e))
-      .on_mouse_down("right", (_e, cx) => { viewDragEnd(); this.openAgentMenu(address, cx, { asleep: true }); })
+      .when(Boolean(overEdge), (el) => el.child(
+        div().absolute().left(8).right(8).h(2).bg(t.accent)
+          .when(overEdge === "top", (l) => l.top(0))
+          .when(overEdge === "bottom", (l) => l.bottom(0))))
+      .on_mouse_move((e, cx) => {
+        if (VIEW_PRESS?.mode !== "list") return;
+        if (!sub && dragMeta?.listEnabled && dragMeta.tab) {
+          const edge = e.local_position.y < (e.bounds?.height ?? 30) / 2 ? "top" : "bottom";
+          setListTarget({ kind: "row", address, tab: dragMeta.tab, space: dragMeta.space, machine: dragMeta.machine, edge }, sp ?? spaces(), cx);
+        } else {
+          setListTarget(null, sp ?? spaces(), cx);
+        }
+      })
+      .on_click((e, cx) => { viewDragEnd(cx); if (Date.now() - this.justDraggedAt < 200) return; if (!(e?.modifiers?.control || e?.modifiers?.platform)) this.wake(address, cx); })
+      .on_mouse_down("left", (e) => viewPress(address, e, dragMeta))
+      .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(address, cx, { asleep: true }); })
       .when(sub, el => el.children(lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6)))))
@@ -1797,7 +1925,8 @@ export default class Agents extends View {
       .when(on, (el) => el.bg(t.selected))
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .on_click(() => { if (!space.active) run("space.select", { id: space.id }); run("tab.select", { id: tab.id }); })
+      .on_mouse_move((_e, cx) => { if (VIEW_PRESS?.mode === "list") setListTarget(null, null, cx); })
+      .on_click(() => { if (Date.now() - this.justDraggedAt < 200) return; if (!space.active) run("space.select", { id: space.id }); run("tab.select", { id: tab.id }); })
       .on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
         openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: tab.id, space: space.id } } });
@@ -1829,12 +1958,13 @@ export default class Agents extends View {
       .items_center()
       .gap(9)
       .when(picked, (el) => el.bg(t.selected))
-      .cursor_pointer()
+      .when(VIEW_PRESS?.mode !== "list", (el) => el.cursor_pointer())
       .hover((s) => s.bg(t.hover))
       .when(this.showAccounts && Boolean(when), (el) => el.tooltip(`${st || "running"} for ${duration(now - when)}`))
-      .on_click((e, cx) => { viewDragEnd(); if (!this.pick(k.address, e, cx)) this.peek(k.address, cx); })
-      .on_mouse_down("left", (e) => viewPress(k.address, e))
-      .on_mouse_down("right", (_e, cx) => { viewDragEnd(); this.openAgentMenu(k.address, cx); })
+      .on_mouse_move((_e, cx) => { if (VIEW_PRESS?.mode === "list") setListTarget(null, null, cx); })
+      .on_click((e, cx) => { viewDragEnd(cx); if (Date.now() - this.justDraggedAt < 200) return; if (!this.pick(k.address, e, cx)) this.peek(k.address, cx); })
+      .on_mouse_down("left", (e) => viewPress(k.address, e, { listEnabled: !named && !this.showAccounts }))
+      .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .child(pic ?? div().size(16).flex_none())
       .child(h_flex().flex_1().min_w(0).gap(5).items_center()
         .child(div().min_w(0).max_w(secondary ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
@@ -1848,8 +1978,8 @@ export default class Agents extends View {
         : this.statusCell(t, st, picked));
   }
 
-  subRow(t, s, shown, compact) {
-    if (this.asleep.has(s.t.address)) return this.sleepRow(t, s.t, { lines: s.lines });
+  subRow(t, s, shown, compact, dragMeta = null) {
+    if (this.asleep.has(s.t.address)) return this.sleepRow(t, s.t, { lines: s.lines, dragMeta });
     const k = s.t;
     const st = kidStatus(k, this.listed);
     const pic = icon(k.program, 14, t.foreground);
@@ -1868,15 +1998,18 @@ export default class Agents extends View {
       .when(on, (el) => el.bg(t.raised))
       .when(picked, (el) => el.bg(t.selected))
       .hover((s) => s.bg(t.hover))
+      // Sub-agent rows are never list-reorder drop targets.
+      .on_mouse_move((_e, cx) => { if (VIEW_PRESS?.mode === "list") setListTarget(null, null, cx); })
       // One with a pane of its own (opened as a tab, or beside a pane) is shown there; one without opens by its view mode.
       .on_click((e, cx) => {
-        viewDragEnd();
+        viewDragEnd(cx);
+        if (Date.now() - this.justDraggedAt < 200) return;
         if (this.pick(k.address, e, cx)) return;
         const pane = this.paneOf?.get(k.address);
         pane ? run("pane.focus", { pane }) : this.peek(k.address, cx);
       })
-      .on_mouse_down("left", (e) => viewPress(k.address, e))
-      .on_mouse_down("right", (_e, cx) => { viewDragEnd(); this.openAgentMenu(k.address, cx); })
+      .on_mouse_down("left", (e) => viewPress(k.address, e, dragMeta))
+      .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
@@ -2112,8 +2245,36 @@ export default class Agents extends View {
     });
   }
 
+  // Complete or cancel a list reorder/cross-space move on left mouse-up.
+  finishListDrag(e, cx) {
+    const press = VIEW_PRESS;
+    VIEW_PRESS = null;
+    if (!press || press.mode !== "list") return;
+    this.justDraggedAt = Date.now();
+    const b = e?.bounds;
+    const inside = !b || !(b.width > 0 && b.height > 0)
+      || (e.position.x >= b.x && e.position.x <= b.x + b.width && e.position.y >= b.y && e.position.y <= b.y + b.height);
+    if (inside && press.over) {
+      this.enqueuePlace({
+        id: nextId(shared(PLACE)),
+        kind: "moveTab",
+        terminal: press.address,
+        fromTab: press.tab,
+        fromSpace: press.space,
+        targetSpace: press.over.space,
+        targetTab: press.over.tab ?? null,
+        edge: press.over.edge,
+      }, cx);
+    } else if (inside && press.rejected === "split") {
+      notify({ title: "Move a split's agents one at a time", body: "Split tabs can be reordered within a space, not moved whole to another space.", level: "warning", timeout: 5000 });
+    } else if (inside && press.rejected === "machine") {
+      notify({ title: `Cannot move ${press.address} across machines`, body: "Agents can only move between spaces on the same machine.", level: "warning", timeout: 5000 });
+    }
+    cx.notify();
+  }
+
   // A space with nothing to list: it says so, and a click opens a shell tab there.
-  emptyRow(t, g) {
+  emptyRow(t, g, sp) {
     const s = g.info;
     const subs = g.onlySubs;
     const pinned = !subs && g.onlyPinned;
@@ -2133,10 +2294,17 @@ export default class Agents extends View {
       .items_center()
       .text_size(12)
       .text_color(t.dim)
-      .cursor_pointer()
+      .when(VIEW_PRESS?.mode !== "list", (el) => el.cursor_pointer())
       .hover((el) => el.bg(t.hover).text_color(t.foreground))
       .tooltip(tip)
-      .on_click(() => (subs || pinned) ? run("space.select", { id: s.id }) : run("tab.new", { space: s.id }))
+      .on_mouse_move((_e, cx) => {
+        if (VIEW_PRESS?.mode !== "list") return;
+        setListTarget({ kind: "space", space: s.id, machine: s.machine ?? null, edge: "first" }, sp, cx);
+      })
+      .on_click(() => {
+        if (Date.now() - this.justDraggedAt < 200) return;
+        (subs || pinned) ? run("space.select", { id: s.id }) : run("tab.new", { space: s.id });
+      })
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
 
@@ -2272,11 +2440,28 @@ export default class Agents extends View {
     if (orderKey !== this.orderKey) { this.orderKey = orderKey; setAgentOrder(m.order); }
     this.takeGoto(m, collapsed, data.sp, cx);
 
+    const listReorderOn = !byPriority && !this.showAccounts && !collapsed;
+    const spaceByTabNow = new Map(data.sp.flatMap((s) => s.tabs.map((tb) => [tb.id, s])));
+    const spaceByIdNow = new Map(data.sp.map((s) => [s.id, s]));
+    const subDragMeta = (addr) => {
+      const p = data.ps.find((x) => x.terminal === addr);
+      const spObj = p ? spaceByTabNow.get(p.tab) : null;
+      return {
+        tab: p?.tab ?? null,
+        space: spObj?.id ?? null,
+        machine: spObj ? (spObj.machine ?? null) : termMachine(addr),
+        paneCount: p ? (panesByTab.get(p.tab)?.length ?? 0) : 0,
+        sub: true,
+        pinned: false,
+        listEnabled: listReorderOn,
+      };
+    };
+
     const withKids = (a, i) => {
       const subs = collapsed ? [] : m.treeOf(a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address)))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
@@ -2354,8 +2539,21 @@ export default class Agents extends View {
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
       const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const rowMachine = spaceByIdNow.get(a.space)?.machine ?? termMachine(a.address);
+      const rowDragMeta = {
+        tab: a.tab,
+        space: a.space,
+        machine: rowMachine,
+        paneCount: panesByTab.get(a.tab)?.length ?? 1,
+        sub: false,
+        pinned: Boolean(isPinned),
+        listEnabled: listReorderOn && !isPinned,
+      };
+      const listDragging = VIEW_PRESS?.mode === "list";
+      const overEdge = listDragging && !isPinned && VIEW_PRESS.over?.kind === "row" && VIEW_PRESS.over.address === a.address ? VIEW_PRESS.over.edge : null;
       return h_flex()
         .id(`ag-${a.address}`)
+        .relative()
         .px(8)
         .h(30)
         .flex_none()
@@ -2363,8 +2561,13 @@ export default class Agents extends View {
         .items_center()
         .gap(9)
         .when(a.focused || picked, (el) => el.bg(t.selected))
-        .cursor_pointer()
+        .when(listDragging && VIEW_PRESS.address === a.address, (el) => el.opacity(0.5))
+        .when(!listDragging, (el) => el.cursor_pointer())
         .hover((s) => s.bg(t.hover))
+        .when(Boolean(overEdge), (el) => el.child(
+          div().absolute().left(8).right(8).h(2).bg(t.accent)
+            .when(overEdge === "top", (l) => l.top(0))
+            .when(overEdge === "bottom", (l) => l.bottom(0))))
         // In the accounts view the time gives way to the account; it stays in the tooltip.
         .when(this.showAccounts && Boolean(when), (el) => el.tooltip(`${a.status} for ${duration(now - when)}`))
         .on_hover((on, cx) => {
@@ -2372,9 +2575,18 @@ export default class Agents extends View {
           else if (this.hovered === a.address) this.hovered = null;
           cx.notify();
         })
-        .on_click((e, cx) => { viewDragEnd(); if (!this.pick(a.address, e, cx)) run("pane.focus", { pane: a.pane }); })
-        .on_mouse_down("left", (e) => viewPress(a.address, e))
-        .on_mouse_down("right", (_e, cx) => { viewDragEnd(); this.openAgentMenu(a.address, cx); })
+        .on_mouse_move((e, cx) => {
+          if (VIEW_PRESS?.mode !== "list") return;
+          if (listReorderOn && !isPinned) {
+            const edge = e.local_position.y < (e.bounds?.height ?? 30) / 2 ? "top" : "bottom";
+            setListTarget({ kind: "row", address: a.address, tab: a.tab, space: a.space, machine: rowMachine, edge }, data.sp, cx);
+          } else {
+            setListTarget(null, data.sp, cx);
+          }
+        })
+        .on_click((e, cx) => { viewDragEnd(cx); if (Date.now() - this.justDraggedAt < 200) return; if (!this.pick(a.address, e, cx)) run("pane.focus", { pane: a.pane }); })
+        .on_mouse_down("left", (e) => viewPress(a.address, e, rowDragMeta))
+        .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(a.address, cx); })
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -2408,8 +2620,10 @@ export default class Agents extends View {
       const open = !this.folded.has(g.id);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
       const total = g.members.length + (g.sleepers?.length ?? 0) + (g.tabs?.length ?? 0) + (g.hidden?.length ?? 0);
+      const dropHere = VIEW_PRESS?.mode === "list" && Boolean(g.space) && VIEW_PRESS.over?.kind === "space" && VIEW_PRESS.over.space === g.space;
       return h_flex()
         .id(g.id)
+        .relative()
         .px(8)
         .pt(8)
         .h(30)
@@ -2418,15 +2632,25 @@ export default class Agents extends View {
         .items_center()
         .text_size(11)
         .font_medium()
-        .cursor_pointer()
+        .when(VIEW_PRESS?.mode !== "list", (el) => el.cursor_pointer())
         .hover((s) => s.text_color(t.foreground))
+        .when(dropHere, (el) => el.child(div().absolute().left(8).right(8).bottom(0).h(2).bg(t.accent)))
+        .on_mouse_move((_e, cx) => {
+          if (VIEW_PRESS?.mode !== "list") return;
+          if (listReorderOn && g.space && g.info) {
+            setListTarget({ kind: "space", space: g.space, machine: g.info.machine ?? null, edge: "first" }, data.sp, cx);
+          } else {
+            setListTarget(null, data.sp, cx);
+          }
+        })
         .on_click((_e, cx) => {
+          if (Date.now() - this.justDraggedAt < 200) return;
           open ? this.folded.add(g.id) : this.folded.delete(g.id);
           cx.notify();
         })
         // A space's header: herdr's space menu on a right-click (rename, worktrees, close).
         .when(Boolean(g.info), (el) => el
-          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openSpaceMenu(g.space); }))
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); viewDragEnd(cx); openSpaceMenu(g.space); }))
         .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(total))))
         .child(div().flex_1())
@@ -2437,6 +2661,7 @@ export default class Agents extends View {
           .tooltip(`New tab in ${g.label}`)
           .on_click((_e, cx) => {
             cx.stop_propagation();
+            viewDragEnd(cx);
             openOverlay({ mod: "cswap-new-menu", kind: "popup", width: 300, height: 512, props: { space: g.space } });
           })
           .child("+")))
@@ -2450,25 +2675,44 @@ export default class Agents extends View {
       const items = [
         ...g.members.flatMap(withKids),
         ...(g.sleepers ?? []).flatMap((e) => [
-          this.sleepRow(t, e.k, { label: e.label, where: byPriority ? e.space.name : null }),
-          ...m.treeOf(e.k.address).map((s) => this.subRow(t, s, shown, byPriority)),
+          this.sleepRow(t, e.k, {
+            label: e.label,
+            where: byPriority ? e.space.name : null,
+            sp: data.sp,
+            dragMeta: {
+              tab: e.tab.id,
+              space: e.space.id,
+              machine: e.space.machine ?? null,
+              paneCount: panesByTab.get(e.tab.id)?.length ?? 1,
+              sub: false,
+              pinned: false,
+              listEnabled: listReorderOn,
+            },
+          }),
+          ...m.treeOf(e.k.address).map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address))),
         ]),
         ...(g.tabs ?? []).map((p) => this.tabRow(t, p, byPriority)),
         ...(g.hidden ?? []).flatMap((k) => [
           this.hiddenRow(t, k, byPriority, data.sp, now),
-          ...m.treeOf(k.address).map((s) => this.subRow(t, s, shown, byPriority)),
+          ...m.treeOf(k.address).map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address))),
         ]),
       ];
-      return items.length || !g.info ? items : [this.emptyRow(t, g)];
+      return items.length || !g.info ? items : [this.emptyRow(t, g, data.sp)];
     };
     // One box per group (header and rows), so the Spaces popup can bring a whole space into view.
     const rows = collapsed
       ? list.flatMap(withKids)
-      : m.groups.map((g) => g.machine ? machineHead(t, g.machine, g.first)
+      : m.groups.map((g) => g.machine
+        ? v_flex().id(`wrap-${g.id}`).flex_none().on_mouse_move((_e, cx) => { if (VIEW_PRESS?.mode === "list") setListTarget(null, data.sp, cx); }).child(machineHead(t, g.machine, g.first))
         : v_flex().id(`group-${g.id}`).flex_none().children([header(g), ...(this.folded.has(g.id) ? [] : body(g))]));
+
+    const noDropCursor = VIEW_PRESS?.mode === "list" && (!VIEW_PRESS.canList || Boolean(VIEW_PRESS.rejected));
+    const grabCursor = VIEW_PRESS?.mode === "list" && !noDropCursor;
 
     return v_flex()
       .id("ag-root")
+      .when(noDropCursor, (el) => el.cursor_no_drop())
+      .when(grabCursor, (el) => el.cursor_grabbing())
       .on_size_change((_size, cx) => {
         if (!this.sidebarWidthReady) return;
         const px = Math.round(find(layout(), "sidebar")?.size?.px ?? 0);
@@ -2478,9 +2722,10 @@ export default class Agents extends View {
           if (Math.round(Number(shared("sidebar.width")) || 0) !== px) setShared("sidebar.width", px);
         });
       })
-      .on_window_mouse_move((e) => viewDragMove(e))
-      .on_window_mouse_up("left", () => viewDragEnd())
-      .on_mouse_down("right", () => viewDragEnd())
+      .on_key_down((e, cx) => { if (e.key === "escape" && VIEW_PRESS) { viewDragEnd(cx); cx.stop_propagation(); } })
+      .on_window_mouse_move((e, cx) => viewDragMove(e, cx))
+      .on_window_mouse_up("left", (e, cx) => this.finishListDrag(e, cx))
+      .on_mouse_down("right", (_e, cx) => viewDragEnd(cx))
       .size_full()
       .min_h(0)
       .bg(t.chrome)
@@ -2488,6 +2733,7 @@ export default class Agents extends View {
       .when(!collapsed, (el) =>
         el.child(
           h_flex()
+            .on_mouse_move((_e, cx) => { if (VIEW_PRESS?.mode === "list") setListTarget(null, null, cx); })
             .px(16)
             .h(41)
             .pt(14)
@@ -2565,33 +2811,117 @@ export default class Agents extends View {
   }
 }
 
-// ---- cswap views (drag to split) -------------------------------------------
+// ---- cswap views (drag to reorder / move between spaces / split pane) ------
 
-// A left press on a row, until it turns into a drag or ends.
+// A left press on a row, until it turns into a list drag, a pane drag, or ends.
 let VIEW_PRESS = null;
-// How far the pointer moves (window px) before a press can become a drag.
+// Distance (window px) before a press enters list-reorder or pane-drop drag.
+const LIST_DRAG = 8;
 const VIEW_DRAG = 12;
 
-function viewPress(address, e) {
+function viewPress(address, e, meta = null) {
   if (e?.modifiers?.control || e?.modifiers?.platform) { VIEW_PRESS = null; return; }
-  VIEW_PRESS = { address, x: e.position.x, y: e.position.y, open: false };
+  const listEnabled = Boolean(meta?.listEnabled);
+  const tab = meta?.tab ?? null;
+  const paneCount = meta?.paneCount ?? 0;
+  const sub = Boolean(meta?.sub);
+  VIEW_PRESS = {
+    address,
+    x: e.position.x,
+    y: e.position.y,
+    tab,
+    space: meta?.space ?? null,
+    machine: meta?.machine ?? null,
+    paneCount,
+    sub,
+    pinned: Boolean(meta?.pinned),
+    listEnabled,
+    // Only a row with its own tab (and if sub-agent, alone in it) can reorder as a tab.
+    canList: Boolean(listEnabled && tab && (!sub || paneCount === 1)),
+    mode: "pending",
+    open: false,
+    over: null,
+    rejected: null,
+  };
 }
 
-// A drag starts only after VIEW_DRAG px while the left button is still held
-// AND only once the pointer has left the agents list horizontally.
-function viewDragMove(e) {
+function sameListOver(a, b) {
+  return a?.kind === b?.kind && a?.address === b?.address && a?.tab === b?.tab && a?.space === b?.space && a?.edge === b?.edge;
+}
+
+function setListTarget(target, sp, cx) {
+  const press = VIEW_PRESS;
+  if (!press || press.mode !== "list") return;
+  let nextOver = null;
+  let nextRej = null;
+  if (!press.canList) {
+    nextRej = "nosub";
+  } else if (target) {
+    if ((target.machine ?? null) !== (press.machine ?? null)) {
+      nextRej = "machine";
+    } else if (press.paneCount > 1 && target.space !== press.space) {
+      nextRej = "split";
+    } else if (target.kind === "row" && target.tab === press.tab) {
+      nextOver = null;
+    } else {
+      let noop = false;
+      if (target.space === press.space && sp) {
+        const s = sp.find((x) => x.id === target.space);
+        const fromIdx = s ? s.tabs.findIndex((tb) => tb.id === press.tab) : -1;
+        let rawGap = 0;
+        if (target.edge !== "first" && target.tab) {
+          const tIdx = s ? s.tabs.findIndex((tb) => tb.id === target.tab) : -1;
+          rawGap = tIdx >= 0 ? (target.edge === "bottom" ? tIdx + 1 : tIdx) : -1;
+        }
+        if (fromIdx >= 0 && rawGap >= 0) {
+          const finalZero = fromIdx < rawGap ? rawGap - 1 : rawGap;
+          if (finalZero === fromIdx) noop = true;
+        }
+      }
+      if (!noop) nextOver = target;
+    }
+  }
+  if (sameListOver(press.over, nextOver) && press.rejected === nextRej) return;
+  press.over = nextOver;
+  press.rejected = nextRej;
+  if (cx) cx.notify();
+}
+
+// One gesture, two outcomes: inside the agents list reorders/moves between
+// spaces; leaving the list horizontally after VIEW_DRAG px opens cswap-drop.
+function viewDragMove(e, cx) {
   const press = VIEW_PRESS;
   if (!press) return;
-  if (e.pressed_button !== "left") { VIEW_PRESS = null; return; }
+  if (e.pressed_button !== "left") { viewDragEnd(cx); return; }
   if (press.open) return;
-  if (Math.hypot(e.position.x - press.x, e.position.y - press.y) < VIEW_DRAG) return;
+  const dist = Math.hypot(e.position.x - press.x, e.position.y - press.y);
   const b = e.bounds;
-  if (!b || !(b.width > 0) || !(b.height > 0)) return;
-  if (e.position.x >= b.x && e.position.x <= b.x + b.width) return;
-  press.open = true;
-  openOverlay({ mod: "cswap-pane", kind: "window", frame: "none", key: "cswap-drop", at: { x: 0, y: 0 }, width: 1, height: 1, props: { drop: press.address } });
+  const hasBounds = Boolean(b && b.width > 0 && b.height > 0);
+  const insideX = hasBounds && e.position.x >= b.x && e.position.x <= b.x + b.width;
+  if (!insideX) {
+    if (dist < VIEW_DRAG || !hasBounds) return;
+    const wasList = press.mode === "list";
+    press.mode = "pane";
+    press.over = null;
+    press.rejected = null;
+    press.open = true;
+    if (wasList && cx) cx.notify();
+    openOverlay({ mod: "cswap-pane", kind: "window", frame: "none", key: "cswap-drop", at: { x: 0, y: 0 }, width: 1, height: 1, props: { drop: press.address } });
+    return;
+  }
+  const insideY = hasBounds && e.position.y >= b.y && e.position.y <= b.y + b.height;
+  if (!insideY) {
+    if (press.over || press.rejected) { press.over = null; press.rejected = null; if (cx) cx.notify(); }
+    return;
+  }
+  if (press.mode === "pending" && press.listEnabled && dist >= LIST_DRAG) {
+    press.mode = "list";
+    if (cx) cx.notify();
+  }
 }
 
-function viewDragEnd() {
+function viewDragEnd(cx = null) {
+  const hadVisual = Boolean(VIEW_PRESS && VIEW_PRESS.mode === "list");
   VIEW_PRESS = null;
+  if (hadVisual && cx) cx.notify();
 }

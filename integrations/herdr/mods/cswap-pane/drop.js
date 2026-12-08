@@ -77,6 +77,7 @@ export function renderDrop(view, t) {
     .size_full()
     .relative()
     .cursor_grabbing()
+    .on_key_down((e, cx) => { if (e.key === "escape") { close(view); cx.stop_propagation(); } })
     .on_window_mouse_move((e, cx) => moved(view, e, cx))
     .on_window_mouse_up("left", (e) => released(view, e))
     .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); close(view); })
