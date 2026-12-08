@@ -2,9 +2,10 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, terminals, hc, exec, home, openOverlay, closeOverlay, notify, nextCommand } from "herdr";
 
-// The sidebar's chrome with one more row in the footer: cswap, which opens
-// the cswap dashboard in a terminal over the window. Closing it ends the
-// dashboard, so nothing keeps fetching usage in the background.
+// The sidebar's chrome with two more rows in the footer: cswap, which opens
+// the cswap dashboard in a terminal over the window, and Spaces, which asks
+// the agents list for its Spaces popup. Closing the dashboard ends it, so
+// nothing keeps fetching usage in the background.
 const DASHBOARD = "cswap-dashboard";
 
 // cswap by name, then where its installers put it: the app's PATH may lack them.
@@ -55,10 +56,17 @@ export default class WorkspaceChrome extends View {
     // Which agent runs where is written down for `cswap herdr restore`.
     // cswap is asked every minute and writes when a save is due: the time
     // between saves is its own setting.
+    // While the window is not on screen the agents still run and change, so
+    // saving goes on, but cswap is asked every 10 minutes instead of every one.
     this.checkSave(cx, false);
-    cx.timer.every(60000, (cx) => this.checkSave(cx, false));
+    this.hiddenMinutes = 0;
+    cx.timer.every(60000, (cx) => {
+      if (window()?.visible === false && ++this.hiddenMinutes % 10) return;
+      if (window()?.visible !== false) this.hiddenMinutes = 0;
+      this.checkSave(cx, false);
+    });
     this.checkPath(cx);
-    cx.timer.every(600000, (cx) => this.checkPath(cx));
+    this.startPathTimer(cx);
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
@@ -66,6 +74,16 @@ export default class WorkspaceChrome extends View {
         else if (command === "restore") this.openRestore();
         cx.notify();
       }
+    });
+  }
+  // The PATH check every ten minutes, stopped while the window is not on
+  // screen. render starts it again, and checks at once if one was missed.
+  startPathTimer(cx) {
+    if (this.pathTimer || window()?.visible === false) return;
+    if (this.pathMissed) { this.pathMissed = false; this.checkPath(cx); }
+    this.pathTimer = cx.timer.every(600000, (cx) => {
+      if (window()?.visible === false) { this.pathTimer?.cancel(); this.pathTimer = null; this.pathMissed = true; return; }
+      this.checkPath(cx);
     });
   }
   async cswap(args, timeout = 30000) {
@@ -281,7 +299,9 @@ export default class WorkspaceChrome extends View {
       try {
         let terminal = terminals().find(t => t.name === DASHBOARD && t.state === "live")?.address;
         if (!terminal) {
-          const bin = await cswapPath();
+          // Found once, as the save and PATH checks find it.
+          this.bin ??= await cswapPath();
+          const bin = this.bin;
           if (!bin) throw new Error("cswap is not installed");
           const r = await hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", DASHBOARD, "--cwd", home(), "--", bin, "dashboard", "usage"]);
           if (r.code !== 0) throw new Error(r.stderr || "could not start cswap");
@@ -319,12 +339,13 @@ export default class WorkspaceChrome extends View {
     return div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(label);
   }
-  render() {
+  render(cx) {
     const t = theme();
     if (props()?.dashboard) return this.dashboardBar(t);
     if (props()?.restore) return this.restoreDialog(t);
     const collapsed = narrow();
     if (props()?.footer) {
+      this.startPathTimer(cx);
       const row = (id, icon, label, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(8)
         .when(collapsed, el => el.relative().w(32).px(0).justify_center().tooltip(label))
         .text_color(dim ? t.dim : t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
@@ -338,6 +359,8 @@ export default class WorkspaceChrome extends View {
         .child(row("settings", "settings", "Settings", false, () => run("app.settings"))
           .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))
         .child(row("cswap", "cswap", "cswap", false, (_e, cx) => this.openDashboard(cx)))
+        // Every space, by machine; the agents list draws the popup and jumps to the one picked.
+        .child(row("spaces", "layers", "Spaces", false, () => run("cswap-agents.spaces")))
         .child(row("machine", "plus", "Add machine", true, () => run("mod.open", { name: "machine-add" }))));
     }
     return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)

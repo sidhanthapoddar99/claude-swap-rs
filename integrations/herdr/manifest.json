@@ -9,6 +9,7 @@
     "mods/cswap-agents/eye.svg",
     "mods/cswap-agents/main.js",
     "mods/cswap-agents/mod.json",
+    "mods/cswap-agents/spaces.js",
     "mods/cswap-chrome/cswap.svg",
     "mods/cswap-chrome/main.js",
     "mods/cswap-chrome/mod.json",
