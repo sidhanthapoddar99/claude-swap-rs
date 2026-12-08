@@ -329,6 +329,86 @@ fn page(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
 }
 
+/// The Analytics page's keys: the tabs, the tab's own keys, a fresh read.
+fn analytics_chips(app: &App, tab: pages::analytics::Tab, chips: &mut Vec<Chip<'static>>) {
+    use pages::analytics::{GroupBy, Range, Tab};
+    let next = |i: usize, n: usize| (i + 1) % n;
+    chips.push(Chip {
+        key: "⇥",
+        label: "tab",
+        action: Action::AnalyticsTab(tab.step(1).index()),
+    });
+    if let Some(k) = app.selected_key() {
+        chips.push(Chip {
+            key: "⏎",
+            label: "actions",
+            action: Action::AccountMenu(k),
+        });
+    }
+    match tab {
+        Tab::Overview => {}
+        Tab::Resets => chips.push(Chip {
+            key: "↑↓",
+            label: "account",
+            action: Action::AnalyticsTab(tab.index()),
+        }),
+        Tab::Tokens => {
+            chips.push(Chip {
+                key: "←→",
+                label: "day",
+                action: Action::AnalyticsTab(tab.index()),
+            });
+            let state = &app.analytics;
+            chips.push(Chip {
+                key: "r",
+                label: "range",
+                action: Action::AnalyticsRange(next(
+                    Range::ALL
+                        .iter()
+                        .position(|r| *r == state.range)
+                        .unwrap_or(0),
+                    Range::ALL.len(),
+                )),
+            });
+            chips.push(Chip {
+                key: "g",
+                label: "group",
+                action: Action::AnalyticsGroup(next(
+                    GroupBy::ALL
+                        .iter()
+                        .position(|g| *g == state.group)
+                        .unwrap_or(0),
+                    GroupBy::ALL.len(),
+                )),
+            });
+        }
+        Tab::Spaces => {
+            chips.push(Chip {
+                key: "r",
+                label: "range",
+                action: Action::AnalyticsRange(next(
+                    Range::ALL
+                        .iter()
+                        .position(|r| *r == app.analytics.range)
+                        .unwrap_or(0),
+                    Range::ALL.len(),
+                )),
+            });
+            chips.push(Chip {
+                key: "↑↓",
+                label: "folders",
+                action: Action::AnalyticsTab(tab.index()),
+            });
+        }
+        Tab::Activity => {}
+    }
+    chips.push(Chip {
+        key: "R",
+        label: "read logs",
+        action: Action::AnalyticsReload,
+    });
+}
+
 fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let t = &app.theme;
     let [status, keys] =
@@ -354,10 +434,12 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
 
     let mut chips: Vec<Chip> = Vec::new();
     let key = app.selected_key();
-    let on_account = matches!(
-        app.page,
-        Page::Overview | Page::Usage | Page::Accounts | Page::Analytics
-    );
+    let on_account = matches!(app.page, Page::Overview | Page::Usage | Page::Accounts);
+    // The Analytics tabs that show an account offer its actions too.
+    let analytics = (app.page == Page::Analytics).then_some(app.analytics.tab);
+    if let (Some(tab), Focus::Main) = (analytics, app.focus) {
+        analytics_chips(app, tab, &mut chips);
+    }
     if app.focus == Focus::Nav {
         chips.push(Chip {
             key: "↑↓",
@@ -562,11 +644,14 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         label: "add account",
         action: Action::AddAccount,
     });
-    chips.push(Chip {
-        key: "r",
-        label: "refresh",
-        action: Action::RefreshAll,
-    });
+    // On the tabs with a range, `r` changes the range.
+    if !analytics.is_some_and(|t| t.has_range() && app.focus == Focus::Main) {
+        chips.push(Chip {
+            key: "r",
+            label: "refresh",
+            action: Action::RefreshAll,
+        });
+    }
     // Help and quit keep their place at the right edge; the page's own keys
     // take what is left, most important first.
     let fixed = [

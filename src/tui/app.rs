@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,6 @@ use super::theme::Theme;
 use super::widgets::Hits;
 use crate::harness::{launch, Harness, Local};
 use crate::health::{self, Check};
-use crate::history::{self, Sample};
 use crate::model::{Grant, Source};
 use crate::sessions::{self, Live};
 use crate::store::{Account, Cycle, HarnessSettings, Registry, Settings};
@@ -90,7 +89,7 @@ impl Page {
             Page::Resets => "what resets when, and the resets you hold · view only",
             Page::Sync => "what each account shares with the agent's own config dir",
             Page::Instructions => "one instruction file that every agent reads · view only",
-            Page::Analytics => "how fast each account burns through its week",
+            Page::Analytics => "how much of each week went, and what this computer got from it",
             Page::Health => "checks for the problems that are otherwise silent",
             Page::Integrations => {
                 "cswap inside other programs · fetched from GitHub when you install one"
@@ -179,6 +178,18 @@ pub enum Action {
     InstructionsDo(InstrOp),
     DoRepair(String),
     SettingsTab(usize),
+    /// Show one of the Analytics page's tabs.
+    AnalyticsTab(usize),
+    /// Pick the Tokens and Spaces tabs' range, by its place in the list.
+    AnalyticsRange(usize),
+    /// Pick how the Tokens chart splits each day.
+    AnalyticsGroup(usize),
+    /// Pick a bar of the Tokens chart, counted back from the newest.
+    AnalyticsPick(usize),
+    /// Show another account on the Resets tab of Analytics.
+    AnalyticsAccount(usize),
+    /// Read the agents' logs and the samples again.
+    AnalyticsReload,
     OpenSettingsPicker(usize),
     PermissionChoice(pages::settings::Id, Option<&'static str>),
     /// -1 and +1 step a value; 0 activates the row (toggle or edit).
@@ -369,10 +380,13 @@ pub enum Msg {
     },
     /// The answer to a check asked for in Settings: a newer version, or none.
     UpdateChecked(Result<Option<String>, String>),
+    UsageService(Result<crate::usage::service::Status, String>),
     /// How installing the herdr layout went.
     Integrated(Result<crate::integration::Installed, String>),
     /// Each agent's `--version`, or `None` when it does not answer.
     Versions(HashMap<Harness, Option<String>>),
+    /// What the Analytics page read on its thread.
+    Analytics(Box<pages::analytics::data::Data>),
 }
 
 /// Where the check for a newer cswap asked for in Settings stands.
@@ -457,6 +471,9 @@ pub struct App {
     /// many it shows at once. The draw step sets it.
     pub doc_view: (usize, usize),
     pub settings_tab: usize,
+    pub usage_service: Option<Result<crate::usage::service::Status, String>>,
+    pub usage_service_busy: bool,
+    usage_service_exe: Option<PathBuf>,
     /// Where the herdr integration stands, read when its page is opened.
     pub integration: crate::integration::State,
     /// An install is running on its thread.
@@ -477,7 +494,8 @@ pub struct App {
 
     pub busy: HashSet<String>,
     pub sync_reports: HashMap<String, Report>,
-    pub history: HashMap<String, Vec<Sample>>,
+    /// The Analytics page: its tab, its choices and the last load.
+    pub analytics: pages::analytics::State,
 
     pub suspend: Option<Suspend>,
     pub exit: Option<Exit>,
@@ -519,6 +537,19 @@ fn end_of_day(date: NaiveDate) -> DateTime<Utc> {
         .unwrap_or_else(|| naive.and_utc())
 }
 
+pub(super) fn run_usage_service(
+    exe: &Path,
+    action: crate::usage::service::Action,
+) -> Result<crate::usage::service::Status> {
+    let output = std::process::Command::new(exe)
+        .args(["usage", "service", action.word(), "--json"])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
 impl App {
     pub fn new(tx: Sender<Msg>) -> Result<App> {
         let settings = Settings::load()?;
@@ -540,6 +571,11 @@ impl App {
             help_view: (0, 0),
             doc_view: (0, 0),
             settings_tab: 0,
+            usage_service: None,
+            usage_service_busy: false,
+            // Keep the installed path while the dashboard is open. On Linux
+            // current_exe() follows the old inode after an in-place update.
+            usage_service_exe: std::env::current_exe().ok(),
             update: UpdateCheck::default(),
             integration: crate::integration::State::NotInstalled,
             installing: false,
@@ -551,7 +587,7 @@ impl App {
             hits: Hits::default(),
             busy: HashSet::new(),
             sync_reports: HashMap::new(),
-            history: HashMap::new(),
+            analytics: pages::analytics::State::default(),
             suspend: None,
             exit: None,
             quit: false,
@@ -566,7 +602,6 @@ impl App {
         let mut reg = Registry::load()?;
         for acc in reg.accounts.iter_mut() {
             let _ = refresh::refresh_local(acc);
-            history::prune(&acc.key(), app.settings.history_days);
         }
         // Every agent the skill is linked for reads this cswap's text.
         let _ = crate::skill::refresh_copy();
@@ -656,17 +691,37 @@ impl App {
         self.last_scan = Instant::now();
     }
 
-    fn load_history(&mut self) {
-        self.history = self
-            .reg
-            .accounts
-            .iter()
-            .map(|a| {
-                let key = a.key();
-                let samples = history::for_snapshot(&key, a.snapshot());
-                (key, samples)
-            })
-            .collect();
+    /// Read what the Analytics page shows, on a thread: the agents' logs
+    /// can take seconds. The page keeps showing the last load meanwhile.
+    /// How long the main loop may sleep: a second when nothing runs, a
+    /// tenth while a fetch or a read of the logs is under way, so the spinner
+    /// turns and the result shows as soon as it lands.
+    pub fn poll_ms(&self) -> u64 {
+        if self.busy.is_empty() && !self.analytics.loading {
+            1000
+        } else {
+            100
+        }
+    }
+
+    pub fn load_analytics(&mut self) {
+        if self.analytics.loading {
+            return;
+        }
+        self.analytics.loading = true;
+        // Tests share one HOME per sandbox, so they read where they stand.
+        if cfg!(test) {
+            let data = pages::analytics::data::load(Utc::now());
+            self.on_msg(Msg::Analytics(Box::new(data)));
+            return;
+        }
+        let tx = self.tx.clone();
+        self.workers.retain(|w| !w.is_finished());
+        self.workers.push(std::thread::spawn(move || {
+            let _ = tx.send(Msg::Analytics(Box::new(
+                pages::analytics::data::load_caught(Utc::now()),
+            )));
+        }));
     }
 
     /// Compare every cswap account's links against its native dir and record
@@ -747,7 +802,11 @@ impl App {
     /// The account the current page's selection points at.
     pub fn selected_key(&self) -> Option<String> {
         match self.page {
-            Page::Overview | Page::Usage | Page::Accounts | Page::Analytics => {
+            Page::Overview | Page::Usage | Page::Accounts => {
+                self.account_keys().get(self.row()).cloned()
+            }
+            // Only the tabs that show one account act on it.
+            Page::Analytics if self.analytics.tab.has_account() => {
                 self.account_keys().get(self.row()).cloned()
             }
             Page::Sync => self.sync_keys().get(self.row()).cloned(),
@@ -785,6 +844,30 @@ impl App {
         self.say(Tone::Bad, format!("{e:#}"));
     }
 
+    pub fn ask_usage_service(&mut self, action: crate::usage::service::Action) {
+        if self.usage_service_busy || cfg!(test) {
+            return;
+        }
+        let Some(exe) = self.usage_service_exe.clone() else {
+            self.say(Tone::Warn, "Cannot find the cswap executable.");
+            return;
+        };
+        let tx = self.tx.clone();
+        self.usage_service_busy = true;
+        self.workers.retain(|w| !w.is_finished());
+        self.workers.push(std::thread::spawn(move || {
+            let result = run_usage_service(&exe, action);
+            let _ = tx.send(Msg::UsageService(result.map_err(|e| format!("{e:#}"))));
+        }));
+    }
+
+    fn read_usage_service(&mut self) {
+        use pages::settings::{tab, Tab};
+        if self.page == Page::Settings && tab(self.settings_tab) == Tab::General {
+            self.ask_usage_service(crate::usage::service::Action::Status);
+        }
+    }
+
     // ------------------------------------------------------------ refreshes
 
     /// Fetch one account on its own thread. `scheduled` marks the dashboard's
@@ -798,7 +881,12 @@ impl App {
         let settings = scheduled.then(|| self.settings.clone());
         self.workers.retain(|w| !w.is_finished());
         let worker = std::thread::spawn(move || {
-            let error = refresh::fetch(&key, settings.as_ref()).err();
+            let error = refresh::fetch(
+                &key,
+                settings.as_ref().map(refresh::Schedule::Dashboard),
+                crate::usage::samples::SampleSource::Dashboard,
+            )
+            .err();
             let _ = tx.send(Msg::Refreshed { key, error });
         });
         self.workers.push(worker);
@@ -855,9 +943,12 @@ impl App {
             return;
         }
         let on_open = self.settings.refresh_on_open;
-        let due = refresh::round(&self.all.accounts, &self.settings, Utc::now(), |a| {
-            self.busy.contains(&a.key()) || (a.meta.refresh.last_attempt.is_none() && !on_open)
-        });
+        let due = refresh::round(
+            &self.all.accounts,
+            refresh::Schedule::Dashboard(&self.settings),
+            Utc::now(),
+            |a| self.busy.contains(&a.key()) || (a.meta.refresh.last_attempt.is_none() && !on_open),
+        );
         for key in due {
             self.spawn_refresh(&key, true);
         }
@@ -865,11 +956,29 @@ impl App {
 
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
+            Msg::UsageService(result) => {
+                self.usage_service_busy = false;
+                if let Err(error) = &result {
+                    self.say(
+                        Tone::Warn,
+                        error
+                            .lines()
+                            .next()
+                            .unwrap_or("Usage service command failed."),
+                    );
+                    if matches!(self.usage_service, Some(Ok(_))) {
+                        return;
+                    }
+                }
+                self.usage_service = Some(result);
+            }
             Msg::Refreshed { key, error } => {
                 self.busy.remove(&key);
                 self.reload();
-                if self.page == Page::Analytics {
-                    self.load_history();
+                // A fetch adds a sample and may show a reset: the Overview
+                // and Resets tabs read them once the last fetch is in.
+                if self.page == Page::Analytics && self.busy.is_empty() {
+                    self.load_analytics();
                 }
                 if let Some(e) = error {
                     // Only speak up for a failure the user asked about; the
@@ -913,6 +1022,10 @@ impl App {
                 }
             }
             Msg::Versions(found) => self.versions = found,
+            Msg::Analytics(data) => {
+                self.analytics.loading = false;
+                self.analytics.data = Some(*data);
+            }
             Msg::UpdateChecked(found) => {
                 let have = crate::update::CURRENT;
                 match found {
@@ -1126,10 +1239,13 @@ impl App {
         match page {
             Page::Sync => self.check_sync(),
             Page::Instructions => self.load_instructions(),
-            Page::Analytics => self.load_history(),
+            Page::Analytics => self.load_analytics(),
             Page::Health => self.reload(),
             Page::Integrations => self.integration = crate::integration::state(),
-            Page::Settings => self.read_permission_defaults(),
+            Page::Settings => {
+                self.read_permission_defaults();
+                self.read_usage_service();
+            }
             _ => {}
         }
         self.clamp();
@@ -1173,6 +1289,9 @@ impl App {
         }
         if self.modal.is_some() {
             self.modal_key(key);
+            return;
+        }
+        if self.analytics_key(key.code) {
             return;
         }
         let on_settings = self.page == Page::Settings;
@@ -1220,13 +1339,82 @@ impl App {
         }
     }
 
+    /// The Analytics page's own keys, while its content has the focus: Tab
+    /// steps through its tabs, and each tab has a few of its own. The
+    /// number keys still jump to pages. Says whether the key was used.
+    fn analytics_key(&mut self, code: KeyCode) -> bool {
+        use pages::analytics::Tab;
+        if self.page != Page::Analytics || self.focus != Focus::Main {
+            return false;
+        }
+        let tab = self.analytics.tab;
+        match code {
+            KeyCode::Tab | KeyCode::Char(']') | KeyCode::Char('t') => {
+                self.dispatch(Action::AnalyticsTab(tab.step(1).index()))
+            }
+            KeyCode::BackTab | KeyCode::Char('[') | KeyCode::Char('T') => {
+                self.dispatch(Action::AnalyticsTab(tab.step(-1).index()))
+            }
+            KeyCode::Char('R') => self.dispatch(Action::AnalyticsReload),
+            KeyCode::Char('r') if tab.has_range() => {
+                self.analytics.next_range();
+            }
+            KeyCode::Char('g') if tab == Tab::Tokens => {
+                self.analytics.group = self.analytics.group.next();
+            }
+            KeyCode::Left | KeyCode::Char('h') if tab == Tab::Tokens => {
+                self.analytics.move_pick(-1)
+            }
+            KeyCode::Right | KeyCode::Char('l') if tab == Tab::Tokens => {
+                self.analytics.move_pick(1)
+            }
+            KeyCode::Home if tab == Tab::Tokens => self.analytics.move_pick(-1000),
+            KeyCode::End if tab == Tab::Tokens => self.analytics.pick = 0,
+            KeyCode::Up | KeyCode::Char('k') if tab == Tab::Spaces => self.scroll_folders(-1),
+            KeyCode::Down | KeyCode::Char('j') if tab == Tab::Spaces => self.scroll_folders(1),
+            KeyCode::PageUp if tab == Tab::Spaces => self.scroll_folders(-8),
+            KeyCode::PageDown if tab == Tab::Spaces => self.scroll_folders(8),
+            KeyCode::Home if tab == Tab::Spaces => self.analytics.scroll = 0,
+            KeyCode::End if tab == Tab::Spaces => self.scroll_folders(i64::from(u16::MAX)),
+            // On Resets ↑↓ pick the account; the pages keys scroll its cycles.
+            KeyCode::PageUp if tab == Tab::Resets => self.scroll_cycles(-8),
+            KeyCode::PageDown if tab == Tab::Resets => self.scroll_cycles(8),
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if tab == Tab::Resets => {
+                self.analytics.cycles = 0;
+                return false;
+            }
+            // These tabs show no account, so the keys that move through
+            // accounts do nothing there rather than move one out of sight.
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Char('j' | 'k' | 'g' | 'G')
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+                if !tab.has_account() => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn scroll_folders(&mut self, delta: i64) {
+        let len = pages::analytics::folders_len(self) as i64;
+        let s = &mut self.analytics.scroll;
+        *s = (*s as i64 + delta).clamp(0, (len - 1).max(0)) as usize;
+    }
+
+    fn scroll_cycles(&mut self, delta: i64) {
+        let len = pages::analytics::cycles_len(self) as i64;
+        let s = &mut self.analytics.cycles;
+        *s = (*s as i64 + delta).clamp(0, (len - 1).max(0)) as usize;
+    }
+
     /// Keys that mean something only on some pages.
     fn page_key(&mut self, c: char) {
         let key = self.selected_key();
-        let on_account = matches!(
-            self.page,
-            Page::Overview | Page::Usage | Page::Accounts | Page::Analytics
-        );
+        let on_account = matches!(self.page, Page::Overview | Page::Usage | Page::Accounts)
+            || (self.page == Page::Analytics && self.analytics.tab.has_account());
         match (c, key) {
             ('s', _) if self.page == Page::Sync => self.dispatch(Action::SyncAll),
             ('R', Some(k)) if self.page == Page::Sync => self.dispatch(Action::Repair(k)),
@@ -1310,6 +1498,16 @@ impl App {
         };
         if let Some((n, sel)) = list {
             *sel = (*sel as i64 + delta).clamp(0, (n as i64 - 1).max(0)) as usize;
+        } else if self.modal.is_none() && self.page == Page::Analytics {
+            // The wheel scrolls the tab's list; it never moves an account
+            // the tab does not show.
+            use pages::analytics::Tab;
+            match self.analytics.tab {
+                Tab::Spaces => self.scroll_folders(delta),
+                Tab::Resets => self.scroll_cycles(delta),
+                Tab::Overview => self.move_row(delta),
+                Tab::Tokens | Tab::Activity => {}
+            }
         } else if self.modal.is_none() {
             self.move_row(delta);
         }
@@ -1942,12 +2140,42 @@ impl App {
                 }
             }
 
+            // ---- analytics
+            Action::AnalyticsTab(i) => {
+                use pages::analytics::Tab;
+                self.analytics.tab = Tab::ALL[i.min(Tab::ALL.len() - 1)];
+                self.focus = Focus::Main;
+            }
+            Action::AnalyticsRange(i) => {
+                use pages::analytics::Range;
+                let range = Range::ALL[i.min(Range::ALL.len() - 1)];
+                if range != self.analytics.range {
+                    self.analytics.range = range;
+                    self.analytics.pick = 0;
+                    self.analytics.scroll = 0;
+                }
+            }
+            Action::AnalyticsGroup(i) => {
+                use pages::analytics::GroupBy;
+                self.analytics.group = GroupBy::ALL[i.min(GroupBy::ALL.len() - 1)];
+            }
+            Action::AnalyticsPick(back) => {
+                self.analytics.pick = back.min(self.analytics.range.slots() - 1);
+            }
+            Action::AnalyticsAccount(i) => {
+                self.sel[Page::Analytics.index()] = i;
+                self.analytics.cycles = 0;
+                self.clamp();
+            }
+            Action::AnalyticsReload => self.load_analytics(),
+
             // ---- settings
             Action::SettingsTab(i) => {
                 self.settings_tab = i.min(pages::settings::TABS.len() - 1);
                 self.sel[Page::Settings.index()] = 0;
                 self.focus = Focus::Main;
                 self.read_permission_defaults();
+                self.read_usage_service();
             }
             Action::SettingChange(dir) => pages::settings::change(self, dir),
             Action::OpenSettingsPicker(i) => {

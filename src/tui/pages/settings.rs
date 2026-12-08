@@ -52,6 +52,10 @@ pub enum Id {
     RefreshOnOpen,
     AutoSkip,
     HistoryDays,
+    UsageSampleMinutes,
+    UsageNearResetMinutes,
+    UsageNearResetHours,
+    UsageService,
     Clock24h,
     Mouse,
     PaintBackground,
@@ -161,6 +165,18 @@ fn update_text(app: &App) -> String {
     }
 }
 
+fn usage_service_label(app: &App) -> &'static str {
+    match &app.usage_service {
+        _ if app.usage_service_busy => "checking…",
+        Some(Ok(s)) if s.enabled => "on",
+        Some(Ok(s)) if s.installed => "installed · off",
+        Some(Ok(s)) if s.notice.is_some() => "unavailable",
+        Some(Ok(_)) => "off",
+        Some(Err(_)) => "could not check",
+        None => "unknown",
+    }
+}
+
 fn general(app: &App) -> Vec<Row> {
     let s = &app.settings;
     vec![
@@ -184,12 +200,6 @@ fn general(app: &App) -> Vec<Row> {
             "Refresh when opened",
             s.refresh_on_open,
             "Fetch whatever is older than the interval as soon as the dashboard opens.",
-        ),
-        value(
-            Id::HistoryDays,
-            "Keep history for",
-            format!("{} days", s.history_days),
-            "How long usage samples are kept for the Analytics page.",
         ),
         toggle(Id::Clock24h, "24-hour clock", s.clock_24h, "Off shows times as 9:30 pm."),
         toggle(
@@ -216,6 +226,36 @@ fn general(app: &App) -> Vec<Row> {
             "Check for updates now",
             update_text(app),
             "Asks GitHub for the newest release right now and says what it found. Installing it is still `cswap update`.",
+        ),
+        value(
+            Id::HistoryDays,
+            "Keep history for",
+            format!("{} days", s.history_days),
+            "How long quota samples are kept for Analytics.",
+        ).under("Usage", None),
+        value(
+            Id::UsageSampleMinutes,
+            "Sample every",
+            format!("{} min", s.usage_sample_minutes),
+            "How often the background sampler fetches each account.",
+        ),
+        value(
+            Id::UsageNearResetMinutes,
+            "Sample near reset every",
+            format!("{} min", s.usage_near_reset_minutes),
+            "The shorter sampling interval around a weekly reset.",
+        ),
+        value(
+            Id::UsageNearResetHours,
+            "Near reset means within",
+            format!("{} h", s.usage_near_reset_hours),
+            "How far ahead of a weekly reset to start sampling more often.",
+        ),
+        button(
+            Id::UsageService,
+            "Background service",
+            usage_service_label(app).into(),
+            "Enter turns the background sampler on or off.",
         ),
     ]
 }
@@ -489,6 +529,14 @@ fn step(options: &[u64], current: u64, dir: i32) -> u64 {
     }
 }
 
+fn step_or_cycle(options: &[u64], current: u64, dir: i32) -> u64 {
+    if dir == 0 && current >= options[options.len() - 1] {
+        options[0]
+    } else {
+        step(options, current, dir)
+    }
+}
+
 fn ask(app: &mut App, id: Id, title: &str, prompt: &str, current: String, hint: &str) {
     app.modal = Some(Modal::Input {
         title: title.to_string(),
@@ -561,6 +609,27 @@ pub fn change(app: &mut App, dir: i32) {
             s.history_days = step(&[14, 30, 60, 90, 180, 365], s.history_days as u64, dir) as u32
         })
         .map(|_| ()),
+        Id::UsageSampleMinutes => Settings::update(|s| {
+            s.usage_sample_minutes = step_or_cycle(&[15, 30, 60], s.usage_sample_minutes, dir)
+        })
+        .map(|_| ()),
+        Id::UsageNearResetMinutes => Settings::update(|s| {
+            s.usage_near_reset_minutes =
+                step_or_cycle(&[5, 10, 15], s.usage_near_reset_minutes, dir)
+        })
+        .map(|_| ()),
+        Id::UsageNearResetHours => Settings::update(|s| {
+            s.usage_near_reset_hours = step_or_cycle(&[3, 6, 12, 24], s.usage_near_reset_hours, dir)
+        })
+        .map(|_| ()),
+        Id::UsageService => {
+            if dir == 0 {
+                use crate::usage::service::Action;
+                let enabled = matches!(&app.usage_service, Some(Ok(s)) if s.enabled);
+                app.ask_usage_service(if enabled { Action::Off } else { Action::On });
+            }
+            return;
+        }
         Id::RefreshOnOpen => {
             Settings::update(|s| s.refresh_on_open = !s.refresh_on_open).map(|_| ())
         }

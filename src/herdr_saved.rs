@@ -227,18 +227,18 @@ fn asleep_entry(term: &Terminal, held: &Entry) -> Entry {
 }
 
 /// Every agent in a herdr terminal, as it runs now, and every sleeping one.
-fn taken(c: &Ctx) -> Result<Vec<Entry>> {
-    let mut out: Vec<Entry> = herdr::in_terminals(c)
+fn taken(c: &Ctx) -> Result<Vec<(Entry, Option<String>)>> {
+    let mut out: Vec<_> = herdr::in_terminals(c)
         .into_iter()
         .filter_map(|(address, pid, acc)| {
             // A terminal herdr no longer has: the agent is on its way out.
             let term = Terminal::get(&address).ok()?;
-            Some(entry_of(&term, pid, acc))
+            Some(entry_of(&term, pid, acc).map(|entry| (entry, term.where_label)))
         })
         .collect::<Result<_>>()?;
     for (address, _, held) in herdr_sleep::sleepers() {
         if let Ok(term) = Terminal::get(&address) {
-            out.push(asleep_entry(&term, &held));
+            out.push((asleep_entry(&term, &held), term.where_label));
         }
     }
     Ok(out)
@@ -281,11 +281,39 @@ pub fn save(c: &Ctx, auto: bool) -> Result<Saved> {
             wrote,
         });
     }
+    let (terminals, locations): (Vec<_>, Vec<_>) = taken(c)?.into_iter().unzip();
     let snapshot = Snapshot {
         saved_at: now,
-        terminals: taken(c)?,
+        terminals,
     };
     write_snapshot(old.as_ref(), &snapshot, !auto)?;
+    if let Err(error) = crate::usage::spaces::record(
+        &paths::usage_dir(),
+        snapshot
+            .terminals
+            .iter()
+            .zip(locations)
+            .filter_map(|(entry, location)| {
+                let session_id = entry.session.as_ref()?.clone();
+                let (space, tab) = location
+                    .as_deref()
+                    .and_then(|label| label.split_once(" / "))
+                    .map_or((None, None), |(space, tab)| {
+                        (Some(space.to_owned()), Some(tab.to_owned()))
+                    });
+                Some(crate::usage::spaces::Sighting {
+                    agent: entry.agent.clone(),
+                    session_id,
+                    account: entry.account.clone(),
+                    space,
+                    tab,
+                    first_seen: now,
+                    last_seen: now,
+                })
+            }),
+    ) {
+        eprintln!("cswap: could not save usage locations: {error:#}");
+    }
     Ok(Saved {
         snapshot: Some(snapshot),
         wrote,
@@ -318,7 +346,7 @@ fn save_after_restore(done: &[Outcome], how: How) -> Result<()> {
     let now = c.now.timestamp();
     core_started(now)?;
     let old = read_snapshot(&file(false))?;
-    let mut terminals = taken(&c)?;
+    let mut terminals: Vec<_> = taken(&c)?.into_iter().map(|(entry, _)| entry).collect();
     let mut moved: HashMap<String, String> = HashMap::new();
     for o in done {
         if let Did::Run { address } = &o.did {

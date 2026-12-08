@@ -82,6 +82,31 @@ fn keys() -> Vec<Section> {
             ],
         ),
         section(
+            "Keys · Analytics page",
+            &[
+                (
+                    "Tab / Shift-Tab",
+                    "next / previous tab: Overview, Resets, Tokens, Spaces, Activity",
+                ),
+                ("t T  [ ]", "next / previous tab, as in Settings"),
+                (
+                    "↑ ↓",
+                    "Resets: another account · Spaces: scroll the folders",
+                ),
+                (
+                    "PgUp / PgDn",
+                    "Resets: older cycles · Spaces: eight folders at a time",
+                ),
+                ("← →", "Tokens: pick a day (a week over 90 days)"),
+                (
+                    "r",
+                    "Tokens and Spaces: 7, 30 or 90 days, instead of refresh",
+                ),
+                ("g", "Tokens: split by model, account, agent or space"),
+                ("R", "read the agents' logs and the samples again"),
+            ],
+        ),
+        section(
             "Keys · Sync page",
             &[
                 ("s", "sync every account"),
