@@ -33,11 +33,18 @@ function button(t, id, file, tip, action) {
     .child(svg(file).size(14));
 }
 
+function tellingTitle(raw, prog) {
+  const live = (raw ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  if (!live || live === prog?.name) return null;
+  if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
+  return live;
+}
+
 export function renderBar(t) {
   const address = props().peekBar;
   const overlay = props().overlay;
   const k = terminals().find(x => x.address === address);
-  const name = shared("cswap.names")?.[address] || k?.name || k?.program?.name || address;
+  const name = shared("cswap.names")?.[address] || k?.name || tellingTitle(k?.title, k?.program) || k?.program?.name || address;
   const pic = icon(k?.program, 14, t.dim);
   const st = statusOf(address, k);
   const asleep = Boolean(k?.labels?.[ASLEEP]);

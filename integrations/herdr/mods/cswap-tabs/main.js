@@ -60,6 +60,12 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
+    const telling = (raw, prog) => {
+      const live = (raw ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+      if (!live || live === prog?.name) return null;
+      if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
+      return live;
+    };
     const tabName = (c) => {
       const mine = panes().filter(p => p.tab === c.id);
       const program = mine.find(p => p.program?.agent)?.program ?? mine[0]?.program;
@@ -67,6 +73,8 @@ export default class Tabs extends View {
       if (mine.length === 1 && mine[0].terminal) {
         const saved = shared("cswap.names")?.[mine[0].terminal];
         if (saved) return saved;
+        const live = telling(mine[0].title, program);
+        if (live) return live;
       }
       return /^\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
     };

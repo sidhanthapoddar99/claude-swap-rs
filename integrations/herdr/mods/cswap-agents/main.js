@@ -21,6 +21,19 @@ const NAMES = "cswap.names";
 const nameOf = (address) => shared(NAMES)?.[address] || null;
 const isAutoName = (s, prog) => !s || /^\d+$/.test(s) || /^tb\d+$/.test(s) || (prog && s === prog);
 
+function tellingTitle(raw, prog) {
+  const live = clean(raw);
+  if (!live || live === prog?.name) return null;
+  if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
+  return live;
+}
+
+function whereTab(k) {
+  const parts = (k?.labels?.where ?? "").split(" / ");
+  const t = parts.length > 1 ? parts.slice(1).join(" / ").trim() : "";
+  return t && !isAutoName(t, k?.program?.name) ? t : null;
+}
+
 function rememberName(address, name) {
   const cleanName = typeof name === "string" ? name.trim() : "";
   if (!address || !cleanName) return;
@@ -30,7 +43,7 @@ function rememberName(address, name) {
 }
 
 // An agent's current shown name: its tab name when alone in a named tab (or a
-// telling live title), else its saved/pane/terminal name.
+// telling live title), else its saved/pane/terminal name or terminal title.
 function shownNameOf(address, ps = panes(), sp = spaces(), all = terminals()) {
   const saved = nameOf(address);
   const p = ps.find((x) => x.terminal === address);
@@ -44,11 +57,11 @@ function shownNameOf(address, ps = panes(), sp = spaces(), all = terminals()) {
       if (p.name?.trim()) return p.name.trim();
       const shown = title(tab, p);
       if (shown && !isAutoName(shown, p.program?.name)) return shown;
-      return k?.name?.trim() || null;
+      return k?.name?.trim() || tellingTitle(k?.title, k?.program) || whereTab(k) || null;
     }
-    return saved || p.name?.trim() || k?.name?.trim() || null;
+    return saved || p.name?.trim() || tellingTitle(p.title, p.program) || k?.name?.trim() || tellingTitle(k?.title, k?.program) || null;
   }
-  return saved || k?.name?.trim() || null;
+  return saved || k?.name?.trim() || tellingTitle(k?.title, k?.program) || whereTab(k) || null;
 }
 // The space a terminal was last shown in: herdr keeps "space / tab" in its
 // `where` label after its pane is gone. A space on the terminal's own machine wins.
@@ -341,7 +354,7 @@ export default class Agents extends View {
       return;
     }
     if (props()?.sortMenu) return;
-    if (props()?.spacesMenu) { initSpacesMenu(this, cx); return; }
+    if (props()?.spacesMenu) { viewDragEnd(); initSpacesMenu(this, cx); return; }
     this.folded = new Set();
     // The list scrolls to a space the Spaces popup asks for.
     this.scroll = ScrollHandle.new();
@@ -421,24 +434,33 @@ export default class Agents extends View {
   }
 
   openSpaces() {
+    viewDragEnd();
     openOverlay({ mod: "cswap-agents", kind: "popup", width: 280, height: spacesMenuHeight(), props: { spacesMenu: true } });
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
   // finished agent turns done into idle, and looking isn't the agent doing anything.
-  track(list, now) {
+  track(list, now, extra = []) {
     let dirty = false;
+    const seen = new Set();
     for (const a of list) {
+      seen.add(a.address);
       const s = a.status === "done" ? "idle" : a.status;
       if (this.changed[a.address]?.s === s) continue;
       this.changed[a.address] = { s, at: now };
       dirty = true;
     }
+    for (const k of extra) {
+      seen.add(k.address);
+      const raw = k.status === "error" ? "blocked" : k.status === "done" ? "idle" : k.status;
+      if (!raw || this.changed[k.address]?.s === raw) continue;
+      this.changed[k.address] = { s: raw, at: now };
+      dirty = true;
+    }
     if (!dirty) return;
     this.changedRev = (this.changedRev ?? 0) + 1;
     // Gone and old: the list alone is empty right after a start.
-    const listed = new Set(list.map((a) => a.address));
-    for (const [k, c] of Object.entries(this.changed)) if (!listed.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
+    for (const [k, c] of Object.entries(this.changed)) if (!seen.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
     localStorage.setItem("changed", JSON.stringify(this.changed));
   }
 
@@ -1784,13 +1806,20 @@ export default class Agents extends View {
       .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(named ? `${space.name} \u00b7 ${name}` : name));
   }
 
-  // A hidden agent: greyed, under the space it was last in. A click opens it
-  // by its view mode; the agent menu unhides it or shows it beside a pane.
-  hiddenRow(t, k, named, sp) {
+  // A closed-from-view agent: looks like any other off-screen agent row
+  // (normal text, icon, time and status dot — not greyed). A click opens it by
+  // its view mode; the agent menu unhides it or shows it beside a pane.
+  hiddenRow(t, k, named, sp, now) {
     const where = named ? spaceOf(k, sp)?.name : null;
     if (this.asleep.has(k.address)) return this.sleepRow(t, k, { where });
     const pic = icon(k.program, 16, t.foreground);
-    const name = nameOf(k.address) || k.name || k.program?.name || k.address;
+    const name = nameOf(k.address) || k.name || tellingTitle(k.title, k.program) || whereTab(k) || k.program?.name || k.address;
+    const st = kidStatus(k, this.listed);
+    const idle = st === "idle";
+    const picked = this.selected.has(k.address);
+    const when = this.since(k);
+    const primary = named && where ? where : name;
+    const secondary = named && where ? name : null;
     return h_flex()
       .id(`hidden-${k.address}`)
       .px(8)
@@ -1799,17 +1828,24 @@ export default class Agents extends View {
       .rounded(8)
       .items_center()
       .gap(9)
-      .opacity(0.45)
+      .when(picked, (el) => el.bg(t.selected))
       .cursor_pointer()
-      .hover((s) => s.bg(t.hover).opacity(0.8))
-      .tooltip("Hidden: it keeps running. Click to open it.")
+      .hover((s) => s.bg(t.hover))
+      .when(this.showAccounts && Boolean(when), (el) => el.tooltip(`${st || "running"} for ${duration(now - when)}`))
       .on_click((e, cx) => { viewDragEnd(); if (!this.pick(k.address, e, cx)) this.peek(k.address, cx); })
       .on_mouse_down("left", (e) => viewPress(k.address, e))
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(); this.openAgentMenu(k.address, cx); })
       .child(pic ?? div().size(16).flex_none())
-      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(named && where ? `${where} \u00b7 ${name}` : name))
-      .when(this.showAccounts, el => el.child(this.accountLabel(t, k.address)))
-      .child(this.statusCell(t, kidStatus(k, this.listed), this.selected.has(k.address)));
+      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+        .child(div().min_w(0).max_w(secondary ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
+        .when(Boolean(secondary), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${secondary}`)))
+        .when(this.switching.has(k.address), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(this.switching.get(k.address)))))
+      .child(this.showAccounts ? this.accountLabel(t, k.address)
+        : h_flex().w(26).flex_none().items_center().justify_end()
+          .when(!picked && Boolean(when), el => el.child(div().text_size(11).text_color(t.dim).child(duration(now - when)))))
+      .child(this.switching.has(k.address)
+        ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
+        : this.statusCell(t, st, picked));
   }
 
   subRow(t, s, shown, compact) {
@@ -1875,7 +1911,7 @@ export default class Agents extends View {
     const key = [
       collapsed, byPriority, this.showHidden, this.changedRev ?? 0, this.held?.address, this.held?.rank, this.asleepKey, namesKey,
       sig(ags, a => [a.address, a.status, a.pinned, a.focused, a.pane, a.tab, a.space, a.space_name, a.title, a.seq, a.program?.key].join("\u0001")),
-      sig(all, k => [k.address, k.parent, k.state, k.status, k.name, k.labels?.where, k.program?.key, k.program?.agent].join("\u0001")),
+      sig(all, k => [k.address, k.parent, k.state, k.status, k.name, k.title, k.labels?.where, k.program?.key, k.program?.agent].join("\u0001")),
       sig(ps, p => [p.pane, p.tab, p.terminal, p.focused, p.name, p.title, p.program?.key].join("\u0001")),
       sig(sp, s => [s.id, s.name, s.machine, s.active, ...s.tabs.map(tb => `${tb.id}:${tb.name}:${tb.named}:${tb.active}`)].join("\u0001")),
       machines().map(m => `${m.name}:${m.layout}`).join(","),
@@ -1967,16 +2003,15 @@ export default class Agents extends View {
       const saved = namesObj[a.address] || null;
       if (tab && tabPanes.length > 1) {
         const prog = pane?.program?.name || a.program?.name;
-        const liveTitle = clean(pane?.title);
-        const telling = liveTitle && !isAutoName(liveTitle, prog) && !/^[~/]|^[A-Za-z]:\\/.test(liveTitle) && !liveTitle.includes("@") && liveTitle.toLowerCase() !== pane?.program?.key;
-        return [a.address, saved || pane?.name || (telling ? liveTitle : "") || a.title || prog || ""];
+        const liveTitle = tellingTitle(pane?.title, pane?.program ?? a.program);
+        return [a.address, saved || pane?.name || liveTitle || tellingTitle(a.title, a.program) || a.title || prog || ""];
       }
       if (tab) {
         if (tab.named && tab.name?.trim() && tab.name.trim() !== pane?.program?.name) return [a.address, tab.name.trim()];
         if (saved) return [a.address, saved];
         return [a.address, title(tab, pane ?? lead(tab, tabPanes))];
       }
-      return [a.address, saved || a.title || a.program?.name || ""];
+      return [a.address, saved || tellingTitle(a.title, a.program) || a.title || a.program?.name || ""];
     }));
     const detail = new Map(list.map((a) => [a.address, /^\d+$/.test(labelOf.get(a.address)) ? null : labelOf.get(a.address)]));
     const seen = {};
@@ -2161,12 +2196,15 @@ export default class Agents extends View {
         const prev = this.knownNames.get(addr);
         if (tb.named && tb.name?.trim() && tb.name.trim() !== p.program?.name) {
           const tname = tb.name.trim();
-          this.knownNames.set(addr, { name: tname, tab: tb.id });
+          this.knownNames.set(addr, { name: tname, tab: tb.id, named: true });
           if (names?.[addr] && names[addr] !== tname) nameSet.push([addr, tname]);
-        } else if (prev && prev.tab === tb.id && !tb.named) {
+        } else if (prev && prev.tab === tb.id && prev.named && !tb.named) {
           // User explicitly cleared the name on this same tab.
           this.knownNames.delete(addr);
           if (names?.[addr]) nameDrop.push(addr);
+        } else {
+          const liveTitle = tellingTitle(p.title, p.program);
+          if (liveTitle && !names?.[addr]) this.knownNames.set(addr, { name: liveTitle, tab: tb.id, named: false });
         }
       }
     }
@@ -2222,7 +2260,8 @@ export default class Agents extends View {
     }
     const shown = focused()?.agent;
     const now = Date.now();
-    this.track(data.ags, now);
+    const liveHidden = all.filter((k) => k.state === "live" && (k.program?.agent || this.asleep.has(k.address)) && !withPaneNow.has(k.address));
+    this.track(data.ags, now, liveHidden);
     this.hold(data.ags);
     const byPriority = sort.id === "priority";
     const m = this.model(data, collapsed, byPriority);
@@ -2416,7 +2455,7 @@ export default class Agents extends View {
         ]),
         ...(g.tabs ?? []).map((p) => this.tabRow(t, p, byPriority)),
         ...(g.hidden ?? []).flatMap((k) => [
-          this.hiddenRow(t, k, byPriority, data.sp),
+          this.hiddenRow(t, k, byPriority, data.sp, now),
           ...m.treeOf(k.address).map((s) => this.subRow(t, s, shown, byPriority)),
         ]),
       ];

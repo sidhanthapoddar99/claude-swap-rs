@@ -23,6 +23,13 @@ function icon(p, size, color) {
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
 
+function tellingTitle(raw, prog) {
+  const live = (raw ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  if (!live || live === prog?.name) return null;
+  if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
+  return live;
+}
+
 function folder(cwd) {
   if (!cwd) return "";
   const h = home();
@@ -81,7 +88,7 @@ export default class Pane extends View {
   // Hide an agent (awake, asleep or waking): its pane goes and it keeps
   // running. Never parks the last pane of a space.
   hideButton(t, p) {
-    return this.button(t, `ph-x-${p.pane}`, "mods/pane/close.svg", "Hide: it keeps running, greyed in the agents list", false, () => {
+    return this.button(t, `ph-x-${p.pane}`, "mods/pane/close.svg", "Close from view: it keeps running", false, () => {
       if (onlyPane(p)) {
         notify({ title: `${p.terminal} stays in its pane`, body: "It is the only pane in this space; hiding it would close the space.", level: "info", timeout: 5000 });
         return;
@@ -104,7 +111,7 @@ export default class Pane extends View {
     const k = p.terminal ? all.find((x) => x.address === p.terminal) : null;
     const asleep = Boolean(k?.labels?.[ASLEEP]);
     const waking = isWaking(p.terminal);
-    const name = p.name || (p.terminal ? shared("cswap.names")?.[p.terminal] : null) || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
+    const name = p.name || (p.terminal ? shared("cswap.names")?.[p.terminal] : null) || tellingTitle(p.title, p.program) || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;
