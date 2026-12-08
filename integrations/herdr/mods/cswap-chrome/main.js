@@ -1,12 +1,20 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, run, props, window, shared, setShared, updates, layout, terminals, hc, exec, home, openOverlay, closeOverlay, notify, nextCommand } from "herdr";
+import { theme, run, props, window, shared, setShared, updates, layout, terminals, agents, panes, spaces, focused, checking, hc, exec, home, openOverlay, closeOverlay, notify, nextCommand } from "herdr";
 
 // The sidebar's chrome with two more rows in the footer: cswap, which opens
 // the cswap dashboard in a terminal over the window, and Spaces, which asks
 // the agents list for its Spaces popup. Closing the dashboard ends it, so
 // nothing keeps fetching usage in the background.
 const DASHBOARD = "cswap-dashboard";
+
+// cswap's sleep settings, from every save reply: { auto_sleep_minutes,
+// restore_asleep, label }. Kept in shared so the restore dialog reads them too.
+const POLICY = "cswap.sleep.policy";
+// The label a sleeping agent's terminal carries (cswap sets and clears it).
+const ASLEEP = "cswap.asleep";
+// States in which a sub-agent keeps its parent awake.
+const TURN = new Set(["working", "blocked"]);
 
 // cswap by name, then where its installers put it: the app's PATH may lack them.
 async function cswapPath() {
@@ -140,6 +148,7 @@ export default class WorkspaceChrome extends View {
         this.saved = JSON.parse(r.stdout);
         this.saveError = null;
         if (byHand) notify({ title: `Saved ${count(this.saved.agents, "agent")}`, body: "cswap herdr restore brings them back after a stop." });
+        else this.afterSave(cx);
       } catch (error) {
         this.saveError = String(error?.message ?? error).trim().split("\n")[0];
         if (byHand) notify({ title: "Not saved", body: this.saveError, level: "error" });
@@ -147,6 +156,116 @@ export default class WorkspaceChrome extends View {
       this.saving = false;
       cx.notify();
     });
+  }
+  // ------------------------------------------------------------------ sleep
+  // What a save reply asks of the sleep side. After a herdr stop, with
+  // "herdr restores asleep" on, the saved agents come back asleep, once. Otherwise,
+  // with auto-sleep on, agents idle for longer than its timer fall asleep.
+  // Never while `herdr-app check` loads the mod: that runs init for real.
+  afterSave(cx) {
+    const s = this.saved;
+    const p = s?.sleep;
+    if (!p || checking()) return;
+    if (JSON.stringify(shared(POLICY) ?? null) !== JSON.stringify(p)) setShared(POLICY, p);
+    if (s.pending && p.restore_asleep && this.restoreAsleep(cx)) return;
+    if (p.auto_sleep_minutes > 0) this.autoSleep(cx, p.auto_sleep_minutes);
+  }
+  // `cswap herdr restore --asleep`, once per herdr stop: the save being
+  // restored is remembered by its time, so a reload or a failed restore does
+  // not run it again. Then the save is read again, which ends "pending".
+  restoreAsleep(cx) {
+    const key = String(this.saved.saved_at ?? "none");
+    if (localStorage.getItem("restoredAsleep") === key) return false;
+    localStorage.setItem("restoredAsleep", key);
+    cx.spawn(async cx => {
+      try {
+        const r = await this.cswap(["herdr", "restore", "--asleep", "--json"], 600000);
+        if (!r.stdout.trim()) throw new Error(r.stderr.trim() || "cswap did not answer");
+        const done = JSON.parse(r.stdout).terminals ?? [];
+        const back = done.filter(row => row.did === "run" || (row.did === "typed" && row.started)).length;
+        const failed = done.filter(row => row.did === "failed" || (row.did === "typed" && !row.started)).length;
+        if (back || failed) notify({
+          title: failed ? `${count(failed, "agent")} did not come back` : `${count(back, "agent")} back, asleep`,
+          body: failed ? "herdr was stopped. Open Restore in the sidebar to see why." : "herdr was stopped. Each agent is back in its place, asleep. Click its row to wake it.",
+          level: failed ? "warning" : "info",
+        });
+      } catch (error) {
+        notify({ title: "Agents not restored", body: String(error?.message ?? error), level: "error" });
+      }
+      this.checkSave(cx, false);
+    });
+    return true;
+  }
+  // Put to sleep, one at a time, each agent that has been idle or done for
+  // longer than the timer. Each sleep takes 1 to 3 seconds, so the list is
+  // checked again before each one. cswap refuses what it must (a turn,
+  // helpers at work, an unknown conversation); a refusal is skipped quietly
+  // and not tried again until that agent's state changes.
+  autoSleep(cx, minutes) {
+    if (this.autoSleeping) return;
+    const due = this.sleepy(minutes);
+    if (!due.length) return;
+    this.autoSleeping = true;
+    cx.spawn(async cx => {
+      for (const address of due) {
+        if (!this.sleepy(minutes).includes(address)) continue;
+        const stamp = this.idleSince(address);
+        try {
+          const r = await this.cswap(["herdr", "sleep", address, "--json"], 60000);
+          if (r.code !== 0) { this.refused.set(address, stamp); continue; }
+          const done = JSON.parse(r.stdout);
+          if (!done.asleep) notify({ title: `${address} stopped, but did not fall asleep`, body: `Start it by hand: ${done.manual}`, level: "warning" });
+        } catch {
+          // cswap did not start: nothing else will either.
+          break;
+        }
+      }
+      this.autoSleeping = false;
+      cx.notify();
+    });
+  }
+  // The agents due to sleep now, longest idle first. Only agents at the top
+  // (no live parent) on this machine, idle or done, not asleep, not looked
+  // at, and with no sub-agent below them in a turn.
+  sleepy(minutes) {
+    const now = Date.now();
+    const live = new Map(terminals().filter(k => k.state === "live").map(k => [k.address, k]));
+    this.since = new Map(agents().map(a => [a.address, a.since]));
+    // Since when each terminal has been in its state, as seen here: for one
+    // herdr gives no time for.
+    this.stamps ??= new Map();
+    this.refused ??= new Map();
+    for (const [address, k] of live) if (this.stamps.get(address)?.s !== k.status) this.stamps.set(address, { s: k.status, at: now });
+    for (const address of [...this.stamps.keys()]) if (!live.has(address)) { this.stamps.delete(address); this.refused.delete(address); }
+    this.live = live;
+    // Looked at: focused (a pane, a peek or a window with the keyboard), or on screen in the shown tab.
+    const f = focused();
+    const looked = new Set([f?.terminal, f?.agent, f?.shown].filter(Boolean));
+    const tab = spaces().find(s => s.active)?.tabs.find(tb => tb.active)?.id;
+    for (const p of panes()) if (p.terminal && p.tab === tab) looked.add(p.terminal);
+    // Kept awake by a sub-agent in a turn, anywhere below.
+    const kept = new Set();
+    for (const k of live.values()) {
+      if (!TURN.has(k.status)) continue;
+      for (let up = k.parent, n = 0; up && live.has(up) && n < 64; up = live.get(up).parent, n++) kept.add(up);
+    }
+    return [...live.values()]
+      .filter(k => !k.address.includes("/") && !(k.parent && live.has(k.parent)) && k.program?.agent
+        && (k.status === "idle" || k.status === "done") && !k.labels?.[ASLEEP]
+        && !looked.has(k.address) && !kept.has(k.address)
+        && now - this.idleSince(k.address) > minutes * 60000
+        && this.refused.get(k.address) !== this.idleSince(k.address))
+      .sort((x, y) => this.idleSince(x.address) - this.idleSince(y.address))
+      .map(k => k.address);
+  }
+  // When an agent's state last changed: herdr's time when it gives one, else
+  // when this mod first saw that state.
+  idleSince(address) {
+    const at = this.since?.get(address);
+    if (typeof at === "number") return at;
+    const k = this.live?.get(address);
+    if (typeof k?.status_ms === "number") return k.status_ms;
+    return this.stamps?.get(address)?.at ?? Date.now();
   }
   openRestore() {
     openOverlay({ mod: "cswap-chrome", kind: "dialog", modal: true, width: 720, height: 520, props: { restore: true } });
@@ -166,8 +285,9 @@ export default class WorkspaceChrome extends View {
     const note = this.saveError ? this.saveError
       : pending ? "The saved list is from before herdr was stopped. Restore brings the agents back; Save writes down what runs now instead."
       : !s ? ""
-      : s.every_minutes ? `cswap saves every ${s.every_minutes} min, which you can change in its settings.`
-      : "Automatic saving is off in cswap's settings.";
+      : (s.every_minutes ? `cswap saves every ${s.every_minutes} min, which you can change in its settings.`
+        : "Automatic saving is off in cswap's settings.")
+        + (s.sleep?.auto_sleep_minutes > 0 ? ` Agents idle for ${s.sleep.auto_sleep_minutes} min fall asleep.` : "");
     const button = (id, label, action) => div().id(id).flex_none().h(20).px(7).flex().items_center().rounded(5)
       .border_1().border_color(t.border).text_size(11).text_color(t.muted).cursor_pointer()
       .hover(el => el.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
@@ -184,11 +304,21 @@ export default class WorkspaceChrome extends View {
   }
   // ----------------------------------------------------- the restore dialog
   // What a restore would do with every saved agent, from cswap's dry run.
+  // With "back asleep" on (cswap's "herdr restores asleep" setting by default),
+  // every restore here passes --asleep.
   loadPlan(cx) {
     this.loading = true;
     cx.spawn(async cx => {
       try {
-        const r = await this.cswap(["herdr", "restore", "--dry-run", "--json", ...(this.previous ? ["--previous"] : [])]);
+        if (this.asleep == null) {
+          const known = shared(POLICY);
+          if (known) this.asleep = Boolean(known.restore_asleep);
+          else {
+            const p = await this.cswap(["herdr", "sleep-policy", "--json"]);
+            this.asleep = p.code === 0 ? Boolean(JSON.parse(p.stdout).restore_asleep) : false;
+          }
+        }
+        const r = await this.cswap(["herdr", "restore", "--dry-run", "--json", ...this.restoreFlags()]);
         if (r.code !== 0) throw new Error(r.stderr || "cswap could not read the save");
         this.plan = JSON.parse(r.stdout);
         this.planError = null;
@@ -201,13 +331,16 @@ export default class WorkspaceChrome extends View {
     });
     cx.notify();
   }
+  restoreFlags() {
+    return [...(this.previous ? ["--previous"] : []), ...(this.asleep ? ["--asleep"] : [])];
+  }
   // Restore every agent, or the one named. The answer says what became of each.
   restore(cx, only) {
     if (this.working) return;
     this.working = only ?? "all";
     cx.spawn(async cx => {
       try {
-        const args = ["herdr", "restore", ...(only ? [only] : []), "--json", ...(this.previous ? ["--previous"] : [])];
+        const args = ["herdr", "restore", ...(only ? [only] : []), "--json", ...this.restoreFlags()];
         const r = await this.cswap(args, 600000);
         const done = JSON.parse(r.stdout).terminals;
         this.outcome ??= new Map();
@@ -216,7 +349,8 @@ export default class WorkspaceChrome extends View {
         const failed = done.filter(row => row.did === "failed" || (row.did === "typed" && !row.started)).length;
         notify({
           title: failed ? `${count(failed, "agent")} did not start` : back ? `${count(back, "agent")} restored` : "Nothing to restore",
-          body: failed ? "Look at the list: Copy gives the line to start one by hand." : "Each is back in its conversation, idle.",
+          body: failed ? "Look at the list: Copy gives the line to start one by hand."
+            : this.asleep ? "Each is back asleep. Click its row to wake it in its conversation." : "Each is back in its conversation, idle.",
           level: failed ? "error" : "info",
         });
       } catch (error) {
@@ -243,10 +377,11 @@ export default class WorkspaceChrome extends View {
       if (this.working === row.terminal || (this.working === "all" && can(row))) return ["starting\u2026", t.muted];
       if (was?.did === "failed") return [`not started: ${was.why}`, t.accent];
       if (was?.did === "typed" && !was.started) return ["typed, but not seen running yet: look at the terminal", t.accent];
-      if (was?.did === "run") return [`started again as ${was.now}`, t.muted];
-      if (was?.did === "typed") return ["started again in its terminal", t.muted];
-      if (row.did === "typed") return ["its terminal is back at a shell: start it there", t.foreground];
-      if (row.did === "run") return ["its terminal is gone: start a new one", t.foreground];
+      const asleep = was?.asleep || row.asleep;
+      if (was?.did === "run") return [`started again as ${was.now}${asleep ? ", asleep" : ""}`, t.muted];
+      if (was?.did === "typed") return [asleep ? "back in its terminal, asleep" : "started again in its terminal", t.muted];
+      if (row.did === "typed") return [asleep ? "its terminal is back at a shell: it comes back asleep there" : "its terminal is back at a shell: start it there", t.foreground];
+      if (row.did === "run") return [asleep ? "its terminal is gone: a new one starts, asleep" : "its terminal is gone: start a new one", t.foreground];
       return [row.why, t.dim];
     };
     const item = (row) => {
@@ -276,7 +411,9 @@ export default class WorkspaceChrome extends View {
         .child(div().id("cswap-restore-close").px(8).py(2).rounded(5).text_color(t.muted).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(close).child("\u2715")))
       .child(div().text_color(t.muted).child(head))
-      .child(div().text_size(11.5).text_color(t.dim).child("Each agent comes back idle, on its account and in its conversation. Restore does one, Restore all does every one that is not running. If one does not start, Copy command gives the line to run by hand in a terminal of your own."))
+      .child(div().text_size(11.5).text_color(t.dim).child(this.asleep
+        ? "Each agent comes back asleep, on its account and in its conversation: it holds almost no memory until you click its row to wake it. Restore does one, Restore all does every one that is not running. If one does not start, Copy command gives the line to run by hand in a terminal of your own."
+        : "Each agent comes back idle, on its account and in its conversation. Restore does one, Restore all does every one that is not running. If one does not start, Copy command gives the line to run by hand in a terminal of your own."))
       .child(v_flex().id("cswap-restore-list").flex_1().min_h(0).overflow_y_scrollbar().children(rows.map(item)))
       .child(h_flex().gap(8).items_center()
         .child(button("cswap-restore-previous", this.previous ? "Use the last save" : "Use the save before", !this.working, (_e, cx) => {
@@ -285,6 +422,12 @@ export default class WorkspaceChrome extends View {
           this.loadPlan(cx);
         }))
         .child(button("cswap-restore-reload", "Check again", !this.working && !this.loading, (_e, cx) => this.loadPlan(cx)))
+        // Back asleep or awake: cswap's "herdr restores asleep" setting picks the start.
+        .child(button("cswap-restore-asleep", `${this.asleep ? "✓ " : ""}Back asleep`, !this.working && this.asleep != null, (_e, cx) => {
+          this.asleep = !this.asleep;
+          this.outcome = null;
+          this.loadPlan(cx);
+        }).tooltip("On: each agent comes back asleep and wakes when you click its row. The default is cswap's \"herdr restores asleep\" setting."))
         .child(div().flex_1())
         .child(button("cswap-restore-cancel", "Close", true, close))
         .child(button("cswap-restore-all", this.working === "all" ? "Restoring\u2026" : `Restore all (${todo})`, todo > 0 && !this.working, (_e, cx) => this.restore(cx))));
