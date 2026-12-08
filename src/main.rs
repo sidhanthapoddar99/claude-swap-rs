@@ -118,10 +118,10 @@ enum SectionCmd {
 enum TokenUsageCmd {
     /// Report token use and API list prices for this computer
     Report {
-        /// Number of UTC days, including today (default: 30)
+        /// Number of local days, including today (default: 30)
         #[arg(long, conflicts_with = "since")]
         days: Option<u32>,
-        /// First UTC day to include (YYYY-MM-DD)
+        /// First local day to include (YYYY-MM-DD)
         #[arg(long)]
         since: Option<chrono::NaiveDate>,
         /// Group rows by this field
@@ -146,6 +146,8 @@ enum UsagePricesCmd {
     Update {
         #[arg(long, hide = true)]
         background: bool,
+        #[arg(long, hide = true, requires = "background")]
+        directory: Option<std::path::PathBuf>,
     },
 }
 
@@ -915,9 +917,14 @@ fn run() -> Result<ExitCode> {
             }
             Some(TokenUsageCmd::Scan) => cli::usage_scan()?,
             Some(TokenUsageCmd::Prices {
-                what: UsagePricesCmd::Update { background },
+                what:
+                    UsagePricesCmd::Update {
+                        background,
+                        directory,
+                    },
             }) => {
-                if let Some(count) = usage::prices::update(&paths::usage_dir(), background)? {
+                let directory = directory.unwrap_or_else(paths::usage_dir);
+                if let Some(count) = usage::prices::update(&directory, background)? {
                     if !background {
                         println!("Updated prices for {count} models.");
                     }

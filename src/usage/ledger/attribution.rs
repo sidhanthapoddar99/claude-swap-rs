@@ -9,12 +9,6 @@ use crate::usage::tokens::{GrokCall, Kind, Tokens, Turn};
 
 use super::scan::FileState;
 
-#[derive(Default)]
-struct Claims<'a> {
-    accounts: BTreeSet<&'a str>,
-    folders: BTreeSet<&'a str>,
-}
-
 fn unique<T: Copy + Ord>(choices: &BTreeSet<T>) -> Option<T> {
     (choices.len() == 1).then(|| *choices.first().unwrap())
 }
@@ -26,9 +20,9 @@ struct Call<'a> {
 
 pub(super) struct Evidence<'a> {
     codex_accounts: BTreeMap<&'a str, BTreeSet<String>>,
-    agy: BTreeMap<&'a str, Claims<'a>>,
+    agy: BTreeMap<&'a str, BTreeSet<&'a str>>,
     grok: BTreeMap<&'a str, Vec<Call<'a>>>,
-    grok_ends: BTreeMap<String, BTreeSet<DateTime<Utc>>>,
+    grok_ends: BTreeMap<String, BTreeMap<DateTime<Utc>, BTreeSet<String>>>,
 }
 
 impl<'a> Evidence<'a> {
@@ -51,9 +45,13 @@ impl<'a> Evidence<'a> {
         for file in files {
             let account = file.source.account();
             for workspace in &file.parsed.workspaces {
-                let entry = evidence.agy.entry(&workspace.session).or_default();
-                entry.accounts.extend(account);
-                entry.folders.extend(workspace.cwd.as_deref());
+                // Each local cache can contain the entire shared brain.
+                // It can identify a workspace, but not the account.
+                evidence
+                    .agy
+                    .entry(&workspace.session)
+                    .or_default()
+                    .extend(workspace.cwd.as_deref());
             }
             for data in &file.parsed.grok.calls {
                 evidence
@@ -69,7 +67,9 @@ impl<'a> Evidence<'a> {
                         .grok_ends
                         .entry(turn.session_id)
                         .or_default()
-                        .insert(turn.time);
+                        .entry(turn.time)
+                        .or_default()
+                        .insert(turn.model);
                 }
             }
         }
@@ -83,9 +83,8 @@ impl<'a> Evidence<'a> {
         let Some(calls) = self.grok.get(turn.session_id.as_str()) else {
             return (None, None);
         };
-        let previous = self.grok_ends[turn.session_id.as_str()]
-            .range(..turn.time)
-            .next_back();
+        let ends = &self.grok_ends[turn.session_id.as_str()];
+        let previous = ends.range(..turn.time).next_back().map(|(time, _)| time);
         let start = previous.map_or(0, |time| {
             calls.partition_point(|call| call.data.time <= *time)
         });
@@ -94,18 +93,23 @@ impl<'a> Evidence<'a> {
 
         // Match the request count and each token component before pricing
         // call-by-call. Logs without model IDs cannot split a mixed-model turn.
-        if turn.requests != Some(calls.len() as u64) || calls.is_empty() {
-            return (None, None);
+        let who = calls
+            .first()
+            .and_then(|call| call.account)
+            .filter(|account| calls.iter().all(|call| call.account == Some(*account)));
+        if turn.requests != Some(calls.len() as u64)
+            || calls.is_empty()
+            || ends[&turn.time].len() > 1
+        {
+            return (who, None);
         }
         let mut sum = Tokens::default();
         for call in calls {
             sum += call.data.tokens;
         }
         if sum != turn.tokens {
-            return (None, None);
+            return (who, None);
         }
-        let first = calls[0].account;
-        let who = first.filter(|first| calls.iter().all(|call| call.account == Some(*first)));
         (
             who,
             Some(calls.iter().map(|call| call.data.tokens).collect()),
@@ -129,8 +133,7 @@ impl<'a> Evidence<'a> {
             }
             "agy" => {
                 if let Some(metadata) = self.agy.get(turn.session_id.as_str()) {
-                    account = unique(&metadata.accounts).or(account);
-                    cwd = cwd.or_else(|| unique(&metadata.folders));
+                    cwd = cwd.or_else(|| unique(metadata));
                 }
             }
             "grok" => {
@@ -143,12 +146,7 @@ impl<'a> Evidence<'a> {
         let time = turn.time.timestamp();
         // A direct per-request record takes precedence over sightings.
         // Otherwise recorded herdr sightings can establish the account.
-        let seen_account = spaces.account(&turn.agent, &turn.session_id, time);
-        let account = if turn.agent == "grok" && requests.is_some() && account.is_some() {
-            account
-        } else {
-            seen_account.or(account)
-        };
+        let account = account.or_else(|| spaces.account(&turn.agent, &turn.session_id, time));
         let space = spaces.space(&turn.agent, &turn.session_id, time);
         Resolved {
             account: account.map(str::to_owned),

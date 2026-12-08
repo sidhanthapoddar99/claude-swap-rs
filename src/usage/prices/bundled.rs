@@ -126,8 +126,13 @@ pub(super) fn models() -> BTreeMap<String, Price> {
         ("gpt-6-sol", codex(2.0, 10.0, 0.20, Some(15.0))),
         ("gpt-6-luna", codex(0.10, 0.50, 0.01, Some(0.75))),
         ("gpt-5.6-luna", codex(0.20, 1.20, 0.02, Some(1.80))),
-        ("gpt-5.6-sol", codex(5.0, 30.0, 0.50, None)),
-        ("gpt-5.6-terra", codex(2.0, 12.0, 0.20, None)),
+        ("gpt-5.6-sol", {
+            let mut price = codex(5.0, 30.0, 0.50, Some(45.0));
+            price.base.rates.write_long = Some(12.50);
+            price.long.get_mut(&272_000).unwrap().rates.write_long = Some(25.0);
+            price
+        }),
+        ("gpt-5.6-terra", codex(2.0, 12.0, 0.20, Some(18.0))),
         (
             "gpt-5.3-codex",
             base(rates(1.75, 14.0, Some(0.175)), Some(2.0)),

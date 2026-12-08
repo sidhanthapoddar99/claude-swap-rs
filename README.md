@@ -545,7 +545,7 @@ cswap usage prices update
 The report reads this computer's Claude Code, Codex, Antigravity and Grok
 Build logs. It shows token counts and the estimated value at API list prices.
 The estimate is separate from subscription limits and bills. The default
-range is 30 UTC days, including today. Group by model, account, agent, space,
+range is 30 local calendar days, including today. Group by model, account, agent, space,
 project or day. JSON includes the days with usage, 365 activity days, streaks
 and the busiest day. Today's streak can still continue from yesterday.
 

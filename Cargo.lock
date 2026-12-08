@@ -275,6 +275,7 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "iana-time-zone",
  "libc",
  "memchr",
  "ratatui",

@@ -2926,7 +2926,7 @@ fn usage_incremental_and_full_scans_agree_after_log_changes() {
     let first_state = fs::metadata(&ledger).unwrap();
     assert!(fs::read(&ledger)
         .unwrap()
-        .starts_with(b"cswap usage ledger 3\n"));
+        .starts_with(b"cswap usage ledger 4\n"));
     assert_eq!(first, usage_json(&env, "agent"));
     assert_eq!(
         first_state.modified().unwrap(),
@@ -3047,9 +3047,9 @@ fn usage_reports_account_evidence_and_matches_grok_request_sizes() {
     let rows = report["rows"].as_array().unwrap();
     assert_eq!(rows[0]["label"], "grok-1");
     assert_eq!(rows[0]["dollars"], 1.4);
-    assert_eq!(rows[1]["label"], "agy-1");
-    assert_eq!(rows[1]["total_tokens"], 500);
-    assert_eq!(rows[2]["label"], "agy (account unknown)");
+    assert_eq!(rows[1]["label"], "agy (account unknown)");
+    assert_eq!(rows[1]["total_tokens"], 700);
+    assert_eq!(rows.len(), 2);
     assert_eq!(report["totals"]["dollars"], Value::Null);
     assert_eq!(report["totals"]["unpriced_models"][0], "unknown-model");
     assert_eq!(
@@ -3076,4 +3076,330 @@ fn usage_reports_account_evidence_and_matches_grok_request_sizes() {
         .fails(&["usage", "report", "--days", "3", "--since", "2026-01-01"])
         .contains("cannot be used"));
     assert!(env.ok(&["usage", "-h"]).contains("report"));
+}
+
+fn usage_fixture(path: &Path, records: &[Value]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut body = String::new();
+    for record in records {
+        body.push_str(&record.to_string());
+        body.push('\n');
+    }
+    fs::write(path, body).unwrap();
+}
+
+fn usage_claude(id: &str, timestamp: &str, output: Value) -> Value {
+    serde_json::json!({
+        "type":"assistant", "sessionId":"parent", "requestId":id,
+        "timestamp":timestamp,
+        "message":{"id":id,"model":"claude-opus-5-5","usage":{"output_tokens":output}}
+    })
+}
+
+fn usage_sighting(id: &str, account: &str, space: &str, first: i64, last: i64) -> Value {
+    serde_json::json!({
+        "agent":"claude", "session_id":id, "account":account,
+        "space":space, "first_seen":first, "last_seen":last
+    })
+}
+
+fn usage_today() -> String {
+    format!(
+        "{}T12:00:00Z",
+        chrono::Utc::now().date_naive().pred_opt().unwrap()
+    )
+}
+
+#[test]
+fn usage_discovers_workflow_subagents_and_places_them_in_the_parent_space() {
+    let env = Env::new();
+    let nested = env
+        .home()
+        .join(".claude/projects/proj-a/parent/subagents/workflows/w1/agent-x.jsonl");
+    let mut event = usage_claude("nested", &usage_today(), 70.into());
+    event["sessionId"] = "child".into();
+    usage_fixture(&nested, &[event]);
+    usage_fixture(
+        &env.cswap_home().join("usage/spaces.jsonl"),
+        &[usage_sighting("parent", "claude-0", "Dev", 1, 1)],
+    );
+    let report = usage_json(&env, "space");
+    assert_eq!(report["rows"][0]["label"], "Dev");
+    assert_eq!(report["rows"][0]["total_tokens"], 70);
+}
+
+#[test]
+fn usage_keeps_claude_charges_over_zero_copies_in_and_across_files() {
+    let env = Env::new();
+    let path = env.home().join(".claude/projects/proj-a/parent/subagents");
+    let today = usage_today();
+    let zero = usage_claude("message", &today, 0.into());
+    usage_fixture(
+        &path.join("agent-a.jsonl"),
+        &[
+            usage_claude("message", &today, 55.into()),
+            usage_claude("other", &today, 17.into()),
+            zero.clone(),
+        ],
+    );
+    usage_fixture(&path.join("agent-z.jsonl"), &[zero]);
+    assert_eq!(usage_json(&env, "agent")["totals"]["total_tokens"], 72);
+}
+
+#[test]
+fn usage_uses_direct_account_evidence_and_limits_sightings_to_observed_times() {
+    use std::os::unix::fs::symlink;
+    let env = Env::new();
+    let today = usage_today();
+    let now = chrono::DateTime::parse_from_rfc3339(&today)
+        .unwrap()
+        .timestamp();
+    let log = env.home().join(".claude/projects/proj-a/shared.jsonl");
+    let profile = env.account_dir("claude-1");
+    fs::create_dir_all(profile.join("config_dir/projects/private")).unwrap();
+    fs::write(profile.join("settings.json"), r#"{"label":"work"}"#).unwrap();
+    // Share the native project tree with a managed profile so its account is
+    // unknown without a sighting, while the profile's private file is direct.
+    let private = profile.join("config_dir/projects/private/private.jsonl");
+    let shared_profile = env.account_dir("claude-2");
+    fs::create_dir_all(shared_profile.join("config_dir")).unwrap();
+    fs::write(
+        shared_profile.join("settings.json"),
+        r#"{"label":"shared"}"#,
+    )
+    .unwrap();
+    symlink(
+        env.home().join(".claude/projects"),
+        shared_profile.join("config_dir/projects"),
+    )
+    .unwrap();
+    usage_fixture(
+        &log,
+        &[
+            usage_claude("before", &today, 18.into()),
+            usage_claude(
+                "inside",
+                &chrono::DateTime::from_timestamp(now + 60, 0)
+                    .unwrap()
+                    .to_rfc3339(),
+                29.into(),
+            ),
+        ],
+    );
+    let mut direct = usage_claude("direct", &today, 40.into());
+    direct["sessionId"] = "private".into();
+    usage_fixture(&private, &[direct]);
+    usage_fixture(
+        &env.cswap_home().join("usage/spaces.jsonl"),
+        &[
+            usage_sighting("parent", "claude-2", "Shared", now + 50, now + 70),
+            usage_sighting("private", "claude-2", "Shared", now - 10, now + 10),
+        ],
+    );
+    let report = usage_json(&env, "account");
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (
+                r["label"].as_str().unwrap(),
+                r["total_tokens"].as_u64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("claude-1", 40),
+            ("claude-2", 29),
+            ("claude (account unknown)", 18)
+        ]
+    );
+}
+
+#[test]
+fn usage_skips_malformed_payloads_and_continues_other_records() {
+    let env = Env::new();
+    let now = usage_today();
+    usage_fixture(
+        &env.home().join(".claude/projects/proj-a/test.jsonl"),
+        &[
+            usage_claude("malformed", &now, Value::Null),
+            usage_claude("fine", &now, 15.into()),
+        ],
+    );
+    let count = |input, cached, last_cached| {
+        serde_json::json!({
+            "type":"event_msg", "timestamp":now, "payload":{
+                "type":"token_count", "info":{
+                    "total_token_usage":{"input_tokens":input,"output_tokens":100,"cached_input_tokens":cached},
+                    "last_token_usage":{"input_tokens":input,"output_tokens":100,"cached_input_tokens":last_cached}
+                }
+            }
+        })
+    };
+    usage_fixture(
+        &env.home().join(".codex/sessions/rollout-bad-counter.jsonl"),
+        &[
+            serde_json::json!({"type":"session_meta","payload":{"id":"counter","model":"gpt-6.2-sol"}}),
+            count(1000, 800, 800),
+            count(1200, 0, 200), // The new subtotal cannot establish a reset.
+            count(1300, 10, 10), // Only the delta following the bad record is used.
+        ],
+    );
+    let report = usage_json(&env, "agent");
+    assert_eq!(report["skipped_records"], 2);
+    assert_eq!(report["totals"]["total_tokens"], 1215);
+    env.ok(&["usage", "scan"]);
+    assert_eq!(report, usage_json(&env, "agent"));
+}
+
+#[test]
+fn usage_prices_grok_separately_from_partial_log_account_evidence() {
+    use std::os::unix::fs::symlink;
+    let env = Env::new();
+    let ts = usage_today();
+    let grok = env.home().join(".grok");
+    let shared = env.home().join("redirected-grok-logs");
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir_all(&grok).unwrap();
+    symlink(&shared, grok.join("logs")).unwrap();
+    let event = serde_json::json!({
+        "src":"shell","msg":"shell.turn.inference_done","ts":ts,"sid":"thread",
+        "ctx":{"prompt_tokens":100}
+    });
+    usage_fixture(&shared.join("unified.jsonl"), &[event]);
+    let usage = grok.join("sessions/%2Fwork/thread/usage.json");
+    fs::create_dir_all(usage.parent().unwrap()).unwrap();
+    fs::write(
+        usage,
+        serde_json::json!({
+            "sessionId":"thread","turns":[{
+                "turnNumber":1,"endedAt":ts,"modelCalls":2,
+                "modelUsage":{
+                    "grok-4.7-build":{"inputTokens":400000,"modelCalls":2,"cacheCreationTokens":1},
+                    "composer-2.5":{"inputTokens":10000,"modelCalls":1}
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let report = usage_json(&env, "account");
+    assert_eq!(report["rows"][0]["label"], "grok-0");
+    assert_eq!(report["rows"][0]["total_tokens"], 410000);
+    assert_eq!(
+        report["totals"]["unpriced_models"],
+        serde_json::json!(["composer-2.5", "grok-4.7-build"])
+    );
+}
+
+#[test]
+fn usage_groups_days_at_local_midnight_and_invalidates_a_cached_timezone() {
+    let env = Env::new();
+    let ist = chrono::FixedOffset::east_opt(19800).unwrap();
+    let today = chrono::Utc::now().with_timezone(&ist).date_naive();
+    let yesterday = today.pred_opt().unwrap();
+    let before = format!("{yesterday}T18:29:59Z");
+    let after = format!("{yesterday}T18:30:00Z");
+    usage_fixture(
+        &env.home().join(".claude/projects/proj-a/new-day.jsonl"),
+        &[
+            usage_claude("before", &before, 1.into()),
+            usage_claude("after", &after, 2.into()),
+        ],
+    );
+    let report = |zone: &str, by: &str, args: &[&str]| {
+        let output = env
+            .cmd(&["usage", "report", "--by", by, "--json"])
+            .args(args)
+            .env("TZ", zone)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let utc = report("UTC", "day", &["--since", &yesterday.to_string()]);
+    assert_eq!(utc["rows"][0]["total_tokens"], 3);
+    let local = report("Asia/Kolkata", "day", &["--since", &yesterday.to_string()]);
+    assert_eq!(local["rows"][0]["label"], yesterday.to_string());
+    assert_eq!(local["rows"][1]["label"], today.to_string());
+    assert_eq!(local["days"][1]["day"], today.to_string());
+    assert_eq!(local["activity"][364]["day"], today.to_string());
+    assert_eq!(local["activity"][364]["tokens"], 2);
+    assert_eq!(local["streaks"]["current"], 2);
+    assert_eq!(local["busiest_day"]["day"], today.to_string());
+    assert_eq!(
+        report("Asia/Kolkata", "day", &["--since", &today.to_string()])["totals"]["total_tokens"],
+        2
+    );
+}
+
+#[test]
+fn usage_heartbeats_skip_regrouping_and_space_changes_reuse_request_shards() {
+    let env = Env::new();
+    let stamp = usage_today();
+    let time = chrono::DateTime::parse_from_rfc3339(&stamp)
+        .unwrap()
+        .timestamp();
+    let log = env.home().join(".claude/projects/proj-a/session.jsonl");
+    usage_fixture(&log, &[usage_claude("message", &stamp, 100.into())]);
+    for number in 0..8 {
+        let id = format!("other-{number}");
+        let mut other = usage_claude(&id, &stamp, 1.into());
+        other["sessionId"] = id.clone().into();
+        usage_fixture(
+            &env.home()
+                .join(format!(".claude/projects/proj-a/{id}.jsonl")),
+            &[other],
+        );
+    }
+    let usage = env.cswap_home().join("usage");
+    let locations = usage.join("spaces.jsonl");
+    let manifest = usage.join("ledger.json");
+    let first = usage_sighting("parent", "claude-0", "Dev", time - 10, time + 10);
+    usage_fixture(&locations, std::slice::from_ref(&first));
+    assert_eq!(usage_json(&env, "space")["rows"][0]["label"], "Dev");
+    let snapshot = || {
+        fs::read_dir(usage.join("request-blocks"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name(),
+                    entry.metadata().unwrap().modified().unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let shards = snapshot();
+    assert!(shards.len() > 1);
+    let before = fs::metadata(&manifest).unwrap().modified().unwrap();
+    usage_fixture(
+        &locations,
+        &[
+            first.clone(),
+            usage_sighting("parent", "claude-0", "Dev", time - 10, time + 20),
+        ],
+    );
+    usage_json(&env, "space");
+    assert_eq!(before, fs::metadata(&manifest).unwrap().modified().unwrap());
+    usage_fixture(
+        &locations,
+        &[
+            first,
+            usage_sighting("parent", "claude-0", "Moved", time, time + 20),
+        ],
+    );
+    assert_eq!(usage_json(&env, "space")["rows"][0]["label"], "Moved");
+    assert_eq!(shards, snapshot());
+    use std::io::Write;
+    let mut app = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(app, "{}", usage_claude("message", &stamp, 99.into())).unwrap();
+    assert_eq!(usage_json(&env, "space")["totals"]["total_tokens"], 107);
+    let after = snapshot();
+    assert_eq!(shards.len(), after.len());
+    assert_eq!(
+        shards
+            .iter()
+            .filter(|(name, mtime)| after.get(*name) == Some(*mtime))
+            .count(),
+        shards.len() - 1
+    );
 }

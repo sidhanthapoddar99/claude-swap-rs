@@ -310,7 +310,7 @@ pub fn usage_report(
     use crate::usage::ledger::Totals;
     let dir = paths::usage_dir();
     let registry = Registry::load()?;
-    let report = crate::usage::ledger::report(&dir, &registry, Utc::now().date_naive(), range, by)?;
+    let report = crate::usage::ledger::report(&dir, &registry, Utc::now(), range, by)?;
     crate::usage::prices::maybe_update(&dir);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -325,10 +325,7 @@ pub fn usage_report(
     announce_usage_gaps(report.skipped_records);
     let totals = &report.totals;
     let t = totals.tokens;
-    println!(
-        "Local usage, {} through {} (UTC)",
-        report.since, report.through
-    );
+    println!("Local usage, {} through {}", report.since, report.through);
     println!(
         "{} tokens · {} API list value",
         totals.total_tokens,

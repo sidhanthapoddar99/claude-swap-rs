@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use chrono::{Days, NaiveDate};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::store::Registry;
 
-use super::{refresh, Amount, DayKey, Totals};
+use super::{calendar::local_date, refresh, Amount, DayKey, Totals};
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,7 +30,7 @@ impl Group {
             Self::Agent => key.agent.clone(),
             Self::Space => key.space.clone(),
             Self::Project => key.project.clone(),
-            Self::Day => key.day.to_string(),
+            Self::Day => local_date(key.day).to_string(),
         }
     }
 }
@@ -124,10 +124,11 @@ fn streaks(activity: &[Activity]) -> Streaks {
 pub fn report(
     dir: &Path,
     registry: &Registry,
-    today: NaiveDate,
+    now: DateTime<Utc>,
     range: Range,
     by: Group,
 ) -> Result<Report> {
+    let today = local_date(now);
     let since = range.start(today)?;
     let activity_start = today
         .checked_sub_days(Days::new(364))
@@ -137,17 +138,21 @@ pub fn report(
     let mut groups = BTreeMap::<String, Amount>::new();
     let mut days = BTreeMap::<NaiveDate, Amount>::new();
     let mut recent = BTreeMap::<NaiveDate, u64>::new();
-    for row in daily.into_iter().filter(|row| row.key.day <= today) {
-        if row.key.day >= activity_start {
-            *recent.entry(row.key.day).or_default() += row.amount.tokens.total();
+    for row in daily {
+        let day = local_date(row.key.day);
+        if day > today {
+            continue;
         }
-        if row.key.day >= since {
+        if day >= activity_start {
+            *recent.entry(day).or_default() += row.amount.tokens.total();
+        }
+        if day >= since {
             totals.add(&row.amount)?;
             groups
                 .entry(by.label(&row.key))
                 .or_default()
                 .add(&row.amount)?;
-            days.entry(row.key.day).or_default().add(&row.amount)?;
+            days.entry(day).or_default().add(&row.amount)?;
         }
     }
     let mut rows: Vec<_> = groups

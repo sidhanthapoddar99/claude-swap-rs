@@ -1,6 +1,6 @@
 //! Cache the completed part of each log along with its parser state.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, Metadata};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -13,17 +13,18 @@ use sha2::{Digest, Sha256};
 
 use crate::usage::tokens::{self, Kind, Parsed, Source, Turn};
 
-use super::{packed, DailyRow};
+use super::{blocks, calendar::Timezone, packed, Daily};
 use crate::{fsx, store::Registry};
 
-const FORMAT: &[u8] = b"cswap usage ledger 3\n";
+const FORMAT: &[u8] = b"cswap usage ledger 4\n";
 const ANCHOR_BYTES: u64 = 4096;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Cache {
     pub inputs: Inputs,
     pub files: Vec<FileState>,
-    pub daily: Vec<DailyRow>,
+    pub daily: Daily,
+    pub blocks: blocks::Index,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,9 +37,10 @@ pub(super) struct FileState {
     anchor: [u8; 32],
     pub parsed: Parsed,
     pub requests: usize,
-    packed_size: usize,
+    pub packed_size: usize,
+    pub block_offset: u64,
     #[serde(skip)]
-    packed: Vec<u8>,
+    pub packed: Vec<u8>,
     #[serde(default)]
     pub skipped_records: u64,
 }
@@ -51,6 +53,10 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
+    pub fn read(path: &Path) -> Result<Option<Self>> {
+        metadata(path)?.as_ref().map(Self::of).transpose()
+    }
+
     fn of(meta: &Metadata) -> Result<Self> {
         #[cfg(unix)]
         let identity = {
@@ -70,22 +76,22 @@ impl Stamp {
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Inputs {
     prices: Option<Stamp>,
-    spaces: Option<Stamp>,
+    pub spaces: [u8; 32],
+    timezone: Timezone,
     identities: Vec<(String, String)>,
     pricing_snapshot: String,
 }
 
 impl Inputs {
-    pub fn read(dir: &Path, registry: &Registry) -> Result<Self> {
-        let stamp =
-            |name| metadata(&dir.join(name)).and_then(|m| m.as_ref().map(Stamp::of).transpose());
+    pub fn read(dir: &Path, registry: &Registry, spaces: [u8; 32]) -> Result<Self> {
         let identities = registry
             .of(crate::harness::Harness::Codex)
             .filter_map(|account| Some((account.key(), account.meta.identity.account_id.clone()?)))
             .collect();
         Ok(Self {
-            prices: stamp("prices.json")?,
-            spaces: stamp("spaces.jsonl")?,
+            prices: Stamp::read(&dir.join("prices.json"))?,
+            spaces,
+            timezone: Timezone::local()?,
             identities,
             pricing_snapshot: crate::usage::prices::SNAPSHOT.to_owned(),
         })
@@ -148,7 +154,9 @@ impl Requests {
     fn push(&mut self, turn: Turn) {
         if let Some(keys) = &mut self.claude {
             if let Some(&index) = keys.get(&turn.turn_id) {
-                self.turns[index] = turn;
+                if turn.tokens.total() != 0 || self.turns[index].tokens.total() == 0 {
+                    self.turns[index] = turn;
+                }
                 return;
             }
             keys.insert(turn.turn_id.clone(), self.turns.len());
@@ -183,15 +191,9 @@ fn read_jsonl(
         match state.parsed.line(state.kind, &state.path, &line) {
             Ok(Some(turn)) => turns.push(turn),
             Ok(None) => {}
-            Err(error) => match error.downcast_ref::<serde_json::Error>() {
-                Some(json) if json.is_syntax() || json.is_eof() => {
-                    state.skipped_records += 1;
-                }
-                _ => {
-                    return Err(error)
-                        .with_context(|| format!("invalid usage record at byte {}", state.offset))
-                }
-            },
+            // The parser only sees one record at a time. A bad payload
+            // cannot stop the other usage sources from being reported.
+            Err(_) => state.skipped_records += 1,
         }
         state.offset += count as u64;
     }
@@ -242,13 +244,23 @@ impl Job {
                 skipped_records: 0,
                 requests: 0,
                 packed_size: 0,
+                block_offset: 0,
                 packed: Vec::new(),
             },
         };
         let turns = if kind.document() {
             let mut bytes = Vec::new();
             file.take(stamp.size).read_to_end(&mut bytes)?;
-            let turns = state.parsed.document(kind, &state.path, &bytes)?;
+            let turns = match state.parsed.document(kind, &state.path, &bytes) {
+                Ok((turns, skipped)) => {
+                    state.skipped_records += skipped;
+                    turns
+                }
+                Err(_) => {
+                    state.skipped_records += 1;
+                    Vec::new()
+                }
+            };
             state.offset = stamp.size;
             turns
         } else {
@@ -321,18 +333,18 @@ fn run(jobs: Vec<Job>) -> Result<Vec<FileState>> {
 impl Cache {
     /// Read only the manifest. Never deserialize the request blocks on an
     /// unchanged report. The old all-JSON ledger is rebuilt from source logs.
-    pub fn load(path: &Path) -> Result<(Self, Option<BufReader<File>>)> {
+    pub fn load(path: &Path) -> Result<Self> {
         let file = match File::open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Self::default(), None)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).context("cannot open usage ledger"),
         };
         let mut reader = BufReader::new(file);
         let mut format = [0; FORMAT.len()];
         match reader.read_exact(&mut format) {
             Ok(()) if format == FORMAT => {}
-            Ok(()) => return Ok((Self::default(), None)),
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok((Self::default(), None)),
+            Ok(()) => return Ok(Self::default()),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(Self::default()),
             Err(e) => return Err(e).context("cannot read usage ledger header"),
         }
         let mut length = [0; 8];
@@ -345,7 +357,7 @@ impl Cache {
             "truncated usage ledger manifest"
         );
         let cache = packed::read_manifest(&manifest).context("invalid usage ledger manifest")?;
-        Ok((cache, Some(reader)))
+        Ok(cache)
     }
 
     pub fn matches(&self, inventory: &Inventory) -> bool {
@@ -360,24 +372,17 @@ impl Cache {
                 })
     }
 
-    pub fn load_blocks(&mut self, mut reader: impl Read) -> Result<()> {
-        for file in &mut self.files {
-            let limit = file.packed_size as u64;
-            let bytes = reader.by_ref().take(limit).read_to_end(&mut file.packed)?;
-            anyhow::ensure!(
-                bytes == file.packed_size,
-                "truncated usage ledger request block"
-            );
-        }
-        Ok(())
-    }
-
-    pub fn update(&mut self, inventory: Inventory) -> Result<usize> {
+    pub fn update(&mut self, inventory: Inventory, force: bool) -> Result<(usize, BTreeSet<u8>)> {
+        let mut dirty = BTreeSet::new();
         let mut prior: BTreeMap<_, _> = self
             .files
             .drain(..)
             .map(|state| ((state.path.clone(), state.kind), state))
             .collect();
+        if force {
+            dirty.extend(self.blocks.keys().copied());
+            prior.clear();
+        }
         let mut jobs = Vec::new();
         for ((path, kind), (source, stamp)) in inventory {
             let old = prior.remove(&(path.clone(), kind));
@@ -386,34 +391,34 @@ impl Cache {
                     old.source = source;
                     self.files.push(old);
                 }
-                _ => jobs.push(Job {
-                    path,
-                    kind,
-                    source,
-                    stamp,
-                    old,
-                }),
+                _ => {
+                    dirty.insert(blocks::shard(&path));
+                    jobs.push(Job {
+                        path,
+                        kind,
+                        source,
+                        stamp,
+                        old,
+                    });
+                }
             }
         }
         let read = jobs.len();
+        dirty.extend(prior.keys().map(|(path, _)| blocks::shard(path)));
         drop(prior);
         jobs.sort_by_key(|job| std::cmp::Reverse(job.stamp.size));
         self.files.extend(run(jobs)?);
         self.files
             .sort_by(|a, b| (&a.path, a.kind).cmp(&(&b.path, b.kind)));
-        Ok(read)
+        Ok((read, dirty))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let manifest = packed::write_manifest(self)?;
-        let block_size: usize = self.files.iter().map(|file| file.packed_size).sum();
-        let mut data = Vec::with_capacity(FORMAT.len() + 8 + manifest.len() + block_size);
+        let mut data = Vec::with_capacity(FORMAT.len() + 8 + manifest.len());
         data.extend_from_slice(FORMAT);
         data.extend_from_slice(&(manifest.len() as u64).to_le_bytes());
         data.extend_from_slice(&manifest);
-        for file in &self.files {
-            data.extend_from_slice(&file.packed);
-        }
         fsx::write_private(path, &data)
     }
 }

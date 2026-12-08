@@ -27,6 +27,7 @@ pub enum Speed {
     Standard,
     Fast,
     Ultrafast,
+    Unknown,
 }
 
 impl Speed {
@@ -156,12 +157,12 @@ impl Parsed {
         Ok(turn.filter(|t| kind == Kind::Claude || t.tokens.total() > 0))
     }
 
-    pub fn document(&mut self, kind: Kind, path: &Path, bytes: &[u8]) -> Result<Vec<Turn>> {
+    pub fn document(&mut self, kind: Kind, path: &Path, bytes: &[u8]) -> Result<(Vec<Turn>, u64)> {
         match kind {
             Kind::GrokUsage => grok::usage(path, bytes),
             Kind::AgyMetadata => {
                 self.workspaces = agy::metadata(bytes)?;
-                Ok(Vec::new())
+                Ok((Vec::new(), 0))
             }
             _ => unreachable!("JSONL source"),
         }

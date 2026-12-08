@@ -42,11 +42,12 @@ impl Kind {
 pub(in crate::usage) struct Source {
     accounts: BTreeSet<String>,
     alias: bool,
+    sole_account: bool,
 }
 
 impl Source {
     pub fn account(&self) -> Option<&str> {
-        if self.accounts.len() == 1 && !self.alias {
+        if self.accounts.len() == 1 && (!self.alias || self.sole_account) {
             self.accounts.first().map(String::as_str)
         } else {
             None
@@ -98,14 +99,29 @@ fn add(files: &mut Files, path: &Path, kind: Kind, key: &str) -> Result<()> {
     }
     let source = files.entry((real.clone(), kind)).or_default();
     source.accounts.insert(key.to_owned());
-    // CSWAP_HOME can itself be a symlink. Compare the known config root
-    // separately when deciding whether the conversation path is shared.
+    // An alias is ambiguous when there are other accounts for this agent.
+    // The config root itself was resolved before discovery.
     source.alias |= real != path;
     Ok(())
 }
 
 fn jsonl(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "jsonl")
+}
+
+fn claude_subagents(files: &mut Files, root: &Path, key: &str) -> Result<()> {
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in entries(&dir)? {
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                dirs.push(path);
+            } else if jsonl(&path) {
+                add(files, &path, Kind::Claude, key)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn claude(files: &mut Files, root: &Path, key: &str) -> Result<()> {
@@ -115,12 +131,7 @@ fn claude(files: &mut Files, root: &Path, key: &str) -> Result<()> {
             if jsonl(&path) {
                 add(files, &path, Kind::Claude, key)?;
             } else if entry.file_type()?.is_dir() {
-                for sub in entries(&path.join("subagents"))? {
-                    let log = sub.path();
-                    if jsonl(&log) {
-                        add(files, &log, Kind::Claude, key)?;
-                    }
-                }
+                claude_subagents(files, &path.join("subagents"), key)?;
             }
         }
     }
@@ -189,6 +200,19 @@ pub(in crate::usage) fn discover(registry: &Registry) -> Result<Files> {
                     )?;
                 }
             }
+        }
+    }
+    for ((_, kind), source) in &mut files {
+        let name = if *kind == Kind::AgyMetadata {
+            Some("agy")
+        } else if *kind == Kind::GrokLog {
+            Some("grok")
+        } else {
+            kind.agent()
+        };
+        if let Some(harness) = name.and_then(Harness::from_id) {
+            source.sole_account = registry.of(harness).take(2).count() == 1
+                && registry.unreadable_keys(harness).next().is_none();
         }
     }
     Ok(files)

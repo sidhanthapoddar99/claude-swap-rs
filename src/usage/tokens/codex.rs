@@ -81,9 +81,11 @@ impl State {
         let row: Value = serde_json::from_slice(line)?;
         let data = &row["payload"];
         match text(&row["type"]) {
-            Some("session_meta") => self.session(data),
+            Some("session_meta") if self.session.is_empty() => self.session(data),
             Some("turn_context") => {
-                self.model = owned(&data["model"]);
+                if let Some(model) = owned(&data["model"]) {
+                    self.model = Some(model);
+                }
                 if let Some(cwd) = owned(&data["cwd"]) {
                     self.cwd = Some(cwd);
                 }
@@ -141,22 +143,23 @@ impl State {
         let first = !std::mem::replace(&mut self.has_count, true);
         // A fork can start with the parent's cumulative usage in its first
         // event. Use only its own last request when those counters differ.
-        let delta = if first && self.fork {
+        let last = || {
             info.get("last_token_usage")
                 .filter(|v| !v.is_null())
-                .map(|v| serde_json::from_value(v.clone()))
-                .transpose()?
-                .unwrap_or_default()
+                .map(|v| serde_json::from_value::<Counts>(v.clone()))
+                .transpose()
+        };
+        let delta = if first && self.fork {
+            last()?.context("Codex fork has no own-request counters")?
+        } else if let Some(delta) = total.since(previous) {
+            delta
+        } else if total.input_tokens.saturating_add(total.output_tokens)
+            < previous.input_tokens.saturating_add(previous.output_tokens)
+            || last()? == Some(total)
+        {
+            total
         } else {
-            if total.input_tokens.saturating_add(total.output_tokens)
-                < previous.input_tokens.saturating_add(previous.output_tokens)
-            {
-                total
-            } else {
-                total
-                    .since(previous)
-                    .context("Codex usage counters decreased without a reset")?
-            }
+            anyhow::bail!("Codex usage counters decreased without a confirmed reset");
         };
         if self.session.is_empty() {
             anyhow::bail!("Codex token counters precede the session ID");
@@ -177,5 +180,71 @@ impl State {
             tokens: delta.tokens()?,
         };
         Ok(Some(entry.turn("codex")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(state: &mut State, record: Value) -> Result<Option<Turn>> {
+        state.parse(record.to_string().as_bytes())
+    }
+
+    fn count(input: u64, cache: u64, last_input: u64, last_cache: u64) -> Value {
+        json!({
+            "timestamp":"2026-12-08T01:00:00Z","type":"event_msg",
+            "payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":input,"cached_input_tokens":cache},
+                "last_token_usage":{"input_tokens":last_input,"cached_input_tokens":last_cache}
+            }}
+        })
+    }
+
+    #[test]
+    fn usage_codex_keeps_the_fork_identity_and_counts_its_requests_only() {
+        let mut state = State::default();
+        parse(
+            &mut state,
+            json!({"type":"session_meta","payload":{
+                "id":"child", "forked_from_id":"parent", "agent_path":"/root/worker",
+                "model":"child-model", "account_scoped":true, "creator_account_id":"child-account"
+            }}),
+        )
+        .unwrap();
+        parse(&mut state, json!({"type":"session_meta","payload":{
+            "id":"parent", "model":"parent-model", "account_scoped":true, "creator_account_id":"parent-account"
+        }})).unwrap();
+        parse(
+            &mut state,
+            json!({"type":"turn_context","payload":{"cwd":"/work"}}),
+        )
+        .unwrap();
+
+        let first = parse(&mut state, count(200, 180, 20, 10)).unwrap().unwrap();
+        assert_eq!(first.session_id, "child");
+        assert!(first.subagent);
+        assert_eq!(first.model, "child-model");
+        assert_eq!(state.account(), Some("child-account"));
+        assert_eq!(first.tokens.total(), 20);
+        assert!(parse(&mut state, count(200, 180, 20, 10))
+            .unwrap()
+            .is_none());
+        let next = parse(&mut state, count(225, 195, 25, 15)).unwrap().unwrap();
+        assert_eq!(next.tokens.total(), 25);
+    }
+
+    #[test]
+    fn usage_codex_accepts_a_reset_with_matching_last_request_counters() {
+        let mut state = State::default();
+        parse(
+            &mut state,
+            json!({"type":"session_meta","payload":{"id":"session"}}),
+        )
+        .unwrap();
+        parse(&mut state, count(1000, 800, 1000, 800)).unwrap();
+        let reset = parse(&mut state, count(1200, 0, 1200, 0)).unwrap().unwrap();
+        assert_eq!(reset.tokens.total(), 1200);
     }
 }

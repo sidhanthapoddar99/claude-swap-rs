@@ -94,10 +94,19 @@ struct Tier {
 
 impl Tier {
     fn overlay(self, fallback: &Self) -> Self {
+        let same_mode = |primary: Rates, bundled: Rates| {
+            if primary == Rates::default() {
+                bundled
+            } else {
+                primary
+            }
+        };
         Self {
             rates: self.rates.overlay(fallback.rates),
-            fast: self.fast.overlay(fallback.fast),
-            ultrafast: self.ultrafast.overlay(fallback.ultrafast),
+            // A partial special-speed price sheet can use a different
+            // multiplier. Never fill it from another sheet.
+            fast: same_mode(self.fast, fallback.fast),
+            ultrafast: same_mode(self.ultrafast, fallback.ultrafast),
             fast_multiplier: self.fast_multiplier.or(fallback.fast_multiplier),
         }
     }
@@ -105,17 +114,10 @@ impl Tier {
     fn rates(&self, speed: Speed) -> Option<Rates> {
         match speed {
             Speed::Standard => Some(self.rates),
-            Speed::Ultrafast
-                if self.ultrafast.input.is_some() && self.ultrafast.output.is_some() =>
-            {
-                Some(self.ultrafast)
-            }
-            Speed::Ultrafast => None,
-            Speed::Fast => match self.fast_multiplier {
-                Some(factor) => Some(self.fast.overlay(self.rates.scaled(factor))),
-                None if self.fast.input.is_some() && self.fast.output.is_some() => Some(self.fast),
-                None => None,
-            },
+            Speed::Ultrafast => (self.ultrafast != Rates::default()).then_some(self.ultrafast),
+            Speed::Fast if self.fast != Rates::default() => Some(self.fast),
+            Speed::Fast => self.fast_multiplier.map(|factor| self.rates.scaled(factor)),
+            Speed::Unknown => None,
         }
     }
 }
@@ -153,8 +155,12 @@ impl Price {
     }
 }
 
+const CATALOG_FORMAT: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct Download {
+    #[serde(default)]
+    format: u32,
     fetched_at: DateTime<Utc>,
     models: BTreeMap<String, Price>,
 }
@@ -167,7 +173,9 @@ impl Book {
     pub fn load(dir: &Path) -> Self {
         let mut models = bundled::models();
         if let Ok(Some(download)) = fsx::read_json::<Download>(&dir.join("prices.json")) {
-            if download.fetched_at.date_naive().to_string().as_str() >= SNAPSHOT {
+            if download.format == CATALOG_FORMAT
+                && download.fetched_at.date_naive().to_string().as_str() >= SNAPSHOT
+            {
                 for (name, price) in download.models {
                     let price = match models.get(&name) {
                         Some(old) => price.overlay(old),
@@ -243,6 +251,16 @@ mod tests {
             Some(600_000_000)
         );
         assert_eq!(Speed::Ultrafast.reporting(), Speed::Fast);
+    }
+
+    #[test]
+    fn usage_legacy_openai_models_use_the_published_long_context_tier() {
+        let bundled = bundled::models();
+        for (model, input, output) in [("gpt-5.6-sol", 10.0, 45.0), ("gpt-5.6-terra", 4.0, 18.0)] {
+            let tier = &bundled[model].long[&272_000];
+            assert_eq!(tier.rates.input, Some(input));
+            assert_eq!(tier.rates.output, Some(output));
+        }
     }
 
     #[test]

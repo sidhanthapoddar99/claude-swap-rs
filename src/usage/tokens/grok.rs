@@ -36,7 +36,7 @@ impl Counts {
     }
 }
 
-pub(in crate::usage) fn usage(path: &Path, bytes: &[u8]) -> Result<Vec<Turn>> {
+pub(in crate::usage) fn usage(path: &Path, bytes: &[u8]) -> Result<(Vec<Turn>, u64)> {
     let row: Value = serde_json::from_slice(bytes)?;
     let cwd = path
         .parent()
@@ -46,44 +46,52 @@ pub(in crate::usage) fn usage(path: &Path, bytes: &[u8]) -> Result<Vec<Turn>> {
         .and_then(decode_path);
     let session = text(&row["sessionId"]).context("Grok usage has no session ID")?;
     let mut turns = Vec::new();
+    let mut skipped = 0;
     for turn in row["turns"]
         .as_array()
         .context("Grok usage has no turns array")?
     {
-        let number = turn["turnNumber"]
-            .as_u64()
-            .context("Grok usage has no turn number")?;
-        let ended = time(&turn["endedAt"])?;
-        let mut models = Vec::new();
-        if let Some(shares) = turn["modelUsage"].as_object().filter(|m| !m.is_empty()) {
-            for (name, counts) in shares {
-                models.push((
-                    name.clone(),
-                    serde_json::from_value::<Counts>(counts.clone())?,
-                ));
-            }
-        } else {
-            models.push((
-                model(&turn["primaryModelId"]),
-                serde_json::from_value(turn.clone())?,
-            ));
-        }
+        let (Some(number), Ok(ended)) = (turn["turnNumber"].as_u64(), time(&turn["endedAt"]))
+        else {
+            skipped += 1;
+            continue;
+        };
+        let models: Vec<_> = match turn["modelUsage"].as_object().filter(|map| !map.is_empty()) {
+            Some(shares) => shares
+                .iter()
+                .map(|(name, counts)| (name.clone(), counts))
+                .collect(),
+            None => vec![(model(&turn["primaryModelId"]), turn)],
+        };
         let single_model = models.len() == 1;
-        for (name, counts) in models {
-            let tokens = counts.tokens()?;
+        for (name, payload) in models {
+            let Ok(counts) = serde_json::from_value::<Counts>(payload.clone()) else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(tokens) = counts.tokens() else {
+                skipped += 1;
+                continue;
+            };
             if tokens.total() == 0 {
                 continue;
             }
+            let logged = turn["speed"]
+                .as_str()
+                .or_else(|| turn["serviceTier"].as_str());
+            let speed = match (name.as_str(), logged) {
+                // The same SDK model ID supports both variants.
+                ("composer-2.5", Some("standard" | "default")) => Speed::Standard,
+                ("composer-2.5", Some("fast" | "priority")) => Speed::Fast,
+                ("composer-2.5", _) => composer_speed(turn),
+                (_, logged) => Speed::logged(logged),
+            };
             let mut entry = Entry {
                 session: session.to_owned(),
                 id: format!("{number}:{name}"),
                 time: ended,
                 cwd: cwd.clone(),
-                speed: Speed::logged(
-                    turn["speed"]
-                        .as_str()
-                        .or_else(|| turn["serviceTier"].as_str()),
-                ),
+                speed,
                 model: name,
                 subagent: turn["isSubagent"] == true,
                 tokens,
@@ -95,7 +103,21 @@ pub(in crate::usage) fn usage(path: &Path, bytes: &[u8]) -> Result<Vec<Turn>> {
             turns.push(entry);
         }
     }
-    Ok(turns)
+    Ok((turns, skipped))
+}
+
+fn composer_speed(turn: &Value) -> Speed {
+    let fast = turn["params"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|param| param["id"] == "fast")
+        .map(|param| &param["value"]);
+    match fast {
+        Some(value) if value == "true" || value == true => Speed::Fast,
+        Some(value) if value == "false" || value == false => Speed::Standard,
+        _ => Speed::Unknown,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,5 +158,41 @@ impl GrokLog {
             .tokens()?,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_composer_requires_an_explicit_speed() {
+        let data = serde_json::json!({"sessionId":"session", "turns":[
+            {"turnNumber":1,"endedAt":"2026-12-08T01:00:00Z",
+             "primaryModelId":"composer-2.5","inputTokens":100},
+            {"turnNumber":2,"endedAt":"2026-12-08T01:01:00Z",
+             "primaryModelId":"composer-2.5","inputTokens":100,
+             "params":[{"id":"fast","value":"true"}]},
+            {"turnNumber":3,"endedAt":"2026-12-08T01:02:00Z",
+             "primaryModelId":"composer-2.5","inputTokens":100,"speed":"standard"},
+            {"turnNumber":4,"endedAt":"2026-12-08T01:03:00Z",
+             "modelUsage":{"broken":{"inputTokens":null},"grok-4.7-build":{"inputTokens":7}}}
+        ]});
+        let (turns, skipped) = usage(
+            Path::new("project/session/usage.json"),
+            data.to_string().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            turns.iter().map(|t| t.speed).collect::<Vec<_>>(),
+            [
+                Speed::Unknown,
+                Speed::Fast,
+                Speed::Standard,
+                Speed::Standard
+            ]
+        );
+        assert_eq!(skipped, 1);
+        assert_eq!(turns[3].tokens.total(), 7);
     }
 }

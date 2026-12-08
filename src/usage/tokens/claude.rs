@@ -79,7 +79,7 @@ pub(super) fn parse(path: &Path, line: &[u8]) -> Result<Option<Turn>> {
             (short, long)
         },
     );
-    let subagents = path.parent().filter(|p| p.ends_with("subagents"));
+    let subagents = path.ancestors().find(|p| p.ends_with("subagents"));
     let session = match subagents.and_then(Path::parent).and_then(Path::file_name) {
         Some(parent) => parent.to_string_lossy().into_owned(),
         None => row.session_id.map_or_else(|| file_id(path), Ok)?,

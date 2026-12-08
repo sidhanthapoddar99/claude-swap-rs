@@ -1,6 +1,8 @@
-//! Scan local transcripts and aggregate usage by UTC day.
+//! Scan local transcripts and aggregate usage by local day.
 
 mod attribution;
+mod blocks;
+mod calendar;
 mod packed;
 pub mod report;
 mod scan;
@@ -11,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::prices::{Book, PRICE_SCALE};
@@ -25,7 +27,7 @@ const NO_VALUE: &str = "—";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct DayKey {
-    day: NaiveDate,
+    day: DateTime<Utc>,
     agent: String,
     account: String,
     model: String,
@@ -92,6 +94,7 @@ struct Record {
     file: usize,
     index: usize,
     time: DateTime<Utc>,
+    tokens: u64,
 }
 
 /// Resolve cross-file collisions using exact IDs. Store only the winning
@@ -116,27 +119,32 @@ fn unique_turns(files: &[FileState]) -> Result<Vec<Vec<bool>>> {
                 )
                 .into_boxed_str()
             };
+            let tokens = turn.tokens.total();
+            let current = Record {
+                file,
+                index,
+                time: turn.time,
+                tokens,
+            };
             let entry = seen.entry((state.kind, key));
             match entry {
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
                     let previous: &Record = slot.get();
-                    if previous.file != file && previous.time > turn.time {
+                    let keep_previous = if state.kind == Kind::Claude {
+                        ((previous.tokens > 0), previous.time, previous.tokens)
+                            > ((tokens > 0), turn.time, tokens)
+                    } else {
+                        previous.file != file && previous.time > turn.time
+                    };
+                    if keep_previous {
                         winners[file][index] = false;
                         continue;
                     }
                     winners[previous.file][previous.index] = false;
-                    slot.insert(Record {
-                        file,
-                        index,
-                        time: turn.time,
-                    });
+                    slot.insert(current);
                 }
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(Record {
-                        file,
-                        index,
-                        time: turn.time,
-                    });
+                    slot.insert(current);
                 }
             }
         }
@@ -152,13 +160,14 @@ fn add_turn(
     spaces: &Locations,
     book: &Book,
     rows: &mut BTreeMap<DayKey, Amount>,
+    calendar: &mut calendar::Calendar,
 ) -> Result<()> {
     if turn.tokens.total() == 0 {
         return Ok(());
     }
     let attributed = evidence.for_turn(file, turn, spaces);
     let key = DayKey {
-        day: turn.time.date_naive(),
+        day: calendar.boundary(turn.time)?,
         agent: turn.agent.clone(),
         account: attributed
             .account
@@ -184,52 +193,87 @@ fn add_turn(
     Ok(())
 }
 
-fn daily(registry: &Registry, files: &[FileState], dir: &Path) -> Result<Vec<DailyRow>> {
+type SessionTimes = Vec<(String, String, i64)>;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Daily {
+    rows: Vec<DailyRow>,
+    sessions: SessionTimes,
+}
+
+fn daily(
+    registry: &Registry,
+    files: &[FileState],
+    dir: &Path,
+    spaces: &Locations,
+) -> Result<Daily> {
     let book = Book::load(dir);
-    let spaces = Locations::load(dir)?;
     let evidence = Evidence::collect(registry, files)?;
     let winners = unique_turns(files)?;
     let mut rows = BTreeMap::<DayKey, Amount>::new();
+    let mut sessions = BTreeMap::<_, i64>::new();
+    let mut calendar = calendar::Calendar::default();
     for (file, winners) in files.iter().zip(winners) {
         for (turn, keep) in file.turns().zip(winners) {
             if keep {
-                add_turn(file, &turn?, &evidence, &spaces, &book, &mut rows)?;
+                let turn = turn?;
+                let last = sessions
+                    .entry((turn.agent.clone(), turn.session_id.clone()))
+                    .or_insert(i64::MIN);
+                *last = (*last).max(turn.time.timestamp());
+                add_turn(
+                    file,
+                    &turn,
+                    &evidence,
+                    spaces,
+                    &book,
+                    &mut rows,
+                    &mut calendar,
+                )?;
             }
         }
     }
-    Ok(rows
-        .into_iter()
-        .map(|(key, amount)| DailyRow { key, amount })
-        .collect())
+    Ok(Daily {
+        rows: rows
+            .into_iter()
+            .map(|(key, amount)| DailyRow { key, amount })
+            .collect(),
+        sessions: sessions
+            .into_iter()
+            .map(|((agent, id), end)| (agent, id, end))
+            .collect(),
+    })
 }
 
 fn refresh(dir: &Path, registry: &Registry, force: bool) -> Result<(Vec<DailyRow>, Scan)> {
     fsx::with_lock(&dir.join("ledger-lock"), || {
         let path = dir.join("ledger.json");
-        let (mut cache, blocks) = if force {
-            (Cache::default(), None)
-        } else {
-            Cache::load(&path)?
-        };
+        let mut cache = Cache::load(&path)?;
         let inventory = scan::inventory(registry)?;
-        let inputs = Inputs::read(dir, registry)?;
+        let spaces = Locations::load(dir)?;
+        let mut inputs = Inputs::read(dir, registry, spaces.fingerprint(&cache.daily.sessions)?)?;
         let mut files_read = 0;
         if force || !cache.matches(&inventory) || cache.inputs != inputs {
-            if let Some(blocks) = blocks {
-                cache.load_blocks(blocks)?;
+            let store = blocks::Store::new(dir);
+            if !force {
+                store.load(&cache.blocks, &mut cache.files)?;
             }
-            files_read = cache.update(inventory)?;
-            cache.daily = daily(registry, &cache.files, dir)?;
+            let (read, dirty) = cache.update(inventory, force)?;
+            files_read = read;
+            cache.daily = daily(registry, &cache.files, dir, &spaces)?;
+            inputs.spaces = spaces.fingerprint(&cache.daily.sessions)?;
             cache.inputs = inputs;
+            store.write(&mut cache.blocks, &mut cache.files, &dirty)?;
             cache.save(&path)?;
+            store.prune(&cache.blocks)?;
         }
         let summary = Scan {
             files_seen: cache.files.len(),
             files_read,
-            daily_rows: cache.daily.len(),
+            daily_rows: cache.daily.rows.len(),
             skipped_records: cache.files.iter().map(|f| f.skipped_records).sum(),
         };
-        Ok((cache.daily, summary))
+        Ok((cache.daily.rows, summary))
     })
 }
 
