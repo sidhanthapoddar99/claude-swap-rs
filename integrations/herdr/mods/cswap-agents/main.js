@@ -35,6 +35,21 @@ const SWITCH = "cswap.switch";
 // A menu's word to the list that the selection is over.
 const CLEAR = "cswap.clear";
 
+// Sleep: a menu's request to put an agent to sleep or wake it, `{ id,
+// address, wake }`. The list does the work, as with a switch.
+const SLEEP = "cswap.sleep";
+// The label a sleeping agent's terminal carries: the time it fell asleep, in
+// seconds since 1970. cswap sets and clears it; the list only reads it.
+const ASLEEP = "cswap.asleep";
+const REPORTED = new Set(["working", "blocked", "done", "idle", "error"]);
+const asleepSince = (k) => {
+  const v = k?.labels?.[ASLEEP];
+  return v ? Number(v) || 0 : null;
+};
+// A sleeper runs cswap, not the agent, so its icon comes from the agent it holds.
+const SLEEPER_ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", agy: "icons/antigravity.svg", grok: "icons/grok.svg" };
+const SLEEPER_TINT = { claude: true, grok: true };
+
 // cswap by name, then where its installers put it: the app's PATH may lack them.
 // The one that started last time is tried first, so a missing name costs one failed start, once.
 let cswapBin = null;
@@ -171,6 +186,13 @@ export default class Agents extends View {
     // Off at every start: it is something to glance at, not a way to work.
     this.showAccounts = false;
     this.accountOf = new Map();
+    // Sleeping agents: shown asleep (address → seconds since it fell asleep),
+    // cswap's last look at them, and the ones being woken now.
+    this.asleep = new Map();
+    this.asleepKey = "";
+    this.lsAsleep = null;
+    this.lsAt = 0;
+    this.waking = new Set();
     // Hidden agents (no pane, still running) show greyed under their space;
     // the eye in the header leaves them out. Kept across restarts.
     this.showHidden = localStorage.getItem("showHidden") !== "false";
@@ -189,13 +211,13 @@ export default class Agents extends View {
   }
 
   // Every 30 seconds: the times on the rows move on, and the accounts view
-  // reads cswap again. Stopped while the window is not on screen; render
-  // starts it again.
+  // reads cswap again, as it does while any agent sleeps. Stopped while the
+  // window is not on screen; render starts it again.
   startTick(cx) {
     if (this.tick || window()?.visible === false) return;
     this.tick = cx.timer.every(30000, (cx) => {
       if (window()?.visible === false) { this.tick?.cancel(); this.tick = null; return; }
-      if (this.showAccounts) this.loadAccounts(cx);
+      if (this.showAccounts || this.labelKey) this.loadAccounts(cx);
       cx.notify();
     });
   }
@@ -288,14 +310,15 @@ export default class Agents extends View {
 
   // A right-click on a selected agent is about the whole selection; anywhere
   // else it is about that one agent, and the selection is dropped.
-  openAgentMenu(address, cx) {
+  // `extra`: more props for the menu, such as `asleep` for a sleeping agent.
+  openAgentMenu(address, cx, extra = null) {
     cx.stop_propagation();
     if (this.selected.size > 1 && this.selected.has(address)) {
       openOverlay({ mod: "cswap-agents", kind: "popup", width: 264, height: 173, props: { agentAddress: address, group: [...this.selected] } });
       return;
     }
     if (this.selected.size) { this.selected.clear(); cx.notify(); }
-    openOverlay({ mod: "cswap-agents", kind: "popup", width: 264, height: 319, props: { agentAddress: address } });
+    openOverlay({ mod: "cswap-agents", kind: "popup", width: 264, height: 350, props: { agentAddress: address, ...extra } });
   }
 
   // Ctrl+click (Cmd on a Mac) puts an agent in the selection or takes it
@@ -409,19 +432,27 @@ export default class Agents extends View {
   }
 
   // Which account every agent runs on, from `cswap herdr ls`. It reads this
-  // machine's processes and what cswap has stored; nothing is fetched.
+  // machine's processes and what cswap has stored; nothing is fetched. The
+  // same answer says which agents sleep, checked against their processes.
   loadAccounts(cx) {
+    if (this.lsBusy) return;
+    this.lsBusy = true;
+    const asked = Date.now();
     cx.spawn(async cx => {
       try {
         const r = await cswap(["herdr", "ls", "--json"]);
         if (r.code === 0) {
-          this.accountOf = new Map(JSON.parse(r.stdout).map(a => [a.terminal, a.name]));
+          const rows = JSON.parse(r.stdout);
+          this.lsAsleep = new Map(rows.filter(a => a.asleep).map(a => [a.terminal, a]));
+          this.lsAt = asked;
+          this.accountOf = new Map(rows.map(a => [a.terminal, a.name]));
           // One width for the column: the longest name (about 6.3px a letter at 11px), at most 96px.
           const longest = Math.max(1, ...[...this.accountOf.values()].map(n => String(n ?? "").length));
           this.accountWidth = Math.min(96, Math.max(24, Math.ceil(longest * 6.3) + 4));
         }
         this.accountsError = r.code === 0 ? null : complaint(r);
       } catch { this.accountsError = "cswap not found"; }
+      this.lsBusy = false;
       cx.notify();
     });
   }
@@ -485,6 +516,8 @@ export default class Agents extends View {
   // The account in use and the ones on offer, from `cswap herdr info`.
   loadAccount(cx) {
     const address = this.menuAddress();
+    // A sleeping agent runs no agent for cswap to look at: wake it first.
+    if (props().asleep) { this.accountError = "asleep"; return; }
     // cswap sees this machine's agents only.
     if (address.includes("/")) { this.accountError = "other machine"; return; }
     cx.spawn(async cx => {
@@ -913,6 +946,11 @@ export default class Agents extends View {
     const here = panes().some(p => p.terminal === this.menuAddress() && p.focused);
     const shownNow = panes().some(p => p.terminal === this.menuAddress());
     const restartNote = !this.account ? (this.accountError ?? "\u2026") : this.account.why_not ? "in a turn" : below ? `${below} working below` : "";
+    // Sleep or Wake, beside Restart agent.
+    const asleep = Boolean(props().asleep);
+    const sleepNote = asleep ? "" : this.sleepNote();
+    const canSleep = asleep || (Boolean(this.account) && !sleepNote);
+    const sleepAction = cx => { if (canSleep) this.requestSleep(asleep, cx); };
     return v_flex()
       .id("agent-context-menu")
       .track_focus(this.menuHandle)
@@ -921,10 +959,11 @@ export default class Agents extends View {
       .bg(t.popover)
       .text_size(12.8)
       .on_key_down((e, cx) => {
-        if (e.key === "down") this.menuIndex = (this.menuIndex + 1) % 9;
-        else if (e.key === "up") this.menuIndex = this.menuIndex <= 0 ? 8 : this.menuIndex - 1;
+        if (e.key === "down") this.menuIndex = (this.menuIndex + 1) % 10;
+        else if (e.key === "up") this.menuIndex = this.menuIndex <= 0 ? 9 : this.menuIndex - 1;
         else if (e.key === "enter" || e.key === "space") {
-          if (this.menuIndex === 8) this.requestCloseAgentTree(cx);
+          if (this.menuIndex === 9) this.requestCloseAgentTree(cx);
+          else if (this.menuIndex === 8) sleepAction(cx);
           else if (this.menuIndex === 7) this.requestRestart(cx);
           else if (this.menuIndex === 6) this.toggleHidden(cx);
           else if (this.menuIndex === 5) { if (!here) this.showBeside("down", cx); }
@@ -950,7 +989,197 @@ export default class Agents extends View {
       .child(item("hide-agent", shownNow ? "Hide" : "Unhide", 6, cx => this.toggleHidden(cx), shownNow ? "keeps running" : ""))
       .child(div().mx(4).my(4).h(1).bg(t.border))
       .child(item("restart-agent", "Restart agent", 7, cx => this.requestRestart(cx), restartNote, canRestart))
-      .child(item("close-agent-tree", "Close agent tree…", 8, cx => this.requestCloseAgentTree(cx)));
+      .child(item("sleep-agent", asleep ? "Wake" : "Sleep", 8, sleepAction, sleepNote, canSleep))
+      .child(item("close-agent-tree", "Close agent tree…", 9, cx => this.requestCloseAgentTree(cx)));
+  }
+
+  // Why Sleep is off for this agent, in a few words, or "" when it can sleep.
+  // The checks Restart agent makes, and cswap's own refusals it can see:
+  // a sleep never goes ahead with sub-agents at work or an unknown conversation.
+  sleepNote() {
+    const info = this.account;
+    if (!info) return this.accountError ?? "…";
+    if (info.status === "blocked") return "needs you";
+    if (info.why_not) return "in a turn";
+    const below = working(info).length;
+    if (below) return `${below} working below`;
+    if (info.conversation === "unknown") return "conversation not found";
+    return "";
+  }
+
+  // Hand a sleep or a wake to the list: this popup may die before it ends.
+  requestSleep(wake, cx) {
+    cx.stop_propagation();
+    const address = this.menuAddress();
+    closeOverlay(props().overlay);
+    setShared(SLEEP, { id: Date.now(), address, wake });
+  }
+
+  // The list's side of a sleep or a wake a menu asked for.
+  takeSleep(cx) {
+    const job = shared(SLEEP);
+    if (!job?.address) return;
+    setShared(SLEEP, null);
+    if (Date.now() - job.id > 10000) return;
+    job.wake ? this.wake(job.address, cx) : this.sleepNow(job.address, cx);
+  }
+
+  // Put one agent to sleep and say how it went. The row reads "falling
+  // asleep…" meanwhile, as it reads "restarting…" for a restart.
+  sleepNow(address, cx) {
+    if (this.switching.has(address)) return;
+    this.switching.set(address, "falling asleep…");
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await cswap(["herdr", "sleep", address, "--json"], 60000);
+        if (r.code !== 0) notify({ title: `${address} stays awake`, body: complaint(r), level: "warning" });
+        else {
+          const done = JSON.parse(r.stdout);
+          if (done.asleep) notify({ title: `${address} is asleep`, body: "Click its row to wake it in the same conversation.", level: "success", timeout: 5000 });
+          else notify({ title: `${address} stopped, but did not fall asleep`, body: `Start it by hand: ${done.manual}`, level: "warning" });
+        }
+      } catch (error) {
+        notify({ title: `${address} did not sleep`, body: String(error?.message ?? error), level: "error" });
+      }
+      this.switching.delete(address);
+      cx.notify();
+    });
+  }
+
+  // Show an agent: its pane, or a peek when it has none.
+  showAgent(address) {
+    const pane = panes().find(p => p.terminal === address)?.pane;
+    if (pane) run("pane.focus", { pane });
+    else this.peek(address);
+  }
+
+  // Wake a sleeping agent and show it. cswap presses Enter in its terminal
+  // and waits for the agent to start, up to about 15 seconds; the row reads
+  // "waking…" until then. On another machine the local cswap cannot reach
+  // it, but Enter in its terminal wakes it all the same.
+  wake(address, cx) {
+    this.showAgent(address);
+    if (address.includes("/")) {
+      notify({ title: `${address} is asleep on another machine`, body: "Press Enter in it to wake it.", level: "info", timeout: 6000 });
+      return;
+    }
+    if (this.waking.has(address)) return;
+    this.waking.add(address);
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await cswap(["herdr", "wake", address, "--json"], 60000);
+        if (r.code !== 0) notify({ title: `${address} did not wake`, body: complaint(r), level: "error" });
+        else {
+          this.lsAsleep?.delete(address);
+          if (!JSON.parse(r.stdout).started) notify({ title: `${address}: awake?`, body: "Enter was pressed, but the agent is not seen running yet. Look at the terminal.", level: "warning" });
+        }
+      } catch (error) {
+        notify({ title: `${address} did not wake`, body: String(error?.message ?? error), level: "error" });
+      }
+      this.waking.delete(address);
+      cx.notify();
+    });
+  }
+
+  // Which terminals sleep. Read once per render from terminals(), with no
+  // command run: a terminal sleeps when it carries the cswap.asleep label
+  // and reports no agent status. A label can outlive its sleeper (herdr
+  // stopped under it), so `cswap herdr ls`, which checks the processes, has
+  // the last word on any label older than its last look. A label set after
+  // that look is trusted, and cswap is asked again soon.
+  noteAsleep(all, ps, cx) {
+    const shown = new Map();
+    const labelled = [];
+    const progs = new Map();
+    for (const k of all) {
+      if (k.state !== "live") continue;
+      if (k.program?.agent && k.program.icon) progs.set(k.program.icon, k.program);
+      if (REPORTED.has(k.status)) continue;
+      const at = asleepSince(k);
+      const seen = this.lsAsleep?.get(k.address);
+      if (at != null) labelled.push(k.address);
+      const fresh = at != null && (!this.lsAsleep || k.address.includes("/") || at * 1000 > this.lsAt - 5000);
+      if (seen || fresh) shown.set(k.address, at ?? 0);
+    }
+    // A label that went away was a wake: cswap's older look no longer counts for it.
+    for (const address of this.labelled ?? []) if (!labelled.includes(address)) this.lsAsleep?.delete(address);
+    this.labelled = labelled;
+    const labelKey = labelled.sort().join(" ");
+    if (labelKey !== this.labelKey) {
+      this.labelKey = labelKey;
+      if (labelKey) this.checkAsleepSoon(cx);
+    }
+    // The tab of each sleeping terminal with a pane, for its tab row.
+    this.sleepTabs = new Map();
+    const byAddress = new Map(all.map(k => [k.address, k]));
+    for (const p of ps) if (p.terminal && shown.has(p.terminal)) this.sleepTabs.set(p.tab, byAddress.get(p.terminal));
+    this.progs = progs;
+    this.asleep = shown;
+    this.asleepKey = [...shown.keys()].sort().join(" ");
+  }
+
+  // Ask cswap which agents sleep, once, a moment from now and at least
+  // 5 seconds after the last time.
+  checkAsleepSoon(cx) {
+    if (this.asleepTimer) return;
+    const wait = Math.max(1500, this.lsAt + 5000 - Date.now());
+    this.asleepTimer = cx.timer.after(wait, (cx) => {
+      this.asleepTimer = null;
+      this.loadAccounts(cx);
+    });
+  }
+
+  // The program a sleeper holds, for its icon and name: a live agent of the
+  // same kind, else the icon herdr ships for it.
+  sleeperProgram(agent) {
+    const path = SLEEPER_ICON[agent];
+    if (!path) return null;
+    return this.progs?.get(path) ?? { icon: path, tint: Boolean(SLEEPER_TINT[agent]), name: agent };
+  }
+
+  // A sleeping agent's row: dimmed, its time asleep in the time column and
+  // 💤 in the status column, so it lines up with the rows around it. A click
+  // wakes it and shows it; a right-click opens the agent menu with Wake in
+  // it. `lines`: a sub-agent's tree lines, for a sub-agent row. `label`: its
+  // tab's name. `where`: its space, in views with no space header.
+  sleepRow(t, k, { lines = null, label = null, where = null } = {}) {
+    const address = k.address;
+    const sub = Boolean(lines);
+    const prog = this.sleeperProgram(this.lsAsleep?.get(address)?.agent);
+    const pic = icon(prog, sub ? 14 : 16, t.foreground);
+    const name = label || nameOf(address) || k.name || prog?.name || address;
+    const waking = this.waking.has(address);
+    const at = this.asleep.get(address);
+    const slept = at ? duration(Date.now() - at * 1000) : "";
+    return h_flex()
+      .id(`asleep-${address}`)
+      .when(sub, el => el.pl(39).pr(8).h(26).gap(0).text_size(12.5))
+      .when(!sub, el => el.px(8).h(30).gap(9))
+      .flex_none()
+      .rounded(8)
+      .items_center()
+      .opacity(waking ? 0.85 : 0.5)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).opacity(0.85))
+      .tooltip(waking ? "Waking up…" : `Asleep${slept ? ` for ${slept}` : ""}. Click to wake it in its conversation.`)
+      .on_click((e, cx) => { if (!(e?.modifiers?.control || e?.modifiers?.platform)) this.wake(address, cx); })
+      .on_mouse_down("right", (_e, cx) => this.openAgentMenu(address, cx, { asleep: true }))
+      .when(sub, el => el.children(lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
+        .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
+        .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6)))))
+      .child(pic ? (sub ? div().mr(8).child(pic) : pic) : div().size(sub ? 0 : 16).flex_none())
+      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+        .child(div().min_w(0).truncate().text_color(t.muted).child(where ? `${where} · ${name}` : name))
+        .when(waking, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child("waking…"))))
+      // The same fixed columns as the agent and sub-agent rows.
+      .when(this.showAccounts, el => el.child(this.accountLabel(t, address).when(sub, el => el.ml(9))))
+      .when(!sub && !this.showAccounts, el => el.child(h_flex().w(26).flex_none().items_center().justify_end()
+        .child(div().text_size(11).text_color(t.dim).child(slept))))
+      .child((waking
+        ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
+        : this.statusCell(t, "asleep")).when(sub, el => el.ml(9)));
   }
 
   peek(addr) {
@@ -973,6 +1202,8 @@ export default class Agents extends View {
   // A tab with no agent: its program's icon and the tab's name. A click shows
   // it; a right-click opens herdr's own tab menu (rename, close and the rest).
   tabRow(t, { tab, space, lead }, named) {
+    const sleeper = this.sleepTabs?.get(tab.id);
+    if (sleeper) return this.sleepRow(t, sleeper, { label: tab.named ? tab.name : null, where: named ? space.name : null });
     const pic = icon(lead?.program, 16, t.foreground);
     const name = tab.named ? tab.name : lead?.program?.name || lead?.title || "Terminal";
     const on = space.active && tab.active;
@@ -999,6 +1230,7 @@ export default class Agents extends View {
   // A hidden agent: greyed, under the space it was last in. A click peeks at
   // it; the agent menu unhides it or shows it beside a pane.
   hiddenRow(t, k, named) {
+    if (this.asleep.has(k.address)) return this.sleepRow(t, k, { where: named ? spaceOf(k)?.name : null });
     const pic = icon(k.program, 16, t.foreground);
     const name = nameOf(k.address) || k.name || k.program?.name || k.address;
     const where = named ? spaceOf(k)?.name : null;
@@ -1023,6 +1255,7 @@ export default class Agents extends View {
   }
 
   subRow(t, s, shown, compact) {
+    if (this.asleep.has(s.t.address)) return this.sleepRow(t, s.t, { lines: s.lines });
     const k = s.t;
     const st = kidStatus(k, this.listed);
     const pic = icon(k.program, 14, t.foreground);
@@ -1061,6 +1294,7 @@ export default class Agents extends View {
   // compact: a ! for blocked where a header already says "Needs you".
   status(t, a, compact = false) {
     const color = t[a.status] ?? t.dim;
+    if (a.status === "asleep") return div().flex_none().text_size(10.5).child("\u{1F4A4}");
     if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
     if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
     if (a.status === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
@@ -1077,7 +1311,7 @@ export default class Agents extends View {
     const { ags, all, ps, sp } = data;
     const sig = (xs, f) => xs.map(f).join("\u0002");
     const key = [
-      collapsed, byPriority, this.showHidden, this.changedRev ?? 0, this.held?.address, this.held?.rank,
+      collapsed, byPriority, this.showHidden, this.changedRev ?? 0, this.held?.address, this.held?.rank, this.asleepKey,
       sig(ags, a => [a.address, a.status, a.pinned, a.focused, a.pane, a.tab, a.space, a.space_name, a.title, a.seq, a.program?.key].join("\u0001")),
       sig(all, k => [k.address, k.parent, k.state, k.status, k.name, k.labels?.where, k.program?.key, k.program?.agent].join("\u0001")),
       sig(ps, p => [p.pane, p.tab, p.terminal, p.focused, p.title, p.program?.key].join("\u0001")),
@@ -1101,8 +1335,9 @@ export default class Agents extends View {
       return trees.get(addr);
     };
     // Hidden agents: running, with no pane and no live parent to list them under.
+    // A sleeping agent runs cswap, not the agent, so it counts by its label.
     const withPane = new Set(ps.map((p) => p.terminal).filter(Boolean));
-    const hidden = [...live.values()].filter((k) => k.program?.agent && !withPane.has(k.address) && !(k.parent && live.has(k.parent)));
+    const hidden = [...live.values()].filter((k) => (k.program?.agent || this.asleep.has(k.address)) && !withPane.has(k.address) && !(k.parent && live.has(k.parent)));
     const shownHidden = this.showHidden ? hidden : [];
     // A sub-agent with a pane of its own (kept as a tab, or shown beside a
     // pane) is in agents() as well as in its parent's tree. It is listed
@@ -1152,8 +1387,11 @@ export default class Agents extends View {
     let groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
     // Tabs with no agent in them (a shell, a program) get a row too. A tab
     // whose agent is listed under its parent gets none.
-    const withAgent = new Set(ags.map((a) => a.tab));
-    const nestedTabs = new Set(ags.filter((a) => nested.has(a.address)).map((a) => a.tab));
+    // A sleeping sub-agent with a pane of its own is listed under its parent,
+    // so its tab gets no row either.
+    const sleepingSubTabs = ps.filter((p) => this.asleep.has(p.terminal) && live.has(live.get(p.terminal)?.parent)).map((p) => p.tab);
+    const withAgent = new Set([...ags.map((a) => a.tab), ...sleepingSubTabs]);
+    const nestedTabs = new Set([...ags.filter((a) => nested.has(a.address)).map((a) => a.tab), ...sleepingSubTabs]);
     const plainOf = (s) => s.tabs.filter((tb) => !withAgent.has(tb.id)).map((tb) => {
       const mine = panesOf.get(tb.id) ?? [];
       return { tab: tb, space: s, lead: mine.find((p) => p.focused) ?? mine[0] };
@@ -1251,6 +1489,7 @@ export default class Agents extends View {
     if (props()?.sortMenu) return this.sortMenu(t);
     if (props()?.spacesMenu) return spacesMenu(this, t);
     this.takeSwitch(cx);
+    this.takeSleep(cx);
     this.takeSpawn(cx);
     this.startTick(cx);
     if (shared(CLEAR)) { setShared(CLEAR, null); this.selected.clear(); }
@@ -1259,6 +1498,7 @@ export default class Agents extends View {
     // herdr's live data, read once: each read copies the whole list.
     const data = { ags: agents(), all: terminals(), ps: panes(), sp: spaces() };
     const all = data.all;
+    this.noteAsleep(all, data.ps, cx);
     const liveSet = new Set(all.filter((k) => k.state === "live").map((k) => k.address));
     // An agent that ended is no longer selected.
     for (const address of this.selected) if (!liveSet.has(address)) this.selected.delete(address);
