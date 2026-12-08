@@ -328,7 +328,8 @@ export default class Agents extends View {
     }
     if (props()?.sortMenu) return;
     if (props()?.spacesMenu) { viewDragEnd(); initSpacesMenu(this, cx); return; }
-    this.folded = new Set();
+    // Folded spaces, groups and agents, kept across reloads and restarts.
+    this.folded = new KeptSet("cswap.folded");
     // The list scrolls to a space the Spaces popup asks for.
     this.scroll = ScrollHandle.new();
     // Each agent's last state and when it changed (ms), kept across restarts.
@@ -1935,8 +1936,8 @@ export default class Agents extends View {
     return h_flex()
       .id(`asleep-${address}`)
       .relative()
-      .when(sub, el => el.pl(39).pr(8).h(26).gap(0).text_size(12.5))
-      .when(!sub, el => el.px(8).h(30).gap(9))
+      .when(sub, el => el.pl(TREE_X).pr(8).h(SUB_H).gap(0))
+      .when(!sub, el => el.px(8).mt(GROUP_GAP).h(ROW_H).gap(9))
       .flex_none()
       .rounded(8)
       .items_center()
@@ -1960,9 +1961,7 @@ export default class Agents extends View {
       .on_click((e, cx) => { viewDragEnd(cx); if (Date.now() - this.justDraggedAt < 200) return; if (!(e?.modifiers?.control || e?.modifiers?.platform)) this.wake(address, cx); })
       .on_mouse_down("left", (e) => viewPress(address, e, dragMeta))
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(address, cx, { asleep: true }); })
-      .when(sub, el => el.children(lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
-        .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
-        .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6)))))
+      .when(sub, el => el.children(treeLines(t, lines)))
       .child(pic ? (sub ? div().mr(8).child(pic) : pic) : div().size(sub ? 0 : 16).flex_none())
       .child(h_flex().flex_1().min_w(0).gap(5).items_center()
         .child(div().min_w(0).truncate().text_color(t.muted).child(where ? `${where} · ${name}` : name))
@@ -2003,7 +2002,8 @@ export default class Agents extends View {
     return h_flex()
       .id(`tabrow-${tab.id}`)
       .px(8)
-      .h(30)
+      .mt(GROUP_GAP)
+      .h(ROW_H)
       .flex_none()
       .rounded(8)
       .items_center()
@@ -2033,12 +2033,13 @@ export default class Agents extends View {
     const idle = st === "idle";
     const picked = this.selected.has(k.address);
     const when = this.since(k);
-    const primary = named && where ? where : name;
-    const secondary = named && where ? name : null;
+    const primary = name;
+    const secondary = named && where ? where : null;
     return h_flex()
       .id(`hidden-${k.address}`)
       .px(8)
-      .h(30)
+      .mt(GROUP_GAP)
+      .h(ROW_H)
       .flex_none()
       .rounded(8)
       .items_center()
@@ -2053,7 +2054,7 @@ export default class Agents extends View {
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .child(pic ?? div().size(16).flex_none())
       .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-        .child(div().min_w(0).max_w(secondary ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
+        .child(div().min_w(0).max_w(secondary ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
         .when(Boolean(secondary), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${secondary}`)))
         .when(this.switching.has(k.address), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(this.switching.get(k.address)))))
       .child(this.showAccounts ? this.accountLabel(t, k.address)
@@ -2073,14 +2074,13 @@ export default class Agents extends View {
     const picked = this.selected.has(k.address);
     return h_flex()
       .id(`sub-${k.address}`)
-      .pl(39)
+      .pl(TREE_X)
       .pr(8)
       .rounded(8)
-      .h(26)
+      .h(SUB_H)
       .flex_none()
       .gap(0)
       .items_center()
-      .text_size(12.5)
       .when(on, (el) => el.bg(t.raised))
       .when(picked, (el) => el.bg(t.selected))
       .hover((s) => s.bg(t.hover))
@@ -2096,9 +2096,7 @@ export default class Agents extends View {
       })
       .on_mouse_down("left", (e) => viewPress(k.address, e, dragMeta))
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
-      .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
-        .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
-        .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
+      .children(treeLines(t, s.lines))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(nameOf(k.address) || k.name || k.template || k.program?.name || k.address))
       // The same columns as an agent row, which has a 9px gap between them.
@@ -2670,7 +2668,8 @@ export default class Agents extends View {
         .id(`ag-${a.address}`)
         .relative()
         .px(8)
-        .h(30)
+        .mt(GROUP_GAP)
+        .h(ROW_H)
         .flex_none()
         .rounded(8)
         .items_center()
@@ -2740,8 +2739,8 @@ export default class Agents extends View {
         .id(g.id)
         .relative()
         .px(8)
-        .pt(8)
-        .h(30)
+        .pt(SPACE_GAP)
+        .h(SPACE_GAP + 22)
         .flex_none()
         .gap(6)
         .items_center()
@@ -2924,6 +2923,55 @@ export default class Agents extends View {
         ),
       );
   }
+}
+
+// ---- kept state --------------------------------------------------------------
+// A Set saved in shared state on every change, so what is folded survives a
+// reload of the mod and a restart of herdr. Changes come from clicks and jobs,
+// never from render. It keeps at most 400 ids, the newest last.
+class KeptSet extends Set {
+  constructor(key) {
+    super();
+    this.key = key;
+    for (const id of shared(key) ?? []) Set.prototype.add.call(this, id);
+  }
+  add(id) {
+    if (this.has(id)) return this;
+    Set.prototype.add.call(this, id);
+    this.save();
+    return this;
+  }
+  delete(id) {
+    const had = Set.prototype.delete.call(this, id);
+    if (had) this.save();
+    return had;
+  }
+  save() {
+    setShared(this.key, [...this].slice(-400));
+  }
+}
+
+// ---- list rhythm -------------------------------------------------------------
+// One 4 px grid. A sub-agent row is the base step; an agent row is a little
+// taller and has a small gap above it, so groups read apart; a space header has
+// the largest gap, so spaces read apart most.
+const SUB_H = 26;
+const ROW_H = 28;
+const GROUP_GAP = 4;
+const SPACE_GAP = 16;
+// Tree lines start under the centre of the agent's 16 px icon (row padding 8).
+const TREE_X = 16;
+// A level is as wide as the step from one icon's centre to the next one's.
+const TREE_COL = 15;
+const TREE_ELBOW = 8;
+
+// One column per level: each vertical sits under the icon one level up, and
+// the last column bends into this row's icon.
+function treeLines(t, lines) {
+  return lines.map((l, i) => div().self_start().mt(-4).h(17).flex_none()
+    .w(i === lines.length - 1 ? TREE_ELBOW : TREE_COL)
+    .when(Boolean(l), (el) => el.border_l(1.5).border_color(t.input))
+    .when(l === "\u2514" || l === "\u251c", (el) => el.border_b(1.5).rounded_bl(6)));
 }
 
 // ---- cswap views (drag to reorder / move between spaces / split pane) ------
