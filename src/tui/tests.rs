@@ -949,6 +949,47 @@ fn settings_change_on_disk() {
     assert!(text.contains("GROK BUILD"), "{text}");
 }
 
+/// Sleep in herdr: the timer steps through its choices and goes round on
+/// Enter; coming back asleep is a switch. Both sit with the herdr save.
+#[test]
+fn herdr_sleep_settings_sit_with_the_herdr_save() {
+    use crate::tui::pages::settings::{rows, Id};
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, _rx) = app();
+    key(&mut app, KeyCode::Char('0'));
+    while crate::tui::pages::settings::tab(app.settings_tab)
+        != crate::tui::pages::settings::Tab::Shell
+    {
+        key(&mut app, KeyCode::Char('t'));
+    }
+    let labels: Vec<String> = rows(&app).into_iter().map(|r| r.label).collect();
+    let save = labels.iter().position(|l| l == "herdr save every").unwrap();
+    assert_eq!(labels[save + 1], "herdr sleep after");
+    assert_eq!(labels[save + 2], "herdr restores asleep");
+    let minutes = || crate::store::Settings::load().unwrap().herdr_sleep_minutes;
+    assert_eq!(minutes(), 30);
+    let text = screen(&mut app, 132, 60);
+    assert!(text.contains("30 min idle"), "{text}");
+
+    let row = |app: &App, id: Id| rows(app).iter().position(|r| r.id == Some(id)).unwrap();
+    app.sel[Page::Settings.index()] = row(&app, Id::HerdrSleep);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(minutes(), 60);
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(minutes(), 120);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(minutes(), 0);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(minutes(), 15);
+
+    app.sel[Page::Settings.index()] = row(&app, Id::HerdrRestoreAsleep);
+    assert!(crate::store::Settings::load().unwrap().herdr_restore_asleep);
+    key(&mut app, KeyCode::Enter);
+    assert!(!crate::store::Settings::load().unwrap().herdr_restore_asleep);
+}
+
 fn permission_row(app: &mut App, id: crate::tui::pages::settings::Id) {
     app.sel[Page::Settings.index()] = crate::tui::pages::settings::rows(app)
         .iter()
