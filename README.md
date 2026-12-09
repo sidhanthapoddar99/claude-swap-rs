@@ -520,6 +520,19 @@ Use the conversation key from `cswap herdr closed`, such as `claude:<session>`. 
 
 cswap knows them from its saves, so the layout saves as soon as an agent starts. Each save keeps the agents that ended since the last one in `~/.cswap/herdr-closed.json`. A sub-agent that ended while an ancestor ran is left out. Agents that ended with a stop of herdr are `cswap herdr restore`'s to bring back.
 
+### Machines off and on
+
+herdr can forget another machine but not pause it. The Machines panel in the layout's footer, and these commands, turn one off by forgetting it after cswap has written down what brings it back: its name, target (or `--via` command), session and whether it is temporary. Its terminals keep running there. On adds it again under the same name; cswap drops the record once herdr lists it again. A machine whose `hc machine ls` entry holds something cswap can't give back stays on, and says what.
+
+```
+cswap herdr machine ls [--json]        every machine, and the ones that are off
+cswap herdr machine off <name>         forget it here, keeping what brings it back
+cswap herdr machine on <name>          add it again from that record
+cswap herdr machine forget <name>      drop an off machine's record too
+```
+
+The records live in `~/.cswap/herdr-machines-off.json` on the computer that turned the machine off.
+
 ## Commands
 
 ```
@@ -561,6 +574,7 @@ herdr restart <terminal>   start a terminal's agent again, same conversation
 herdr sleep|wake <t>       stop an idle agent to free memory; wake it where it was
 herdr save|restore         write down what runs in herdr; bring it back after a stop
 herdr closed|reopen <t>    agents whose terminal ended; start one again where it was
+herdr machine off|on <m>   forget another machine, keeping what brings it back; add it again
 herdr path [--fix|--auto]  does herdr start the agents through cswap; make it
 herdr install|status       the cswap layout for herdr
 agent-info                 how a coding agent uses cswap: a guide for the agent

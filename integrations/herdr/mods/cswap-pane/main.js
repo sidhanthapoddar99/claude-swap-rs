@@ -12,7 +12,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, terminals, props, shared, run, theme, home, layout, notify } from "herdr";
-import { paneFrame, viewport, noteRect, noteSize, forgetRect, modeOf, leaveSplit, requestPark, requestSidePeek, isSidePeekPane, onlyPane, isWaking, hasLiveDescendants, ASLEEP } from "./views.js";
+import { paneFrame, viewport, noteRect, noteSize, forgetRect, modeOf, leaveSplit, requestPark, requestSidePeek, isSidePeekPane, onlyPane, isWaking, hasLiveDescendants, ASLEEP, statePill, paneState } from "./views.js";
 import { initDrop, renderDrop } from "./drop.js";
 import { renderBar } from "./bar.js";
 
@@ -107,9 +107,10 @@ export default class Pane extends View {
     const k = p.terminal ? all.find((x) => x.address === p.terminal) : null;
     const asleep = Boolean(k?.labels?.[ASLEEP]);
     const waking = isWaking(p.terminal);
-    const name = p.name || (p.terminal ? shared("cswap.names")?.[p.terminal] : null) || tellingTitle(p.title, p.program) || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
+    // This computer's own name for it, else the name its owner put on it.
+    const name = p.name || (p.terminal ? shared("cswap.names")?.[p.terminal] || k?.labels?.["cswap.name"]?.trim() : null) || tellingTitle(p.title, p.program) || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
     const pic = icon(p.program, 14, t.dim);
-    const st = p.status;
+    const st = paneState(p, k);
     const pane = p.pane;
     const agent = Boolean(p.terminal && (p.program?.agent || asleep || waking));
     const hasKids = !agent && hasLiveDescendants(p.terminal, all);
@@ -139,7 +140,7 @@ export default class Pane extends View {
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
       .child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-      .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
+      .when(st === "blocked" || st === "error", el => el.child(statePill(t, st)))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
       .when(waking && !st, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.dim).spin(900)))
       .when(asleep && !waking && !st, el => el.child(div().flex_none().text_size(10.5).child("\u{1F4A4}")))

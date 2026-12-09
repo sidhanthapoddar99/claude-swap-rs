@@ -1,12 +1,14 @@
 {
   "name": "herdr",
-  "version": "1.12.0",
+  "version": "1.12.1",
   "layout": "cswap",
   "files": [
     "layouts/cswap.json",
     "layouts/cswap.svg",
+    "mods/cswap-agents/decide.js",
     "mods/cswap-agents/eye-off.svg",
     "mods/cswap-agents/eye.svg",
+    "mods/cswap-agents/machines.js",
     "mods/cswap-agents/main.js",
     "mods/cswap-agents/mod.json",
     "mods/cswap-agents/spaces.js",

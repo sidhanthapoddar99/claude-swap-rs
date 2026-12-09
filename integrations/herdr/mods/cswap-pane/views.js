@@ -5,7 +5,23 @@
 // Every copy of cswap-pane shares this module: the pane headers, the drop
 // overlay the agents list opens while you drag, and the docked side-peek bar.
 
+import { div } from "gpui-kit";
 import { panes, terminals, spaces, focused, layout, layoutOptions, settings, shared, setShared } from "herdr";
+
+// Needs input is yellow: the theme's warning, else its yellow (ansi3); herdr's
+// blocked is red in every theme, and red reads as an error. A copy of
+// needsColor in cswap-agents/decide.js (a mod can't import from another).
+export const needsColor = (t) => t.warning ?? t.ansi3 ?? t.working ?? t.dim;
+
+// The header's and the side bar's state pill: "Needs you" in yellow, or
+// "Error" in red (herdr's blocked colour). panes() folds an error into
+// "blocked"; the terminal keeps its own word.
+export const paneState = (p, k) => (k?.status === "error" ? "error" : p?.status);
+export const statePill = (t, st) => {
+  const color = st === "error" ? t.blocked : needsColor(t);
+  return div().flex_none().px(6).h(18).flex().items_center().rounded(5)
+    .bg(color + "26").text_size(10.5).font_semibold().text_color(color).child(st === "error" ? "Error" : "Needs you");
+};
 
 // { pinned: { address: "side" | "center" | "full" }, arranged: [entry], peeks: { address: { pane, tab, parent } } }.
 export const VIEWS = "cswap.views";

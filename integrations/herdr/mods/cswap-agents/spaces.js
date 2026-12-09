@@ -7,10 +7,9 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, agents, panes, terminals, machines, shared, setShared, layoutOptions, run, openOverlay, closeOverlay, props } from "herdr";
+import { machineOf, sleepState, MACHINES_HIDDEN, hiddenSet, shownSpaces, statusColor, spaceByWhere } from "./decide.js";
 
 export const GOTO = "cswap.goto";
-const ASLEEP = "cswap.asleep";
-const REPORTED = new Set(["working", "blocked", "done", "idle", "error"]);
 
 // The colors herdr's Spaces list gives spaces, kept by space id in
 // shared("space.colors"), and how each looks on a mark (as herdr draws them).
@@ -52,36 +51,54 @@ export function nextColors(sp) {
   return changed ? kept : null;
 }
 
+// The machines this computer hides (the Machines panel's eye).
+export const hiddenMachines = () => hiddenSet(shared(MACHINES_HIDDEN));
+
 // Every machine with spaces or a layout here: this computer first, then by
-// name. `offline`: its layout cannot be read now.
-export function machineList(sp = spaces()) {
+// name. `offline`: its layout cannot be read now. A hidden machine is left
+// out, unless it holds the shown space.
+export function machineList(sp = spaces(), hidden = hiddenMachines()) {
   const layoutOf = new Map(machines().map((m) => [m.name ?? null, m.layout]));
   const names = new Set([null, ...layoutOf.keys(), ...sp.map((s) => s.machine ?? null)]);
   return [...names]
+    .filter((n) => n === null || !hidden.has(n) || sp.some((s) => s.active && (s.machine ?? null) === n))
     .sort((a, b) => (a === null ? -1 : b === null ? 1 : a.localeCompare(b)))
     .map((name) => ({ name, offline: name !== null && layoutOf.get(name) === "unavailable" }));
 }
 
-// A machine's heading: small, uppercase, with a line above every one after the first.
-export function machineHead(t, m, first, id = "machine", onNew = null) {
-  return v_flex().id(`${id}-${m.name ?? "local"}`).flex_none()
-    .when(!first, (el) => el.mt(6).border_t(1).border_color(t.border))
-    .child(h_flex().h(26).px(8).gap(7).items_center().text_size(10.5).font_medium()
+// A machine's heading: small, uppercase. `divider`: a line above it, after
+// `gap` px, when other content comes before it. `fold`: the agents list's
+// fold ({ open, count, mark, toggle(cx) }): a click on the heading folds the
+// machine's section, a chevron says which way, and folded it shows the count
+// and `mark` (the most urgent state). The + always starts a new space there.
+export function machineHead(t, m, { divider = false, gap = 6, height = 26, id = "machine", onNew = null, fold = null } = {}) {
+  const key = m.name ?? "local";
+  return v_flex().id(`${id}-${key}`).flex_none()
+    .when(divider, (el) => el.mt(gap).border_t(1).border_color(t.border))
+    .child(h_flex().id(`${id}-row-${key}`).h(height).px(8).gap(7).items_center().text_size(10.5).font_medium()
       .text_color(m.offline ? t.dim : t.muted)
       .when(m.offline, (el) => el.opacity(0.6))
+      .when(Boolean(fold), (el) => el.cursor_pointer()
+        .hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => fold.toggle(cx)))
       .child(svg(`mods/workspace-chrome/${m.name ? "server" : "monitor"}.svg`).size(12).flex_none())
-      .child(div().flex_1().min_w(0).truncate().child((m.name ?? "This computer").toUpperCase()))
+      .child(div().flex_none().max_w(160).truncate().child((m.name ?? "This computer").toUpperCase()))
+      .when(Boolean(fold) && !fold.open, (el) => el.child(div().flex_none().text_color(t.dim).child(String(fold.count))))
+      .child(div().flex_1())
       .when(m.offline, (el) => el.child(div().flex_none().child("offline")))
-      .when(!m.offline, (el) => el.child(div().id(`${id}-new-${m.name ?? "local"}`).flex_none().px(4).rounded(4)
+      .when(!m.offline, (el) => el.child(div().id(`${id}-new-${key}`).flex_none().px(4).rounded(4)
         .text_size(13).text_color(t.dim).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip(`New space on ${m.name ?? "this computer"}`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
           cx.stop_propagation();
           if (onNew) onNew();
           else run("space.new", { machine: m.name ?? "" });
         })
-        .child("+"))));
+        .child("+")))
+      .when(Boolean(fold?.mark), (el) => el.child(fold.mark))
+      .when(Boolean(fold), (el) => el.child(svg(`mods/workspace-chrome/chevron-${fold.open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim))));
 }
 
 // herdr's own space menu: rename, worktrees, close.
@@ -107,12 +124,19 @@ export function initSpacesMenu(view, cx) {
   view.menuHandle.focus();
 }
 
-const STATUS_RANK = { blocked: 3, done: 2, working: 1 };
+const STATUS_RANK = { error: 3, blocked: 3, done: 2, working: 1 };
 
-function spaceCounts(sp) {
+// Each shown space's agents and sleepers, and the spaces where an agent
+// reports an error (herdr's space state folds it into "blocked"). A hidden
+// machine's terminals count nowhere, and a terminal only ever counts in a
+// space on its own machine.
+function spaceCounts(sp, hidden = hiddenMachines()) {
   const count = new Map();
+  const errors = new Set();
   const counted = new Set();
+  const away = (address) => hidden.has(machineOf(address));
   for (const a of agents()) {
+    if (away(a.address)) continue;
     count.set(a.space, (count.get(a.space) ?? 0) + 1);
     counted.add(a.address);
   }
@@ -122,27 +146,23 @@ function spaceCounts(sp) {
     const sid = tabToSpace.get(p.tab);
     if (p.terminal && sid) paneSpace.set(p.terminal, sid);
   }
+  const listed = new Map(agents().map((a) => [a.address, a.status]));
   for (const k of terminals()) {
-    if (k.state !== "live" || counted.has(k.address) || REPORTED.has(k.status)) continue;
-    if (!k.labels?.[ASLEEP]) continue;
-    let sid = paneSpace.get(k.address);
-    if (!sid) {
-      const name = (k.labels?.where ?? "").split(" / ")[0];
-      if (name) {
-        const machine = k.address?.includes("/") ? k.address.split("/")[0] : null;
-        sid = (sp.find((s) => s.name === name && (s.machine ?? null) === machine) ?? sp.find((s) => s.name === name))?.id;
-      }
-    }
-    if (sid) count.set(sid, (count.get(sid) ?? 0) + 1);
+    if (k.state !== "live" || away(k.address)) continue;
+    const sid = paneSpace.get(k.address) ?? spaceByWhere(sp, k)?.id;
+    if (!sid) continue;
+    if (k.status === "error") errors.add(sid);
+    if (counted.has(k.address) || !sleepState(k, { listed }).asleep) continue;
+    count.set(sid, (count.get(sid) ?? 0) + 1);
   }
-  return count;
+  return { count, errors };
 }
 
 export function spacesMenu(view, t) {
-  const sp = spaces();
+  const sp = shownSpaces(spaces(), hiddenMachines());
   const ms = machineList(sp);
   const many = ms.length > 1;
-  const count = spaceCounts(sp);
+  const { count, errors } = spaceCounts(sp);
   const order = ms.flatMap((m) => sp.filter((s) => (s.machine ?? null) === m.name));
   const close = () => closeOverlay(props().overlay);
   const pick = (s) => { close(); goTo(s.id); };
@@ -157,7 +177,7 @@ export function spacesMenu(view, t) {
     const from = view.pressed === null ? -1 : sp.findIndex((x) => x.id === view.pressed);
     const at = sp.findIndex((x) => x.id === s.id);
     const n = count.get(s.id) ?? 0;
-    const loud = STATUS_RANK[s.status] ? s.status : null;
+    const loud = errors.has(s.id) ? "error" : STATUS_RANK[s.status] ? s.status : null;
     return h_flex().id(`spaces-${s.id}`).relative().h(30).px(8).gap(9).flex_none().items_center().rounded(7)
       .cursor_pointer()
       .when(s.active, (el) => el.bg(t.selected))
@@ -198,7 +218,7 @@ export function spacesMenu(view, t) {
       // Fixed columns: the count, then the state dot, so nothing moves when either changes.
       .child(div().w(22).flex_none().text_right().text_size(11).text_color(t.dim).child(n ? String(n) : ""))
       .child(h_flex().w(10).flex_none().items_center().justify_center()
-        .when(Boolean(loud), (el) => el.child(div().size(6).rounded_full().bg(t[loud] ?? t.dim))));
+        .when(Boolean(loud), (el) => el.child(div().size(6).rounded_full().bg(statusColor(t, loud)))));
   };
 
   let index = 0;
@@ -206,37 +226,71 @@ export function spacesMenu(view, t) {
     const mine = sp.filter((s) => (s.machine ?? null) === m.name);
     const rows = mine.map((s) => row(s, index++));
     if (!many) return rows;
-    return [machineHead(t, m, i === 0, "spaces-machine", () => { close(); run("space.new", { machine: m.name ?? "" }); }), ...rows];
+    return [machineHead(t, m, { divider: i > 0, id: "spaces-machine", onNew: () => { close(); run("space.new", { machine: m.name ?? "" }); } }), ...rows];
   });
 
-  return v_flex().id("spaces-menu").track_focus(view.menuHandle)
-    .w_full().max_h(440).p(4).bg(t.popover).text_size(12.8)
-    .on_key_down((e, cx) => {
+  return popupFrame(t, {
+    id: "spaces-menu", handle: view.menuHandle, title: "Spaces", hint: "drag to reorder", body,
+    foot: popupAction(t, "spaces-menu-new", "mods/workspace-chrome/plus.svg", "New space", () => { close(); run("space.new"); }),
+    onKey: (e) => {
       if (e.key === "down") view.menuIndex = (view.menuIndex + 1) % Math.max(order.length, 1);
       else if (e.key === "up") view.menuIndex = view.menuIndex <= 0 ? order.length - 1 : view.menuIndex - 1;
       else if (e.key === "enter" || e.key === "space") { const s = order[view.menuIndex]; if (s) pick(s); }
       else if (e.key === "escape") close();
-      else return;
+      else return false;
+      return true;
+    },
+  })
+    .on_window_mouse_move((e, cx) => { if (view.pressed !== null && e.pressed_button !== "left") cancelDrag(cx); })
+    .on_mouse_up("left", (_e, cx) => cancelDrag(cx));
+}
+
+// The popup's height for its spaces: herdr sizes a popup to this at most.
+export function spacesMenuHeight(sp = shownSpaces(spaces(), hiddenMachines())) {
+  const ms = machineList(sp);
+  return Math.min(POPUP_MAX_H, POPUP_CHROME_H + sp.length * 30 + (ms.length > 1 ? ms.length * 32 : 0));
+}
+
+// ------------------------------------------------- what the popups share
+// The Spaces popup and the Machines panel: a title row, a scrolling body, a
+// line, and one action at the foot. `onKey(e)` returns true for a key it took.
+export const POPUP_MAX_H = 440;
+// Padding, title row, line and foot action: what a popup holds besides its body.
+export const POPUP_CHROME_H = 8 + 28 + 9 + 30;
+
+export function popupFrame(t, { id, handle, title, hint = "", body, foot, onKey }) {
+  return v_flex().id(id).track_focus(handle)
+    .w_full().max_h(POPUP_MAX_H).p(4).bg(t.popover).text_size(12.8)
+    .on_key_down((e, cx) => {
+      if (!onKey(e, cx)) return;
       cx.stop_propagation();
       cx.notify();
     })
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_window_mouse_move((e, cx) => { if (view.pressed !== null && e.pressed_button !== "left") cancelDrag(cx); })
-    .on_mouse_up("left", (_e, cx) => cancelDrag(cx))
     .child(h_flex().h(28).px(8).gap(8).flex_none().items_center().text_size(11).text_color(t.dim)
-      .child(div().flex_1().child("Spaces"))
-      .child(div().flex_none().child("drag to reorder")))
-    .child(v_flex().id("spaces-menu-list").flex_1().min_h(0).overflow_y_scrollbar().children(body))
+      .child(div().flex_1().child(title))
+      .child(div().flex_none().child(hint)))
+    .child(v_flex().id(`${id}-list`).flex_1().min_h(0).overflow_y_scrollbar().children(body))
     .child(div().mx(4).my(4).h(1).flex_none().bg(t.border))
-    .child(h_flex().id("spaces-menu-new").h(30).px(8).gap(9).flex_none().items_center().rounded(7)
-      .text_color(t.foreground).cursor_pointer().hover((el) => el.bg(t.hover))
-      .on_click(() => { close(); run("space.new"); })
-      .child(svg("mods/workspace-chrome/plus.svg").size(14).flex_none().text_color(t.muted))
-      .child(div().flex_1().child("New space")));
+    .child(foot);
 }
 
-// The popup's height for its spaces: herdr sizes a popup to this at most.
-export function spacesMenuHeight(sp = spaces()) {
-  const ms = machineList(sp);
-  return Math.min(440, 8 + 28 + sp.length * 30 + (ms.length > 1 ? ms.length * 32 : 0) + 9 + 30);
+// A popup's foot action: an icon and a label, a whole row to click.
+export function popupAction(t, id, icon, label, onClick) {
+  return h_flex().id(id).h(30).px(8).gap(9).flex_none().items_center().rounded(7)
+    .text_color(t.foreground).cursor_pointer().hover((el) => el.bg(t.hover))
+    .on_click(onClick)
+    .child(svg(icon).size(14).flex_none().text_color(t.muted))
+    .child(div().flex_1().child(label));
+}
+
+// An on/off switch, drawn as herdr's Settings draws its own (36 × 20, the
+// accent when on), which a mod cannot import. Disabled: dimmed, no click.
+export function onOffSwitch(t, id, on, onClick, enabled = true) {
+  return div().id(id).w(36).h(20).flex_none().rounded(10).p(2).flex()
+    .bg(on ? t.accent : t.hover)
+    .when(on, (el) => el.justify_end())
+    .when(enabled, (el) => el.cursor_pointer().on_click(onClick))
+    .when(!enabled, (el) => el.opacity(0.45))
+    .child(div().w(16).h(16).rounded(8).bg(on ? t.accent_foreground : t.muted));
 }

@@ -528,7 +528,8 @@ export default class WorkspaceChrome extends View {
         .child(row("cswap", "cswap", "cswap", false, (_e, cx) => this.openDashboard(cx)))
         // Every space, by machine; the agents list draws the popup and jumps to the one picked.
         .child(row("spaces", "layers", "Spaces", false, () => run("cswap-agents.spaces")))
-        .child(row("machine", "plus", "Add machine", true, () => run("mod.open", { name: "machine-add" }))));
+        // Every machine: on/off, hidden here, rename, delete, and Add; the agents list draws it.
+        .child(row("machines", "server", "Machines", false, () => run("cswap-agents.machines"))));
     }
     return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
       .when(window()?.platform === "macos" && !window()?.fullscreen && !collapsed, el => el.pl(76))
