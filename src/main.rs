@@ -13,6 +13,7 @@ use std::process::ExitCode;
 mod agent_info;
 mod agent_install;
 mod cli;
+mod extensions;
 mod fsx;
 mod harness;
 mod health;
@@ -632,12 +633,39 @@ enum Cmd {
         what: Option<SkillCmd>,
     },
 
-    /// Install the latest release
-    #[command(visible_alias = "upgrade")]
+    /// Show or refresh installed extensions
+    #[command(
+        after_help = "Extensions include the herdr layout, cswap skill, usage service, PATH shims and shell integration."
+    )]
+    Extensions {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        what: Option<ExtensionsCmd>,
+    },
+
+    /// Install the latest release and refresh installed extensions
+    #[command(
+        visible_alias = "upgrade",
+        after_help = "The new binary refreshes the herdr layout, skill, usage service and PATH shims
+that are already installed. If cswap is current, it still refreshes them.
+Run cswap extensions refresh to retry an extension refresh."
+    )]
     Update {
         /// Only say whether a newer release exists
         #[arg(long)]
         check: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExtensionsCmd {
+    /// Refresh installed extensions that have changed
+    Refresh {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -763,7 +791,14 @@ fn help(p: &Paint) -> String {
                     "shell-init <shell>",
                     "print shell integration: bash, zsh, fish, powershell",
                 ),
-                ("update", "install the latest release (--check only looks)"),
+                (
+                    "update",
+                    "install the latest release and refresh extensions (--check only looks)",
+                ),
+                (
+                    "extensions [refresh]",
+                    "show or refresh installed extensions (--json)",
+                ),
                 (
                     "shims [on|off]",
                     "PATH shims: agents started by other programs use cswap too",
@@ -847,6 +882,14 @@ fn dashboard(page: Option<tui::app::Page>) -> Result<()> {
                 store::parse_key(&key).ok_or_else(|| anyhow::anyhow!("bad account key {key}"))?;
             wrap::run(h, vec![format!("--cswap={key}")])
         }
+        #[cfg(unix)]
+        Some(tui::app::Exit::Restart { exe }) => {
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new(&exe)
+                .args(std::env::args_os().skip(1))
+                .exec();
+            Err(error).with_context(|| format!("cannot restart {}", exe.display()))
+        }
         None => {
             if let Some(v) = update::known_newer().filter(|_| update::enabled(&settings)) {
                 eprintln!(
@@ -898,6 +941,7 @@ fn run() -> Result<ExitCode> {
             | Cmd::Start { .. }
             | Cmd::Dashboard { .. }
             | Cmd::Update { .. }
+            | Cmd::Extensions { .. }
             | Cmd::Setup { .. }
             | Cmd::Ps { json: true }
             | Cmd::List { json: true }
@@ -1047,6 +1091,12 @@ fn run() -> Result<ExitCode> {
         Cmd::Use { agent, account } => cli::use_cmd(&agent, account.as_deref())?,
         Cmd::Root { json } => cli::root(json)?,
         Cmd::Refresh { account } => cli::refresh_cmd(account.as_deref())?,
+        Cmd::Extensions { json, what } => match what {
+            None => ok = extensions::run(json, false)?,
+            Some(ExtensionsCmd::Refresh { json: refresh_json }) => {
+                ok = extensions::run(json || refresh_json, true)?
+            }
+        },
         Cmd::Sync {
             account,
             repair,

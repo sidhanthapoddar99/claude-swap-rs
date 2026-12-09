@@ -97,6 +97,9 @@ fn main_loop(
                 }
             }
         }
+        if app.quit {
+            return Ok(());
+        }
         while let Ok(msg) = rx.try_recv() {
             app.on_msg(msg);
         }
@@ -111,9 +114,6 @@ fn main_loop(
                 Err(e) => app.fail(e),
             },
             None => {}
-        }
-        if app.quit {
-            return Ok(());
         }
     }
 }

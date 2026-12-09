@@ -324,7 +324,6 @@ fn every_page_draws_at_both_sizes_and_shows_its_content() {
             Page::Integrations,
             &[
                 "herdr",
-                "not part of the binary",
                 "What it adds",
                 "same conversation",
                 "herdr is not on this machine",
@@ -1758,7 +1757,120 @@ fn an_update_check_can_be_asked_for_and_says_what_it_found() {
     app.on_msg(Msg::UpdateChecked(Ok(Some("99.0.0".into()))));
     let text = screen(&mut app, 132, 40);
     assert!(text.contains("99.0.0 is out"), "{text}");
-    assert!(text.contains("cswap update"), "{text}");
+    assert!(text.contains("Install update"), "{text}");
+}
+
+#[test]
+fn settings_update_shows_availability_progress_errors_and_restart() {
+    use crate::tui::app::UpdateInstall;
+    use crate::update::{Installed, Progress};
+
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, rx) = app();
+    key(&mut app, KeyCode::Char('0'));
+    let install_row = |app: &App| {
+        crate::tui::pages::settings::rows(app)
+            .into_iter()
+            .find(|r| r.label == "Install update")
+            .unwrap()
+    };
+    assert!(install_row(&app).id.is_none());
+    app.on_msg(Msg::UpdateChecked(Ok(Some("99.0.0".into()))));
+    assert!(install_row(&app).id.is_some());
+
+    app.install_update();
+    assert!(matches!(
+        app.update_install,
+        UpdateInstall::Working(Progress::Downloading)
+    ));
+    let msg = rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    app.on_msg(msg);
+    assert!(install_row(&app).help.contains("offline"));
+
+    app.on_msg(Msg::UpdateProgress(Progress::Verifying));
+    assert!(install_row(&app).id.is_none());
+    assert!(install_row(&app).value.contains("Verifying"));
+    app.on_msg(Msg::UpdateProgress(Progress::Installing));
+    assert!(install_row(&app).value.contains("Installing"));
+    app.on_msg(Msg::UpdateProgress(Progress::Refreshing));
+    assert!(install_row(&app).value.contains("Refreshing"));
+
+    let exe = sb.root().join("cswap");
+    app.modal = Some(crate::tui::app::Modal::Info {
+        title: "Already open".into(),
+        body: vec!["Keep this dialog open until dismissed.".into()],
+    });
+    app.on_msg(Msg::UpdateInstalled(Ok(Installed {
+        version: "99.0.0".into(),
+        exe: exe.clone(),
+        refresh: Err(anyhow::anyhow!("sample refresh error")),
+    })));
+    let rendered = screen(&mut app, 132, 40);
+    assert!(rendered.contains("Already open"), "{rendered}");
+    assert!(!rendered.contains("is out: cswap update"), "{rendered}");
+    assert!(app
+        .toast
+        .as_ref()
+        .unwrap()
+        .text
+        .contains("Extension report"));
+    key(&mut app, KeyCode::Esc);
+    let at = crate::tui::pages::settings::rows(&app)
+        .iter()
+        .position(|r| r.label == "Extension report")
+        .unwrap();
+    app.sel[Page::Settings.index()] = at;
+    key(&mut app, KeyCode::Enter);
+    let rendered = screen(&mut app, 132, 40);
+    assert!(rendered.contains("sample refresh error"), "{rendered}");
+    assert!(rendered.contains("cswap extensions refresh"), "{rendered}");
+    key(&mut app, KeyCode::Esc);
+
+    let report = serde_json::from_str(
+        r#"{"extensions":[
+      {"extension":"herdr layout","status":"current"},
+      {"extension":"cswap skill","status":"current"},
+      {"extension":"Usage service","status":"current"},
+      {"extension":"PATH shims","status":"current"},
+      {"extension":"Shell integration","status":"current"}
+    ]}"#,
+    )
+    .unwrap();
+    app.on_msg(Msg::ExtensionsRefreshed(Ok(report)));
+    let rendered = screen(&mut app, 84, 22);
+    assert!(
+        rendered.contains("Usage service: already current"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Shell integration: already current"),
+        "{rendered}"
+    );
+    key(&mut app, KeyCode::Esc);
+    let row = crate::tui::pages::settings::rows(&app)
+        .into_iter()
+        .find(|r| {
+            r.label
+                == if cfg!(unix) {
+                    "Restart cswap"
+                } else {
+                    "Install update"
+                }
+        })
+        .unwrap();
+    assert!(row.help.contains("Installed extensions are current."));
+    #[cfg(unix)]
+    {
+        app.install_update();
+        assert!(
+            matches!(app.exit, Some(crate::tui::app::Exit::Restart { exe: ref path }) if path == &exe)
+        );
+    }
+    #[cfg(windows)]
+    assert!(install_row(&app)
+        .value
+        .contains("Restart cswap to use 99.0.0"));
 }
 
 #[cfg(unix)]
@@ -2800,6 +2912,7 @@ fn the_markdown_reader_scrolls_to_its_last_row_and_no_further() {
         title: "~/.cswap/instructions.md".to_string(),
         note: String::new(),
         text,
+        plain: false,
         offset: 0,
     });
     screen(&mut app, 84, 30);

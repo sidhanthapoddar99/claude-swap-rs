@@ -69,8 +69,71 @@ fn me() -> Option<PathBuf> {
 
 /// Does `link` lead to this cswap?
 fn ours(link: &Path) -> bool {
-    let target = fs::canonicalize(link).ok();
-    target.is_some() && target == me()
+    me().is_some_and(|exe| points_at(link, &exe))
+}
+
+fn points_at(link: &Path, exe: &Path) -> bool {
+    fs::canonicalize(link).is_ok_and(|target| target == exe)
+}
+
+#[cfg(unix)]
+fn installed_link(link: &Path) -> Result<bool> {
+    match fs::symlink_metadata(link) {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot inspect {}", link.display())),
+    }
+}
+
+#[cfg(unix)]
+fn usable(link: &Path) -> bool {
+    fs::metadata(link).is_ok_and(|meta| crate::platform::is_program(&meta))
+}
+
+/// A shim has no template beyond its existing link. Only explicit setup
+/// chooses a target, so another cswap binary can check it without retargeting.
+#[cfg(unix)]
+pub fn extension_changed() -> Result<Option<bool>> {
+    let dir = dir();
+    let mut found = false;
+    for bin in Harness::ALL.into_iter().flat_map(|h| h.spec().bins) {
+        let link = dir.join(bin);
+        if installed_link(&link)? {
+            found = true;
+            if !usable(&link) {
+                let target = fs::read_link(&link)?;
+                anyhow::bail!(
+                    "shim {} points to an unavailable executable {}; run cswap setup",
+                    link.display(),
+                    target.display()
+                );
+            }
+        }
+    }
+    Ok(found.then_some(false))
+}
+
+#[cfg(not(unix))]
+pub fn extension_changed() -> Result<Option<bool>> {
+    Ok(None)
+}
+
+pub fn refresh() -> Result<Option<Vec<String>>> {
+    Ok(extension_changed()?.map(|_| Vec::new()))
+}
+
+#[cfg(unix)]
+pub fn needs_setup(agents: &[Harness]) -> bool {
+    let dir = dir();
+    agents.iter().flat_map(|h| h.spec().bins).any(|bin| {
+        let link = dir.join(bin);
+        !installed_link(&link).unwrap_or(false) || !usable(&link)
+    })
+}
+
+#[cfg(not(unix))]
+pub fn needs_setup(_: &[Harness]) -> bool {
+    false
 }
 
 /// Where one agent's shim stands in the environment this process runs in.
@@ -183,18 +246,18 @@ fn sync_links(agents: &[Harness]) -> Result<()> {
         for bin in h.spec().bins {
             let link = dir.join(bin);
             let wanted = agents.contains(&h);
-            if wanted && ours(&link) {
+            let installed = installed_link(&link)?;
+            if wanted && installed && points_at(&link, &me) {
                 continue;
             }
-            // Only a link is ever removed: the folder holds nothing else, and
-            // if someone put a real file there it is theirs.
-            if fs::symlink_metadata(&link).is_ok_and(|md| md.file_type().is_symlink()) {
-                fs::remove_file(&link)
-                    .with_context(|| format!("cannot remove {}", link.display()))?;
-            }
-            if wanted {
+            if wanted && installed {
+                fsx::link_atomic(&me, &link)?;
+            } else if wanted {
                 std::os::unix::fs::symlink(&me, &link)
                     .with_context(|| format!("cannot create {}", link.display()))?;
+            } else if installed {
+                fs::remove_file(&link)
+                    .with_context(|| format!("cannot remove {}", link.display()))?;
             }
         }
     }
@@ -369,7 +432,7 @@ pub fn set(agents: &[Harness]) -> Result<Saved> {
         agents: agents.to_vec(),
         ..Saved::default()
     };
-    sync_links(agents)?;
+    fsx::with_lock(&paths::root(), || sync_links(agents))?;
     let before = Settings::load()?;
     let mut made = before.shim_files_made.clone();
     if agents.is_empty() {

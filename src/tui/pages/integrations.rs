@@ -1,6 +1,4 @@
-//! Integrations: cswap inside other programs. Each is a set of files in this
-//! repository that an install fetches; the page says where each one stands
-//! and what it adds.
+//! Integrations cswap bundles for other programs, with their status and what they add.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -13,7 +11,7 @@ use crate::integration::{self, State};
 use crate::paths;
 use crate::tui::app::{Action, App, Focus};
 use crate::tui::theme::{DOT, RING};
-use crate::tui::widgets::{card, card_note, fit, width, Hits};
+use crate::tui::widgets::{card, fit, width, Hits};
 
 /// The state of an integration, as a mark and a few words.
 fn state_span(app: &App) -> Span<'static> {
@@ -41,12 +39,6 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         Layout::vertical([Constraint::Min(3), Constraint::Length(detail_h)]).areas(area);
 
     let inner = card(f, list, "Integrations", t, focused.then(|| t.accent()));
-    card_note(
-        f,
-        list,
-        Line::from(Span::styled("not part of the binary", t.s_dim())),
-        t,
-    );
     let w = inner.width as usize;
     for (i, it) in all.iter().enumerate().take(inner.height as usize) {
         let rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
@@ -91,9 +83,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         t.s_dim(),
     )));
     let next = match &app.integration {
-        _ if app.installing => "Fetching the files from GitHub…".to_string(),
+        _ if app.installing => "Installing the herdr files…".to_string(),
         State::NoHerdr => format!("{home} is not there. Start herdr once, then come back."),
-        State::NotInstalled => "⏎ installs it: the files are fetched from GitHub once.".to_string(),
+        State::NotInstalled => "⏎ installs the bundled layout.".to_string(),
         s if s.wants_install() => "⏎ installs this version's files.".to_string(),
         State::Installed { record, .. } => format!(
             "Installed {}. ⏎ shows it in herdr, or installs it again.",

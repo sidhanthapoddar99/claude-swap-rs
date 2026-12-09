@@ -121,11 +121,18 @@ cargo install --git https://github.com/sidhanthapoddar99/claude-swap-rs
 **Update**
 
 ```bash
-cswap update          # install the latest release
+cswap update          # install the latest release and refresh installed extensions
 cswap update --check  # only look
+cswap extensions                      # show which extensions are installed and current (--json)
+cswap extensions refresh              # refresh changed extensions already installed
+cswap extensions refresh --json       # report each extension as JSON
 ```
 
-cswap looks for a newer release at most once every 24 hours, and only tells you. It never looks when it starts an agent. Turn the check off in Settings, or set `CSWAP_NO_UPDATE_CHECK=1`. To look right now, run `cswap update --check` or press Enter on "Check for updates now" in Settings.
+cswap checks for a release at most once every 24 hours and leaves installation to you. Turn automatic checks off in Settings or with `CSWAP_NO_UPDATE_CHECK=1`. In **Settings → General → Updates**, select **Check for updates now**, then **Install update** when a release is available. Restart the dashboard when the install finishes.
+
+After `cswap update`, the new binary refreshes the herdr layout, skill, usage scheduler and PATH shims that are already installed. Running `cswap update` on the latest version also checks those extensions. The Linux and macOS installer refreshes them when replacing an existing installation in its target directory. New shells pick up the current shell integration when they start.
+
+If an extension fails to refresh, the binary update still succeeds. Run `cswap extensions refresh` to retry, including after installing the binary another way. **Refresh extensions** in Settings shows the same per-extension report.
 
 ### Shell integration
 
@@ -360,7 +367,7 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | **Sessions** | The agents running right now: which account each is on, since when, and in which folder. |
 | **Analytics** | Two blocks. On top, one table of accounts: the first row, **Overview**, is every account together, then each account with its agent, how much of its current cycle is used, when it resets, where the pace lands at the reset (`~`, an estimate, shown once enough of the cycle has passed), and this computer's tokens and API list value in that cycle. When the accounts' cycles differ, each row names its own (week, month). A stale or expired reading says so instead of a percentage. ↑↓ pick a row; the tabs under it show that pick. **Summary**: this computer's tokens and value for 7 and 30 days, today and the top model; for an account, also all its limits. **% usage**: one account's percent used over time as a braille line chart, coloured by level, each reset a straight drop marked planned, early or restored, a gap wide enough to see bridged by faint grey dots, and a dotted line to where the pace lands at the reset; ←→ move a crosshair. Under it, its cycles: how full each got, what it gained (restores can take it past 100%), how it ended, this computer's tokens, value per point gained, and top model. For Overview, a sparkline per account on one time axis, with the average at the end of a cycle and the resets of each kind. **Tokens**: daily stacked bars over 7, 30 or 90 days, by model, account, agent or herdr space. **Spaces**: tokens and value by herdr space and project folder. **Activity**: a 12-month heatmap with streaks. Cycle percentages are the account's, from every computer on it; tokens and value are this computer's. A partly unpriced value shows its priced part as a floor, such as `$26,804+`, and a fully unpriced one `?`, never a guess. Keys: ↑↓ for the row, Tab for the tab, `r` for the range, ←→ for the crosshair or the day, `g` for the grouping, `R` to read the logs again. |
 | **Health** | Anything that needs attention: signed-out accounts, two accounts on one login, shadowed files (press Enter on one to repair it), an agent whose instruction file is a copy instead of the link (Enter to choose), agents that do not read the shared instruction file or have no folder yet (Enter links them, all at once or one by one), a missing shell integration. The checks are grouped: cswap, the shells, the PATH shims, then each agent with its accounts, and a group's title says how many of its checks need a look. |
-| **Integrations** | cswap inside other programs. One so far: the [herdr](#herdr) layout, with what it adds, whether it is installed, and Enter to install or show it. The files are fetched from GitHub only when you install. |
+| **Integrations** | cswap inside other programs. One so far: the [herdr](#herdr) layout, with what it adds, whether it is installed, and Enter to install or show it. The layout files ship with cswap. |
 | **Settings** | Use `t` and `T` to move between four tabs. General covers theme, refresh and updates. Harness lists account options by agent. Permissions holds folder trust, start mode and sandbox options. Shell shows which agents each shell wraps and lets you change them. |
 | **Help** | How to start an agent on an account with every flag, what cswap's words mean, and every key. |
 
@@ -423,10 +430,10 @@ The suggestion follows one idea: use what you would otherwise lose. An account w
 
 A sub-agent starts on the default of its agent unless you pick another account, from the menu or with `--cswap=`. Agents mostly type the bare `hc run … claude "<task>"`, which herdr starts without cswap, on the root login: turn [PATH shims](#path-shims) on and that goes to the default too. The Health page warns while herdr is here and the shims are off.
 
-The picture is a drawing with made-up names. The layout is not part of the binary: it lives in this repository under [`integrations/herdr/`](integrations/herdr), and cswap fetches the files that go with its version.
+The picture is a drawing with made-up names. cswap bundles the layout files from [`integrations/herdr/`](integrations/herdr), so it can install or refresh them offline.
 
 ```
-cswap herdr install            fetch the layout into ~/.config/herdr-app
+cswap herdr install            install the layout into ~/.config/herdr-app
 cswap herdr install --show     the same, then switch the running herdr to it
 cswap herdr status             whether it is installed and current
 ```
@@ -578,7 +585,8 @@ herdr machine off|on <m>   forget another machine, keeping what brings it back; 
 herdr path [--fix|--auto]  does herdr start the agents through cswap; make it
 herdr install|status       the cswap layout for herdr
 agent-info                 how a coding agent uses cswap: a guide for the agent
-update                     install the latest release         (--check)
+extensions [refresh]       show or refresh installed extensions   (--json)
+update                     install the latest release and refresh extensions   (--check)
 ```
 
 `cswap -h` prints this with examples. `cswap <command> -h` explains one command.
@@ -680,7 +688,7 @@ Each old profile becomes a Claude account. Its first alias becomes its name and 
 | `CSWAP_CLAUDE_BIN`, … | the real binary, when it is not the first on `PATH` |
 | `CSWAP_NO_UPDATE_CHECK` | never look for a newer release |
 | `CSWAP_INSTALL_CLAUDE`, … | the command `install-agent` runs in place of the vendor's installer |
-| `CSWAP_INTEGRATIONS` | a checkout's `integrations/` folder to install the herdr layout from, in place of GitHub |
+| `CSWAP_INTEGRATIONS` | a checkout’s `integrations/` folder to use for `cswap herdr install` |
 | `HERDR_APP_HOME` | herdr's folder, when it is not `~/.config/herdr-app` |
 | `NO_COLOR` | plain text output |
 | `CSWAP_ACCOUNT` | set by cswap for the agent it starts: the account's key |

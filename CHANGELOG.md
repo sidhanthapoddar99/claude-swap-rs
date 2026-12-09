@@ -3,6 +3,29 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.12.2
+
+### Updates and extensions
+
+- Settings › Updates installs an update, not just checks for one. **Install
+  update** shows each step (downloading, checking, installing, refreshing)
+  and then offers to restart the dashboard on the new version. Quitting
+  always works during an update; a half-done swap is finished or undone
+  first.
+- `cswap update` now brings cswap's extensions up to date too: the herdr
+  layout, the cswap skill, the usage service and the PATH shims. The new
+  binary does this, since it carries the new files. The installer does the
+  same when it upgrades an existing install.
+- `cswap extensions` lists each extension as installed and current,
+  installed and changed, or not installed, and changes nothing.
+  `cswap extensions refresh` updates the installed ones that changed. It
+  never installs an extension you don't have, keeps edited herdr files as
+  `.mine`, and keeps what setup chose: the cswap binary, PATH and cswap
+  folder that the service and the shims use, and whether the service is
+  on. Both work offline and take `--json`. Settings has a **Refresh
+  extensions** button with a report of each one.
+- `cswap refresh [account]` still fetches usage, as before.
+
 ## 1.12.1
 
 ### herdr: another computer's agents

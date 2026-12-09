@@ -45,8 +45,16 @@ exit "${CSWAP_FAKE_EXIT:-0}"
 
 // Keep setup and uninstall away from the host's real scheduler.
 const FAKE_SCHEDULER: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/scheduler.log"
 case "$*" in
-  "--user show --property=Version --value"|"--user daemon-reload") exit 0 ;;
+  "--user show --property=Version --value") exit 0 ;;
+  "--user daemon-reload")
+    if [ -n "${CSWAP_FAKE_USAGE_RELOAD_FAIL:-}" ]; then
+      echo "Scheduler refused to reload" >&2
+      exit 1
+    fi
+    exit 0 ;;
+
   "--user stop cswap-usage.timer"|"--user stop cswap-usage.service")
     case "${CSWAP_FAKE_USAGE_STOP:-}" in
       unknown) echo "Unit not loaded" >&2; exit 5 ;;
@@ -911,6 +919,21 @@ fn usage_sample_records_every_window_and_reuses_the_last_attempt() {
     assert_eq!(resets[0]["account"], "agy-1");
     assert_eq!(resets[0]["resets"], serde_json::json!([]));
     assert_eq!(resets[0]["cycles"], serde_json::json!([]));
+}
+
+#[test]
+fn bare_refresh_fetches_usage() {
+    let env = Env::new();
+    env.add_agy();
+    let usage_file = env.home().join("usage.json");
+    fs::write(&usage_file, include_str!("fixtures/agy-usage.json")).unwrap();
+    let out = env
+        .cmd(&["refresh"])
+        .env("CSWAP_FAKE_AGY_USAGE", &usage_file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(env.ok(&["usage", "agy-1"]).contains("Gemini wk"));
 }
 
 #[test]
@@ -2398,6 +2421,405 @@ fn doctor_reports_and_migrate_has_nothing_to_do_on_a_fresh_home() {
     assert!(out.to_lowercase().contains("nothing"), "{out}");
 }
 
+fn extension_statuses(output: &str) -> Vec<String> {
+    let json: Value = serde_json::from_str(output).unwrap();
+    json["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["status"].as_str().unwrap().into())
+        .collect()
+}
+
+#[test]
+fn refresh_skips_everything_in_a_home_without_extensions() {
+    let env = Env::new();
+    assert_eq!(
+        extension_statuses(&env.ok(&["extensions", "--json"])),
+        ["not_installed"; 5]
+    );
+    assert_eq!(env.ok(&["extensions"]).matches("not installed").count(), 5);
+    assert_eq!(
+        extension_statuses(&env.ok(&["extensions", "refresh", "--json"])),
+        ["skipped"; 5]
+    );
+    assert!(!env
+        .ok(&["extensions", "refresh"])
+        .contains("new shells pick it up"));
+    assert!(!env.cswap_home().join("skills/cswap").exists());
+    assert!(!env.home().join(".config").exists());
+    assert!(!env.home().join("scheduler.log").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn usage_configs(env: &Env) -> Vec<PathBuf> {
+    if cfg!(target_os = "linux") {
+        ["cswap-usage.service", "cswap-usage.timer"]
+            .into_iter()
+            .map(|name| env.home().join(".config/systemd/user").join(name))
+            .collect()
+    } else {
+        vec![env
+            .home()
+            .join("Library/LaunchAgents/org.cswap.usage.plist")]
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn stale_usage_config(config: &str) -> String {
+    let stale = config
+        .replace("Description=", "Description=Old ")
+        .replace("<integer>300</integer>", "<integer>60</integer>");
+    assert_ne!(config, stale);
+    stale
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn scheduler_and_shims_keep_their_recorded_binary_and_service_environment() {
+    let env = Env::new();
+    let selected = env.home().join("installed tools/cswap");
+    fs::create_dir_all(selected.parent().unwrap()).unwrap();
+    if fs::hard_link(BIN, &selected).is_err() {
+        // Copy in a child so parallel fixture launches cannot inherit an
+        // open writable descriptor to the copied executable.
+        assert!(Command::new("cp")
+            .arg(BIN)
+            .arg(&selected)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let service_env = |args: &[&str]| {
+        let out = env.program(&selected).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    };
+    service_env(&["usage", "service", "on"]);
+    service_env(&["shims", "on", "claude"]);
+    let shim = env.cswap_home().join("shims/claude");
+    assert_eq!(
+        fs::read_link(&shim).unwrap(),
+        fs::canonicalize(&selected).unwrap()
+    );
+    let config = &usage_configs(&env)[0];
+    let recorded = fs::read_to_string(config).unwrap();
+    assert!(recorded.contains("installed tools/cswap"), "{recorded}");
+    assert!(
+        recorded.contains(env.cswap_home().to_str().unwrap()),
+        "{recorded}"
+    );
+    let caller_path = format!(
+        "{}/venv/bin:{}/bin:/usr/bin:/bin",
+        env.home().display(),
+        env.home().display()
+    );
+    let status = |args: &[&str], other_home: bool| {
+        let mut cmd = env.cmd(args);
+        cmd.env("PATH", &caller_path);
+        if other_home {
+            cmd.env("CSWAP_HOME", env.home().join("alternate store"));
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{} {}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+        extension_statuses(&text(&out.stdout))
+    };
+
+    let log = env.home().join("scheduler.log");
+    fs::write(&log, "").unwrap();
+    assert_eq!(
+        &status(&["extensions", "--json"], false)[2..4],
+        ["installed_current", "installed_current"]
+    );
+    assert_eq!(
+        status(&["extensions", "--json"], true)[2],
+        "installed_current"
+    );
+    assert_eq!(
+        &status(&["extensions", "refresh", "--json"], false)[2..4],
+        ["current", "current"]
+    );
+    assert!(fs::read_to_string(log).unwrap().is_empty());
+    fs::write(config, stale_usage_config(&recorded)).unwrap();
+    assert_eq!(
+        status(&["extensions", "refresh", "--json"], true)[2],
+        "updated"
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), recorded);
+    assert_eq!(
+        fs::read_link(&shim).unwrap(),
+        fs::canonicalize(&selected).unwrap()
+    );
+
+    fs::remove_file(&selected).unwrap();
+    for args in [
+        &["extensions", "--json"][..],
+        &["extensions", "refresh", "--json"][..],
+    ] {
+        let out = env.run(args);
+        assert!(!out.status.success());
+        let stdout = text(&out.stdout);
+        assert_eq!(&extension_statuses(&stdout)[2..4], ["failed", "failed"]);
+        assert_eq!(stdout.matches("run cswap setup").count(), 2, "{stdout}");
+        assert_eq!(fs::read_to_string(config).unwrap(), recorded);
+        assert_eq!(fs::read_link(&shim).unwrap(), selected);
+    }
+
+    env.ok(&["setup", "--yes", "--no-shell"]);
+    assert_eq!(
+        &extension_statuses(&env.ok(&["extensions", "--json"]))[2..4],
+        ["installed_current", "installed_current"]
+    );
+    assert_eq!(
+        fs::read_link(&shim).unwrap(),
+        fs::canonicalize(BIN).unwrap()
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn refresh_repairs_installed_extensions_without_enabling_or_relinking_them() {
+    use std::os::unix::fs::MetadataExt;
+
+    let env = Env::new();
+    let herdr = env.home().join(".config/herdr-app");
+    fs::create_dir_all(&herdr).unwrap();
+    env.ok(&["herdr", "install"]);
+    env.ok(&["skill", "install", "--yes"]);
+    env.ok(&["usage", "service", "on"]);
+    env.ok(&["shims", "on", "claude"]);
+    let shell = env.home().join(".bashrc");
+    let shell_text = "eval \"$(cswap shell-init bash)\"\n";
+    fs::write(&shell, shell_text).unwrap();
+
+    let scheduler_log = env.home().join("scheduler.log");
+    fs::write(&scheduler_log, "").unwrap();
+    assert_eq!(
+        extension_statuses(&env.ok(&["extensions", "--json"])),
+        ["installed_current"; 5]
+    );
+    assert_eq!(
+        extension_statuses(&env.ok(&["extensions", "refresh", "--json"])),
+        ["current"; 5]
+    );
+    assert!(fs::read_to_string(&scheduler_log)
+        .unwrap()
+        .lines()
+        .all(|line| line.starts_with("print ")));
+
+    let mod_file = herdr.join("mods/cswap-agents/main.js");
+    let sibling = herdr.join("layouts/cswap.json");
+    let mod_bytes = fs::read(&mod_file).unwrap();
+    let inode = fs::metadata(&sibling).unwrap().ino();
+    let skill_file = env.cswap_home().join("skills/cswap/SKILL.md");
+    let skill_text = fs::read_to_string(&skill_file).unwrap();
+    let link = env.home().join(".claude/skills/cswap");
+    let link_inode = fs::symlink_metadata(&link).unwrap().ino();
+    let shim = env.cswap_home().join("shims/claude");
+    let shim_target = fs::read_link(&shim).unwrap();
+    fs::write(&mod_file, "// old or edited mod").unwrap();
+    fs::write(&skill_file, "old skill").unwrap();
+    let service: Vec<_> = usage_configs(&env)
+        .into_iter()
+        .map(|file| {
+            let before = fs::read_to_string(&file).unwrap();
+            fs::write(&file, stale_usage_config(&before)).unwrap();
+            (file, before)
+        })
+        .collect();
+
+    // A stopped/disabled scheduler must stay that way when its files change.
+    let enabled = env.home().join("usage-enabled");
+    fs::remove_file(&enabled).unwrap();
+    fs::write(&scheduler_log, "").unwrap();
+    assert_eq!(
+        extension_statuses(&env.ok(&["extensions", "--json"])),
+        [
+            "installed_changed",
+            "installed_changed",
+            "installed_changed",
+            "installed_current",
+            "installed_current",
+        ]
+    );
+    assert_eq!(
+        env.ok(&["extensions"])
+            .matches("installed and changed")
+            .count(),
+        3
+    );
+    assert!(!mod_file.with_extension("js.mine").exists());
+    assert_eq!(
+        fs::read_to_string(&mod_file).unwrap(),
+        "// old or edited mod"
+    );
+    assert_eq!(fs::read_to_string(&skill_file).unwrap(), "old skill");
+    assert_eq!(fs::read_link(&shim).unwrap(), shim_target);
+    for (file, before) in &service {
+        assert_eq!(
+            fs::read_to_string(file).unwrap(),
+            stale_usage_config(before)
+        );
+    }
+    assert!(fs::read_to_string(&scheduler_log).unwrap().is_empty());
+    assert_eq!(
+        extension_statuses(&env.ok(&["extensions", "refresh", "--json"])),
+        ["updated", "updated", "updated", "current", "current"]
+    );
+    assert!(env
+        .ok(&["extensions", "refresh"])
+        .contains("new shells pick it up"));
+    assert_eq!(fs::read(&mod_file).unwrap(), mod_bytes);
+    assert_eq!(
+        fs::read_to_string(mod_file.with_extension("js.mine")).unwrap(),
+        "// old or edited mod"
+    );
+    assert_eq!(fs::metadata(&sibling).unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(&skill_file).unwrap(), skill_text);
+    assert_eq!(fs::symlink_metadata(link).unwrap().ino(), link_inode);
+    for (file, before) in &service {
+        assert_eq!(fs::read_to_string(file).unwrap(), *before);
+    }
+    assert!(!enabled.exists());
+    assert_eq!(fs::read_link(&shim).unwrap(), shim_target);
+    assert!(!env.cswap_home().join("shims/codex").exists());
+    assert_eq!(fs::read_to_string(shell).unwrap(), shell_text);
+
+    // A running timer/job also stays running across a changed config.
+    fs::write(&enabled, "").unwrap();
+    fs::write(&service[0].0, stale_usage_config(&service[0].1)).unwrap();
+    fs::write(&scheduler_log, "").unwrap();
+    assert_eq!(
+        extension_statuses(&env.ok(&["extensions", "refresh", "--json"]))[2],
+        "updated"
+    );
+    assert!(enabled.exists());
+    let scheduler_calls = fs::read_to_string(&scheduler_log).unwrap();
+    if cfg!(target_os = "linux") {
+        assert_eq!(scheduler_calls, "--user daemon-reload\n");
+    } else {
+        assert!(scheduler_calls.contains("bootout "));
+        assert!(scheduler_calls.contains("bootstrap "));
+        assert!(!scheduler_calls.contains("enable "));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn refresh_reports_scheduler_failure_and_continues_to_shims() {
+    let env = Env::new();
+    env.ok(&["usage", "service", "on"]);
+    env.ok(&["shims", "on", "claude"]);
+    let config = &usage_configs(&env)[0];
+    let stale = stale_usage_config(&fs::read_to_string(config).unwrap());
+    fs::write(config, &stale).unwrap();
+
+    let out = env
+        .cmd(&["extensions", "refresh", "--json"])
+        .env("CSWAP_FAKE_USAGE_RELOAD_FAIL", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(
+        extension_statuses(&text(&out.stdout)),
+        ["skipped", "skipped", "failed", "current", "skipped"]
+    );
+    assert!(text(&out.stdout).contains("Scheduler refused to reload"));
+    assert_eq!(fs::read_to_string(config).unwrap(), stale);
+    assert_eq!(
+        extension_statuses(&env.ok(&["extensions", "refresh", "--json"]))[2],
+        "updated"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn shell_installer_refreshes_only_when_replacing_an_existing_binary() {
+    use sha2::{Digest, Sha256};
+
+    let env = Env::new();
+    let assets = env.home().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let archive = assets.join("release.tar.gz");
+    write_executable(
+        &assets.join("cswap"),
+        r#"#!/bin/sh
+case "$*" in
+  "--version") echo "cswap new" ;;
+  "setup --help") exit 0 ;;
+  "--help")
+    if [ -n "${CSWAP_FAKE_NO_EXTENSIONS:-}" ]; then
+      echo "  refresh [account]  fetch usage now"
+    else
+      echo "  extensions [refresh]  show or refresh installed extensions"
+      awk 'BEGIN { for (i=0; i<5000; i++) print "lots of additional help text" }'
+    fi ;;
+  "setup --yes"|"extensions refresh"|"refresh") printf 'new binary: %s\n' "$*" >> "$HOME/installer.log" ;;
+  *) exit 99 ;;
+esac
+"#,
+    );
+    assert!(Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&assets)
+        .arg("cswap")
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        assets.join("release.sha256"),
+        format!(
+            "{:x}  release.tar.gz\n",
+            Sha256::digest(fs::read(&archive).unwrap())
+        ),
+    )
+    .unwrap();
+    write_executable(
+        &env.home().join("bin/curl"),
+        r#"#!/bin/sh
+case "$4" in
+  *.sha256) cp "$HOME/assets/release.sha256" "$3" ;;
+  *) cp "$HOME/assets/release.tar.gz" "$3" ;;
+esac
+"#,
+    );
+    let run = |has_extensions: bool| {
+        let mut cmd = env.program("bash");
+        cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
+            .arg("--yes");
+        if !has_extensions {
+            cmd.env("CSWAP_FAKE_NO_EXTENSIONS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    };
+
+    run(true);
+    let log = env.home().join("installer.log");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "new binary: setup --yes\n"
+    );
+    write_executable(&env.home().join(".local/bin/cswap"), "#!/bin/sh\nexit 99\n");
+    run(true);
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "new binary: setup --yes\nnew binary: setup --yes\nnew binary: extensions refresh\n",
+    );
+
+    run(false);
+    assert_eq!(
+        fs::read_to_string(log).unwrap().lines().last(),
+        Some("new binary: setup --yes"),
+    );
+}
+
 /// `cswap herdr install` puts the layout's files into herdr's folder from a
 /// checkout of this repository, and `cswap herdr status` says where it stands.
 #[test]
@@ -2479,17 +2901,18 @@ fn the_herdr_layout_is_installed_from_the_repository() {
         "{}"
     );
 
-    // Offline and with no checkout to read, it says so and changes nothing.
+    // With no checkout and no network, install uses the bundled files.
+    let layout = herdr.join("layouts/cswap.json");
+    fs::remove_file(&layout).unwrap();
     let out = env
         .cmd(&["herdr", "install"])
         .env("HERDR_APP_HOME", &herdr)
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    assert!(
-        text(&out.stderr).contains("offline"),
-        "{}",
-        text(&out.stderr)
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        fs::read(layout).unwrap(),
+        fs::read(source.join("herdr/layouts/cswap.json")).unwrap()
     );
 }
 
