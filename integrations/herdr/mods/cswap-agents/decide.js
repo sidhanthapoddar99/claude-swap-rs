@@ -1,0 +1,393 @@
+// The agents list's decisions about one row, as plain functions of herdr's
+// data: whether a terminal sleeps, which agent it holds, what it is called,
+// which agents this computer pins, which labels this computer fixes on its own
+// terminals, and the list's spacing. Nothing here imports herdr, so
+// `node --test integrations/herdr/test/*.test.mjs` checks them without a window.
+//
+// Another computer (a Mac with this one added as a machine) sees this
+// computer's terminals only through herdr: their status, program, title and
+// labels. It cannot read this computer's files or ask its cswap. So what a
+// row needs from here travels as a terminal label, and every viewer reads it.
+
+// Labels on a terminal. Set on the terminal's own computer, read everywhere.
+// When it fell asleep, in seconds since 1970. cswap's sleeper sets and clears it.
+export const ASLEEP = "cswap.asleep";
+// The agent a cswap terminal holds: "claude", "codex", "agy" or "grok". The
+// sleeper sets it; the list on the terminal's own computer adds it to older sleepers.
+export const AGENT = "cswap.agent";
+// The name an agents list gave the agent (Rename, or kept when it left its tab).
+export const NAME = "cswap.name";
+// Herdr's own pin. Herdr's phone app and its own lists read it, so this list
+// never writes or clears it: it only takes it over once (inheritedPins).
+export const HERDR_PIN = "herdr.pinned";
+
+// This computer's own state, in herdr's shared store (this computer only).
+// Pinned agents: { address: ms when pinned }.
+export const PINS = "cswap.pins";
+// Set once the herdr.pinned labels and older pins were taken over.
+export const PINS_INHERITED = "cswap.pins.inherited";
+// Set once this computer's kept names were written onto its terminals.
+export const NAMES_LABELLED = "cswap.names.labelled";
+
+export const REPORTED = new Set(["working", "blocked", "done", "idle", "error"]);
+// A wake shows "waking…" until the agent reports, at most this long.
+export const WAKE_MAX_MS = 20000;
+// The key that wakes a sleeper without sending any draft typed in it (as
+// `WAKE_KEY` in src/herdr_sleep.rs). `hc keys` presses it on any computer.
+export const WAKE_KEY = "ctrl+w";
+// An asleep label this old on an agent that reports a status is left over: a
+// sleeper never reports one, and a fresh label may still race the status clearing.
+export const STALE_ASLEEP_S = 60;
+
+// "vps/t7" is on the machine "vps"; "t7" is on this computer (null).
+export const machineOf = (address) => (typeof address === "string" && address.includes("/") ? address.split("/")[0] : null);
+
+// When it fell asleep (seconds), 0 for a label that is not a time, null for none.
+export function asleepSince(k) {
+  const v = k?.labels?.[ASLEEP];
+  return v ? Number(v) || 0 : null;
+}
+
+// ------------------------------------------------------------------- sleep
+
+// Whether a live terminal is a sleeping agent, as this computer can tell.
+// A sleeper runs cswap, which reports no status. So any sign of a running
+// agent wins over the label: a reported status, a row in agents(), or an agent
+// program in front. While this list wakes it (`wokeAt`), only the agent's own
+// report counts, so the row never drops out between the wake and that report.
+// On this computer the label is checked against cswap's own look (`ls`: the
+// terminals `cswap herdr ls` saw asleep, at `lsAt` ms): a label it did not see,
+// set before it looked, was left by a sleeper that died. Another computer's
+// cswap can't be asked, so there the label decides.
+// `waking`: still within the wake's time; `expired`: a wake that ran out.
+export function sleepState(k, { listed = null, ls = null, lsAt = 0, wokeAt = null, now = Date.now() } = {}) {
+  const waking = wokeAt != null && now - wokeAt < WAKE_MAX_MS;
+  const expired = wokeAt != null && !waking;
+  const reported = REPORTED.has(k?.status) || Boolean(listed?.has(k?.address));
+  if (reported || (Boolean(k?.program?.agent) && wokeAt == null)) return { asleep: false, at: null, reported, waking: false, expired };
+  const at = asleepSince(k);
+  const remote = machineOf(k?.address) !== null;
+  const seen = !remote && Boolean(ls?.has(k?.address));
+  const fresh = at != null && (remote || !ls || at * 1000 > lsAt - 5000);
+  return { asleep: seen || fresh || waking, at, reported, waking, expired };
+}
+
+// ------------------------------------------------------------- agent kind
+
+const AGENT_ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", agy: "icons/antigravity.svg", grok: "icons/grok.svg" };
+const AGENT_TINT = { claude: true, grok: true };
+// Herdr's plain agent icon, for a sleeper whose agent nobody can tell.
+export const UNKNOWN_AGENT = Object.freeze({ key: "agent", icon: "icons/agent.svg", tint: true, name: null });
+
+// The agent a sleeping terminal holds: its label, which every computer reads,
+// else what this computer's cswap saw (`local`), else unknown (null).
+export function agentKind(k, local = null) {
+  const label = k?.labels?.[AGENT];
+  return (typeof label === "string" && label.trim()) || local || null;
+}
+
+// The program a sleeper or a closed agent holds, for its icon and its name of
+// last resort: a live agent of that kind (`progs`: icon path → program), else
+// herdr's icon for the kind, else herdr's plain agent icon with no name.
+export function heldProgram(kind, progs = null) {
+  const path = AGENT_ICON[kind];
+  if (!path) return UNKNOWN_AGENT;
+  return progs?.get(path) ?? { key: kind, icon: path, tint: Boolean(AGENT_TINT[kind]), name: kind };
+}
+
+// ------------------------------------------------------------------- names
+
+// A title that names the work: not the program's own name, a path, a
+// user@host prompt, or the sleeper's command line.
+export function tellingTitle(raw, prog) {
+  const live = (raw ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  if (!live || live === prog?.name) return null;
+  if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
+  if (/^cswap herdr sleeper\b/.test(live)) return null;
+  return live;
+}
+
+// A tab's name when it names the agent alone in it: someone named the tab,
+// and not after the agent's program. `programs`: the names that don't count
+// (for a sleeper, the agent it holds, never cswap, which runs it).
+export function tabName(tab, alone, programs = []) {
+  const name = tab?.named && alone ? tab.name?.trim() : "";
+  return name && !programs.includes(name) ? name : null;
+}
+
+// The name a list keeps for an agent: one just given on this computer (until
+// its label comes back; "" when cleared), else the one on its terminal, which
+// any computer's list may have set, else this computer's own record.
+export function savedName(address, k, names = null, pending = null) {
+  if (pending?.has(address)) return pending.get(address) || null;
+  // This computer's own record first: on the terminal's owner it matches the
+  // label (the owner writes both); on a viewer it is the viewer's own name for
+  // it, which only the viewer sees. Then the owner's label.
+  const own = names?.[address];
+  if (typeof own === "string" && own.trim()) return own.trim();
+  const label = k?.labels?.[NAME];
+  return typeof label === "string" && label.trim() ? label.trim() : null;
+}
+
+// How long a name given here wins over its terminal's label: until the label
+// says the same, the terminal ends, or this long has passed.
+export const PENDING_NAME_MS = 10000;
+export const pendingKept = (name, at, k, now = Date.now()) =>
+  k?.state === "live" && (k.labels?.[NAME] ?? "").trim() !== name && now - at < PENDING_NAME_MS;
+
+// A sleeping agent's row name. Its named tab, the name a list keeps, its
+// pane's or terminal's name, then the agent's kind; the address only when
+// nothing names it.
+export function sleeperName({ address, tab = null, saved = null, pane = null, terminal = null, held = null }) {
+  return tab || saved || pane?.trim() || terminal?.trim() || held || address;
+}
+
+// --------------------------------------------------------------------- pins
+
+// The pins this computer takes over once: its own terminals' herdr.pinned
+// labels (never another computer's: those were pinned by whoever looked) and
+// the list an older version kept here. Null until this computer's terminals
+// are listed, so a start with nothing loaded yet takes nothing.
+export function inheritedPins(all, legacy = []) {
+  const live = (all ?? []).filter((k) => k.state === "live" && !machineOf(k.address));
+  if (!live.length) return null;
+  const out = new Set((legacy ?? []).filter((a) => typeof a === "string" && a));
+  for (const k of live) if (k.labels?.[HERDR_PIN]) out.add(k.address);
+  return [...out];
+}
+
+// A pin ends with its terminal, as herdr's own did. A terminal is gone when it
+// is listed finished, or not listed while its computer lists other live
+// terminals: an unreachable computer lists none, and its pins wait.
+// Returns the pins left, or null when none goes.
+export function prunedPins(pins, all) {
+  const byAddress = new Map((all ?? []).map((k) => [k.address, k]));
+  const listing = new Set((all ?? []).filter((k) => k.state === "live").map((k) => machineOf(k.address)));
+  const left = {};
+  let dropped = false;
+  for (const [address, at] of Object.entries(pins ?? {})) {
+    const k = byAddress.get(address);
+    const gone = k ? k.state !== "live" : listing.has(machineOf(address));
+    if (gone) dropped = true;
+    else left[address] = at;
+  }
+  return dropped ? left : null;
+}
+
+// ------------------------------------------------------- labels to fix here
+
+// What the list on a terminal's own computer writes on it, so every other
+// computer reads the same: the kind of agent a sleeper holds (when cswap saw
+// it and the label is missing), the end of an asleep label left on an agent
+// that reports a status, and, given `names` (this computer's own record, once,
+// from before names travelled), the name it keeps when the terminal has none.
+// Only live terminals on this computer. `ls`: address → cswap's asleep row.
+// Returns [{ address, labels: ["key=value", ...] }].
+export function labelChores(all, { names = null, ls = null, nowS = Math.floor(Date.now() / 1000) } = {}) {
+  const out = [];
+  for (const k of all ?? []) {
+    if (k.state !== "live" || machineOf(k.address)) continue;
+    const labels = [];
+    const own = names?.[k.address];
+    if (typeof own === "string" && own.trim() && !k.labels?.[NAME]) labels.push(`${NAME}=${own.trim()}`);
+    const row = ls?.get(k.address);
+    if (row?.agent && row.asleep && !k.labels?.[AGENT]) labels.push(`${AGENT}=${row.agent}`);
+    const at = asleepSince(k);
+    // Stale: herdr hears from an agent there, cswap does not see a sleeper.
+    if (at != null && REPORTED.has(k.status) && !row?.asleep && nowS - at > STALE_ASLEEP_S) labels.push(`${ASLEEP}=`);
+    // `key`: the chore, with the label it clears, so a later stale label is a new chore.
+    if (labels.length) out.push({ address: k.address, labels, key: `${k.address} ${labels.join(" ")} @${at ?? ""}` });
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ spacing
+
+// One 4 px grid. A sub-agent row is the base step; an agent row is a little
+// taller and has GROUP_GAP above it. A group's header is as tall as an agent
+// row, so folded headers stack as a list. An open group has HEAD_GAP from its
+// header to its first row and SPACE_GAP after its last row; a machine's
+// heading has SPACE_GAP above it and HEAD_GAP under it.
+export const SUB_H = 26;
+export const ROW_H = 28;
+export const GROUP_GAP = 4;
+export const HEAD_GAP = 8;
+export const SPACE_GAP = 16;
+
+// The space above an item of the list: `cur` and `prev` (the item drawn just
+// before it, null at the top) are "machine" (a machine's heading), "open" (a
+// group with its rows) or "folded" (a group's header alone).
+export function gapAbove(prev, cur) {
+  if (!prev) return 0;
+  if (cur === "machine") return SPACE_GAP;
+  if (prev === "machine") return HEAD_GAP;
+  if (prev === "open") return SPACE_GAP;
+  return 0;
+}
+
+// The key a machine's fold is kept under on this computer, by machine name.
+export const machineFoldKey = (name) => `machine:${name ?? ""}`;
+
+// ---- another computer's terminals -------------------------------------------
+
+// The space a terminal was last shown in: herdr keeps "space / tab" in its
+// `where` label after its pane is gone. Only a space on the terminal's own
+// machine: a same-named space elsewhere is someone else's.
+export function spaceByWhere(sp, k) {
+  const name = (k?.labels?.where ?? "").split(" / ")[0];
+  if (!name) return null;
+  const machine = machineOf(k?.address);
+  return sp.find((s) => s.name === name && (s.machine ?? null) === machine) ?? null;
+}
+
+// Is this command line cswap's sleeper? (`sleeper_entry` in src/herdr_sleep.rs)
+export function isSleeperArgv(argv) {
+  if (!Array.isArray(argv) || argv.length < 4) return false;
+  const stem = String(argv[0]).split(/[\\/]/).pop().replace(/\.[^.]*$/, "");
+  return stem === "cswap" && argv[1] === "herdr" && argv[2] === "sleeper";
+}
+
+// Why a wake must not press the wake key on another computer's terminal, or
+// null when it is cswap's sleeper there: `t` is `hc get <t> --json`, and its
+// label and the program in front must agree.
+export function remoteWakeRefusal(t) {
+  if (!t || t.state !== "live") return "it is not running";
+  if (!t.labels?.[ASLEEP]) return "it is not marked asleep";
+  if (!isSleeperArgv(t.foreground?.argv)) return `${t.foreground?.name || "another program"} runs in it, not cswap's sleeper`;
+  return null;
+}
+
+// herdr's agents(), panes() and tabs() fold an agent's "error" into
+// "blocked"; terminals() keeps its own word. The agents as the list shows them.
+export function withErrors(ags, all) {
+  const errors = new Set((all ?? []).filter((k) => k.status === "error").map((k) => k.address));
+  return errors.size ? ags.map((a) => (errors.has(a.address) && a.status !== "error" ? { ...a, status: "error" } : a)) : ags;
+}
+
+// ---- machines: hidden here, off, and the Machines panel's rows ------------
+
+// The machines this computer hides: { name: true }, kept per viewing
+// computer (shared() is this window's), keyed by machine name.
+export const MACHINES_HIDDEN = "cswap.machines.hidden";
+
+// The hidden machines' names. This computer is never hidden.
+export const hiddenSet = (store) => new Set(Object.entries(store ?? {}).filter(([n, on]) => n && on).map(([n]) => n));
+
+// What the list shows of herdr's data with `hidden` machines left out: their
+// spaces, panes, agents and terminals. The shown space stays, with what runs
+// in it and their sub-agents, until focus moves.
+// The spaces shown with `hidden` machines left out: the shown space stays.
+export const shownSpaces = (sp, hidden) => (hidden?.size ? sp.filter((s) => !hidden.has(s.machine ?? null) || s.active) : sp);
+
+export function shownWorld(data, hidden) {
+  if (!hidden?.size) return data;
+  const { ags, all, ps, sp } = data;
+  const away = (machine) => machine != null && hidden.has(machine);
+  const spOut = shownSpaces(sp, hidden);
+  const tabs = new Set(spOut.flatMap((s) => s.tabs.map((tb) => tb.id)));
+  const psOut = ps.filter((p) => !away(machineOf(p.pane)) || tabs.has(p.tab));
+  const kept = new Set(psOut.map((p) => p.terminal).filter(Boolean));
+  // Sub-agents of what stays, however deep.
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const k of all) {
+      if (!kept.has(k.address) && k.parent && kept.has(k.parent)) { kept.add(k.address); grew = true; }
+    }
+  }
+  const shown = (address) => !away(machineOf(address)) || kept.has(address);
+  return { ...data, ags: ags.filter((a) => shown(a.address)), all: all.filter((k) => shown(k.address)), ps: psOut, sp: spOut };
+}
+
+// A rename carries what this computer keeps by machine name to the new name.
+export function renamedKeys(store, from, to) {
+  if (!store || !(from in store) || from === to) return null;
+  const { [from]: v, ...rest } = store;
+  return { ...rest, [to]: v };
+}
+
+// …and what it keeps by terminal address (`from/t7` becomes `to/t7`).
+export function renamedAddresses(store, from, to) {
+  if (!store || from === to) return null;
+  let changed = false;
+  const out = {};
+  for (const [k, v] of Object.entries(store)) {
+    if (machineOf(k) === from) { out[`${to}${k.slice(from.length)}`] = v; changed = true; } else out[k] = v;
+  }
+  return changed ? out : null;
+}
+
+// The Machines panel's rows, from `cswap herdr machine ls --json` (`listed`:
+// hc's machines with can_off/off_why; `off`: cswap's records) and the
+// hidden set. `state` is hc's word with spaces (connected, connecting,
+// needs login, unreachable) or "off".
+// An off record and a machine hc keeps can share a name (one was added or
+// renamed to it meanwhile): both rows show, and neither switch moves until
+// one is renamed or deleted. `key` tells the two rows apart.
+export function machineRows({ machines: listed = [], off = [] } = {}, hidden = new Set()) {
+  const offNames = new Set(off.map((s) => s.name));
+  const onNames = new Set(listed.map((m) => m.name));
+  const rows = listed.map((m) => {
+    const clash = offNames.has(m.name) ? `an off machine is also called ${m.name}: delete or rename one first` : null;
+    return {
+      key: m.name,
+      name: m.name,
+      state: String(m.state ?? "unknown").replace(/_/g, " "),
+      detail: m.target ?? "",
+      off: false,
+      canSwitch: m.can_off === true && !clash,
+      why: clash ?? (m.can_off === true ? null : (m.off_why ?? "cswap can't read what brings it back")),
+      needsLogin: m.state === "needs_login",
+      temporary: Boolean(m.temporary),
+      hidden: hidden.has(m.name),
+    };
+  });
+  for (const s of off) {
+    const clash = onNames.has(s.name) ? `a machine called ${s.name} is on here: rename it first` : null;
+    rows.push({
+      key: `off:${s.name}`, name: s.name, state: s.claim ? "turning on" : "off", detail: s.target ?? "", off: true,
+      canSwitch: !clash && !s.claim, why: clash, needsLogin: false, temporary: Boolean(s.temporary), hidden: hidden.has(s.name),
+    });
+  }
+  return rows.sort((a, b) => a.name.localeCompare(b.name) || Number(a.off) - Number(b.off));
+}
+
+// A machine name the panel may rename to: not empty, not taken by a machine
+// hc keeps or by an off record.
+export function renameRefusal(to, from, { machines: listed = [], off = [] } = {}) {
+  if (!to || to === from) return "same name";
+  if (listed.some((m) => m.name === to)) return `a machine is called ${to} already`;
+  if (off.some((s) => s.name === to)) return `an off machine is called ${to}: delete it first, or pick another name`;
+  return null;
+}
+
+// …and the list's folds: the machine's own and its spaces' groups (`sp-<id>`,
+// a remote space id starting `<machine>/`).
+export function renamedFolds(list, from, to) {
+  if (!Array.isArray(list) || from === to) return null;
+  let changed = false;
+  const out = list.map((id) => {
+    if (typeof id !== "string") return id;
+    const at = (prefix) => (id.startsWith(prefix) ? id.slice(prefix.length) : null);
+    let next = null;
+    if (id === machineFoldKey(from)) next = machineFoldKey(to);
+    else if (id === `elsewhere-${from}`) next = `elsewhere-${to}`;
+    else if (at(`sp-${from}/`) !== null) next = `sp-${to}/${at(`sp-${from}/`)}`;
+    // An agent's own fold: its address.
+    else if (machineOf(id) === from) next = `${to}/${at(`${from}/`)}`;
+    if (next === null) return id;
+    changed = true;
+    return next;
+  });
+  return changed ? out : null;
+}
+
+// ---- state colours -----------------------------------------------------------
+
+// Needs input is yellow: the theme's warning, else its yellow (ansi3). herdr's
+// `blocked` is red in every theme, and red reads as an error. cswap-pane and
+// cswap-tabs keep a copy of this line (a mod can't import from another).
+export const needsColor = (t) => t.warning ?? t.ansi3 ?? t.working ?? t.dim;
+
+// A state's colour: needs input yellow, an error red (the theme's blocked),
+// the rest as the theme names them.
+export const statusColor = (t, s) => (s === "blocked" ? needsColor(t) : s === "error" ? t.blocked : t[s]) ?? t.dim;

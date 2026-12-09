@@ -1,6 +1,11 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { spaces, panes, terminals, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+
+// Needs input is yellow: the theme's warning, else its yellow (ansi3); herdr's
+// blocked is red in every theme. A copy of needsColor in
+// cswap-agents/decide.js (a mod can't import from another).
+const needsColor = (t) => t.warning ?? t.ansi3 ?? t.working ?? t.dim;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -71,13 +76,18 @@ export default class Tabs extends View {
       const program = mine.find(p => p.program?.agent)?.program ?? mine[0]?.program;
       if (c.named && c.name && !/^\d+$/.test(c.name) && c.name !== program?.name) return c.name;
       if (mine.length === 1 && mine[0].terminal) {
-        const saved = shared("cswap.names")?.[mine[0].terminal];
+        // This computer's own name for it, else the name its owner put on it.
+        const saved = shared("cswap.names")?.[mine[0].terminal]
+          || terminals().find((k) => k.address === mine[0].terminal)?.labels?.["cswap.name"]?.trim();
         if (saved) return saved;
         const live = telling(mine[0].title, program);
         if (live) return live;
       }
       return /^\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
     };
+    // Tabs where an agent reports an error.
+    const failing = new Set(terminals().filter((k) => k.status === "error").map((k) => k.address));
+    const erred = new Set(failing.size ? panes().filter((p) => failing.has(p.terminal)).map((p) => p.tab) : []);
     const item = (c, i) => {
       const program = panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
       const name = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
@@ -96,7 +106,8 @@ export default class Tabs extends View {
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
         .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        // tabs() folds an agent's error into "blocked": its terminal says which.
+        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(c.status === "done" ? t.done : erred.has(c.id) ? t.blocked : needsColor(t))))
         .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();

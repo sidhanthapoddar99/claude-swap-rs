@@ -48,6 +48,12 @@ use crate::text::{truncate, Paint};
 /// asleep, in seconds since 1970.
 pub const LABEL: &str = "cswap.asleep";
 
+/// The label that says which agent a sleeper holds (`claude`, `codex`, `agy`,
+/// `grok`). A herdr window on another computer sees this one's terminals but
+/// cannot ask its cswap, so it reads the sleeping agent's icon from here. It
+/// stays after a wake: it still names the agent in the terminal.
+pub const AGENT_LABEL: &str = "cswap.agent";
+
 /// The command a sleeper runs as, after the program's name.
 const SUBCOMMAND: [&str; 2] = ["herdr", "sleeper"];
 
@@ -135,10 +141,22 @@ pub fn policy_json(s: &Settings) -> Value {
 
 // ------------------------------------------------------------------ marking
 
-/// Mark `t` as asleep. Best effort: the sleeper works without the label.
-fn mark(t: &str) {
-    let since = chrono::Utc::now().timestamp();
-    let _ = hc(&["label", t, &format!("{LABEL}={since}")]);
+/// The labels that mark a terminal asleep since `since`, holding `agent`.
+fn mark_labels(since: i64, agent: &str) -> Vec<String> {
+    let mut labels = vec![format!("{LABEL}={since}")];
+    if !agent.is_empty() {
+        labels.push(format!("{AGENT_LABEL}={agent}"));
+    }
+    labels
+}
+
+/// Mark `t` as asleep, holding `agent`. Best effort: the sleeper works
+/// without the labels.
+fn mark(t: &str, agent: &str) {
+    let labels = mark_labels(chrono::Utc::now().timestamp(), agent);
+    let mut args = vec!["label", t];
+    args.extend(labels.iter().map(String::as_str));
+    let _ = hc(&args);
 }
 
 /// Take the mark off `t`. Best effort, as `mark`.
@@ -418,10 +436,10 @@ impl Drop for Raw {
 struct LabelGuard(Option<String>);
 
 impl LabelGuard {
-    fn enter(terminal: Option<&str>) -> LabelGuard {
+    fn enter(terminal: Option<&str>, agent: &str) -> LabelGuard {
         let owned = terminal.map(str::to_string);
         if let Some(t) = &owned {
-            mark(t);
+            mark(t, agent);
         }
         LabelGuard(owned)
     }
@@ -571,7 +589,7 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
             // cooked mode.
             let _raw = Raw::enter()?;
             let _signals = Signals::install();
-            let _label = LabelGuard::enter(terminal.as_deref());
+            let _label = LabelGuard::enter(terminal.as_deref(), &held.agent);
             draw(&p, &held, &input, note.as_deref())?;
             loop {
                 if Signals::requested() {
@@ -788,6 +806,16 @@ mod tests {
         renamed[0] = "claude".to_string();
         assert_eq!(sleeper_entry(&renamed), None);
         assert_eq!(sleeper_entry(&[]), None);
+    }
+
+    #[test]
+    fn a_sleeper_marks_the_agent_it_holds_beside_the_time() {
+        assert_eq!(
+            mark_labels(1_796_720_516, "codex"),
+            ["cswap.asleep=1796720516", "cswap.agent=codex"]
+        );
+        // An entry without an agent still marks the time.
+        assert_eq!(mark_labels(5, ""), ["cswap.asleep=5"]);
     }
 
     #[test]

@@ -485,11 +485,26 @@ fn analytics_the_selector_is_one_table_with_overview_first() {
     }
     let text = screen(&mut app, 120, 40);
     assert!(text.contains("WEEKLY CYCLE"), "{text}");
-    // The table reaches the card's right edge at any width.
+    // The table reaches the card's right edge at any width: the value is
+    // the last cell, and the same at every width. Its amount isn't pinned,
+    // because the demo cycle starts a week before now, so the hour the test
+    // runs decides whether its first day counts.
+    let mut last = None;
     for w in [120, 160, 200] {
         let text = screen(&mut app, w, 40);
         let row = text.lines().find(|l| l.contains(" work ")).unwrap();
-        assert!(row.trim_end().ends_with("$141.10 │"), "{w}: {row}");
+        let cell = row
+            .trim_end()
+            .strip_suffix(" │")
+            .unwrap_or_else(|| panic!("{w}: {row}"));
+        let value = cell.rsplit(' ').next().unwrap().to_string();
+        let amount = value.strip_prefix('$').map(|v| v.replace(',', ""));
+        assert!(
+            amount.is_some_and(|v| v.parse::<f64>().is_ok()),
+            "{w}: {row}"
+        );
+        assert!(last.as_ref().is_none_or(|l| *l == value), "{w}: {row}");
+        last = Some(value);
     }
     let row = text.lines().find(|l| l.contains(" work ")).unwrap();
     // The projection is an estimate, and says so.
@@ -497,11 +512,23 @@ fn analytics_the_selector_is_one_table_with_overview_first() {
         row.contains("38%") && row.contains("~40%") && row.contains("Claude Code"),
         "{row}"
     );
-    // The Overview row adds up this computer's column.
+    // The Overview row adds up this computer's value column.
+    let money = |row: &str| -> f64 {
+        let cell = row.trim_end().strip_suffix(" │").unwrap_or(row);
+        let value = cell.rsplit(' ').next().unwrap();
+        value
+            .strip_prefix('$')
+            .map_or(0.0, |v| v.replace(',', "").parse().unwrap())
+    };
     let over = text.lines().find(|l| l.contains("▌  Overview")).unwrap();
+    assert!(over.contains("1 used up"), "{over}");
+    let accounts: f64 = [" work ", " side ", " team "]
+        .iter()
+        .map(|name| money(text.lines().find(|l| l.contains(name)).unwrap()))
+        .sum();
     assert!(
-        over.contains("120M") && over.contains("1 used up"),
-        "{over}"
+        money(over) > 0.0 && (money(over) - accounts).abs() < 0.02,
+        "{text}"
     );
     let team = text.lines().find(|l| l.contains(" team ")).unwrap();
     assert!(team.contains("not signed in"), "{team}");

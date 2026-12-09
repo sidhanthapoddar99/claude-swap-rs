@@ -10,23 +10,29 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, checking, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, settings, hc, notify, exec, home, nextCommand } from "herdr";
-import { GOTO, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight } from "./spaces.js";
+import { GOTO, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight, hiddenMachines } from "./spaces.js";
+import { initMachinesMenu, machinesMenu, machinesMenuHeight } from "./machines.js";
+import {
+  ASLEEP, AGENT, NAME, PINS, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP, HEAD_GAP,
+  machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName,
+  inheritedPins, prunedPins, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
+  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors,
+} from "./decide.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
 const SPAWN = "cswap.spawn";
 // Names remembered per terminal: { address: name }. Used for sub-agents,
 // hidden agents, split panes, and whenever a top-level agent moves between tabs
-// so its row title never changes or disappears when a tab closes.
+// so its row title never changes or disappears when a tab closes. This record
+// is this computer's; each name also goes on its terminal as the cswap.name
+// label, so the lists on other computers show the same name.
 const NAMES = "cswap.names";
-const nameOf = (address) => shared(NAMES)?.[address] || null;
+// Names given here whose label has not come back yet: address → name ("" cleared),
+// and when each was given (decide.js pendingKept).
+const PENDING_NAMES = new Map();
+const PENDING_AT = new Map();
+const nameOf = (address, k = terminals().find((x) => x.address === address)) => savedName(address, k, shared(NAMES), PENDING_NAMES);
 const isAutoName = (s, prog) => !s || /^\d+$/.test(s) || /^tb\d+$/.test(s) || (prog && s === prog);
-
-function tellingTitle(raw, prog) {
-  const live = clean(raw);
-  if (!live || live === prog?.name) return null;
-  if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
-  return live;
-}
 
 function whereTab(k) {
   const parts = (k?.labels?.where ?? "").split(" / ");
@@ -34,25 +40,51 @@ function whereTab(k) {
   return t && !isAutoName(t, k?.program?.name) ? t : null;
 }
 
+// Set labels on a terminal, on whichever computer it runs. Best effort: a
+// failure leaves the label as it was. Never during `herdr-app check`.
+function setLabels(address, labels) {
+  if (checking() || !address || !labels.length) return Promise.resolve(false);
+  return hc(["label", address, ...labels]).then((r) => r.code === 0, () => false);
+}
+
+// Put a name on this computer's own terminal, where every computer's list
+// reads it. Only the owner writes a terminal's labels: another computer's
+// terminal keeps its name in this computer's record only. Until the label
+// comes back, the name given here wins (PENDING_NAMES).
+function labelName(address, name) {
+  if (machineOf(address)) return;
+  const want = typeof name === "string" ? name.trim() : "";
+  const have = (terminals().find((k) => k.address === address)?.labels?.[NAME] ?? "").trim();
+  if (have === want) { PENDING_NAMES.delete(address); PENDING_AT.delete(address); return; }
+  // Already on its way.
+  if (PENDING_NAMES.get(address) === want) return;
+  PENDING_NAMES.set(address, want);
+  PENDING_AT.set(address, Date.now());
+  setLabels(address, [`${NAME}=${want}`]).then((ok) => {
+    if (!ok && PENDING_NAMES.get(address) === want) { PENDING_NAMES.delete(address); PENDING_AT.delete(address); }
+  });
+}
+
 function rememberName(address, name) {
   const cleanName = typeof name === "string" ? name.trim() : "";
   if (!address || !cleanName) return;
   const cur = shared(NAMES) ?? {};
-  if (cur[address] === cleanName) return;
-  setShared(NAMES, { ...cur, [address]: cleanName });
+  if (cur[address] !== cleanName) setShared(NAMES, { ...cur, [address]: cleanName });
+  labelName(address, cleanName);
 }
 
 // An agent's current shown name: its tab name when alone in a named tab (or a
 // telling live title), else its saved/pane/terminal name or terminal title.
 function shownNameOf(address, ps = panes(), sp = spaces(), all = terminals()) {
-  const saved = nameOf(address);
-  const p = ps.find((x) => x.terminal === address);
   const k = all.find((x) => x.address === address);
+  const saved = nameOf(address, k);
+  const p = ps.find((x) => x.terminal === address);
   if (p) {
     const tab = sp.flatMap((s) => s.tabs).find((tb) => tb.id === p.tab);
     const alone = ps.filter((x) => x.tab === p.tab).length === 1;
     if (alone && tab) {
-      if (tab.named && tab.name?.trim() && tab.name.trim() !== p.program?.name) return tab.name.trim();
+      const named = tabName(tab, true, [p.program?.name]);
+      if (named) return named;
       if (saved) return saved;
       if (p.name?.trim()) return p.name.trim();
       const shown = title(tab, p);
@@ -63,14 +95,8 @@ function shownNameOf(address, ps = panes(), sp = spaces(), all = terminals()) {
   }
   return saved || k?.name?.trim() || tellingTitle(k?.title, k?.program) || whereTab(k) || null;
 }
-// The space a terminal was last shown in: herdr keeps "space / tab" in its
-// `where` label after its pane is gone. A space on the terminal's own machine wins.
-const spaceOf = (k, sp = spaces()) => {
-  const name = (k?.labels?.where ?? "").split(" / ")[0];
-  if (!name) return null;
-  const machine = k.address?.includes("/") ? k.address.split("/")[0] : null;
-  return sp.find(s => s.name === name && (s.machine ?? null) === machine) ?? sp.find(s => s.name === name) ?? null;
-};
+// The space a terminal was last shown in, on its own machine (decide.js).
+const spaceOf = (k, sp = spaces()) => spaceByWhere(sp, k);
 
 // A switch or a restart a menu asked for. The list does the work, because it
 // stays when the menu closes; whichever copy of the list sees the request
@@ -93,13 +119,11 @@ const MODE_LABELS = { side: "Side peek", center: "Center peek", full: "Full page
 const LOG_MAX = 20;
 const ARRANGED_VER = 2;
 const PLACE_TIMEOUT = 8000;
-const WAKE_MAX_MS = 20000;
 
 const nextId = (prev) => Math.max(Date.now(), (prev?.id ?? 0) + 1);
-const termMachine = (addr) => (addr?.includes("/") ? addr.split("/")[0] : null);
 const paneMachine = (p, sp = spaces()) => {
   const s = sp.find((x) => x.tabs.some((tb) => tb.id === p.tab));
-  return s ? (s.machine ?? null) : (p.pane?.includes("/") ? p.pane.split("/")[0] : null);
+  return s ? (s.machine ?? null) : machineOf(p.pane);
 };
 const onlyPane = (p, ps = panes(), sp = spaces()) => {
   const s = sp.find((x) => x.tabs.some((tb) => tb.id === p.tab));
@@ -204,9 +228,6 @@ async function waitUntil(cx, pred, timeoutMs = PLACE_TIMEOUT) {
   return pred();
 }
 
-// The label a sleeping agent's terminal carries: the time it fell asleep, in
-// seconds since 1970. cswap sets and clears it; the list only reads it.
-const ASLEEP = "cswap.asleep";
 // Where each agent's tab last sat: { address: { space, index, tab, at } }, so
 // an agent whose terminal ended goes back to its place when it is reopened.
 const PLACES = "cswap.places";
@@ -215,14 +236,15 @@ const closedPlaceHint = (row, places) => {
   const hint = places[row.terminal];
   return hint?.at < (row.last_seen + 1) * 1000 ? hint : null;
 };
-const REPORTED = new Set(["working", "blocked", "done", "idle", "error"]);
-const asleepSince = (k) => {
-  const v = k?.labels?.[ASLEEP];
-  return v ? Number(v) || 0 : null;
-};
-// A sleeper runs cswap, not the agent, so its icon comes from the agent it holds.
-const SLEEPER_ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", agy: "icons/antigravity.svg", grok: "icons/grok.svg" };
-const SLEEPER_TINT = { claude: true, grok: true };
+// Pins are this computer's own: { address: ms }. Herdr's terminal.pin label
+// would show on every computer that looks at the terminal.
+const pinsHere = () => shared(PINS) ?? {};
+function togglePin(address) {
+  const next = { ...pinsHere() };
+  if (next[address] != null) delete next[address];
+  else next[address] = Date.now();
+  setShared(PINS, next);
+}
 
 // cswap by name, then where its installers put it: the app's PATH may lack them.
 // The one that started last time is tried first, so a missing name costs one failed start, once.
@@ -289,13 +311,18 @@ function title(tab, l) {
   const telling = live && live !== prog && !/^[~/]|^[A-Za-z]:\\/.test(live) && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
-const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
-// A sub-agent without a pane isn't in agents(): its raw word, error counting as
-// blocked. It's never done: it reports to its parent, and the parent's done is the news.
-// One with a pane of its own is in agents(), and its done is news like any agent's.
+// An error needs you as much as a question does; its mark tells them apart.
+const RANK = { error: 4, blocked: 4, done: 3, working: 2, idle: 1 };
+// What a group's header counts when folded, and its most urgent agent's state.
+const groupTotal = (g) => (g.members?.length ?? 0) + (g.sleepers?.length ?? 0) + (g.tabs?.length ?? 0) + (g.hidden?.length ?? 0) + (g.closed?.length ?? 0);
+const groupTop = (g) => (g.members ?? []).reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+// A sub-agent without a pane isn't in agents(): its raw word, error kept apart
+// from needing input. It's never done: it reports to its parent, and the parent's
+// done is the news. One with a pane of its own is in agents(), and its done is
+// news like any agent's.
 const kidStatus = (k, listed) => {
   const s = listed.get(k.address) ?? k.status;
-  return s === "error" ? "blocked" : s === "done" && !listed.has(k.address) ? "idle" : s;
+  return s === "done" && !listed.has(k.address) ? "idle" : s;
 };
 const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
@@ -343,15 +370,17 @@ export default class Agents extends View {
     }
     if (props()?.sortMenu) return;
     if (props()?.spacesMenu) { viewDragEnd(); initSpacesMenu(this, cx); return; }
+    if (props()?.machinesMenu) { viewDragEnd(); initMachinesMenu(this, cx, { cswap, complaint }); return; }
     // Folded spaces, groups and agents, kept across reloads and restarts.
     this.folded = new KeptSet("cswap.folded");
     // The list scrolls to a space the Spaces popup asks for.
     this.scroll = ScrollHandle.new();
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
-    this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]");
-    if (!this.pendingPins.length) localStorage.removeItem("pins");
-    this.migratingPins = new Set();
+    // Pins an older version kept here, before pins were herdr labels: taken over once.
+    try { this.legacyPins = JSON.parse(localStorage.getItem("pins") ?? "[]"); } catch { this.legacyPins = []; }
+    // Label writes asked for once this session, so a failing one is not retried on every render.
+    this.labelsAsked = new Set();
     // Agents on their way to another account or being restarted, each with
     // the word its row shows meanwhile.
     this.switching = new Map();
@@ -417,6 +446,7 @@ export default class Agents extends View {
         const command = await nextCommand();
         if (command === "accounts") this.toggleAccounts(cx);
         else if (command === "spaces") this.openSpaces();
+        else if (command === "machines") this.openMachines();
         cx.notify();
       }
     });
@@ -437,6 +467,12 @@ export default class Agents extends View {
   openSpaces() {
     viewDragEnd();
     openOverlay({ mod: "cswap-agents", kind: "popup", width: 280, height: spacesMenuHeight(), props: { spacesMenu: true } });
+  }
+
+  // The footer's Machines row: every machine, on/off, hidden here, rename, delete.
+  openMachines() {
+    viewDragEnd();
+    openOverlay({ mod: "cswap-agents", kind: "popup", width: 360, height: machinesMenuHeight(), props: { machinesMenu: true } });
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
@@ -465,26 +501,48 @@ export default class Agents extends View {
     localStorage.setItem("changed", JSON.stringify(this.changed));
   }
 
-  // Keep offline pins until their terminal returns, and keep each pending until
-  // core echoes the label so a failed write doesn't erase the old pin.
-  migratePins(all, cx) {
-    const listed = new Map(all.filter((t) => t.state === "live").map((t) => [t.address, t]));
-    const toPin = [];
-    const pending = this.pendingPins.filter((address) => {
-      const terminal = listed.get(address);
-      if (!terminal) return true;
-      if (terminal.labels?.["herdr.pinned"]) return false;
-      if (!this.migratingPins.has(address)) {
-        this.migratingPins.add(address);
-        toPin.push(address);
+  // Pins are this computer's (cswap.pins). Once, it takes over its own
+  // terminals' herdr.pinned labels and the list an older version kept here.
+  // The labels stay: herdr's own lists and its phone app read them. A pin
+  // ends with its terminal, and waits while the terminal's computer is out of reach.
+  keepPins(all, cx) {
+    if (checking() || this.pinsBusy) return;
+    const inherit = shared(PINS_INHERITED) ? null : inheritedPins(all, this.legacyPins);
+    if (!inherit && !prunedPins(pinsHere(), all)) return;
+    this.pinsBusy = true;
+    cx.spawn(() => {
+      try {
+        const next = { ...pinsHere() };
+        if (inherit && !shared(PINS_INHERITED)) {
+          const now = Date.now();
+          for (const address of inherit) next[address] ??= now;
+        }
+        setShared(PINS, prunedPins(next, terminals()) ?? next);
+        if (inherit) {
+          setShared(PINS_INHERITED, true);
+          localStorage.removeItem("pins");
+          this.legacyPins = [];
+        }
+      } finally {
+        this.pinsBusy = false;
       }
-      return true;
     });
-    if (toPin.length) cx.spawn(() => { for (const address of toPin) run("terminal.pin", { terminal: address, pinned: true }); });
-    if (pending.length === this.pendingPins.length) return;
-    this.pendingPins = pending;
-    if (pending.length) localStorage.setItem("pins", JSON.stringify(pending));
-    else localStorage.removeItem("pins");
+  }
+
+  // The labels this computer fixes on its own terminals, so the lists on other
+  // computers read what this one knows: a sleeper's agent, the end of an
+  // asleep label left on a running agent, and (once) the names kept here.
+  fixLabels(all, cx) {
+    if (checking()) return;
+    const backfill = !shared(NAMES_LABELLED) && all.some((k) => k.state === "live" && !machineOf(k.address));
+    const chores = labelChores(all, { names: backfill ? shared(NAMES) ?? {} : null, ls: this.lsAsleep })
+      .filter((c) => !this.labelsAsked.has(c.key));
+    if (!chores.length && !backfill) return;
+    for (const c of chores) this.labelsAsked.add(c.key);
+    cx.spawn(async () => {
+      if (backfill) setShared(NAMES_LABELLED, true);
+      for (const c of chores) await setLabels(c.address, c.labels);
+    });
   }
 
   since(a) {
@@ -561,7 +619,7 @@ export default class Agents extends View {
   loadGroup(cx) {
     cx.spawn(async cx => {
       this.groupInfo = await Promise.all(props().group.map(async address => {
-        if (address.includes("/")) return { terminal: address, error: "on another machine" };
+        if (machineOf(address)) return { terminal: address, error: "on another machine" };
         try {
           const r = await cswap(["herdr", "info", address, "--json"]);
           return r.code === 0 ? JSON.parse(r.stdout) : { terminal: address, error: "no cswap account" };
@@ -753,7 +811,7 @@ export default class Agents extends View {
     // A sleeping agent runs no agent for cswap to look at: wake it first.
     if (props().asleep) { this.accountError = "asleep"; return; }
     // cswap sees this machine's agents only.
-    if (address.includes("/")) { this.accountError = "other machine"; return; }
+    if (machineOf(address)) { this.accountError = "other machine"; return; }
     cx.spawn(async cx => {
       try {
         const r = await cswap(["herdr", "info", address, "--json"]);
@@ -996,6 +1054,7 @@ export default class Agents extends View {
     const name = this.text.trim();
     if (name) names[address] = name; else delete names[address];
     setShared(NAMES, names);
+    labelName(address, name);
     closeOverlay(props().overlay);
   }
 
@@ -1205,16 +1264,23 @@ export default class Agents extends View {
         // still run. Include retained records before walking the hierarchy.
         const result = await hc(["ls", "--all", "--json"]);
         if (result.code !== 0) throw new Error(result.stderr || "Could not load agent hierarchy");
-        const records = JSON.parse(result.stdout).terminals;
-        if (!Array.isArray(records)) throw new Error("Invalid agent hierarchy response");
+        const listedHere = JSON.parse(result.stdout).terminals;
+        if (!Array.isArray(listedHere)) throw new Error("Invalid agent hierarchy response");
+        // hc lists other machines' terminals too, with parents as their own
+        // machine names them (`t7`), which would tie them to this computer's
+        // t7. So this computer's from hc (finished ones too), another
+        // computer's from herdr's view (live ones, parents qualified).
+        const records = [...listedHere.filter((r) => !machineOf(r.address)), ...terminals().filter((k) => machineOf(k.address))];
         // A selection: every tree, each terminal once. One that ended meanwhile is passed over.
         const live = new Set(records.filter(r => r.state === "live").map(r => r.address));
         const roots = props().group ? props().group.filter(a => live.has(a)) : [address];
         const addresses = [...new Set(roots.flatMap(root => this.closingTree(root, records)))];
-        if (addresses.length) {
+        // This computer's cswap keeps only its own closed agents.
+        const here = addresses.filter((a) => !machineOf(a));
+        if (here.length) {
           // Save the forget before killing the terminals, while they still
           // belong to the live tree.
-          const selectors = addresses.map((address) => `live:${address}`);
+          const selectors = here.map((address) => `live:${address}`);
           const result = await cswap(["herdr", "closed", "--forget", ...selectors, "--json"], 60000);
           if (result.code !== 0) throw new Error(complaint(result));
         }
@@ -1244,7 +1310,7 @@ export default class Agents extends View {
       .child(div().flex_1().child(label))
       .when(Boolean(address), el => el.child(div().max_w(120).truncate().text_size(11).text_color(t.dim).child(address)));
     // A sub-agent is started through this machine's hc.
-    const local = !this.menuAddress().includes("/");
+    const local = !machineOf(this.menuAddress());
     // The account in use sits beside the item that changes it.
     const account = this.account ? this.account.name : this.accountError ?? "\u2026";
     // Stop it and start it again where it is: how an update takes hold.
@@ -1311,6 +1377,7 @@ export default class Agents extends View {
     const info = this.account;
     if (!info) return this.accountError ?? "…";
     if (info.status === "blocked") return "needs you";
+    if (info.status === "error") return "error";
     if (info.why_not) return "in a turn";
     const below = working(info).length;
     if (below) return `${below} working below`;
@@ -1421,13 +1488,13 @@ export default class Agents extends View {
       if (liveParent) {
         const hp = ps.find((p) => p.terminal === liveParent);
         if (!hp) return { host: null, reason: `Its parent (${liveParent}) has no open pane.` };
-        if (termMachine(address) !== paneMachine(hp, sp)) return { host: null, reason: `Its parent (${liveParent}) is on another machine.` };
+        if (machineOf(address) !== paneMachine(hp, sp)) return { host: null, reason: `Its parent (${liveParent}) is on another machine.` };
         return { host: hp, key: liveParent };
       }
       const f = focused();
       const hp = ps.find((p) => p.pane === f?.pane) ?? ps.find((p) => p.focused) ?? null;
       if (!hp || hp.terminal === address) return { host: null, reason: "No other pane is focused to open beside." };
-      if (termMachine(address) !== paneMachine(hp, sp)) return { host: null, reason: "The focused pane is on another machine." };
+      if (machineOf(address) !== paneMachine(hp, sp)) return { host: null, reason: "The focused pane is on another machine." };
       return { host: hp, key: hp.terminal || hp.pane };
     };
 
@@ -1674,7 +1741,7 @@ export default class Agents extends View {
         if (!parked) return;
       }
       const k = terminals().find((x) => x.address === job.terminal);
-      const machine = termMachine(job.terminal);
+      const machine = machineOf(job.terminal);
       const sameMachine = spaces().filter((s) => (s.machine ?? null) === machine);
       if (!sameMachine.length) {
         notify({ title: `No space on ${machine ?? "this computer"}`, body: `Open a space on ${machine ?? "this computer"} first to give ${job.terminal} a tab.`, level: "warning", timeout: 5000 });
@@ -1697,7 +1764,7 @@ export default class Agents extends View {
     const target = ps.find((p) => p.pane === job.target);
     if (!target || target.terminal === job.terminal) return;
     // Refuse cross-machine moves before parking anything.
-    if (termMachine(job.terminal) !== paneMachine(target, sp)) {
+    if (machineOf(job.terminal) !== paneMachine(target, sp)) {
       notify({ title: `Cannot move ${job.terminal} across machines`, body: "Panes can only be placed in spaces on the terminal's own machine.", level: "warning", timeout: 5000 });
       return;
     }
@@ -1858,20 +1925,29 @@ export default class Agents extends View {
     setShared(WAKING, next);
   }
 
-  // Wake a sleeping agent and show it. cswap presses Enter in its terminal
-  // and waits for the agent to start; the row keeps "waking…" until the agent
-  // reports a status or 20 s elapses, even after the asleep label clears.
+  // Wake a sleeping agent and show it. cswap presses the sleeper's wake key in
+  // its terminal and waits for the agent to start; the row keeps "waking…"
+  // until the agent reports a status or 20 s elapses, even after the asleep
+  // label clears. On another computer, whose cswap can't be asked, the list
+  // presses the key itself through herdr.
+  // Why a wake key must not go to another computer's terminal now, or null.
+  async remoteWakeRefusal(address) {
+    const got = await hc(["get", address, "--json"]);
+    if (got.code !== 0) return (got.stderr || got.stdout).trim() || "hc get failed";
+    try {
+      return remoteWakeRefusal(JSON.parse(got.stdout));
+    } catch {
+      return "hc get printed no JSON";
+    }
+  }
+
   wake(address, cx) {
     this.showAgent(address, cx);
-    if (address.includes("/")) {
-      notify({ title: `${address} is asleep on another machine`, body: "Press Enter in it to wake it.", level: "info", timeout: 6000 });
-      return;
-    }
     if (this.waking.has(address)) return;
     const startedAt = Date.now();
     this.waking.set(address, startedAt);
-    const agentKind = this.lsAsleep?.get(address)?.agent;
-    if (agentKind) this.wakingAgent.set(address, agentKind);
+    const kind = agentKind(terminals().find((k) => k.address === address), this.lsAsleep?.get(address)?.agent);
+    if (kind) this.wakingAgent.set(address, kind);
     this.syncWaking();
     cx.timer.after(WAKE_MAX_MS, (cx) => {
       if (this.waking.get(address) !== startedAt) return;
@@ -1884,11 +1960,18 @@ export default class Agents extends View {
     cx.spawn(async cx => {
       let failed = false;
       try {
-        const r = await cswap(["herdr", "wake", address, "--json"], 60000);
-        if (r.code !== 0) {
+        const remote = Boolean(machineOf(address));
+        // Another computer's sleeper wakes on its key, pressed only once its
+        // label and the program in front agree that cswap's sleeper is there.
+        const why = remote ? await this.remoteWakeRefusal(address) : null;
+        const r = why ? null : remote ? await hc(["keys", address, WAKE_KEY]) : await cswap(["herdr", "wake", address, "--json"], 60000);
+        if (why) {
           failed = true;
-          notify({ title: `${address} did not wake`, body: complaint(r), level: "error" });
-        } else {
+          notify({ title: `${address} was not woken`, body: `No key was pressed: ${why}.`, level: "warning" });
+        } else if (r.code !== 0) {
+          failed = true;
+          notify({ title: `${address} did not wake`, body: remote ? (r.stderr || r.stdout).trim() || "hc keys failed" : complaint(r), level: "error" });
+        } else if (!remote) {
           this.lsAsleep?.delete(address);
           if (!JSON.parse(r.stdout).started) {
             failed = true;
@@ -1908,41 +1991,30 @@ export default class Agents extends View {
     });
   }
 
-  // Which terminals sleep. Read once per render from terminals(), with no
-  // command run: a terminal sleeps when it carries the cswap.asleep label
-  // and reports no agent status, or while it is waking (up to 20 s) so the
-  // row never vanishes between unmark and the agent's first status.
-  noteAsleep(all, ps, cx) {
+  // Which terminals sleep. Read once per render from terminals() and agents(),
+  // with no command run; sleepState decides (decide.js). A waking terminal
+  // stays a sleeping row (up to 20 s) so it never vanishes between the wake
+  // and the agent's first status.
+  noteAsleep(all, ps, ags, cx) {
     const now = Date.now();
     const shown = new Map();
     const labelled = [];
     const progs = new Map();
     let wakingChanged = false;
     const liveAddrs = new Set();
+    const listed = new Map(ags.map((a) => [a.address, a.status]));
     for (const k of all) {
       if (k.state !== "live") continue;
       liveAddrs.add(k.address);
       if (k.program?.agent && k.program.icon) progs.set(k.program.icon, k.program);
-      if (REPORTED.has(k.status)) {
-        if (this.waking.has(k.address)) {
-          this.waking.delete(k.address);
-          this.wakingAgent.delete(k.address);
-          wakingChanged = true;
-        }
-        continue;
-      }
-      const at = asleepSince(k);
-      const seen = this.lsAsleep?.get(k.address);
-      if (at != null) labelled.push(k.address);
-      const fresh = at != null && (!this.lsAsleep || k.address.includes("/") || at * 1000 > this.lsAt - 5000);
-      const wokeAt = this.waking.get(k.address);
-      const stillWaking = wokeAt != null && now - wokeAt < WAKE_MAX_MS;
-      if (wokeAt != null && !stillWaking) {
+      if (k.labels?.[ASLEEP]) labelled.push(k.address);
+      const s = sleepState(k, { listed, ls: this.lsAsleep, lsAt: this.lsAt, wokeAt: this.waking.get(k.address), now });
+      if ((s.reported || s.expired) && this.waking.has(k.address)) {
         this.waking.delete(k.address);
         this.wakingAgent.delete(k.address);
         wakingChanged = true;
       }
-      if (seen || fresh || stillWaking) shown.set(k.address, at ?? 0);
+      if (s.asleep) shown.set(k.address, s.at ?? 0);
     }
     for (const address of [...this.waking.keys()]) {
       if (!liveAddrs.has(address)) {
@@ -2147,9 +2219,9 @@ export default class Agents extends View {
   closedRow(t, c, { lines = null, where = null, subs = [] } = {}) {
     const sub = Boolean(lines);
     const id = c.key;
-    const prog = this.sleeperProgram(c.agent);
+    const prog = heldProgram(c.agent, this.progs);
     const pic = icon(prog, sub ? 14 : 16, t.foreground);
-    const name = c.name || prog?.name || c.terminal;
+    const name = c.name || prog.name || c.terminal;
     const reopening = this.reopening.has(id);
     const hoverKey = `closed:${id}`;
     const hovered = this.hovered === hoverKey;
@@ -2193,25 +2265,19 @@ export default class Agents extends View {
       .child(status.when(sub, (el) => el.ml(9)));
   }
 
-  // The program a sleeper holds, for its icon and name: a live agent of the
-  // same kind, else the icon herdr ships for it.
-  sleeperProgram(agent) {
-    const path = SLEEPER_ICON[agent];
-    if (!path) return null;
-    return this.progs?.get(path) ?? { icon: path, tint: Boolean(SLEEPER_TINT[agent]), name: agent };
-  }
-
   // A sleeping agent's row: dimmed, its time asleep in the time column and
   // 💤 in the status column, so it lines up with the rows around it. A click
   // wakes it and shows it; a right-click opens the agent menu with Wake in
   // it. `lines`: a sub-agent's tree lines, for a sub-agent row. `label`: its
-  // tab's name. `where`: its space, in views with no space header.
+  // tab's name. `where`: its space, in views with no space header. The agent
+  // it holds comes from its cswap.agent label, so every computer draws its
+  // icon; one nobody can tell gets herdr's plain agent icon.
   sleepRow(t, k, { lines = null, label = null, where = null, dragMeta = null, sp = null, subs = [] } = {}) {
     const address = k.address;
     const sub = Boolean(lines);
-    const prog = this.sleeperProgram(this.lsAsleep?.get(address)?.agent ?? this.wakingAgent?.get(address));
+    const prog = this.heldBy(k);
     const pic = icon(prog, sub ? 14 : 16, t.foreground);
-    const name = label || nameOf(address) || k.name || prog?.name || address;
+    const name = sleeperName({ address, tab: label, saved: nameOf(address, k), terminal: k.name, held: prog.name });
     const waking = this.waking.has(address);
     const at = this.asleep.get(address);
     const slept = at ? duration(Date.now() - at * 1000) : "";
@@ -2258,6 +2324,13 @@ export default class Agents extends View {
       .child((waking
         ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
         : this.statusCell(t, "asleep")).when(sub, el => el.ml(9)));
+  }
+
+  // The program a sleeping terminal holds: its label, else what this
+  // computer's cswap saw or is waking, else unknown (decide.js).
+  heldBy(k) {
+    const local = this.lsAsleep?.get(k?.address)?.agent ?? this.wakingAgent?.get(k?.address);
+    return heldProgram(agentKind(k, local), this.progs);
   }
 
   // A row without a pane opens the way its agent opens (cswap views).
@@ -2313,7 +2386,7 @@ export default class Agents extends View {
     const where = named ? spaceOf(k, sp)?.name : null;
     if (this.asleep.has(k.address)) return this.sleepRow(t, k, { where });
     const pic = icon(k.program, 16, t.foreground);
-    const name = nameOf(k.address) || k.name || tellingTitle(k.title, k.program) || whereTab(k) || k.program?.name || k.address;
+    const name = nameOf(k.address, k) || k.name || tellingTitle(k.title, k.program) || whereTab(k) || k.program?.name || k.address;
     const st = kidStatus(k, this.listed);
     const idle = st === "idle";
     const picked = this.selected.has(k.address);
@@ -2366,7 +2439,7 @@ export default class Agents extends View {
       .items_center()
       .rounded(4)
       .text_size(11)
-      .text_color(open ? t.dim : (t[top] ?? t.dim))
+      .text_color(open ? t.dim : statusColor(t, top))
       .cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -2412,19 +2485,22 @@ export default class Agents extends View {
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .children(treeLines(t, s.lines))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(nameOf(k.address) || k.name || k.template || k.program?.name || k.address))
+      .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(nameOf(k.address, k) || k.name || k.template || k.program?.name || k.address))
       // The same columns as an agent row, which has a 9px gap between them.
       .when(this.showAccounts, el => el.child(this.accountLabel(t, k.address).ml(9)))
       .child(this.statusCell(t, st, picked).ml(9));
   }
 
-  // compact: a ! for blocked where a header already says "Needs you".
+  // A row's state mark. Needs input: a yellow halo with a dot (a pill saying
+  // "Needs you" where there is room); an error: a red "!" ("Error"). Working
+  // spins; idle is a ring, done a dot. `compact`: the 14 px status cell.
   status(t, a, compact = false) {
-    const color = t[a.status] ?? t.dim;
+    const color = statusColor(t, a.status);
     if (a.status === "asleep") return div().flex_none().text_size(10.5).child("\u{1F4A4}");
     if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
-    if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
-    if (a.status === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
+    if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded_full().bg(color + "33").flex().items_center().justify_center().child(div().size(6).rounded_full().bg(color));
+    if (a.status === "error" && compact) return div().size(14).flex_none().rounded(4).bg(color + "26").text_size(10.5).font_bold().text_color(color).flex().items_center().justify_center().child("!");
+    if (a.status === "blocked" || a.status === "error") return div().flex_none().px(6).h(18).rounded(5).bg(color + "26").text_size(10.5).font_semibold().text_color(color).flex().items_center().child(a.status === "error" ? "Error" : "Needs you");
     // Idle: a ring; done: a dot.
     if (a.status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
     return div().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : t.dim + "00");
@@ -2437,14 +2513,17 @@ export default class Agents extends View {
   model(data, collapsed, byPriority) {
     const { ags, all, ps, sp } = data;
     const namesObj = shared(NAMES) ?? {};
-    const namesKey = Object.keys(namesObj).sort().map(k => `${k}=${namesObj[k]}`).join("\u0001");
+    const namesKey = [...Object.keys(namesObj).sort().map(k => `${k}=${namesObj[k]}`), ...[...PENDING_NAMES].map(([a, n]) => `${a}~${n}`)].join("\u0001");
+    const pins = pinsHere();
+    const pinsKey = `${Object.keys(pins).sort().join(" ")}|${[...hiddenMachines()].join(" ")}`;
     const sig = (xs, f) => xs.map(f).join("\u0002");
     const places = shared(PLACES) ?? {};
     const closedSig = JSON.stringify((this.closed ?? []).map((c) => closedPlaceHint(c, places)));
     const key = [
-      collapsed, byPriority, this.showHidden, this.changedRev ?? 0, this.held?.address, this.held?.rank, this.asleepKey, namesKey, this.closedKey, closedSig,
-      sig(ags, a => [a.address, a.status, a.pinned, a.focused, a.pane, a.tab, a.space, a.space_name, a.title, a.seq, a.program?.key].join("\u0001")),
-      sig(all, k => [k.address, k.parent, k.state, k.status, k.name, k.title, k.labels?.where, k.program?.key, k.program?.agent].join("\u0001")),
+      collapsed, byPriority, this.showHidden, this.changedRev ?? 0, this.held?.address, this.held?.rank, this.asleepKey, namesKey, pinsKey, this.closedKey, closedSig,
+      [...(this.lsAsleep?.entries() ?? [])].map(([a, r]) => `${a}:${r.agent}`).join(" "),
+      sig(ags, a => [a.address, a.status, a.focused, a.pane, a.tab, a.space, a.space_name, a.title, a.seq, a.program?.key].join("\u0001")),
+      sig(all, k => [k.address, k.parent, k.state, k.status, k.name, k.title, k.labels?.where, k.labels?.[NAME], k.labels?.[AGENT], k.program?.key, k.program?.agent].join("\u0001")),
       sig(ps, p => [p.pane, p.tab, p.terminal, p.focused, p.name, p.title, p.program?.key].join("\u0001")),
       sig(sp, s => [s.id, s.name, s.machine, s.active, ...s.tabs.map(tb => `${tb.id}:${tb.name}:${tb.named}:${tb.active}`)].join("\u0001")),
       machines().map(m => `${m.name}:${m.layout}`).join(","),
@@ -2454,6 +2533,7 @@ export default class Agents extends View {
     const listed = new Map(ags.map((a) => [a.address, a.status]));
     const paneOf = new Map(ags.map((a) => [a.address, a.pane]));
     const live = new Map(all.filter((k) => k.state === "live").map((k) => [k.address, k]));
+    const savedOf = (address) => savedName(address, live.get(address), namesObj, PENDING_NAMES);
     const kids = new Map();
     for (const k of live.values()) {
       if (!k.parent || !live.has(k.parent)) continue;
@@ -2511,9 +2591,9 @@ export default class Agents extends View {
       if (!tab || !space) continue;
       const singlePane = (panesOf.get(tabId)?.length ?? 0) === 1;
       for (const { k, pane } of entries) {
-        const saved = namesObj[k.address] || null;
-        const tabLabel = singlePane && tab.named && tab.name?.trim() && tab.name.trim() !== pane.program?.name ? tab.name.trim() : null;
-        const label = tabLabel || saved || pane.name || null;
+        // The pane runs cswap's sleeper: only the held agent's own name is no name.
+        const held = this.heldBy(k);
+        const label = tabName(tab, singlePane, [held.name, held.key]) || savedOf(k.address) || pane.name || null;
         sleepPaneEntries.push({ k, pane, tab, space, label });
       }
     }
@@ -2543,8 +2623,8 @@ export default class Agents extends View {
     const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...treeOf(a.address).map((s) => RANK[kidStatus(s.t, listed)] ?? 0))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
-    const pinned = list.filter((a) => a.pinned);
-    const rest = list.filter((a) => !a.pinned);
+    const pinned = list.filter((a) => pins[a.address] != null);
+    const rest = list.filter((a) => pins[a.address] == null);
     list = [...pinned, ...rest];
     // agent.next and the rest go down the list as drawn, sub-agents with a pane included.
     const order = list.flatMap((a) => [a.address, ...treeOf(a.address).map((s) => s.t.address).filter((x) => nested.has(x))]);
@@ -2559,14 +2639,15 @@ export default class Agents extends View {
       const tab = tabById.get(a.tab);
       const tabPanes = tab ? (panesOf.get(tab.id) ?? []) : [];
       const pane = tabPanes.find((p) => p.terminal === a.address) ?? ps.find((p) => p.pane === a.pane);
-      const saved = namesObj[a.address] || null;
+      const saved = savedOf(a.address);
       if (tab && tabPanes.length > 1) {
         const prog = pane?.program?.name || a.program?.name;
         const liveTitle = tellingTitle(pane?.title, pane?.program ?? a.program);
         return [a.address, saved || pane?.name || liveTitle || tellingTitle(a.title, a.program) || a.title || prog || ""];
       }
       if (tab) {
-        if (tab.named && tab.name?.trim() && tab.name.trim() !== pane?.program?.name) return [a.address, tab.name.trim()];
+        const named = tabName(tab, true, [pane?.program?.name]);
+        if (named) return [a.address, named];
         if (saved) return [a.address, saved];
         return [a.address, title(tab, pane ?? lead(tab, tabPanes))];
       }
@@ -2640,12 +2721,27 @@ export default class Agents extends View {
         onlySubs: s.tabs.some((tb) => nestedTabs.has(tb.id)),
         onlyPinned: pinnedSpaces.has(s.id),
       });
+      // Hidden agents whose space is gone, and closed ones with no place: "No space".
+      const noSpace = (id, hidden, closed) => (hidden.length || closed.length ? [{ id, label: "No space", status: null, members: [], hidden, closed }] : []);
       // A heading per machine, this computer first, once there is more than one.
+      // Each machine's section holds its spaces and its own "No space"; `under`
+      // names the heading's fold (kept by machine name on this computer).
       const ms = machineList(sp);
-      const body = ms.length > 1
-        ? ms.flatMap((m, i) => [{ id: `machine-${m.name ?? "local"}`, machine: m, first: i === 0 }, ...sp.filter((s) => (s.machine ?? null) === m.name).map(spaceGroup)])
-        : sp.map(spaceGroup);
-      groups = [...groups, ...body, ...(homeless.length || closedHomeless.length ? [{ id: "elsewhere", label: "No space", status: null, members: [], hidden: homeless, closed: closedHomeless }] : [])];
+      if (ms.length > 1) {
+        const known = new Set(ms.map((m) => m.name));
+        const homeOf = (k) => (known.has(machineOf(k.address)) ? machineOf(k.address) : null);
+        groups = [...groups, ...ms.flatMap((m) => {
+          const fold = machineFoldKey(m.name);
+          const mine = [
+            ...sp.filter((s) => (s.machine ?? null) === m.name).map(spaceGroup),
+            // Closed agents are this computer's: its cswap lists them.
+            ...noSpace(m.name ? `elsewhere-${m.name}` : "elsewhere", homeless.filter((k) => homeOf(k) === m.name), m.name ? [] : closedHomeless),
+          ].map((g) => ({ ...g, under: fold }));
+          return [{ id: `machine-${m.name ?? "local"}`, machine: m, fold }, ...mine];
+        })];
+      } else {
+        groups = [...groups, ...sp.map(spaceGroup), ...noSpace("elsewhere", homeless, closedHomeless)];
+      }
     }
 
     this.modelKey = key;
@@ -2663,6 +2759,9 @@ export default class Agents extends View {
       if (first) run("pane.focus", { pane: first.pane });
       else run("space.select", { id: job.space });
       this.folded.delete(`sp-${job.space}`);
+      // Its machine's section too, when the list has machine headings.
+      const space = sp.find((s) => s.id === job.space);
+      if (space) this.folded.delete(machineFoldKey(space.machine ?? null));
       let at = collapsed ? m.list.indexOf(first) : m.groups.findIndex((g) => g.space === job.space);
       if (!collapsed && at < 0) {
         at = m.groups.findIndex((g) =>
@@ -2722,7 +2821,8 @@ export default class Agents extends View {
       .id(`empty-${s.id}`)
       .pl(33)
       .pr(8)
-      .h(26)
+      .mt(GROUP_GAP)
+      .h(SUB_H)
       .flex_none()
       .rounded(8)
       .items_center()
@@ -2755,6 +2855,7 @@ export default class Agents extends View {
     }
     if (props()?.sortMenu) return this.sortMenu(t);
     if (props()?.spacesMenu) return spacesMenu(this, t);
+    if (props()?.machinesMenu) return machinesMenu(this, t);
     this.takeSwitch(cx);
     this.takeSleep(cx);
     this.takeSpawn(cx);
@@ -2769,14 +2870,26 @@ export default class Agents extends View {
     const collapsed = narrow();
     const sort = sortOf();
     // herdr's live data, read once: each read copies the whole list.
-    const data = { ags: agents(), all: terminals(), ps: panes(), sp: spaces() };
+    const all0 = terminals();
+    // An agent's error is its own state, not "needs you" (decide.js withErrors).
+    const data = { ags: withErrors(agents(), all0), all: all0, ps: panes(), sp: spaces() };
+    const now0 = Date.now();
+    // The Machines panel may have renamed a machine's folds.
+    this.folded.sync();
     const all = data.all;
-    this.noteAsleep(all, data.ps, cx);
+    this.noteAsleep(all, data.ps, data.ags, cx);
     this.noteClosed(all, data.ps, data.sp, cx);
     const liveSet = new Set(all.filter((k) => k.state === "live").map((k) => k.address));
+    // A name given here gives way to its label once the label comes back, or after a while.
+    for (const [address, name] of PENDING_NAMES) {
+      if (pendingKept(name, PENDING_AT.get(address) ?? 0, all.find((x) => x.address === address), now0)) continue;
+      PENDING_NAMES.delete(address);
+      PENDING_AT.delete(address);
+    }
     // An agent that ended is no longer selected.
     for (const address of this.selected) if (!liveSet.has(address)) this.selected.delete(address);
-    this.migratePins(all, cx);
+    this.keepPins(all, cx);
+    this.fixLabels(all, cx);
     // Track lone named tabs so closing/parking a tab outside our buttons (e.g.
     // Ctrl+W or tab.close) still preserves a live terminal's name, and renames
     // on a lone tab stay in sync with cswap.names.
@@ -2796,9 +2909,13 @@ export default class Agents extends View {
         if (mine.length !== 1 || !mine[0].terminal) continue;
         const p = mine[0];
         const addr = p.terminal;
+        // Only this computer's terminals: another computer's list keeps its own names.
+        if (machineOf(addr)) continue;
         const prev = this.knownNames.get(addr);
-        if (tb.named && tb.name?.trim() && tb.name.trim() !== p.program?.name) {
-          const tname = tb.name.trim();
+        // A sleeper's pane runs cswap: only the held agent's own name is no name.
+        const held = this.asleep.has(addr) ? this.heldBy(all.find((k) => k.address === addr)) : null;
+        const tname = tabName(tb, true, held ? [held.name, held.key] : [p.program?.name]);
+        if (tname) {
           this.knownNames.set(addr, { name: tname, tab: tb.id, named: true });
           if (names?.[addr] && names[addr] !== tname) nameSet.push([addr, tname]);
         } else if (prev && prev.tab === tb.id && prev.named && !tb.named) {
@@ -2823,9 +2940,11 @@ export default class Agents extends View {
           let changed = false;
           for (const [addr, val] of nameSet) {
             if (curNames[addr] !== val) { curNames[addr] = val; changed = true; }
+            labelName(addr, val);
           }
           for (const addr of nameDrop) {
             if (addr in curNames) { delete curNames[addr]; changed = true; }
+            labelName(addr, "");
           }
           if (changed) setShared(NAMES, curNames);
         } finally {
@@ -2894,7 +3013,8 @@ export default class Agents extends View {
     this.track(data.ags, now, liveHidden);
     this.hold(data.ags);
     const byPriority = sort.id === "priority";
-    const m = this.model(data, collapsed, byPriority);
+    // Machines hidden here leave the list (the shown space stays).
+    const m = this.model(shownWorld(data, hiddenMachines()), collapsed, byPriority);
     const list = m.list;
     this.listed = m.listed;
     this.paneOf = m.paneOf;
@@ -2911,7 +3031,7 @@ export default class Agents extends View {
       return {
         tab: p?.tab ?? null,
         space: spObj?.id ?? null,
-        machine: spObj ? (spObj.machine ?? null) : termMachine(addr),
+        machine: spObj ? (spObj.machine ?? null) : machineOf(addr),
         paneCount: p ? (panesByTab.get(p.tab)?.length ?? 0) : 0,
         sub: true,
         pinned: false,
@@ -2936,7 +3056,7 @@ export default class Agents extends View {
       const pic = icon(a.program, 16, t.foreground);
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
-      const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
+      const machine = machineOf(a.address);
       if (collapsed) {
         return h_flex()
           .id(`ag-${a.address}`)
@@ -2953,7 +3073,7 @@ export default class Agents extends View {
       }
       const when = this.since(a);
       const idle = a.status === "idle" && !a.focused;
-      const isPinned = a.pinned;
+      const isPinned = pinsHere()[a.address] != null;
       const picked = this.selected.has(a.address);
       const pin = div()
         .id(`pin-${a.address}`)
@@ -2967,7 +3087,7 @@ export default class Agents extends View {
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          run("terminal.pin", { terminal: a.address, pinned: !isPinned });
+          togglePin(a.address);
           // The row moves away from under the pointer, and no hover-out comes.
           this.hovered = null;
           cx.notify();
@@ -2979,7 +3099,7 @@ export default class Agents extends View {
       // A row always leads with the agent's own name. Pinned and priority rows add their space after it, dimmed.
       const name = more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       const where = full ? a.space_name : null;
-      const rowMachine = spaceByIdNow.get(a.space)?.machine ?? termMachine(a.address);
+      const rowMachine = spaceByIdNow.get(a.space)?.machine ?? machineOf(a.address);
       const rowDragMeta = {
         tab: a.tab,
         space: a.space,
@@ -3056,18 +3176,20 @@ export default class Agents extends View {
           : this.statusCell(t, a.status, picked));
     };
 
-    // A group's header; it folds the group. Folded, it says how many and the most urgent state.
+    // A group's header; it folds the group. Folded, it says how many and the
+    // most urgent state. As tall as an agent row, so folded headers stack as a
+    // list; an open one keeps HEAD_GAP to its first row (each row brings GROUP_GAP).
     const header = (g) => {
       const open = !this.folded.has(g.id);
-      const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
-      const total = g.members.length + (g.sleepers?.length ?? 0) + (g.tabs?.length ?? 0) + (g.hidden?.length ?? 0) + (g.closed?.length ?? 0);
+      const top = groupTop(g);
+      const total = groupTotal(g);
       const dropHere = VIEW_PRESS?.mode === "list" && Boolean(g.space) && VIEW_PRESS.over?.kind === "space" && VIEW_PRESS.over.space === g.space;
       return h_flex()
         .id(g.id)
         .relative()
         .px(8)
-        .pt(SPACE_GAP)
-        .h(SPACE_GAP + 22)
+        .h(ROW_H)
+        .when(open, (el) => el.mb(HEAD_GAP - GROUP_GAP))
         .flex_none()
         .gap(6)
         .items_center()
@@ -3092,7 +3214,7 @@ export default class Agents extends View {
         // A space's header: herdr's space menu on a right-click (rename, worktrees, close).
         .when(Boolean(g.info), (el) => el
           .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); viewDragEnd(cx); openSpaceMenu(g.space); }))
-        .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
+        .child(div().truncate().text_color(g.status ? statusColor(t, g.status) : t.dim).child(g.label))
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(total))))
         .child(div().flex_1())
         // A space's own +: the start menu, with the new tab in this space.
@@ -3154,12 +3276,48 @@ export default class Agents extends View {
       const items = entries.flatMap((e) => e.rows());
       return items.length || !g.info ? items : [this.emptyRow(t, g, data.sp)];
     };
-    // One box per group (header and rows), so the Spaces popup can bring a whole space into view.
+    // A machine's heading folds its whole section. Folded, it counts what its
+    // groups hold and shows their most urgent state, as a folded group does.
+    const machineRow = (g, gap, divider) => {
+      const open = !this.folded.has(g.fold);
+      const mine = m.groups.filter((x) => x.under === g.fold);
+      const top = mine.reduce((s, x) => ((RANK[groupTop(x)] ?? 0) > (RANK[s] ?? 0) ? groupTop(x) : s), null);
+      return v_flex().id(`wrap-${g.id}`).flex_none()
+        .on_mouse_move((_e, cx) => { if (VIEW_PRESS?.mode === "list") setListTarget(null, data.sp, cx); })
+        .child(machineHead(t, g.machine, {
+          divider, gap, height: ROW_H,
+          fold: {
+            open,
+            count: mine.reduce((n, x) => n + groupTotal(x), 0),
+            mark: !open && top && top !== "idle" ? this.status(t, { status: top }, true) : null,
+            toggle: (cx) => {
+              if (Date.now() - this.justDraggedAt < 200) return;
+              open ? this.folded.add(g.fold) : this.folded.delete(g.fold);
+              cx.notify();
+            },
+          },
+        }));
+    };
+    // One box per group (header and rows), so the Spaces popup can bring a
+    // whole space into view; a group in a folded machine keeps an empty box,
+    // so the boxes still match the groups. The space above each box comes
+    // from what was drawn before it (decide.js gapAbove).
+    let drawnLast = null;
     const rows = collapsed
       ? list.flatMap(withKids)
-      : m.groups.map((g) => g.machine
-        ? v_flex().id(`wrap-${g.id}`).flex_none().on_mouse_move((_e, cx) => { if (VIEW_PRESS?.mode === "list") setListTarget(null, data.sp, cx); }).child(machineHead(t, g.machine, g.first))
-        : v_flex().id(`group-${g.id}`).flex_none().children([header(g), ...(this.folded.has(g.id) ? [] : body(g))]));
+      : m.groups.map((g) => {
+        if (g.machine) {
+          const el = machineRow(g, gapAbove(drawnLast, "machine"), drawnLast !== null);
+          drawnLast = "machine";
+          return el;
+        }
+        if (g.under && this.folded.has(g.under)) return div().id(`group-${g.id}`).flex_none();
+        const kind = this.folded.has(g.id) ? "folded" : "open";
+        const el = v_flex().id(`group-${g.id}`).flex_none().mt(gapAbove(drawnLast, kind))
+          .children([header(g), ...(kind === "open" ? body(g) : [])]);
+        drawnLast = kind;
+        return el;
+      });
 
     const noDropCursor = VIEW_PRESS?.mode === "list" && (!VIEW_PRESS.canList || Boolean(VIEW_PRESS.rejected));
     const grabCursor = VIEW_PRESS?.mode === "list" && !noDropCursor;
@@ -3274,7 +3432,16 @@ class KeptSet extends Set {
   constructor(key) {
     super();
     this.key = key;
-    for (const id of shared(key) ?? []) Set.prototype.add.call(this, id);
+    this.sync();
+  }
+  // Take what another view wrote to the store since (a rename in the Machines panel).
+  sync() {
+    const stored = shared(this.key) ?? [];
+    const sig = stored.join("\u0001");
+    if (sig === this.storedSig) return;
+    Set.prototype.clear.call(this);
+    for (const id of stored) Set.prototype.add.call(this, id);
+    this.storedSig = sig;
   }
   add(id) {
     if (this.has(id)) return this;
@@ -3288,18 +3455,15 @@ class KeptSet extends Set {
     return had;
   }
   save() {
-    setShared(this.key, [...this].slice(-400));
+    const list = [...this].slice(-400);
+    setShared(this.key, list);
+    this.storedSig = list.join("\u0001");
   }
 }
 
 // ---- list rhythm -------------------------------------------------------------
-// One 4 px grid. A sub-agent row is the base step; an agent row is a little
-// taller and has a small gap above it, so groups read apart; a space header has
-// the largest gap, so spaces read apart most.
-const SUB_H = 26;
-const ROW_H = 28;
-const GROUP_GAP = 4;
-const SPACE_GAP = 16;
+// The heights and gaps of rows and headers are in decide.js (SUB_H, ROW_H,
+// GROUP_GAP, HEAD_GAP, SPACE_GAP and gapAbove), with the rules they follow.
 // Tree lines start under the centre of the agent's 16 px icon (row padding 8).
 const TREE_X = 16;
 // A level is as wide as the step from one icon's centre to the next one's:

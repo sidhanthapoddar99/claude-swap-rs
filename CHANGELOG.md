@@ -3,6 +3,90 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.12.1
+
+### herdr: another computer's agents
+
+- Pins belong to the computer you look from. The agents list keeps them in
+  this window's own store, so a pin made on one computer no longer shows on another,
+  and the other way round. On first start it takes over the pins it had:
+  its own terminals' `herdr.pinned` labels and the older list. It never
+  writes or clears `herdr.pinned`, because herdr's window, its phone app
+  and other mods read that label.
+- A sleeping agent on another computer shows its agent's icon. The sleeper
+  now labels its terminal `cswap.agent=<agent>` beside `cswap.asleep`, and
+  the computer that runs an older sleeper adds the label. With no label,
+  the row shows a plain agent icon.
+- Names travel. The computer that runs a terminal puts the name its list
+  gives or keeps on the terminal as `cswap.name`, and the other computers'
+  lists, pane headers and tab bars show it. A name given on another
+  computer stays that computer's: only the owner writes a terminal's
+  labels. A sleeper in a tab named "cswap" shows that name, not its
+  address.
+- A running agent on another computer no longer shows "Asleep for 13h".
+  Herdr's word that an agent is working, idle or done beats an old
+  `cswap.asleep` label, and the computer that runs the terminal clears a
+  label like that.
+- Wake works on a sleeping agent on another computer: it presses the
+  sleeper's wake key there, but only when herdr shows cswap's sleeper in
+  front of that terminal. Otherwise it presses nothing and says why.
+- Close agent tree closes another computer's sub-agents too, and never
+  mixes up their numbers with this computer's.
+- A terminal counts only in a space on its own computer, never in a
+  same-named space here.
+- Each machine section folds. Click its heading's name or its chevron; a
+  folded machine shows only its heading, the count of its agents and the
+  most urgent state. The + still starts a new space. The fold is kept on
+  this computer by machine name. With one machine, nothing changes.
+- Each machine section has its own "No space" group.
+
+### herdr: the Machines panel
+
+- The footer's Add machine is now **Machines**, a panel that lists every
+  machine with its state (connected, connecting, needs login,
+  unreachable, off) and has Add machine at its foot.
+- Each machine has an on/off switch. herdr can't pause a machine, so off
+  is cswap's: `cswap herdr machine off` writes down what brings the
+  machine back (name, target or `--via` command, session, temporary) in
+  `~/.cswap/herdr-machines-off.json`, then has herdr forget it. Its
+  terminals keep running there. On adds it again under the same name and
+  drops the record once herdr lists it. A failed add keeps the record and
+  shows the error. A machine whose entry holds something cswap can't give
+  back keeps its switch on and disabled, with the reason. When an off
+  machine and another machine share a name, both rows show and neither
+  switch moves until one is renamed or deleted; a rename never takes an
+  off machine's name.
+- The eye hides a machine from this window: it stays connected, but leaves
+  the agents list, its machine sections and the Spaces popup. The shown
+  space stays until focus moves. herdr's own "needs you" note, its sound
+  and the status bar's agent count still include it: only herdr can
+  change those.
+- Rename (`hc machine rename`) carries this window's pins, folds and
+  hidden state to the new name. Delete asks first and says what is
+  forgotten; on an off machine it drops cswap's record. Log in shows when
+  a machine needs one and runs `hc machine login` in a tab here.
+- Hidden state and folds are kept per viewing computer by machine name.
+
+### herdr: needs input is yellow again
+
+- An agent waiting for you shows a yellow mark again: a soft yellow halo
+  with a dot in the list's status cell, and yellow "Needs you" in the
+  section header, the pane header, the side bar, the Spaces popup and the
+  tab dot. herdr colours its "blocked" state red in every theme, so the
+  colour now comes from the theme's warning, else its yellow (ansi3).
+- An error is no longer folded into "needs you": it keeps a red "!" (or
+  "Error") in the list, the pane header, the side bar, the tab dot and the
+  Spaces popup, and sorts with the agents that need you.
+
+### herdr: spacing
+
+- Every machine heading after other content, the Pinned group included,
+  has the same gap and a line above it, and the same small gap under it
+  as a space heading.
+- Folded space headings stack as a compact list, one row's height each.
+  An open space has a small gap under its heading and a section gap after
+  its last row; the gap belongs to the open space, not to every heading.
+
 ## 1.12.0
 
 ### Analytics

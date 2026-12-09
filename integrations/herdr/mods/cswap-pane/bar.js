@@ -5,7 +5,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { run } from "herdr";
-import { noteRect, noteSize, leaveSplit, keepAsTab, requestPark } from "./views.js";
+import { noteRect, noteSize, leaveSplit, keepAsTab, requestPark, statePill } from "./views.js";
 
 function button(t, id, file, tip, action) {
   return div()
@@ -40,7 +40,7 @@ export function renderBar(t, { p, name, pic, st, asleep, waking, bottom }) {
     .child(div().flex_none().truncate().max_w(240).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
     .child(div().flex_1().truncate().text_color(t.dim).child(address))
     .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-    .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
+    .when(st === "blocked" || st === "error", el => el.child(statePill(t, st)))
     .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
     .when(waking && !st, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.dim).spin(900)))
     .when(asleep && !waking && !st, el => el.child(div().flex_none().text_size(10.5).child("\u{1F4A4}")))
