@@ -35,26 +35,54 @@ pub fn copy_dir() -> PathBuf {
 /// neither a junction nor a symlink can be created).
 const MANAGED_MARKER: &str = ".cswap-managed";
 
-/// Write the copy when it differs from the text built in, and keep any
-/// fallback copies in sync. True when the main copy was written.
-pub fn refresh_copy() -> Result<bool> {
-    let file = copy_dir().join("SKILL.md");
-    let wrote = if fs::read(&file).is_ok_and(|b| b == TEXT.as_bytes()) {
-        false
-    } else {
-        fsx::write_private(&file, TEXT.as_bytes())?;
-        true
-    };
-    for t in targets() {
-        let link = t.link();
-        if is_managed_copy(&link) {
-            let dest = link.join("SKILL.md");
-            if !fs::read(&dest).is_ok_and(|b| b == TEXT.as_bytes()) {
-                let _ = fsx::write_private(&dest, TEXT.as_bytes());
-            }
-        }
+fn copy_installed() -> Result<bool> {
+    Ok(copy_dir().try_exists()?)
+}
+
+pub fn extension_changed() -> Result<Option<bool>> {
+    if !copy_installed()? {
+        return Ok(None);
     }
-    Ok(wrote)
+    Ok(Some(!changed_copies()?.is_empty()))
+}
+
+pub fn refresh() -> Result<Option<Vec<String>>> {
+    if !copy_installed()? {
+        return Ok(None);
+    }
+    refresh_copy().map(Some)
+}
+
+fn changed_copies() -> Result<Vec<PathBuf>> {
+    let mut files = vec![copy_dir().join("SKILL.md")];
+    files.extend(
+        targets()
+            .into_iter()
+            .map(|t| t.link())
+            .filter(|link| is_managed_copy(link))
+            .map(|dir| dir.join("SKILL.md")),
+    );
+    let mut changed = Vec::new();
+    for file in files {
+        match fs::read(&file) {
+            Ok(bytes) if bytes == TEXT.as_bytes() => continue,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
+        }
+        changed.push(file);
+    }
+    Ok(changed)
+}
+
+/// Write only changed copies. Agent links already read the shared file.
+pub fn refresh_copy() -> Result<Vec<String>> {
+    let mut changed = Vec::new();
+    for file in changed_copies()? {
+        fsx::write_private(&file, TEXT.as_bytes())?;
+        changed.push(paths::tilde(&file));
+    }
+    Ok(changed)
 }
 
 /// One skills folder and the agents that read it.

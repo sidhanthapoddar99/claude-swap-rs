@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::{mpsc::Sender, Arc};
 use std::time::{Duration, Instant};
 
 use super::pages;
@@ -24,7 +24,7 @@ use crate::sessions::{self, Live};
 use crate::store::{Account, Cycle, HarnessSettings, Registry, Settings};
 use crate::suggest::{self, Pick};
 use crate::sync::{self, Report};
-use crate::{manage, paths, refresh, store};
+use crate::{extensions, manage, paths, refresh, store, update};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -353,11 +353,12 @@ pub enum Modal {
         body: Vec<String>,
         offset: usize,
     },
-    /// A Markdown file to read, scrolled by `offset` lines.
+    /// Text or Markdown to read, scrolled by `offset` lines.
     Doc {
         title: String,
         note: String,
         text: String,
+        plain: bool,
         offset: usize,
     },
 }
@@ -383,6 +384,9 @@ pub enum Msg {
     },
     /// The answer to a check asked for in Settings: a newer version, or none.
     UpdateChecked(Result<Option<String>, String>),
+    UpdateProgress(update::Progress),
+    UpdateInstalled(Result<update::Installed, String>),
+    ExtensionsRefreshed(Result<extensions::Report>),
     UsageService(Result<crate::usage::service::Status, String>),
     /// How installing the herdr layout went.
     Integrated(Result<crate::integration::Installed, String>),
@@ -403,6 +407,26 @@ pub enum UpdateCheck {
     Failed(String),
 }
 
+#[derive(Default)]
+pub enum UpdateInstall {
+    #[default]
+    Idle,
+    Working(update::Progress),
+    Done {
+        version: String,
+        exe: PathBuf,
+    },
+    Failed(String),
+}
+
+#[derive(Default)]
+pub enum ExtensionRefresh {
+    #[default]
+    Idle,
+    Working,
+    Done(Result<extensions::Report>),
+}
+
 /// Work that needs the real terminal back: the agent's own sign-in.
 pub enum Suspend {
     Login {
@@ -415,7 +439,13 @@ pub enum Suspend {
 
 /// What to do after the dashboard closes.
 pub enum Exit {
-    Launch { key: String },
+    Launch {
+        key: String,
+    },
+    #[cfg(unix)]
+    Restart {
+        exe: PathBuf,
+    },
 }
 
 /// One running agent, for the Sessions page.
@@ -476,7 +506,8 @@ pub struct App {
     pub settings_tab: usize,
     pub usage_service: Option<Result<crate::usage::service::Status, String>>,
     pub usage_service_busy: bool,
-    usage_service_exe: Option<PathBuf>,
+    executable_at_open: Option<PathBuf>,
+    pending_swap: Option<Arc<update::Swap>>,
     /// Where the herdr integration stands, read when its page is opened.
     pub integration: crate::integration::State,
     /// An install is running on its thread.
@@ -491,6 +522,8 @@ pub struct App {
     /// rows are faded there. Enter or a second click on a row sets it.
     pub spot: Option<String>,
     pub update: UpdateCheck,
+    pub update_install: UpdateInstall,
+    pub extension_refresh: ExtensionRefresh,
     pub modal: Option<Modal>,
     pub toast: Option<Toast>,
     pub hits: Hits,
@@ -578,8 +611,11 @@ impl App {
             usage_service_busy: false,
             // Keep the installed path while the dashboard is open. On Linux
             // current_exe() follows the old inode after an in-place update.
-            usage_service_exe: std::env::current_exe().ok(),
+            executable_at_open: update::executable().ok(),
+            pending_swap: None,
             update: UpdateCheck::default(),
+            update_install: UpdateInstall::default(),
+            extension_refresh: ExtensionRefresh::default(),
             integration: crate::integration::State::NotInstalled,
             installing: false,
             versions: HashMap::new(),
@@ -607,7 +643,7 @@ impl App {
             let _ = refresh::refresh_local(acc);
         }
         // Every agent the skill is linked for reads this cswap's text.
-        let _ = crate::skill::refresh_copy();
+        let _ = crate::skill::refresh();
         app.reload();
         Ok(app)
     }
@@ -653,9 +689,7 @@ impl App {
         }
         d.shells = crate::shell::all(&self.settings, &self.hs);
         // What the last check stored. The check itself runs on its own thread.
-        d.newer = crate::update::enabled(&self.settings)
-            .then(crate::update::known_newer)
-            .flatten();
+        d.newer = update::known_newer();
         self.derived = d;
         self.read_permission_defaults();
         self.last_reload = Instant::now();
@@ -700,7 +734,11 @@ impl App {
     /// tenth while a fetch or a read of the logs is under way, so the spinner
     /// turns and the result shows as soon as it lands.
     pub fn poll_ms(&self) -> u64 {
-        if self.busy.is_empty() && !self.analytics.loading {
+        if self.busy.is_empty()
+            && !self.analytics.loading
+            && self.update != UpdateCheck::Checking
+            && !self.extension_work_busy()
+        {
             1000
         } else {
             100
@@ -849,7 +887,7 @@ impl App {
         if self.usage_service_busy || cfg!(test) {
             return;
         }
-        let Some(exe) = self.usage_service_exe.clone() else {
+        let Some(exe) = self.executable_at_open.clone() else {
             self.say(Tone::Warn, "Cannot find the cswap executable.");
             return;
         };
@@ -1034,7 +1072,7 @@ impl App {
                         self.say(
                             Tone::Info,
                             format!(
-                                "cswap {v} is out (you have {have}). Install it with: cswap update"
+                                "cswap {v} is out (you have {have}). Choose Install update in Settings."
                             ),
                         );
                         self.derived.newer = Some(v.clone());
@@ -1051,13 +1089,141 @@ impl App {
                     }
                 }
             }
+            Msg::UpdateProgress(phase) => self.update_install = UpdateInstall::Working(phase),
+            Msg::UpdateInstalled(Ok(done)) => {
+                self.pending_swap = None;
+                self.update_install = UpdateInstall::Done {
+                    version: done.version,
+                    exe: done.exe,
+                };
+                self.record_extension_report(done.refresh);
+            }
+            Msg::UpdateInstalled(Err(error)) => {
+                self.pending_swap = None;
+                self.say(Tone::Bad, error.clone());
+                self.update_install = UpdateInstall::Failed(error);
+            }
+            Msg::ExtensionsRefreshed(result) => self.record_extension_report(result),
         }
+    }
+
+    fn record_extension_report(&mut self, result: Result<extensions::Report>) {
+        let failed = update::refresh_failed(&result);
+        self.extension_refresh = ExtensionRefresh::Done(result);
+        self.integration = crate::integration::state();
+        if self.modal.is_none() {
+            self.open_extension_report();
+        } else {
+            self.say(
+                if failed { Tone::Warn } else { Tone::Good },
+                "See Extension report in Settings for the result.",
+            );
+        }
+    }
+
+    pub fn open_extension_report(&mut self) {
+        let ExtensionRefresh::Done(result) = &self.extension_refresh else {
+            return;
+        };
+        let mut body = update::refresh_lines(result);
+        if update::refresh_failed(result) {
+            body.push("Run cswap extensions refresh to retry the failed extension refresh.".into());
+        }
+        if let UpdateInstall::Done { version, .. } = &self.update_install {
+            body.push(format!("Restart cswap to use {version}."));
+        }
+        self.modal = Some(Modal::Doc {
+            title: "Extension report".into(),
+            note: String::new(),
+            text: body.join("\n"),
+            plain: true,
+            offset: 0,
+        });
+    }
+
+    fn request_exit(&mut self, exit: Option<Exit>) {
+        if let Some(swap) = &self.pending_swap {
+            swap.cancel();
+        }
+        self.exit = exit;
+        self.quit = true;
+    }
+
+    fn installed_executable(&self) -> Result<PathBuf> {
+        match &self.update_install {
+            UpdateInstall::Done { exe, .. } => Ok(exe.clone()),
+            _ => self
+                .executable_at_open
+                .clone()
+                .map_or_else(update::executable, Ok),
+        }
+    }
+
+    pub fn extension_work_busy(&self) -> bool {
+        matches!(self.update_install, UpdateInstall::Working(_))
+            || matches!(self.extension_refresh, ExtensionRefresh::Working)
+    }
+
+    pub fn available_update(&self) -> Option<&str> {
+        if matches!(self.update_install, UpdateInstall::Done { .. }) {
+            return None;
+        }
+        match &self.update {
+            UpdateCheck::Newer(v) => Some(v.as_str()),
+            UpdateCheck::Newest | UpdateCheck::Checking => None,
+            _ => self.derived.newer.as_deref(),
+        }
+        .filter(|version| update::newer(version, update::CURRENT))
+    }
+
+    pub fn install_update(&mut self) {
+        if self.extension_work_busy() {
+            return;
+        }
+        #[cfg(unix)]
+        if let UpdateInstall::Done { exe, .. } = &self.update_install {
+            self.request_exit(Some(Exit::Restart { exe: exe.clone() }));
+            return;
+        }
+        let Some(version) = self.available_update().map(str::to_owned) else {
+            return;
+        };
+        let exe = self.installed_executable();
+        let swap = Arc::new(update::Swap::default());
+        self.pending_swap = Some(swap.clone());
+        self.update_install = UpdateInstall::Working(update::Progress::Downloading);
+        let tx = self.tx.clone();
+        self.workers.retain(|w| !w.is_finished());
+        self.workers.push(std::thread::spawn(move || {
+            let result = exe
+                .and_then(|exe| {
+                    update::install(version, exe, &swap, |phase| {
+                        let _ = tx.send(Msg::UpdateProgress(phase));
+                    })
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::UpdateInstalled(result));
+        }));
+    }
+
+    pub fn refresh_extensions(&mut self) {
+        if self.extension_work_busy() {
+            return;
+        }
+        self.extension_refresh = ExtensionRefresh::Working;
+        let exe = self.installed_executable();
+        let tx = self.tx.clone();
+        self.workers.retain(|w| !w.is_finished());
+        self.workers.push(std::thread::spawn(move || {
+            let result = exe.and_then(|path| extensions::run_child(&path));
+            let _ = tx.send(Msg::ExtensionsRefreshed(result));
+        }));
     }
 
     /// Ask GitHub for the newest release on a thread of its own. The answer
     /// comes back as a message, so the dashboard never waits on the network.
     pub fn check_update(&mut self) {
-        if self.update == UpdateCheck::Checking {
+        if self.update == UpdateCheck::Checking || self.extension_work_busy() {
             return;
         }
         self.update = UpdateCheck::Checking;
@@ -1181,7 +1347,7 @@ impl App {
                 } else if installed {
                     "fetch this version's files · your edits are kept as .mine".to_string()
                 } else {
-                    "fetch the layout from GitHub into herdr's folder".to_string()
+                    "install the bundled layout into herdr's folder".to_string()
                 },
                 enabled: there,
                 key: Some('i'),
@@ -1285,7 +1451,7 @@ impl App {
 
     pub fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.quit = true;
+            self.request_exit(None);
             return;
         }
         if self.modal.is_some() {
@@ -1795,7 +1961,7 @@ impl App {
                 // A narrowed page shows everything again first.
                 Focus::Main if self.spot.is_some() => self.spot = None,
                 Focus::Main => self.focus = Focus::Nav,
-                Focus::Nav => self.quit = true,
+                Focus::Nav => self.request_exit(None),
             },
             Action::Go(page) => {
                 self.go(page);
@@ -2094,8 +2260,7 @@ impl App {
                     self.say(Tone::Warn, format!("{key} is not signed in. Press l to sign in."));
                     return;
                 }
-                self.exit = Some(Exit::Launch { key });
-                self.quit = true;
+                self.request_exit(Some(Exit::Launch { key }));
             }
 
             // ---- sync
@@ -2618,6 +2783,7 @@ impl App {
                         title: crate::paths::tilde(&crate::instructions::main_file()),
                         note,
                         text: text.clone(),
+                        plain: false,
                         offset: 0,
                     });
                 }
@@ -3387,6 +3553,62 @@ pub fn display_email(acc: &Account) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quitting_during_each_update_phase_exits_without_a_pending_launch() {
+        let _sandbox = crate::testutil::Sandbox::new();
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut app = App::new(tx).unwrap();
+
+        for phase in [
+            update::Progress::Downloading,
+            update::Progress::Verifying,
+            update::Progress::Installing,
+            update::Progress::Refreshing,
+        ] {
+            app.quit = false;
+            app.exit = Some(Exit::Launch {
+                key: "stale launch".into(),
+            });
+            app.pending_swap = Some(Arc::new(update::Swap::default()));
+            app.on_msg(Msg::UpdateProgress(phase));
+            app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+            assert!(app.quit);
+            assert!(app.exit.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manual_refresh_uses_the_path_saved_before_an_external_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = crate::testutil::Sandbox::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx).unwrap();
+        let exe = sandbox.root().join("cswap");
+        let new_exe = sandbox.root().join("replacement");
+        std::fs::write(&exe, "#!/bin/sh\nexit 99\n").unwrap();
+        std::fs::write(
+            &new_exe,
+            r#"#!/bin/sh
+[ "$*" = "extensions refresh --json" ] || exit 99
+echo '{"extensions":[{"extension":"replacement","status":"current"}]}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.executable_at_open = Some(exe.clone());
+        std::fs::rename(new_exe, exe).unwrap();
+
+        app.refresh_extensions();
+        let msg = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.on_msg(msg);
+        assert!(matches!(
+            &app.extension_refresh,
+            ExtensionRefresh::Done(Ok(report)) if report.lines() == ["replacement: already current"]
+        ));
+    }
 
     #[test]
     fn dates_parse_as_iso_or_days_ahead() {

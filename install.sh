@@ -77,9 +77,15 @@ if [ "$expected" != "$actual" ]; then
   exit 1
 fi
 
+cswap_bin="$INSTALL_DIR/cswap"
+upgrading=false
+if [ -f "$cswap_bin" ]; then
+  upgrading=true
+fi
+
 mkdir -p "$INSTALL_DIR"
 tar -xzf "$tmp/$asset" -C "$tmp"
-install -m 755 "$tmp/cswap" "$INSTALL_DIR/cswap"
+install -m 755 "$tmp/cswap" "$cswap_bin"
 echo "Installed $INSTALL_DIR/cswap ($("$INSTALL_DIR/cswap" --version 2>/dev/null || echo 'version unknown'))"
 
 case ":$PATH:" in
@@ -91,7 +97,6 @@ esac
 # `cswap setup` does the rest, so both installers share one set of steps:
 # shells, missing agents, PATH shims and the cswap skill. It ends with what
 # changed and how to undo it.
-cswap_bin="$INSTALL_DIR/cswap"
 if ! "$cswap_bin" setup --help >/dev/null 2>&1; then
   echo
   echo "This release has no guided setup yet. Start agents with 'cswap claude',"
@@ -99,11 +104,12 @@ if ! "$cswap_bin" setup --help >/dev/null 2>&1; then
   exit 0
 fi
 
+setup_status=0
 if [ "$ASSUME" = "ask" ]; then
   # Under `curl | bash` stdin is the pipe, so the questions go to the
   # terminal itself. Without one, nothing is changed.
   if (exec </dev/tty) 2>/dev/null; then
-    "$cswap_bin" setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} </dev/tty
+    "$cswap_bin" setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} </dev/tty || setup_status=$?
   else
     echo
     echo "No terminal to ask in, so nothing else was set up. Run one of these:"
@@ -111,9 +117,20 @@ if [ "$ASSUME" = "ask" ]; then
     echo "  cswap setup --yes    take every recommended answer"
   fi
 else
-  "$cswap_bin" setup "--$ASSUME" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} </dev/null
+  "$cswap_bin" setup "--$ASSUME" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} </dev/null || setup_status=$?
 fi
 
 if [ -d "$HOME/.local/share/cswap/profiles" ]; then
   echo "  cswap migrate           bring your cswap 0.6 profiles over"
 fi
+
+# Only call extension refresh when the installed release has the command.
+if [ "$upgrading" = true ] &&
+  help_text="$("$cswap_bin" --help 2>/dev/null)" &&
+  grep -Eq '^[[:space:]]+extensions([[:space:]]|$)' <<< "$help_text"; then
+  if ! "$cswap_bin" extensions refresh; then
+    echo "cswap was installed. Run cswap extensions refresh to retry the failed extension refresh." >&2
+  fi
+fi
+
+exit "$setup_status"

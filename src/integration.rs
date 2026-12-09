@@ -1,12 +1,9 @@
 //! Integrations: pieces of cswap for other programs.
 //!
-//! They live in this repository under `integrations/`, not in the binary. An
-//! install fetches the files that go with this version of cswap and puts them
-//! where the other program reads them. There is one so far: a layout for
-//! herdr.
+//! The herdr layout is bundled with cswap and installed into herdr's folder.
 //!
 //! Three rules keep an install safe to run again and again:
-//! - every file is read before one is written, so a failed download changes
+//! - every file is read before one is written, so a source error changes
 //!   nothing;
 //! - a file cswap did not write, or that was edited since, is set aside as
 //!   `<file>.mine`, never overwritten;
@@ -16,13 +13,13 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::{fsx, http, paths, update};
+use crate::{fsx, paths, update};
 
 /// What the Integrations page says about one of them.
 pub struct Integration {
@@ -115,70 +112,26 @@ fn allowed(path: &str) -> bool {
     plain && inside && ours && parts.iter().all(|p| !p.is_empty() && !p.starts_with('.'))
 }
 
-/// Where the files come from.
-enum Source {
-    /// A checkout of this repository: `CSWAP_INTEGRATIONS=<repo>/integrations`.
-    Dir(PathBuf),
-    /// The repository on GitHub, at one tag or branch.
-    Web(String),
+type Bundle = (&'static [u8], &'static [(&'static str, &'static [u8])]);
+
+const BUNDLE: Bundle = include!(concat!(env!("OUT_DIR"), "/herdr.rs"));
+
+/// A checkout can supply the integration for local development.
+fn local_source() -> Option<PathBuf> {
+    std::env::var_os("CSWAP_INTEGRATIONS")
+        .filter(|v| !v.is_empty())
+        .map(|dir| PathBuf::from(dir).join("herdr"))
 }
 
-impl Source {
-    fn read(&self, path: &str) -> Result<Vec<u8>> {
-        match self {
-            Source::Dir(dir) => {
-                let file = dir.join(path);
-                fs::read(&file).with_context(|| format!("cannot read {}", file.display()))
-            }
-            Source::Web(base) => download(&format!("{base}/{path}")),
-        }
+fn install_record(home: &Path) -> Result<Option<Record>> {
+    if !home.is_dir() {
+        return Ok(None);
     }
+    fsx::read_json(&record_path())
 }
 
-fn download(url: &str) -> Result<Vec<u8>> {
-    let resp = ureq::get(url)
-        .set("User-Agent", http::USER_AGENT)
-        .timeout(std::time::Duration::from_secs(30))
-        .call()
-        .with_context(|| format!("cannot download {url}"))?;
-    let mut buf = Vec::new();
-    // A cap, so a wrong URL cannot fill the disk.
-    resp.into_reader()
-        .take(4 * 1024 * 1024)
-        .read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-/// The source and its list of files. On GitHub the files of this version's
-/// tag come first, because they match this binary; a build that is ahead of
-/// its release falls back to the main branch.
-fn open() -> Result<(Source, Manifest)> {
-    let parse = |bytes: &[u8]| -> Result<Manifest> {
-        serde_json::from_slice(bytes).context("the herdr integration's manifest.json is not valid")
-    };
-    if let Some(dir) = std::env::var_os("CSWAP_INTEGRATIONS").filter(|v| !v.is_empty()) {
-        let src = Source::Dir(PathBuf::from(dir).join("herdr"));
-        let manifest = parse(&src.read("manifest.json")?)?;
-        return Ok((src, manifest));
-    }
-    if http::offline() {
-        bail!("cswap is offline (CSWAP_OFFLINE is set), so it cannot fetch the herdr files");
-    }
-    let mut last = None;
-    for at in [format!("v{}", update::CURRENT), "main".to_string()] {
-        let src = Source::Web(format!(
-            "https://raw.githubusercontent.com/{}/{at}/integrations/herdr",
-            update::REPO
-        ));
-        match src.read("manifest.json") {
-            Ok(bytes) => return Ok((src, parse(&bytes)?)),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.expect("two sources were tried")).context(format!(
-        "the herdr files for cswap {} could not be fetched from GitHub",
-        update::CURRENT
-    ))
+fn file_matches(bytes: &[u8], expected: &str) -> bool {
+    hash(bytes) == expected
 }
 
 /// Write beside the target and rename over it: herdr reloads a file when it
@@ -225,7 +178,7 @@ pub struct Installed {
     pub removed: usize,
 }
 
-/// Fetch the herdr files and put them into herdr's folder.
+/// Put the herdr files into herdr's folder.
 pub fn install() -> Result<Installed> {
     let home = herdr_home();
     if !home.is_dir() {
@@ -234,69 +187,155 @@ pub fn install() -> Result<Installed> {
             paths::tilde(&home)
         );
     }
-    let (src, manifest) = open()?;
-    let mut fetched = Vec::new();
+    fsx::with_lock(&paths::root().join("integrations"), || {
+        let old = install_record(&home)?;
+        install_files(home, old, local_source().as_deref())
+    })
+}
+
+pub fn refresh() -> Result<Option<Installed>> {
+    let home = herdr_home();
+    if install_record(&home)?.is_none() {
+        return Ok(None);
+    }
+    fsx::with_lock(&paths::root().join("integrations"), || {
+        let Some(old) = install_record(&home)? else {
+            return Ok(None);
+        };
+        install_files(home, Some(old), None).map(Some)
+    })
+}
+
+pub fn extension_changed() -> Result<Option<bool>> {
+    let home = herdr_home();
+    let Some(old) = install_record(&home)? else {
+        return Ok(None);
+    };
+    let plan = plan_files(&home, Some(&old), None)?;
+    Ok(Some(!plan.writes.is_empty() || !plan.removes.is_empty()))
+}
+
+struct FileWrite {
+    target: PathBuf,
+    bytes: Cow<'static, [u8]>,
+    keep_old: bool,
+}
+
+#[derive(Default)]
+struct FilePlan {
+    version: String,
+    files: BTreeMap<String, String>,
+    writes: Vec<FileWrite>,
+    removes: Vec<PathBuf>,
+    unchanged: usize,
+}
+
+fn plan_files(home: &Path, old: Option<&Record>, local: Option<&Path>) -> Result<FilePlan> {
+    let read = |path: &str| -> Result<Cow<'static, [u8]>> {
+        if let Some(dir) = local {
+            let file = dir.join(path);
+            return fs::read(&file)
+                .map(Cow::Owned)
+                .with_context(|| format!("cannot read {}", file.display()));
+        }
+        let bytes = if path == "manifest.json" {
+            Some(BUNDLE.0)
+        } else {
+            BUNDLE
+                .1
+                .iter()
+                .find_map(|(name, bytes)| (*name == path).then_some(*bytes))
+        };
+        Ok(Cow::Borrowed(
+            bytes.context("file missing from the bundled herdr layout")?,
+        ))
+    };
+    let manifest: Manifest = serde_json::from_slice(&read("manifest.json")?)
+        .context("the herdr integration's manifest.json is not valid")?;
+    let mut plan = FilePlan {
+        version: manifest.version,
+        ..FilePlan::default()
+    };
     for path in &manifest.files {
         if !allowed(path) {
             bail!("the herdr integration lists {path}, which is not a file of the cswap layout. Nothing was changed");
         }
-        fetched.push((path.as_str(), src.read(path)?));
+        let bytes = read(path)?;
+        let target = home.join(path);
+        let new = hash(&bytes);
+        let was = old.and_then(|record| record.files.get(path));
+        match fs::read(&target) {
+            Ok(have) if file_matches(&have, &new) => plan.unchanged += 1,
+            Ok(have) => {
+                let keep_old = !was.is_some_and(|was| file_matches(&have, was));
+                plan.writes.push(FileWrite {
+                    target,
+                    bytes,
+                    keep_old,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                plan.writes.push(FileWrite {
+                    target,
+                    bytes,
+                    keep_old: false,
+                });
+            }
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", target.display())),
+        }
+        plan.files.insert(path.to_string(), new);
     }
-    if fetched.is_empty() {
+    if plan.files.is_empty() {
         bail!("the herdr integration lists no files. Nothing was changed");
     }
 
-    let old: Option<Record> = fsx::read_json(&record_path()).ok().flatten();
-    let wrote = |path: &str| old.as_ref().and_then(|r| r.files.get(path));
-    let mut done = Installed {
-        version: manifest.version.clone(),
-        home: home.clone(),
-        written: 0,
-        unchanged: 0,
-        set_aside: Vec::new(),
-        removed: 0,
-    };
-    let mut files = BTreeMap::new();
-    for (path, bytes) in &fetched {
-        let target = home.join(path);
-        let new = hash(bytes);
-        match fs::read(&target) {
-            Ok(have) if hash(&have) == new => done.unchanged += 1,
-            Ok(have) => {
-                // The user's own, unless it is exactly what cswap put there.
-                if wrote(path) != Some(&hash(&have)) {
-                    let aside = set_aside(&target)?;
-                    let name = aside.strip_prefix(&home).unwrap_or(&aside);
-                    done.set_aside.push(name.display().to_string());
-                }
-                write(&target, bytes)?;
-                done.written += 1;
-            }
-            Err(_) => {
-                write(&target, bytes)?;
-                done.written += 1;
-            }
-        }
-        files.insert(path.to_string(), new);
-    }
     // A file an older install wrote and this one dropped goes, if untouched.
-    for (path, was) in old.iter().flat_map(|r| &r.files) {
-        let target = home.join(path);
-        let untouched = fs::read(&target).is_ok_and(|have| &hash(&have) == was);
-        if !files.contains_key(path) && allowed(path) && untouched {
-            let _ = fs::remove_file(&target);
-            done.removed += 1;
+    for (path, was) in old.into_iter().flat_map(|r| &r.files) {
+        if !plan.files.contains_key(path) && allowed(path) {
+            let target = home.join(path);
+            if fs::read(&target).is_ok_and(|have| file_matches(&have, was)) {
+                plan.removes.push(target);
+            }
         }
     }
-    fsx::write_json(
-        &record_path(),
-        &Record {
-            version: manifest.version,
-            cswap: update::CURRENT.to_string(),
-            installed_at: Utc::now(),
-            files,
-        },
-    )?;
+    Ok(plan)
+}
+
+fn install_files(home: PathBuf, old: Option<Record>, local: Option<&Path>) -> Result<Installed> {
+    let plan = plan_files(&home, old.as_ref(), local)?;
+    let mut set_aside_names = Vec::new();
+    for file in &plan.writes {
+        if file.keep_old {
+            let aside = set_aside(&file.target)?;
+            let name = aside.strip_prefix(&home).unwrap_or(&aside);
+            set_aside_names.push(name.display().to_string());
+        }
+        write(&file.target, &file.bytes)?;
+    }
+    for target in &plan.removes {
+        fs::remove_file(target).with_context(|| format!("cannot remove {}", target.display()))?;
+    }
+    let done = Installed {
+        version: plan.version.clone(),
+        home,
+        written: plan.writes.len(),
+        unchanged: plan.unchanged,
+        set_aside: set_aside_names,
+        removed: plan.removes.len(),
+    };
+    if !old.as_ref().is_some_and(|r| {
+        r.version == plan.version && r.cswap == update::CURRENT && r.files == plan.files
+    }) {
+        fsx::write_json(
+            &record_path(),
+            &Record {
+                version: plan.version,
+                cswap: update::CURRENT.to_string(),
+                installed_at: Utc::now(),
+                files: plan.files,
+            },
+        )?;
+    }
     Ok(done)
 }
 
@@ -357,13 +396,13 @@ pub fn state() -> State {
     if !home.is_dir() {
         return State::NoHerdr;
     }
-    let Some(record) = fsx::read_json::<Record>(&record_path()).ok().flatten() else {
+    let Some(record) = install_record(&home).ok().flatten() else {
         return State::NotInstalled;
     };
     let (mut missing, mut changed) = (0, 0);
     for (path, was) in &record.files {
         match fs::read(home.join(path)) {
-            Ok(have) if &hash(&have) == was => {}
+            Ok(have) if file_matches(&have, was) => {}
             Ok(_) => changed += 1,
             Err(_) => missing += 1,
         }

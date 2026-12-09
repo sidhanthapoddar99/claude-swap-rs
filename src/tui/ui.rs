@@ -64,12 +64,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         main.width.saturating_sub(6) as usize,
         main.height.saturating_sub(4) as usize,
     );
-    if let Some(Modal::Doc { text, .. }) = &app.modal {
+    if let Some(Modal::Doc { text, plain, .. }) = &app.modal {
         let (_, body) = doc_layout(area);
-        let rows = super::markdown::wrap(
-            super::markdown::render(text, &app.theme),
-            body.width as usize,
-        );
+        let rows = doc_rows(text, *plain, body.width, &t);
         app.doc_view = (rows.len(), body.height as usize);
     }
     header(f, head, app);
@@ -103,7 +100,11 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
         Span::styled("cswap", t.s_bold()),
         Span::styled(format!("  v{}", env!("CARGO_PKG_VERSION")), t.s_faint()),
     ];
-    if let Some(v) = app.derived.newer.as_ref().filter(|_| row.width >= 100) {
+    if let Some(v) = app.derived.newer.as_ref().filter(|_| {
+        row.width >= 100
+            && crate::update::enabled(&app.settings)
+            && !matches!(app.update_install, super::app::UpdateInstall::Done { .. })
+    }) {
         left.push(Span::styled(
             format!("  ·  {v} is out: cswap update"),
             t.s(t.info()),
@@ -706,6 +707,22 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
 /// A dialog box centred on the screen.
 /// Where the Markdown reader sits: nearly the whole screen, and the rows
 /// inside it that hold the text.
+fn doc_rows(
+    text: &str,
+    plain: bool,
+    width: u16,
+    theme: &super::theme::Theme,
+) -> Vec<Line<'static>> {
+    let lines = if plain {
+        text.lines()
+            .map(|line| Line::styled(line.to_owned(), theme.s_text()))
+            .collect()
+    } else {
+        super::markdown::render(text, theme)
+    };
+    super::markdown::wrap(lines, width as usize)
+}
+
 fn doc_layout(screen: Rect) -> (Rect, Rect) {
     let w = screen.width.saturating_sub(6).min(112);
     let h = screen.height.saturating_sub(4);
@@ -1238,18 +1255,21 @@ fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
             title,
             note,
             text,
+            plain,
             offset,
         } => {
             let (rect, body) = doc_layout(screen);
             f.render_widget(Clear, rect);
             let inner = card(f, rect, title, t, Some(t.accent()));
-            widgets::card_note(
-                f,
-                rect,
-                Line::from(Span::styled(note.clone(), t.s_dim())),
-                t,
-            );
-            let rows = super::markdown::wrap(super::markdown::render(text, t), body.width as usize);
+            if !note.is_empty() {
+                widgets::card_note(
+                    f,
+                    rect,
+                    Line::from(Span::styled(note.clone(), t.s_dim())),
+                    t,
+                );
+            }
+            let rows = doc_rows(text, *plain, body.width, t);
             let total = rows.len();
             let shown: Vec<Line> = rows
                 .into_iter()
@@ -1258,8 +1278,13 @@ fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
                 .collect();
             f.render_widget(Paragraph::new(shown), body);
             let last = (*offset + body.height as usize).min(total);
+            let edit = if *plain {
+                ""
+            } else {
+                " · edit it in your own editor"
+            };
             let footer = format!(
-                "rows {}–{last} of {total} · ↑↓ pgup pgdn g G scroll · esc close · edit it in your own editor",
+                "rows {}–{last} of {total} · ↑↓ pgup pgdn g G scroll · esc close{edit}",
                 (*offset + 1).min(last.max(1))
             );
             f.render_widget(

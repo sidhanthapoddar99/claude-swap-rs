@@ -3,7 +3,7 @@
 //!
 //! The check never runs for a wrapped launch (`cswap claude …`): starting an
 //! agent touches no network. It runs for the plain commands and while the
-//! dashboard is open, and it only ever tells; installing is `cswap update`.
+//! dashboard is open. Installation starts only when asked for.
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -11,11 +11,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use crate::store::Settings;
-use crate::{fsx, http, paths};
+use crate::{extensions, fsx, http, paths};
 
 pub const REPO: &str = "sidhanthapoddar99/claude-swap-rs";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -185,30 +186,131 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `cswap update`: install the latest release in place of this binary.
-pub fn run(check_only: bool) -> Result<()> {
-    let latest = fetch_latest(10).context("cannot reach GitHub to look for a release")?;
-    let _ = fsx::write_json(
-        &cache_path(),
-        &Cache {
-            checked_at: Utc::now(),
-            latest: latest.clone(),
-        },
-    );
-    if !newer(&latest, CURRENT) {
-        println!("cswap {CURRENT} is the latest release.");
-        return Ok(());
-    }
-    if check_only {
-        println!("cswap {latest} is out (you have {CURRENT}). Install it with: cswap update");
-        return Ok(());
-    }
-    println!("Updating cswap {CURRENT} → {latest}");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    Downloading,
+    Verifying,
+    Installing,
+    Refreshing,
+}
 
+impl Progress {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Downloading => "Downloading",
+            Self::Verifying => "Verifying",
+            Self::Installing => "Installing",
+            Self::Refreshing => "Refreshing",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Installed {
+    pub version: String,
+    pub exe: PathBuf,
+    pub refresh: Result<extensions::Report>,
+}
+
+pub fn refresh_failed(refresh: &Result<extensions::Report>) -> bool {
+    refresh.as_ref().map_or(true, extensions::Report::failed)
+}
+
+pub fn refresh_lines(refresh: &Result<extensions::Report>) -> Vec<String> {
+    match refresh {
+        Ok(report) => report.lines(),
+        Err(error) => vec![format!("Extension refresh failed: {error:#}")],
+    }
+}
+
+fn print_refresh(refresh: &Result<extensions::Report>) {
+    for line in refresh_lines(refresh) {
+        println!("{line}");
+    }
+    if refresh_failed(refresh) {
+        eprintln!("Run cswap extensions refresh to retry the failed extension refresh.");
+    }
+}
+
+/// The process path is kept for restart and child calls. Resolve it only
+/// when choosing which file to replace, so an install symlink stays a link.
+pub fn executable() -> Result<PathBuf> {
+    std::env::current_exe()
+        .map(command_path)
+        .context("cannot find the running cswap binary")
+}
+
+#[cfg(windows)]
+fn command_path(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if let Some(unc) = text.strip_prefix(r"UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if text.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(text);
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn command_path(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Quitting cancels a swap that has not started. If it has started, the
+/// lock is held only until replacement and refresh child launch complete.
+#[derive(Default)]
+pub struct Swap {
+    cancelled: Mutex<bool>,
+}
+
+impl Swap {
+    pub fn cancel(&self) {
+        *self.cancelled.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    fn run<T>(&self, swap: impl FnOnce() -> Result<T>) -> Result<T> {
+        let cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(!*cancelled, "update cancelled");
+        swap()
+    }
+}
+
+fn staging_dir(dir: &Path) -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(".cswap-update-")
+        .tempdir_in(dir)
+        .with_context(|| format!("cannot stage the update in {}", dir.display()))
+}
+
+/// Install the known newer release. Both entry points report the same phases.
+pub fn install(
+    latest: String,
+    invoked: PathBuf,
+    swap: &Swap,
+    progress: impl Fn(Progress),
+) -> Result<Installed> {
+    if http::offline() {
+        bail!("cswap is offline (CSWAP_OFFLINE is set), so it cannot install an update");
+    }
+    let target = invoked
+        .canonicalize()
+        .map(command_path)
+        .with_context(|| format!("cannot resolve {}", invoked.display()))?;
+    let dir = target
+        .parent()
+        .context("the binary has no parent directory")?;
+    // Probe before the download and release the probe directory immediately.
+    staging_dir(dir)?
+        .close()
+        .context("cannot remove the update staging probe")?;
+    progress(Progress::Downloading);
     let (asset, zip) = asset()?;
     let base = format!("https://github.com/{REPO}/releases/download/v{latest}");
     let archive = download(&format!("{base}/{asset}"))?;
     let sums = download(&format!("{base}/{asset}.sha256"))?;
+    progress(Progress::Verifying);
     let expected = String::from_utf8_lossy(&sums)
         .split_whitespace()
         .next()
@@ -219,57 +321,145 @@ pub fn run(check_only: bool) -> Result<()> {
         bail!("the download does not match its checksum (expected {expected}, got {actual}). Nothing was changed");
     }
 
-    // Unpack beside the running binary, so the final rename stays on one
-    // filesystem and is atomic.
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .context("cannot find the running cswap binary")?;
-    let dir = exe.parent().context("the binary has no parent directory")?;
-    let work = dir.join(".cswap-update");
-    let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).with_context(|| {
-        format!(
-            "cannot write to {}. Run the update with the rights that installed cswap",
-            dir.display()
-        )
+    progress(Progress::Installing);
+    // Unpack beside the executable so the final rename is on one filesystem.
+    let work = staging_dir(dir)?;
+    let file = work.path().join(asset);
+    fs::write(&file, &archive)?;
+    // tar reads both formats. Windows has shipped one since 2018.
+    let out = Command::new("tar")
+        .arg(if zip { "-xf" } else { "-xzf" })
+        .arg(&file)
+        .arg("-C")
+        .arg(work.path())
+        .output()
+        .context("cannot run tar to unpack the release")?;
+    if !out.status.success() {
+        bail!(
+            "unpacking the release failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let name = if cfg!(windows) { "cswap.exe" } else { "cswap" };
+    let fresh = work.path().join(name);
+    if !fs::symlink_metadata(&fresh).is_ok_and(|meta| meta.is_file()) {
+        bail!("the release archive holds no {name}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755))?;
+    }
+    let version = Command::new(&fresh)
+        .arg("--version")
+        .output()
+        .context("cannot run the downloaded cswap")?;
+    anyhow::ensure!(
+        version.status.success()
+            && String::from_utf8_lossy(&version.stdout)
+                .split_whitespace()
+                .last()
+                == Some(latest.as_str()),
+        "the downloaded binary did not report cswap {latest}"
+    );
+    fsx::with_lock(&paths::cache_dir().join("update"), || {
+        replace_and_refresh(&fresh, &target, invoked, latest, swap, &progress)
+    })
+}
+
+fn replace_and_refresh(
+    fresh: &Path,
+    target: &Path,
+    invoked: PathBuf,
+    version: String,
+    swap: &Swap,
+    progress: impl Fn(Progress),
+) -> Result<Installed> {
+    let child = swap.run(|| {
+        replace(fresh, target)?;
+        Ok(extensions::start_refresh(&invoked))
     })?;
-    let result = (|| -> Result<()> {
-        let file = work.join(&asset);
-        fs::write(&file, &archive)?;
-        // `tar` reads both formats; Windows has shipped one since 2018.
-        let status = Command::new("tar")
-            .arg(if zip { "-xf" } else { "-xzf" })
-            .arg(&file)
-            .arg("-C")
-            .arg(&work)
-            .status()
-            .context("cannot run tar to unpack the release")?;
-        if !status.success() {
-            bail!("unpacking the release failed");
+    progress(Progress::Refreshing);
+    let refresh = child.and_then(|child| extensions::wait_for_refresh(&invoked, child));
+    Ok(Installed {
+        version,
+        exe: invoked,
+        refresh,
+    })
+}
+
+#[cfg(not(windows))]
+fn replace(fresh: &Path, exe: &Path) -> Result<()> {
+    fs::rename(fresh, exe).context("cannot put the new binary in place")
+}
+
+#[cfg(windows)]
+fn replace(fresh: &Path, exe: &Path) -> Result<()> {
+    // Windows permits a running binary to be renamed, but not overwritten.
+    let dir = exe.parent().context("the binary has no parent directory")?;
+    let old_prefix = ".cswap-old-";
+    // Older dashboards can still hold a previous exe open. Remove only
+    // backups with known names, and let Windows keep any still in use.
+    let legacy = exe.with_extension("old.exe");
+    let _ = fs::remove_file(legacy);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let backup = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(old_prefix)?.strip_suffix(".exe"));
+            if backup
+                .is_some_and(|id| id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
         }
-        let name = if cfg!(windows) { "cswap.exe" } else { "cswap" };
-        let fresh = work.join(name);
-        if !fresh.is_file() {
-            bail!("the release archive holds no {name}");
+    }
+    let mut old = tempfile::Builder::new()
+        .prefix(old_prefix)
+        .suffix(".exe")
+        .rand_bytes(6)
+        .tempfile_in(dir)?
+        .into_temp_path();
+    fs::rename(exe, &old).context("cannot move the running binary aside")?;
+    if let Err(error) = fs::rename(fresh, exe) {
+        if let Err(restore) = fs::rename(&old, exe) {
+            old.disable_cleanup(true);
+            bail!(
+                "cannot put the new binary in place: {error}. Previous binary is at {}: {restore}",
+                old.display()
+            );
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755))?;
+        return Err(error).context("cannot put the new binary in place");
+    }
+    Ok(())
+}
+
+pub fn run(check_only: bool) -> Result<()> {
+    let latest = check_now()?;
+    match latest {
+        Some(latest) if check_only => {
+            println!("cswap {latest} is out (you have {CURRENT}). Install it with: cswap update");
         }
-        if cfg!(windows) {
-            // A running program cannot be overwritten on Windows, but it can
-            // be renamed out of the way.
-            let old = exe.with_extension("old.exe");
-            let _ = fs::remove_file(&old);
-            fs::rename(&exe, &old).context("cannot move the running binary aside")?;
+        Some(latest) => {
+            println!("Updating cswap {CURRENT} → {latest}");
+            let done = install(latest, executable()?, &Swap::default(), |phase| {
+                println!("{}…", phase.label())
+            })?;
+            println!(
+                "Done. {} is now cswap {}.",
+                done.exe.display(),
+                done.version
+            );
+            print_refresh(&done.refresh);
         }
-        fs::rename(&fresh, &exe).context("cannot put the new binary in place")?;
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&work);
-    result?;
-    println!("Done. {} is now cswap {latest}.", exe.display());
+        None => {
+            println!("cswap {CURRENT} is the latest release.");
+            if !check_only {
+                print_refresh(&extensions::run_child(&executable()?));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -291,11 +481,112 @@ mod tests {
     }
 
     #[test]
+    fn quit_and_replacement_share_only_the_short_swap_lock() {
+        use std::sync::mpsc;
+
+        let swap = Swap::default();
+        std::thread::scope(|scope| {
+            let (started, swapping) = mpsc::channel();
+            let (finish, finishing) = mpsc::channel();
+            let (leaving, leave_requested) = mpsc::channel();
+            let swap = &swap;
+            let update = scope.spawn(move || {
+                swap.run(move || {
+                    started.send(()).unwrap();
+                    finishing.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            });
+            swapping.recv().unwrap();
+            assert!(swap.cancelled.try_lock().is_err());
+            let quit = scope.spawn(move || {
+                leaving.send(()).unwrap();
+                swap.cancel();
+            });
+            leave_requested.recv().unwrap();
+            finish.send(()).unwrap();
+            update.join().unwrap();
+            quit.join().unwrap();
+        });
+        assert!(swap
+            .run::<()>(|| panic!("a cancelled swap must not run"))
+            .is_err());
+    }
+
+    #[test]
     fn there_is_a_release_asset_for_this_machine() {
         let (name, zip) = asset().unwrap();
         assert!(name.starts_with("cswap-"));
         assert_eq!(zip, cfg!(windows));
         assert_eq!(hex(&[0xde, 0xad, 0x01]), "dead01");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_binary_runs_its_own_refresh_and_keeps_the_update_on_refresh_failure() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("cswap");
+        let invoked = dir.path().join("stable-cswap");
+        symlink(&exe, &invoked).unwrap();
+        let fresh = dir.path().join("new-cswap");
+        fs::write(&exe, "#!/bin/sh\nexit 99\n").unwrap();
+        fs::write(
+            &fresh,
+            r#"#!/bin/sh
+[ "$1 $2 $3" = "extensions refresh --json" ] || exit 99
+[ "${0##*/}" = "stable-cswap" ] || exit 98
+printf '%s\n' '{"extensions":[{"extension":"test extension","status":"failed","details":"new binary reported a failure"}]}'
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let failed_install = replace_and_refresh(
+            &dir.path().join("missing"),
+            &exe,
+            invoked.clone(),
+            "99.0.0".into(),
+            &Swap::default(),
+            |_| {},
+        );
+        assert!(failed_install.is_err());
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(99));
+
+        let cancelled = Swap::default();
+        cancelled.cancel();
+        let result = replace_and_refresh(
+            &fresh,
+            &exe,
+            invoked.clone(),
+            "99.0.0".into(),
+            &cancelled,
+            |_| {},
+        );
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert!(fresh.is_file());
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(99));
+
+        let done = replace_and_refresh(
+            &fresh,
+            &exe,
+            invoked.clone(),
+            "99.0.0".into(),
+            &Swap::default(),
+            |phase| {
+                assert_eq!(phase, Progress::Refreshing);
+            },
+        )
+        .unwrap();
+        assert_eq!(done.exe, invoked);
+        assert_eq!(fs::read_link(&done.exe).unwrap(), exe);
+        assert!(refresh_failed(&done.refresh));
+        assert!(refresh_lines(&done.refresh)[0].contains("new binary reported a failure"));
+        assert!(!fresh.exists());
     }
 
     #[test]

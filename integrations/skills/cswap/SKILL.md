@@ -56,6 +56,7 @@ cswap claude --cswap=work "<task>"    # on the account named work
 cswap codex --cswap=auto "<task>"     # on the account with the most room now
 hc run --bg --name w1 cswap claude "<task>"   # the same inside herdr
 cswap install-agent                   # which agents are installed, with versions
+cswap extensions                      # which extensions are installed and current
 ```
 
 Start other agents as `cswap <agent>`, not by their bare name. A bare
@@ -65,7 +66,7 @@ Start other agents as `cswap <agent>`, not by their bare name. A bare
 
 - `add`, `login`, `remove`, `rename`, `alias`, `use`, `update`, `uninstall`,
   `setup`, `shims on|off`, `install-agent <agent>`, `skill install`,
-  `instructions section on|off`, `herdr install`: they change logins,
+  `instructions section on|off`, `herdr install`, `extensions refresh`: they change logins,
   defaults, setup or installed programs. Ask first.
 - Never read, print or copy files under `~/.cswap/accounts/`. They hold logins.
 - `cswap refresh` and `cswap usage -r` ask the vendors. Do not run them in a loop.

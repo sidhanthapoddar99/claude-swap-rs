@@ -13,9 +13,12 @@ use crate::manage;
 use crate::paths;
 use crate::shell;
 use crate::store::{HarnessSettings, Settings, MIN_REFRESH_MINUTES};
-use crate::tui::app::{Action, App, Focus, Modal, Page, Then, Tone, UpdateCheck};
+use crate::tui::app::{
+    Action, App, ExtensionRefresh, Focus, Modal, Page, Then, Tone, UpdateCheck, UpdateInstall,
+};
 use crate::tui::theme::{DOT, RING};
 use crate::tui::widgets::{self, card, clip, fit, truncate, width, Hits};
+use crate::update;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -71,6 +74,9 @@ pub enum Id {
     HerdrRestoreAsleep,
     /// Ask GitHub now whether a newer cswap is out.
     CheckNow,
+    InstallUpdate,
+    RefreshExtensions,
+    ExtensionReport,
     AutoPick(Harness),
     Announce(Harness),
     TrustFolder(Harness),
@@ -152,6 +158,9 @@ fn note(label: &str, value: String, help: &str) -> Row {
 
 /// Where the check for a newer cswap stands, in a few words.
 fn update_text(app: &App) -> String {
+    if let UpdateInstall::Done { version, .. } = &app.update_install {
+        return format!("{version} installed");
+    }
     let have = crate::update::CURRENT;
     match &app.update {
         UpdateCheck::Checking => "checking…".to_string(),
@@ -162,6 +171,74 @@ fn update_text(app: &App) -> String {
             Some(v) => format!("{v} is out · you have {have}"),
             None => format!("you have {have}"),
         },
+    }
+}
+
+fn install_update(app: &App) -> Row {
+    let label = "Install update";
+    let help = "Downloads and verifies the release, replaces cswap, then refreshes its installed extensions.";
+    match &app.update_install {
+        UpdateInstall::Working(phase) => note(label, format!("{}…", phase.label()), help),
+        UpdateInstall::Done { version, .. } => {
+            let details = if matches!(&app.extension_refresh, ExtensionRefresh::Done(result) if update::refresh_failed(result))
+            {
+                "Some extensions failed. Use Refresh extensions to retry."
+            } else {
+                "Installed extensions are current."
+            };
+            if cfg!(unix) && !app.extension_work_busy() {
+                button(
+                    Id::InstallUpdate,
+                    "Restart cswap",
+                    format!("{version} installed"),
+                    &format!("Restart the dashboard with cswap {version}. {details}"),
+                )
+            } else {
+                note(label, format!("Restart cswap to use {version}"), details)
+            }
+        }
+        state => {
+            let (value, help) = match state {
+                UpdateInstall::Failed(error) => ("Install failed".into(), error.as_str()),
+                _ => (
+                    app.available_update().unwrap_or("no update found").into(),
+                    help,
+                ),
+            };
+            if app.available_update().is_some() && !app.extension_work_busy() {
+                button(Id::InstallUpdate, label, value, help)
+            } else {
+                note(label, value, help)
+            }
+        }
+    }
+}
+
+fn refresh_extensions(app: &App) -> Row {
+    let label = "Refresh extensions";
+    let help =
+        "Bring the herdr layout, skill, usage service and PATH shims already installed up to date.";
+    if app.extension_work_busy() {
+        let status = if matches!(app.extension_refresh, ExtensionRefresh::Working) {
+            "Refreshing…"
+        } else {
+            "Update in progress"
+        };
+        return note(label, status.into(), help);
+    }
+    match &app.extension_refresh {
+        ExtensionRefresh::Done(result) => button(
+            Id::RefreshExtensions,
+            label,
+            if update::refresh_failed(result) {
+                "Refresh failed"
+            } else {
+                "Refresh complete"
+            }
+            .into(),
+            "Run again with Enter. See Extension report for each result.",
+        ),
+        _ => button(Id::RefreshExtensions, label, "run now".into(), help),
     }
 }
 
@@ -179,7 +256,7 @@ fn usage_service_label(app: &App) -> &'static str {
 
 fn general(app: &App) -> Vec<Row> {
     let s = &app.settings;
-    vec![
+    let mut rows = vec![
         value(
             Id::Theme,
             "Theme",
@@ -218,21 +295,34 @@ fn general(app: &App) -> Vec<Row> {
             Id::UpdateCheck,
             "Check once a day",
             s.update_check,
-            "Looks at GitHub at most once a day and tells you on the command line. It never updates on its own: `cswap update` does that.",
+            "Looks at GitHub at most once a day. Install update is available when a newer release is found.",
         )
         .under("Updates", None),
         button(
             Id::CheckNow,
             "Check for updates now",
             update_text(app),
-            "Asks GitHub for the newest release right now and says what it found. Installing it is still `cswap update`.",
+            "Asks GitHub for the newest release right now. Use Install update when a newer release is found.",
         ),
+        install_update(app),
+        refresh_extensions(app),
+    ];
+    if matches!(app.extension_refresh, ExtensionRefresh::Done(_)) {
+        rows.push(button(
+            Id::ExtensionReport,
+            "Extension report",
+            "view".into(),
+            "Show the result for each extension.",
+        ));
+    }
+    rows.extend([
         value(
             Id::HistoryDays,
             "Keep history for",
             format!("{} days", s.history_days),
             "How long quota samples are kept for Analytics.",
-        ).under("Usage", None),
+        )
+        .under("Usage", None),
         value(
             Id::UsageSampleMinutes,
             "Sample every",
@@ -257,7 +347,8 @@ fn general(app: &App) -> Vec<Row> {
             usage_service_label(app).into(),
             "Enter turns the background sampler on or off.",
         ),
-    ]
+    ]);
+    rows
 }
 
 /// Every agent's options in one list, a group per agent, after the options
@@ -649,6 +740,24 @@ pub fn change(app: &mut App, dir: i32) {
         Id::CheckNow => {
             if dir == 0 {
                 app.check_update();
+            }
+            return;
+        }
+        Id::InstallUpdate => {
+            if dir == 0 {
+                app.install_update();
+            }
+            return;
+        }
+        Id::ExtensionReport => {
+            if dir == 0 {
+                app.open_extension_report();
+            }
+            return;
+        }
+        Id::RefreshExtensions => {
+            if dir == 0 {
+                app.refresh_extensions();
             }
             return;
         }

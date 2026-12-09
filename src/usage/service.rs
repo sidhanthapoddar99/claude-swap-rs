@@ -73,15 +73,41 @@ pub fn status() -> Result<Status> {
     })
 }
 
+// The scheduler is per OS user. Use the same lock from every CSWAP_HOME.
+fn lock_dir() -> std::path::PathBuf {
+    crate::paths::home()
+        .join(".cswap")
+        .join("usage")
+        .join("service")
+}
+
 pub fn on() -> Result<()> {
-    let exe = std::env::current_exe()?;
-    crate::fsx::with_lock(&crate::paths::usage_dir().join("service"), || {
-        platform::on(text_path(&exe)?)
+    let exe = crate::update::executable()?;
+    crate::fsx::with_lock(&lock_dir(), || platform::on(text_path(&exe)?))
+}
+
+pub fn extension_changed() -> Result<Option<bool>> {
+    if !platform::installed()? {
+        return Ok(None);
+    }
+    platform::changed().map(Some)
+}
+
+/// Refresh the files of an existing scheduler without turning it on or off.
+pub fn refresh() -> Result<Option<Vec<String>>> {
+    if !platform::installed()? {
+        return Ok(None);
+    }
+    crate::fsx::with_lock(&lock_dir(), || {
+        if !platform::installed()? {
+            return Ok(None);
+        }
+        platform::refresh().map(Some)
     })
 }
 
 pub fn off() -> Result<bool> {
-    crate::fsx::with_lock(&crate::paths::usage_dir().join("service"), platform::off)
+    crate::fsx::with_lock(&lock_dir(), platform::off)
 }
 
 pub fn command(action: Action, json: bool) -> Result<()> {
@@ -176,6 +202,115 @@ fn unregister_with_launcher(path: &Path, unregister: impl FnOnce() -> Result<()>
     remove(path)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+struct ConfigChange {
+    path: std::path::PathBuf,
+    before: Option<Vec<u8>>,
+    after: Vec<u8>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl ConfigChange {
+    fn read(path: std::path::PathBuf, after: Vec<u8>) -> Result<Option<Self>> {
+        let before = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        Ok(Self::compare(path, before, after))
+    }
+
+    fn regenerate(
+        path: std::path::PathBuf,
+        render: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Option<Self>> {
+        let before = std::fs::read(&path)
+            .with_context(|| format!("cannot read {}; run cswap setup", path.display()))?;
+        let after = render(&before)
+            .with_context(|| format!("cannot refresh {}; run cswap setup", path.display()))?;
+        Ok(Self::compare(path, Some(before), after))
+    }
+
+    fn compare(path: std::path::PathBuf, before: Option<Vec<u8>>, after: Vec<u8>) -> Option<Self> {
+        (before.as_deref() != Some(after.as_slice())).then_some(Self {
+            path,
+            before,
+            after,
+        })
+    }
+
+    fn write(&self) -> Result<()> {
+        crate::fsx::write_private(&self.path, &self.after)
+    }
+
+    fn restore(&self) -> Result<()> {
+        match &self.before {
+            Some(bytes) => crate::fsx::write_private(&self.path, bytes),
+            None => remove(&self.path).map(|_| ()),
+        }
+    }
+}
+
+/// Restore the old files if writing or reloading fails so a retry can
+/// detect the same changes and the scheduler can still use its prior files.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn apply_changes(
+    changes: Vec<ConfigChange>,
+    reload: impl FnOnce() -> Result<()>,
+    restore_scheduler: impl FnOnce() -> Result<()>,
+) -> Result<Vec<String>> {
+    let mut applied = Vec::new();
+    let mut reloading = false;
+    let result: Result<()> = (|| {
+        for change in &changes {
+            change.write()?;
+            applied.push(change);
+        }
+        if !changes.is_empty() {
+            reloading = true;
+            reload()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let mut errors = vec![format!("{err:#}")];
+        for change in applied.into_iter().rev() {
+            if let Err(e) = change.restore() {
+                errors.push(format!(
+                    "could not restore {}: {e:#}",
+                    change.path.display()
+                ));
+            }
+        }
+        if reloading {
+            if let Err(e) = restore_scheduler() {
+                errors.push(format!("could not reload the previous config: {e:#}"));
+            }
+        }
+        bail!("{}", errors.join("; "));
+    }
+    Ok(changes
+        .iter()
+        .map(|c| crate::paths::tilde(&c.path))
+        .collect())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn check_recorded_exe(exe: &str) -> Result<()> {
+    let path = Path::new(exe);
+    anyhow::ensure!(
+        path.is_absolute(),
+        "the recorded executable path is not absolute"
+    );
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("the recorded executable {exe} is unavailable"))?;
+    anyhow::ensure!(
+        crate::platform::is_program(&metadata),
+        "{exe} is not executable"
+    );
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn systemd_quote(text: &str) -> String {
     format!(
@@ -198,14 +333,70 @@ fn systemd_units(exe: &str, vars: &[(String, String)]) -> (String, String) {
             )
         })
         .collect();
-    let service = format!(
+    (systemd_service(&exe, &env), systemd_timer())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemd_service(exe: &str, env: &str) -> String {
+    format!(
         "[Unit]\nDescription=cswap usage sampler\n\n[Service]\nType=oneshot\n{env}ExecStart={exe} usage sample --quiet\n"
-    );
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemd_timer() -> String {
     let minutes = SAMPLE_SECONDS / 60;
-    let timer = format!(
+    format!(
         "[Unit]\nDescription=Sample cswap usage every five minutes\n\n[Timer]\nOnStartupSec=1min\nOnCalendar=*-*-* *:0/{minutes}:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
-    );
-    (service, timer)
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn refresh_systemd_service(bytes: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(bytes)?;
+    let (_, section) = text
+        .split_once("[Service]")
+        .context("missing [Service] section")?;
+    let lines = section
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with('['));
+    let mut exe = None;
+    let mut env = String::new();
+    for line in lines {
+        if let Some(start) = line.strip_prefix("ExecStart=") {
+            anyhow::ensure!(exe.is_none(), "multiple ExecStart entries");
+            exe = Some(start);
+        } else if line.starts_with("Environment=") {
+            anyhow::ensure!(!line.ends_with('\\'), "multiline Environment entry");
+            env.push_str(line);
+            env.push('\n');
+        }
+    }
+    let start = exe.context("missing ExecStart entry")?;
+    let quoted = start
+        .strip_prefix('"')
+        .context("expected a quoted executable in ExecStart")?;
+    let mut decoded = String::new();
+    let mut chars = quoted.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => {
+                check_recorded_exe(&decoded)?;
+                return Ok(systemd_service(&start[..index + 2], &env).into_bytes());
+            }
+            '\\' | '%' | '$' => {
+                let (_, escaped) = chars.next().context("incomplete escape in ExecStart")?;
+                anyhow::ensure!(
+                    ch == escaped || (ch == '\\' && escaped == '"'),
+                    "unsupported escape in ExecStart"
+                );
+                decoded.push(escaped);
+            }
+            _ => decoded.push(ch),
+        }
+    }
+    bail!("missing closing quote in ExecStart")
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -234,7 +425,11 @@ fn launchd_plist(exe: &str, vars: &[(String, String)]) -> String {
         .iter()
         .map(|(n, v)| format!("<key>{}</key><string>{}</string>\n", xml(n), xml(v)))
         .collect();
-    let exe = xml(exe);
+    launchd_template(&xml(exe), &env)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn launchd_template(exe: &str, env: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -253,6 +448,33 @@ fn launchd_plist(exe: &str, vars: &[(String, String)]) -> String {
     )
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
+fn decode_xml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn refresh_launchd_plist(bytes: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(bytes)?;
+    let (exe, _) = text
+        .split_once("<key>ProgramArguments</key>")
+        .and_then(|(_, args)| args.trim_start().strip_prefix("<array>"))
+        .and_then(|args| args.trim_start().strip_prefix("<string>"))
+        .and_then(|args| args.split_once("</string>"))
+        .context("missing program path in ProgramArguments")?;
+    check_recorded_exe(&decode_xml(exe))?;
+    let (env, _) = text
+        .split_once("<key>EnvironmentVariables</key>")
+        .and_then(|(_, dict)| dict.trim_start().strip_prefix("<dict>\n"))
+        .and_then(|dict| dict.split_once("</dict>"))
+        .context("missing EnvironmentVariables dictionary")?;
+    Ok(launchd_template(exe, env).into_bytes())
+}
+
 #[cfg(any(windows, test))]
 fn windows_script(exe: &str, vars: &[(String, String)]) -> Vec<u8> {
     let literal = |value: &str| {
@@ -261,23 +483,80 @@ fn windows_script(exe: &str, vars: &[(String, String)]) -> Vec<u8> {
             .replace('\u{2028}', r"\u2028")
             .replace('\u{2029}', r"\u2029")
     };
-    let mut script = String::from(
-        "var shell = WScript.CreateObject(\"WScript.Shell\");\nvar env = shell.Environment(\"PROCESS\");\n",
+    let env: String = vars
+        .iter()
+        .map(|(name, value)| format!("env({}) = {};\n", literal(name), literal(value)))
+        .collect();
+    windows_template(&literal(exe), &env)
+}
+
+#[cfg(any(windows, test))]
+fn windows_template(exe: &str, env: &str) -> Vec<u8> {
+    let script = format!(
+        "var shell = WScript.CreateObject(\"WScript.Shell\");\nvar env = shell.Environment(\"PROCESS\");\n{env}env(\"CSWAP_SCHEDULED_EXE\") = {exe};\nWScript.Quit(shell.Run(\"\\\"%CSWAP_SCHEDULED_EXE%\\\" usage sample --quiet\", 0, true));\n"
     );
-    for (name, value) in vars {
-        script.push_str(&format!("env({}) = {};\n", literal(name), literal(value)));
-    }
-    // Run expands environment variables in its command. Indirection
-    // preserves percent signs in the actual executable path.
-    script.push_str(&format!(
-        "env(\"CSWAP_SCHEDULED_EXE\") = {};\n",
-        literal(exe)
-    ));
-    script.push_str("WScript.Quit(shell.Run(\"\\\"%CSWAP_SCHEDULED_EXE%\\\" usage sample --quiet\", 0, true));\n");
     std::iter::once(0xfeff_u16)
         .chain(script.encode_utf16())
         .flat_map(u16::to_le_bytes)
         .collect()
+}
+
+#[cfg(any(windows, test))]
+fn refresh_windows_launcher(bytes: &[u8]) -> Result<Vec<u8>> {
+    let (words, rest) = bytes.as_chunks::<2>();
+    anyhow::ensure!(
+        rest.is_empty() && words.first() == Some(&[0xff, 0xfe]),
+        "launcher is not UTF-16 LE"
+    );
+    let units: Vec<_> = words[1..].iter().copied().map(u16::from_le_bytes).collect();
+    let text = String::from_utf16(&units)?;
+    let mut exe = None;
+    let mut env = String::new();
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix(r#"env("CSWAP_SCHEDULED_EXE") = "#) {
+            anyhow::ensure!(exe.is_none(), "multiple launcher executable paths");
+            exe = value.strip_suffix(';');
+            anyhow::ensure!(exe.is_some(), "invalid launcher executable path");
+        } else if line.starts_with("env(") {
+            env.push_str(line);
+            env.push('\n');
+        }
+    }
+    let exe = exe.context("missing launcher executable path")?;
+    check_recorded_exe(&serde_json::from_str::<String>(exe)?)?;
+    Ok(windows_template(exe, &env))
+}
+
+#[cfg(any(windows, test))]
+fn decode_task_xml(bytes: &[u8]) -> Result<String> {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.get(1) == Some(&0) {
+        let (words, rest) = bytes.as_chunks::<2>();
+        anyhow::ensure!(rest.is_empty(), "invalid task XML encoding");
+        let words = words.strip_prefix(&[[0xff, 0xfe]]).unwrap_or(words);
+        let units: Vec<_> = words.iter().copied().map(u16::from_le_bytes).collect();
+        return Ok(String::from_utf16(&units)?);
+    }
+    Ok(std::str::from_utf8(bytes)?.to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn task_launcher(xml: &str) -> Result<std::path::PathBuf> {
+    let (args, _) = xml
+        .split_once("<Arguments>")
+        .and_then(|(_, args)| args.split_once("</Arguments>"))
+        .context("missing task arguments")?;
+    let args = decode_xml(args);
+    let path = args
+        .trim()
+        .strip_prefix(r#"//B //Nologo ""#)
+        .and_then(|arg| arg.strip_suffix('"'))
+        .context("unexpected task arguments")?;
+    let path = std::path::PathBuf::from(path);
+    anyhow::ensure!(
+        path.is_absolute() && path.file_name().is_some_and(|name| name == "run-usage.js"),
+        "unexpected task launcher path"
+    );
+    Ok(path)
 }
 
 #[cfg(any(windows, test))]
@@ -300,7 +579,7 @@ fn windows_task(host: &str, script: &str) -> [String; 11] {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use crate::{fsx, paths};
+    use crate::paths;
     use std::path::PathBuf;
 
     const SERVICE: &str = "cswap-usage.service";
@@ -329,11 +608,16 @@ mod platform {
         ))
     }
 
+    pub fn installed() -> Result<bool> {
+        let dir = dir();
+        Ok(dir.join(SERVICE).try_exists()? && dir.join(TIMER).try_exists()?)
+    }
+
     pub fn state() -> Result<State> {
         let dir = dir();
-        let installed = dir.join(SERVICE).is_file() && dir.join(TIMER).is_file();
+        let installed = installed()?;
         if !available() {
-            let exe = std::env::current_exe()?;
+            let exe = crate::update::executable()?;
             return Ok(State {
                 installed,
                 enabled: installed && dir.join("timers.target.wants").join(TIMER).is_symlink(),
@@ -351,15 +635,44 @@ mod platform {
         })
     }
 
+    fn changes() -> Result<Vec<ConfigChange>> {
+        let dir = dir();
+        let mut changes = Vec::new();
+        changes.extend(ConfigChange::regenerate(
+            dir.join(SERVICE),
+            refresh_systemd_service,
+        )?);
+        changes.extend(ConfigChange::read(
+            dir.join(TIMER),
+            systemd_timer().into_bytes(),
+        )?);
+        Ok(changes)
+    }
+
+    fn reload() -> Result<()> {
+        checked("systemctl", &["--user", "daemon-reload"])
+    }
+
+    pub fn changed() -> Result<bool> {
+        Ok(!changes()?.is_empty())
+    }
+
+    pub fn refresh() -> Result<Vec<String>> {
+        apply_changes(changes()?, reload, reload)
+    }
+
     pub fn on(exe: &str) -> Result<()> {
         if !available() {
             bail!("{}", fallback(exe)?);
         }
-        let (service, timer) = systemd_units(exe, &scheduler_env()?);
         let dir = dir();
-        fsx::write_private(&dir.join(SERVICE), service.as_bytes())?;
-        fsx::write_private(&dir.join(TIMER), timer.as_bytes())?;
-        checked("systemctl", &["--user", "daemon-reload"])?;
+        let (service, timer) = systemd_units(exe, &scheduler_env()?);
+        let mut changes = Vec::new();
+        changes.extend(ConfigChange::read(dir.join(SERVICE), service.into_bytes())?);
+        changes.extend(ConfigChange::read(dir.join(TIMER), timer.into_bytes())?);
+        if apply_changes(changes, reload, reload)?.is_empty() {
+            reload()?;
+        }
         checked("systemctl", &["--user", "enable", "--now", TIMER])
     }
 
@@ -403,7 +716,7 @@ mod platform {
             }
         }
         if available {
-            if let Err(e) = checked("systemctl", &["--user", "daemon-reload"]) {
+            if let Err(e) = reload() {
                 errors.push(format!("{e:#}"));
             }
         }
@@ -417,7 +730,7 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use crate::{fsx, paths};
+    use crate::paths;
     use std::path::PathBuf;
 
     const LABEL: &str = "org.cswap.usage";
@@ -442,15 +755,77 @@ mod platform {
         )
     }
 
+    pub fn installed() -> Result<bool> {
+        Ok(plist().try_exists()?)
+    }
+
+    fn loaded_domain() -> Result<Option<String>> {
+        for domain in domains() {
+            if loaded(&domain)? {
+                return Ok(Some(domain));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn state() -> Result<State> {
-        let installed = plist().is_file();
-        let [gui, user] = domains();
-        let enabled = installed && (loaded(&gui)? || loaded(&user)?);
+        let installed = installed()?;
+        let enabled = installed && loaded_domain()?.is_some();
         Ok(State {
             installed,
             enabled,
             notice: None,
         })
+    }
+
+    fn change() -> Result<Option<ConfigChange>> {
+        ConfigChange::regenerate(plist(), refresh_launchd_plist)
+    }
+
+    // launchctl can acknowledge bootout before launchd finishes teardown.
+    fn bootstrap(domain: &str) -> Result<()> {
+        let plist = plist();
+        let args = ["bootstrap", domain, text_path(&plist)?];
+        for _ in 0..4 {
+            if checked("launchctl", &args).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(75));
+        }
+        checked("launchctl", &args)
+    }
+
+    fn bootout(domain: &str) -> Result<()> {
+        checked("launchctl", &["bootout", &format!("{domain}/{LABEL}")])
+    }
+
+    pub fn changed() -> Result<bool> {
+        Ok(change()?.is_some())
+    }
+
+    pub fn refresh() -> Result<Vec<String>> {
+        let Some(change) = change()? else {
+            return Ok(Vec::new());
+        };
+        let domain = loaded_domain()?;
+        apply_changes(
+            vec![change],
+            || {
+                if let Some(domain) = &domain {
+                    bootout(domain)?;
+                    bootstrap(domain)?;
+                }
+                Ok(())
+            },
+            || {
+                if let Some(domain) = &domain {
+                    if !loaded(domain)? {
+                        bootstrap(domain)?;
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn on(exe: &str) -> Result<()> {
@@ -460,22 +835,25 @@ mod platform {
         } else {
             user
         };
-        let plist = plist();
-        fsx::write_private(&plist, launchd_plist(exe, &scheduler_env()?).as_bytes())?;
+        if let Some(change) =
+            ConfigChange::read(plist(), launchd_plist(exe, &scheduler_env()?).into_bytes())?
+        {
+            change.write()?;
+        }
         for domain in domains() {
             if loaded(&domain)? {
-                checked("launchctl", &["bootout", &format!("{domain}/{LABEL}")])?;
+                bootout(&domain)?;
             }
         }
         checked("launchctl", &["enable", &format!("{domain}/{LABEL}")])?;
-        checked("launchctl", &["bootstrap", &domain, text_path(&plist)?])
+        bootstrap(&domain)
     }
 
     pub fn off() -> Result<bool> {
         unregister_with_launcher(&plist(), || {
             for domain in domains() {
                 if loaded(&domain)? {
-                    checked("launchctl", &["bootout", &format!("{domain}/{LABEL}")])?;
+                    bootout(&domain)?;
                 }
             }
             Ok(())
@@ -489,17 +867,10 @@ mod platform {
 
     const NAME: &str = "cswap-usage";
 
-    pub fn state() -> Result<State> {
+    fn task_xml() -> Result<Option<String>> {
         let out = output("schtasks", &["/Query", "/TN", NAME, "/XML"])?;
         if out.status.success() {
-            let xml = String::from_utf8_lossy(&out.stdout);
-            let xml = xml.replace('\0', "");
-            let enabled = !xml.contains("<Enabled>false</Enabled>");
-            return Ok(State {
-                installed: true,
-                enabled,
-                notice: None,
-            });
+            return Ok(Some(decode_task_xml(&out.stdout)?));
         }
         // Check the inventory to distinguish an absent task from an error
         // querying an existing task without relying on localized error text.
@@ -513,7 +884,15 @@ mod platform {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Ok(State::default())
+        Ok(None)
+    }
+
+    pub fn state() -> Result<State> {
+        Ok(task_xml()?.map_or_else(State::default, |xml| State {
+            installed: true,
+            enabled: !xml.contains("<Enabled>false</Enabled>"),
+            notice: None,
+        }))
     }
 
     fn launcher() -> std::path::PathBuf {
@@ -522,13 +901,57 @@ mod platform {
             .join("run-usage.js")
     }
 
+    pub fn lock_dir() -> std::path::PathBuf {
+        crate::paths::home()
+            .join(".cswap")
+            .join("usage")
+            .join("service")
+    }
+
+    fn installed_launcher() -> Result<Option<std::path::PathBuf>> {
+        let Some(xml) = task_xml()? else {
+            return Ok(None);
+        };
+        let launcher = task_launcher(&xml)
+            .context("cannot read the registered usage launcher; run cswap setup")?;
+        anyhow::ensure!(
+            launcher.is_file(),
+            "the usage launcher {} is unavailable; run cswap setup",
+            launcher.display()
+        );
+        Ok(Some(launcher))
+    }
+
+    pub fn installed() -> Result<bool> {
+        Ok(installed_launcher()?.is_some())
+    }
+
+    fn change() -> Result<Option<ConfigChange>> {
+        let Some(launcher) = installed_launcher()? else {
+            return Ok(None);
+        };
+        ConfigChange::regenerate(launcher, refresh_windows_launcher)
+    }
+
+    pub fn changed() -> Result<bool> {
+        Ok(change()?.is_some())
+    }
+
+    pub fn refresh() -> Result<Vec<String>> {
+        // The registered task already runs this launcher.
+        apply_changes(change()?.into_iter().collect(), || Ok(()), || Ok(()))
+    }
+
     pub fn on(exe: &str) -> Result<()> {
         let windows = std::env::var_os("SystemRoot").context("SystemRoot is missing")?;
         let host = Path::new(&windows).join("System32").join("wscript.exe");
         anyhow::ensure!(host.is_file(), "Windows Script Host is unavailable");
         let launcher = std::path::absolute(launcher())?;
         let args = windows_task(text_path(&host)?, text_path(&launcher)?);
-        crate::fsx::write_private(&launcher, &windows_script(exe, &scheduler_env()?))?;
+        if let Some(change) = ConfigChange::read(launcher, windows_script(exe, &scheduler_env()?))?
+        {
+            change.write()?;
+        }
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         checked("schtasks", &args)
     }
@@ -554,6 +977,15 @@ mod platform {
             ..State::default()
         })
     }
+    pub fn installed() -> Result<bool> {
+        Ok(false)
+    }
+    pub fn changed() -> Result<bool> {
+        Ok(false)
+    }
+    pub fn refresh() -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
     pub fn on(_: &str) -> Result<()> {
         bail!("no usage scheduler is available for this OS")
     }
@@ -565,6 +997,62 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshes_all_scheduler_formats_with_recorded_paths_and_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "cswap & $%.exe"
+        } else {
+            r#"cswap & "$%\"#
+        };
+        let exe = dir.path().join(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &exe).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&exe, "").unwrap();
+        let exe = exe.to_str().unwrap();
+        let env = [
+            ("PATH".into(), r#"path & ""$%"#.into()),
+            ("CSWAP_HOME".into(), "store & path".into()),
+        ];
+
+        let (service, _) = systemd_units(exe, &env);
+        let stale = service.replace("Description=cswap", "Description=old cswap");
+        assert_eq!(
+            refresh_systemd_service(stale.as_bytes()).unwrap(),
+            service.as_bytes()
+        );
+
+        let plist = launchd_plist(exe, &env);
+        let stale = plist.replace("<integer>300</integer>", "<integer>60</integer>");
+        assert_eq!(
+            refresh_launchd_plist(stale.as_bytes()).unwrap(),
+            plist.as_bytes()
+        );
+
+        let launcher = windows_script(exe, &env);
+        let stale: Vec<_> = "\u{feff}old prologue\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain(launcher.iter().copied().skip(2))
+            .collect();
+        assert_eq!(refresh_windows_launcher(&stale).unwrap(), launcher);
+    }
+
+    #[test]
+    fn finds_the_registered_windows_launcher_in_unicode_task_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("store & usage").join("run-usage.js");
+        let path = launcher.to_str().unwrap().replace('&', "&amp;");
+        let text =
+            format!("\u{feff}<Task><Arguments>//B //Nologo &quot;{path}&quot;</Arguments></Task>");
+        let xml: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            task_launcher(&decode_task_xml(&xml).unwrap()).unwrap(),
+            launcher
+        );
+    }
 
     #[test]
     fn usage_systemd_units_and_cron_preserve_paths() {

@@ -285,7 +285,15 @@ fn shims(ask: &Asker, p: &Paint, changed: &mut Vec<String>) -> Result<()> {
     let settings = Settings::load()?;
     let on = shim::chosen(&settings);
     if !on.is_empty() {
-        println!("  {} PATH shims are on", p.ok("✓"));
+        if !shim::needs_setup(&on) {
+            println!("  {} PATH shims are on", p.ok("✓"));
+            return Ok(());
+        }
+        if !ask.yes_no("Repair the existing PATH shims?", true)? {
+            return Ok(());
+        }
+        shim::set(&on)?;
+        changed.push("repaired PATH shims".into());
         return Ok(());
     }
     let installed: Vec<Harness> = Harness::ALL
@@ -396,12 +404,14 @@ fn usage_service(
 
     println!();
     println!("{}", p.bold("Background usage"));
-    if service::enabled().unwrap_or(false) {
+    let enabled = service::enabled().unwrap_or(false);
+    if enabled && service::extension_changed().is_ok_and(|changed| changed.is_some()) {
         println!("  {} already enabled", p.ok("✓"));
         return Ok(());
     }
     println!("  Collects quota samples even with the dashboard closed.");
-    if ask.yes_no("Turn it on?", true)? {
+    let prompt = if enabled { "Repair it?" } else { "Turn it on?" };
+    if ask.yes_no(prompt, true)? {
         match service::on() {
             Ok(()) => {
                 println!("  {} background usage enabled", p.ok("✓"));
