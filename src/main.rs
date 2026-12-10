@@ -19,6 +19,7 @@ mod harness;
 mod health;
 mod herdr;
 mod herdr_closed;
+mod herdr_guard;
 mod herdr_machines;
 mod herdr_path;
 mod herdr_saved;
