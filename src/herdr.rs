@@ -530,6 +530,17 @@ pub(crate) fn runs_on(c: &Ctx, t: &str, key: &str) -> Result<bool> {
         .is_some_and(|pid| live.get(key).is_some_and(|pids| pids.contains(&pid))))
 }
 
+/// Does herdr count `t` as stopped on something: its agent waits on a
+/// person, or ended its turn in an error?
+pub(crate) fn blocked(t: &str) -> Result<bool> {
+    Ok(stopped(Terminal::get(t)?.status.as_deref()))
+}
+
+/// Is herdr's status one where the agent is stopped on something?
+fn stopped(status: Option<&str>) -> bool {
+    matches!(status, Some("blocked" | "error"))
+}
+
 /// Type the launch at the shell in `t` and wait for the agent to run on
 /// `key`. Text that reached the shell first, such as a report meant for the
 /// agent, can leave it waiting for the end of a quote, and a line typed there
@@ -649,10 +660,12 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
     let key = target.key();
     let started = launch(c, &t, &line, &key, r.terminal.shell)?;
     let here = || runs_on(c, &t, &key);
+    let waits = || blocked(&t);
     let w = herdr_guard::Watch {
         t: &t,
         before,
         here: &here,
+        blocked: &waits,
     };
     let g = herdr_guard::after_launch(&w, started, session.is_some(), h == Harness::Claude);
     Ok(Switched {
@@ -939,6 +952,15 @@ pub fn restart_cmd(t: &str, allow: Allow, as_json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::testutil::Sandbox;
+
+    #[test]
+    fn an_agent_stopped_on_a_question_or_an_error_is_not_at_rest() {
+        assert!(stopped(Some("blocked")));
+        assert!(stopped(Some("error")));
+        for at_rest in [Some("idle"), Some("done"), Some("working"), None] {
+            assert!(!stopped(at_rest), "{at_rest:?}");
+        }
+    }
 
     #[test]
     fn the_launch_line_names_the_account_keeps_herdrs_flag_and_resumes() {

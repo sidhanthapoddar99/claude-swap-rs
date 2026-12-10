@@ -1,6 +1,6 @@
 {
   "name": "herdr",
-  "version": "1.12.3",
+  "version": "1.12.4",
   "layout": "cswap",
   "files": [
     "layouts/cswap.json",
@@ -15,6 +15,7 @@
     "mods/cswap-chrome/cswap.svg",
     "mods/cswap-chrome/main.js",
     "mods/cswap-chrome/mod.json",
+    "mods/cswap-chrome/runs.js",
     "mods/cswap-new-menu/main.js",
     "mods/cswap-new-menu/mod.json",
     "mods/cswap-pane/bar.js",

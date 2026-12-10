@@ -439,3 +439,18 @@ test("a cswap that went away is found again, and the command runs once from ther
   there.clear();
   await assert.rejects(runner.run(["herdr", "ls"]), /not found/);
 });
+
+test("every program the runner starts goes through the caller's start", async () => {
+  const there = new Set(["/h/.local/bin/cswap"]);
+  const { exec, calls } = fakeExec(there, () => ({ code: 0, stdout: "ok", stderr: "" }));
+  const runner = new CswapRunner(BINS, exec);
+  const started = [];
+  // The list's start: the program begins inside a call it owns.
+  const start = (f) => { started.push(calls.length); const p = f(); started.push(calls.length); return p; };
+  assert.equal((await runner.run(["herdr", "switch", "t2", "work", "--force"], 1000, start)).stdout, "ok");
+  // Two lookups (the first not found), then the command: each started inside start.
+  assert.deepEqual(calls, ["cswap --version", "/h/.local/bin/cswap --version", "/h/.local/bin/cswap herdr switch t2 work --force"]);
+  assert.deepEqual(started, [0, 1, 1, 2, 2, 3]);
+  // Without one, it starts at once, as before.
+  assert.equal((await runner.run(["herdr", "ls"], 1000)).stdout, "ok");
+});

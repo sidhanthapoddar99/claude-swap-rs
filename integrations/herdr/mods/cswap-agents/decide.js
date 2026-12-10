@@ -494,6 +494,27 @@ export async function firstWorking(items, works) {
 // answers, the command itself failed or timed out and is never run again
 // (a switch would stop and start the agent twice); if it is gone, the
 // command never ran, so it runs once more from wherever cswap is now.
+// `start(f)` runs `f`, which starts one program, and gives back its result:
+// a caller passes one that starts it in a call of its own (see ownCall in
+// main.js); by default it starts here and now.
+const startHere = (f) => f();
+
+// Starts `fn`, which starts one program (exec, hc), at the top of a call
+// that the copy owning `cx` makes: a timer of its own. herdr ties a program
+// to the call that is running when it starts, and code after an await may
+// run inside another copy's call, such as a confirm dialog that is closing.
+// Closing that copy cancels the program's answer and leaves it pending for
+// good: a switch asked for there was lost that way, its row stuck on
+// "switching…". Gives back what `fn` gives. (cswap-chrome/runs.js has the
+// same, as mods cannot import from each other; the tests hold both.)
+export function ownCall(cx, fn) {
+  return new Promise((resolve, reject) => {
+    cx.timer.after(0, () => {
+      try { resolve(fn()); } catch (e) { reject(e); }
+    });
+  });
+}
+
 export class CswapRunner {
   constructor(candidates, exec) {
     this.candidates = candidates;
@@ -505,19 +526,19 @@ export class CswapRunner {
     return this.bin !== null;
   }
 
-  async answers(bin, timeout = 10000) {
+  async answers(bin, timeout = 10000, start = startHere) {
     try {
-      return (await this.exec(bin, ["--version"], { timeout })).code === 0;
+      return (await start(() => this.exec(bin, ["--version"], { timeout }))).code === 0;
     } catch {
       return false;
     }
   }
 
-  async path() {
+  async path(start = startHere) {
     if (this.bin) return this.bin;
     let bin;
     try {
-      bin = await firstWorking(this.candidates(), (b) => this.answers(b));
+      bin = await firstWorking(this.candidates(), (b) => this.answers(b, 10000, start));
     } catch (e) {
       throw new Error(`cswap not found (${String(e?.message ?? e)})`);
     }
@@ -525,17 +546,18 @@ export class CswapRunner {
     return bin;
   }
 
-  async run(args, timeout) {
-    const bin = await this.path();
+  async run(args, timeout, start = startHere) {
+    const bin = await this.path(start);
+    const go = (b) => start(() => this.exec(b, args, { timeout }));
     try {
-      return await this.exec(bin, args, { timeout });
+      return await go(bin);
     } catch (e) {
-      if (await this.answers(bin, 5000)) throw e;
+      if (await this.answers(bin, 5000, start)) throw e;
       if (this.bin === bin) this.bin = null;
       let next;
-      try { next = await this.path(); } catch { throw e; }
+      try { next = await this.path(start); } catch { throw e; }
       if (next === bin) throw e;
-      return this.exec(next, args, { timeout });
+      return go(next);
     }
   }
 }

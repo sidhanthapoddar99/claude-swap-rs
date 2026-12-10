@@ -16,7 +16,7 @@ import {
   ASLEEP, AGENT, NAME, PINS, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP, HEAD_GAP,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName,
   inheritedPins, prunedPins, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
-  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
+  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, ownCall, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
 const SPAWN = "cswap.spawn";
@@ -40,17 +40,20 @@ function whereTab(k) {
 }
 
 // Set labels on a terminal, on whichever computer it runs. Best effort: a
-// failure leaves the label as it was. Never during `herdr-app check`.
-function setLabels(address, labels) {
+// failure leaves the label as it was. Never during `herdr-app check`. With
+// `cx`, hc starts in a call of that cx's copy (ownCall): the list passes its
+// own, so a closing popup never takes the write with it.
+function setLabels(address, labels, cx = null) {
   if (checking() || !address || !labels.length) return Promise.resolve(false);
-  return hc(["label", address, ...labels]).then((r) => r.code === 0, () => false);
+  const label = () => hc(["label", address, ...labels]);
+  return (cx ? ownCall(cx, label) : label()).then((r) => r.code === 0, () => false);
 }
 
 // Put a name on this computer's own terminal, where every computer's list
 // reads it. Only the owner writes a terminal's labels: another computer's
 // terminal keeps its name in this computer's record only. Until the label
 // comes back, the name given here wins (PENDING_NAMES).
-function labelName(address, name) {
+function labelName(address, name, cx = null) {
   if (machineOf(address)) return;
   const want = typeof name === "string" ? name.trim() : "";
   const have = (terminals().find((k) => k.address === address)?.labels?.[NAME] ?? "").trim();
@@ -59,17 +62,17 @@ function labelName(address, name) {
   if (PENDING_NAMES.get(address) === want) return;
   PENDING_NAMES.set(address, want);
   PENDING_AT.set(address, Date.now());
-  setLabels(address, [`${NAME}=${want}`]).then((ok) => {
+  setLabels(address, [`${NAME}=${want}`], cx).then((ok) => {
     if (!ok && PENDING_NAMES.get(address) === want) { PENDING_NAMES.delete(address); PENDING_AT.delete(address); }
   });
 }
 
-function rememberName(address, name) {
+function rememberName(address, name, cx = null) {
   const cleanName = typeof name === "string" ? name.trim() : "";
   if (!address || !cleanName) return;
   const cur = shared(NAMES) ?? {};
   if (cur[address] !== cleanName) setShared(NAMES, { ...cur, [address]: cleanName });
-  labelName(address, cleanName);
+  labelName(address, cleanName, cx);
 }
 
 // An agent's current shown name: its tab name when alone in a named tab (or a
@@ -112,6 +115,10 @@ const SLEEP = "cswap.sleep";
 // jobs run by this long-lived list.
 const VIEWS = "cswap.views";
 const PLACE = "cswap.place";
+// A name the rename dialog gave, for the list to write as a label: { id,
+// address, name }. The dialog closes at once, and a write it started would
+// close with it.
+const RENAME = "cswap.rename";
 const WAKING = "cswap.waking";
 const MODES = ["side", "center", "full"];
 const MODE_LABELS = { side: "Side peek", center: "Center peek", full: "Full page" };
@@ -247,10 +254,12 @@ function togglePin(address) {
 
 // cswap's commands, run once each from a cswap found by its version (see
 // CswapRunner). One runner for every copy of this mod: it keeps only the
-// found path, never a promise a closing copy could leave pending.
+// found path, never a promise a closing copy could leave pending. With `cx`,
+// each program starts in a call of that cx's copy (ownCall): the list passes
+// its own, so its commands never belong to a popup.
 const runner = new CswapRunner(() => ["cswap", `${home()}/.local/bin/cswap`, `${home()}/.cargo/bin/cswap`], exec);
-async function cswap(args, timeout = 30000) {
-  return runner.run(args, timeout);
+async function cswap(args, timeout = 30000, cx = null) {
+  return runner.run(args, timeout, cx ? (f) => ownCall(cx, f) : undefined);
 }
 
 // The rows at work (switching, restarting, falling asleep), as every window
@@ -541,9 +550,9 @@ export default class Agents extends View {
       .filter((c) => !this.labelsAsked.has(c.key));
     if (!chores.length && !backfill) return;
     for (const c of chores) this.labelsAsked.add(c.key);
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       if (backfill) setShared(NAMES_LABELLED, true);
-      for (const c of chores) await setLabels(c.address, c.labels);
+      for (const c of chores) await setLabels(c.address, c.labels, cx);
     });
   }
 
@@ -724,7 +733,7 @@ export default class Agents extends View {
     const asked = Date.now();
     cx.spawn(async cx => {
       try {
-        const r = await cswap(["herdr", "ls", "--json"]);
+        const r = await cswap(["herdr", "ls", "--json"], 30000, cx);
         if (r.code === 0) {
           const rows = JSON.parse(r.stdout);
           this.lsAsleep = new Map(rows.filter(a => a.asleep).map(a => [a.terminal, a]));
@@ -796,17 +805,17 @@ export default class Agents extends View {
         if (argv.length) {
           // As the + menu starts an agent: in the person's shell, which stays when the agent ends.
           // Read once: the person's shell does not change while herdr runs.
-          this.shell ??= (await exec("sh", ["-c", 'printf %s "$SHELL"'])).stdout.trim();
+          this.shell ??= (await ownCall(cx, () => exec("sh", ["-c", 'printf %s "$SHELL"']))).stdout.trim();
           const shell = this.shell;
           if (/\/(zsh|bash)$/.test(shell)) argv = [shell, "-ic", '"$@"; exec "$0" -i', shell, ...argv];
           else keep = ["--keep"];
         }
-        const r = await hc(["run", "--bg", "--json", "--parent", job.parent, "--cwd", cwd, ...keep, ...(argv.length ? ["--", ...argv] : [])]);
+        const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--parent", job.parent, "--cwd", cwd, ...keep, ...(argv.length ? ["--", ...argv] : [])]));
         if (r.code !== 0) throw new Error(r.stderr || "hc run failed");
         const child = JSON.parse(r.stdout).address;
         run("terminal.peek", { terminal: child });
         const note = `[herdr] The user started a sub-agent under you: ${job.label} in terminal ${child}. It has no task yet. Give it one with hc send ${child} "<task>", read it with hc read ${child}, wait for it with hc wait ${child}.`;
-        const told = await hc(["send", job.parent, note]);
+        const told = await ownCall(cx, () => hc(["send", job.parent, note]));
         if (told.code !== 0) notify({ title: `${job.parent} was not told about ${child}`, body: told.stderr.trim(), level: "warning" });
       } catch (error) {
         notify({ title: `Could not start ${job.label} under ${job.parent}`, body: String(error?.message ?? error), level: "error" });
@@ -940,9 +949,11 @@ export default class Agents extends View {
     const info = props().accounts;
     const to = props().confirmSwitch;
     const cancel = () => closeOverlay(props().overlay);
+    // Close first, then hand the job over, as the account popup does: the
+    // list's work must not start while this dialog still gets calls.
     const go = () => {
-      setShared(SWITCH, { ...to, id: Date.now() });
       closeOverlay(props().overlay);
+      setShared(SWITCH, { ...to, id: Date.now() });
     };
     const kids = working(info);
     const title = to.force
@@ -985,13 +996,13 @@ export default class Agents extends View {
   }
 
   // Move or restart one agent and say how it went.
-  async move(address, job) {
+  async move(address, job, cx) {
     const failed = job.restart ? `${address} was not restarted` : `${address} was not moved`;
     try {
       const what = job.restart ? ["restart", address] : ["switch", address, job.key];
       const args = ["herdr", ...what, "--json", ...(job.fresh ? ["--fresh"] : []), ...(job.force ? ["--force"] : [])];
       // A send waits for a draft someone left in the terminal, so give it time.
-      const r = await cswap(args, SWITCH_MS);
+      const r = await cswap(args, SWITCH_MS, cx);
       if (r.code !== 0) return { ok: false, title: failed, body: complaint(r), level: "error" };
       const done = JSON.parse(r.stdout);
       const on = job.restart ? done.account : done.to;
@@ -1048,7 +1059,7 @@ export default class Agents extends View {
         let moved = 0;
         for (const address of addresses) {
           try {
-            const how = await this.move(address, job);
+            const how = await this.move(address, job, cx);
             if (how.ok) moved += 1;
             // One line each for a single agent or a failure; a group gets one summary.
             if (!many || !how.ok) notify({ title: how.title, body: how.body, level: how.level });
@@ -1087,7 +1098,7 @@ export default class Agents extends View {
         let info = null;
         if (row.what?.kind === "switch") {
           try {
-            const r = await cswap(["herdr", "info", row.address, "--json"], 10000);
+            const r = await cswap(["herdr", "info", row.address, "--json"], 10000, cx);
             if (r.code === 0) info = JSON.parse(r.stdout);
           } catch { info = null; }
         }
@@ -1139,14 +1150,23 @@ export default class Agents extends View {
       props: { rename: address, value: nameOf(address) ?? pane?.name ?? k?.name ?? "" } });
   }
 
+  // Close first, then keep the name and hand its label to the list, which
+  // writes it in a call of its own (takeRename).
   saveName() {
     const address = props().rename;
-    const names = { ...(shared(NAMES) ?? {}) };
     const name = this.text.trim();
+    closeOverlay(props().overlay);
+    const names = { ...(shared(NAMES) ?? {}) };
     if (name) names[address] = name; else delete names[address];
     setShared(NAMES, names);
-    labelName(address, name);
-    closeOverlay(props().overlay);
+    setShared(RENAME, { id: nextId(shared(RENAME)), address, name });
+  }
+
+  // The list's side of a rename: the label every computer's list reads.
+  takeRename(cx) {
+    this.takeJob(RENAME, "lastRenameId", cx, (job, cx) => {
+      if (job?.address) labelName(job.address, job.name ?? "", cx);
+    });
   }
 
   renameDialog(t) {
@@ -1550,7 +1570,7 @@ export default class Agents extends View {
     const oldTab = sp.flatMap((s) => s.tabs).find((tb) => tb.id === oldTabId);
     const oldTabName = oldTab?.named ? oldTab.name?.trim() : null;
     const leavingName = shownNameOf(address, ps, sp, all);
-    if (leavingName) rememberName(address, leavingName);
+    if (leavingName) rememberName(address, leavingName, cx);
     const top = !isSubTerm(address, all);
     run("terminal.park", { terminal: address });
     const parked = await waitUntil(cx, () => !panes().some((p) => p.terminal === address), PLACE_TIMEOUT);
@@ -1558,7 +1578,7 @@ export default class Agents extends View {
       forgetPeek(address);
       this.renameRemainingTab(oldTabId, oldTabName, leavingName);
       if (top) {
-        try { await hc(["keep", address]); } catch { /* best effort */ }
+        try { await ownCall(cx, () => hc(["keep", address])); } catch { /* best effort */ }
       }
     }
     return parked;
@@ -1639,10 +1659,10 @@ export default class Agents extends View {
 
     // Remember both names before the tab becomes a split.
     const movingName = shownNameOf(address, ps, sp, all);
-    if (movingName) rememberName(address, movingName);
+    if (movingName) rememberName(address, movingName, cx);
     if (liveHost.terminal) {
       const hostName = shownNameOf(liveHost.terminal, ps, sp, all);
-      if (hostName) rememberName(liveHost.terminal, hostName);
+      if (hostName) rememberName(liveHost.terminal, hostName, cx);
     }
 
     // Show the parent's space and tab if not currently visible.
@@ -1750,7 +1770,7 @@ export default class Agents extends View {
       const prevTab = activeSpace?.tabs.find((tb) => tb.active)?.id ?? null;
       const rememberedTabName = tab.named && tab.name?.trim() && tab.name.trim() !== own.program?.name ? tab.name.trim() : null;
       const finalName = rememberedTabName || shownNameOf(own.terminal, ps, sp, all);
-      if (finalName) rememberName(own.terminal, finalName);
+      if (finalName) rememberName(own.terminal, finalName, cx);
       if ((shared(VIEWS)?.arranged ?? []).some((e) => e.placed === own.terminal)) {
         saveViews((v) => { v.arranged = v.arranged.filter((e) => e.placed !== own.terminal); });
       }
@@ -1764,7 +1784,7 @@ export default class Agents extends View {
       }
       const liveTargetSp = spaces().find((s) => s.id === targetSp.id);
       if (!liveTargetSp) {
-        if (wasTop) { try { await hc(["keep", own.terminal]); } catch {} }
+        if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal])); } catch {} }
         notify({ title: `${own.terminal} was not moved`, body: `${targetSp.name} is gone. The agent is still running.`, level: "warning" });
         return;
       }
@@ -1772,7 +1792,7 @@ export default class Agents extends View {
         run("space.select", { id: targetSp.id });
         const selected = await waitUntil(cx, () => Boolean(spaces().find((s) => s.id === targetSp.id)?.active), PLACE_TIMEOUT);
         if (!selected) {
-          if (wasTop) { try { await hc(["keep", own.terminal]); } catch {} }
+          if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal])); } catch {} }
           notify({ title: `${own.terminal} was not moved`, body: `Could not switch to ${targetSp.name}. The agent is still running.`, level: "warning" });
           return;
         }
@@ -1780,7 +1800,7 @@ export default class Agents extends View {
       run("terminal.keep", { terminal: own.terminal, place: "tab" });
       const kept = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === own.terminal)), PLACE_TIMEOUT);
       if (!kept) {
-        if (wasTop) { try { await hc(["keep", own.terminal]); } catch {} }
+        if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal])); } catch {} }
         notify({ title: `${own.terminal} was not moved`, body: `herdr did not create a tab in ${targetSp.name} in time. The agent is still running.`, level: "warning" });
         return;
       }
@@ -1814,7 +1834,7 @@ export default class Agents extends View {
       const sp = spaces();
       const all = terminals();
       const name = shownNameOf(job.terminal, ps, sp, all);
-      if (name) rememberName(job.terminal, name);
+      if (name) rememberName(job.terminal, name, cx);
       if ((shared(VIEWS)?.arranged ?? []).some((e) => e.placed === job.terminal)) {
         saveViews((v) => { v.arranged = v.arranged.filter((e) => e.placed !== job.terminal); });
       }
@@ -1866,10 +1886,10 @@ export default class Agents extends View {
     }
     // Remember both terminals' current names before either tab changes shape.
     const movingName = shownNameOf(job.terminal, ps, sp, all);
-    if (movingName) rememberName(job.terminal, movingName);
+    if (movingName) rememberName(job.terminal, movingName, cx);
     if (target.terminal) {
       const targetName = shownNameOf(target.terminal, ps, sp, all);
-      if (targetName) rememberName(target.terminal, targetName);
+      if (targetName) rememberName(target.terminal, targetName, cx);
     }
     // Unzoom whichever pane in the target tab is zoomed before placing beside it.
     const zoomed = ps.find((p) => p.tab === target.tab && p.zoomed);
@@ -1892,7 +1912,7 @@ export default class Agents extends View {
     }
     const liveTarget = panes().find((p) => p.pane === job.target);
     if (!liveTarget) {
-      if (own && wasTop) { try { await hc(["keep", job.terminal]); } catch {} }
+      if (own && wasTop) { try { await ownCall(cx, () => hc(["keep", job.terminal])); } catch {} }
       notify({ title: `${job.terminal} was not placed`, body: "The pane it was dropped on is gone.", level: "warning" });
       return;
     }
@@ -1902,7 +1922,7 @@ export default class Agents extends View {
     run("terminal.keep", { terminal: job.terminal, place: job.zone === "top" || job.zone === "bottom" ? "down" : "right" });
     const placed = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === job.terminal && p.tab === liveTarget.tab)), PLACE_TIMEOUT);
     if (!placed) {
-      if (own && wasTop) { try { await hc(["keep", job.terminal]); } catch {} }
+      if (own && wasTop) { try { await ownCall(cx, () => hc(["keep", job.terminal])); } catch {} }
       notify({ title: `${job.terminal} was not placed`, body: "herdr did not finish in time. Try the drag again.", level: "warning" });
       return;
     }
@@ -1990,7 +2010,7 @@ export default class Agents extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const r = await cswap(["herdr", "sleep", address, "--json"], SLEEP_MS);
+        const r = await cswap(["herdr", "sleep", address, "--json"], SLEEP_MS, cx);
         if (r.code !== 0) notify({ title: `${address} stays awake`, body: complaint(r), level: "warning" });
         else {
           const done = JSON.parse(r.stdout);
@@ -2025,8 +2045,8 @@ export default class Agents extends View {
   // label clears. On another computer, whose cswap can't be asked, the list
   // presses the key itself through herdr.
   // Why a wake key must not go to another computer's terminal now, or null.
-  async remoteWakeRefusal(address) {
-    const got = await hc(["get", address, "--json"]);
+  async remoteWakeRefusal(address, cx) {
+    const got = await ownCall(cx, () => hc(["get", address, "--json"]));
     if (got.code !== 0) return (got.stderr || got.stdout).trim() || "hc get failed";
     try {
       return remoteWakeRefusal(JSON.parse(got.stdout));
@@ -2057,8 +2077,8 @@ export default class Agents extends View {
         const remote = Boolean(machineOf(address));
         // Another computer's sleeper wakes on its key, pressed only once its
         // label and the program in front agree that cswap's sleeper is there.
-        const why = remote ? await this.remoteWakeRefusal(address) : null;
-        const r = why ? null : remote ? await hc(["keys", address, WAKE_KEY]) : await cswap(["herdr", "wake", address, "--json"], 60000);
+        const why = remote ? await this.remoteWakeRefusal(address, cx) : null;
+        const r = why ? null : remote ? await ownCall(cx, () => hc(["keys", address, WAKE_KEY])) : await cswap(["herdr", "wake", address, "--json"], 60000, cx);
         if (why) {
           failed = true;
           notify({ title: `${address} was not woken`, body: `No key was pressed: ${why}.`, level: "warning" });
@@ -2162,7 +2182,7 @@ export default class Agents extends View {
     this.closedBusy = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await cswap(["herdr", "closed", "--json"], 60000);
+        const r = await cswap(["herdr", "closed", "--json"], 60000, cx);
         if (r.code === 0 && r.stdout.trim()) this.setClosed(JSON.parse(r.stdout).closed ?? []);
       } catch {}
       this.closedBusy = false;
@@ -2185,9 +2205,9 @@ export default class Agents extends View {
   // ends before the next timed save.
   saveSoon(cx) {
     if (this.saveTimer) return;
-    this.saveTimer = cx.timer.after(5000, () => {
+    this.saveTimer = cx.timer.after(5000, (cx) => {
       this.saveTimer = null;
-      cx.spawn(async () => { try { await cswap(["herdr", "save", "--changed", "--json"], 60000); } catch {} });
+      cx.spawn(async (cx) => { try { await cswap(["herdr", "save", "--changed", "--json"], 60000, cx); } catch {} });
     });
   }
 
@@ -2260,12 +2280,12 @@ export default class Agents extends View {
     cx.spawn(async (cx) => {
       let placing = false;
       try {
-        const r = await cswap(["herdr", "reopen", root.key, "--json"], 120000);
+        const r = await cswap(["herdr", "reopen", root.key, "--json"], 120000, cx);
         const out = r.stdout.trim() ? JSON.parse(r.stdout) : null;
         if (!out?.ok || !out.address) {
           notify({ title: `${name ?? root.terminal} did not reopen`, body: out?.terminals?.[0]?.why ?? complaint(r), level: "error" });
         } else {
-          if (name) rememberName(out.address, name);
+          if (name) rememberName(out.address, name, cx);
           // Its row gives way to the agent's own at once, not at the next read.
           const back = new Set((out.terminals ?? []).filter((x) => x.now).map((x) => x.key));
           this.setClosed((this.closed ?? []).filter((k) => !back.has(k.key)));
@@ -2299,7 +2319,7 @@ export default class Agents extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await cswap(["herdr", "closed", "--forget", c.key, "--json"]);
+        const r = await cswap(["herdr", "closed", "--forget", c.key, "--json"], 30000, cx);
         if (r.code !== 0) notify({ title: `${c.name ?? c.terminal} was not forgotten`, body: complaint(r), level: "error" });
       } catch (error) {
         notify({ title: `${c.name ?? c.terminal} was not forgotten`, body: String(error?.message ?? error), level: "error" });
@@ -2957,6 +2977,7 @@ export default class Agents extends View {
     this.takeSleep(cx);
     this.takeSpawn(cx);
     this.takePlace(cx);
+    this.takeRename(cx);
     this.startTick(cx);
     const clearId = shared(CLEAR);
     if (clearId && clearId !== this.lastClearId) {
@@ -3031,17 +3052,17 @@ export default class Agents extends View {
     }
     if ((nameSet.length || nameDrop.length) && !this.syncingNames) {
       this.syncingNames = true;
-      cx.spawn(() => {
+      cx.spawn((cx) => {
         try {
           const curNames = { ...(shared(NAMES) ?? {}) };
           let changed = false;
           for (const [addr, val] of nameSet) {
             if (curNames[addr] !== val) { curNames[addr] = val; changed = true; }
-            labelName(addr, val);
+            labelName(addr, val, cx);
           }
           for (const addr of nameDrop) {
             if (addr in curNames) { delete curNames[addr]; changed = true; }
-            labelName(addr, "");
+            labelName(addr, "", cx);
           }
           if (changed) setShared(NAMES, curNames);
         } finally {
