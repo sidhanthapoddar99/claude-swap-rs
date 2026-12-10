@@ -1128,9 +1128,11 @@ fn a_corrupt_agy_account_does_not_prevent_other_launches_or_listing() {
 /// clears it. `hc/argv-<pid>` is the command line herdr shows for the
 /// program in front, as a JSON array. With `hc/guard`, the screen once the
 /// launch is sent is `hc/screen-<guard>.json`: Claude's account question with
-/// the cursor on option 0, 1 or 2, `clear` once Enter chose the copy,
-/// `exited` once Enter chose anything else; Down and Enter move it as Claude
-/// would. Before the launch the screen is a shell prompt.
+/// the cursor on option 0, 1 or 2; its confirmation of the copy (`c0` on
+/// Continue, `c1` on Go Back) once Enter chose the copy; `clear` once Enter
+/// chose Continue; `exited` once Enter chose Exit or Change login. Down, Up
+/// and Enter move it as Claude would, and herdr counts the terminal blocked
+/// while a dialog shows. Before the launch the screen is a shell prompt.
 const FAKE_HC: &str = r#"#!/bin/sh
 dir="$HOME/hc"
 old=$(cat "$dir/pid")
@@ -1166,7 +1168,11 @@ case "$1" in
     if [ -f "$dir/keep" ]; then keep=true; else keep=false; fi
     if [ "$front" = 1 ]; then name=zsh; else name=claude; fi
     printf '{"address":"t7","state":"live","keep":%s,"argv":["%s"],' "$keep" "$argv"
-    printf '"status":{"state":"%s"},' "$(cat "$dir/status")"
+    status=$(cat "$dir/status")
+    if [ -f "$dir/guard" ] && [ -f "$dir/sent" ]; then
+      case "$(cat "$dir/guard")" in 0|1|2|c0|c1) status=blocked ;; esac
+    fi
+    printf '"status":{"state":"%s"},' "$status"
     printf '"labels":{"where":"Engineering / CLI"},'
     if [ -f "$dir/argv-$front" ]; then fargv=$(cat "$dir/argv-$front"); else fargv='[]'; fi
     printf '"foreground":{"pid":%s,"name":"%s","argv":%s}}\n' "$front" "$name" "$fargv"
@@ -1202,8 +1208,15 @@ case "$1" in
       for k in "$@"; do
         s=$(cat "$dir/guard")
         case "$k" in
-          down) case "$s" in 0) echo 1 > "$dir/guard" ;; 1) echo 2 > "$dir/guard" ;; esac ;;
-          enter) if [ "$s" = 2 ]; then echo clear > "$dir/guard"; else echo exited > "$dir/guard"; fi ;;
+          down) case "$s" in 0) echo 1 > "$dir/guard" ;; 1) echo 2 > "$dir/guard" ;; c0) echo c1 > "$dir/guard" ;; esac ;;
+          up) case "$s" in 1) echo 0 > "$dir/guard" ;; 2) echo 1 > "$dir/guard" ;; c1) echo c0 > "$dir/guard" ;; esac ;;
+          enter)
+            case "$s" in
+              2) echo c1 > "$dir/guard" ;;
+              c0) echo clear > "$dir/guard" ;;
+              c1) echo 2 > "$dir/guard" ;;
+              *) echo exited > "$dir/guard" ;;
+            esac ;;
         esac
       done
     fi
@@ -1567,10 +1580,25 @@ fn guard_screen(at: usize, odd: bool) -> String {
     serde_json::json!({ "complete": true, "how": "screen", "text": text }).to_string()
 }
 
+/// Claude's confirmation of a copy to work@example.com, with the cursor on
+/// option `at` (0 Continue, 1 Go Back).
+fn guard_confirm(at: usize) -> String {
+    let mut text = String::from(
+        "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n  Copy this session to work@example.com?\n\n  Continuing this conversation in a new account shares its history, including the files that Claude read, with that account.\n\n",
+    );
+    for (i, words) in ["Continue", "Go Back"].iter().enumerate() {
+        let cursor = if i == at { "❯" } else { " " };
+        text.push_str(&format!("  {cursor} {words}\n"));
+    }
+    text.push_str("\n\n  enter to confirm · esc to cancel");
+    serde_json::json!({ "complete": true, "how": "screen", "text": text }).to_string()
+}
+
 /// Claude Code 2.1.341 asks which account keeps a conversation another
 /// account started, and its default is Exit. A switch means "go on here", so
-/// cswap moves to the copy and presses Enter there, and only there; a dialog
-/// worded otherwise is left to a person, and the switch says so.
+/// cswap moves to the copy and presses Enter there, and only there; then it
+/// confirms the copy with Continue (Claude's default there is Go Back). A
+/// dialog worded otherwise is left to a person, and the switch says so.
 #[test]
 fn a_switch_answers_claudes_account_question_with_the_copy() {
     for odd in [false, true] {
@@ -1591,6 +1619,9 @@ fn a_switch_answers_claudes_account_question_with_the_copy() {
             serde_json::json!({ "complete": true, "how": "screen", "text": prompt }).to_string();
         fs::write(h.join("hc/screen-clear.json"), &plain).unwrap();
         fs::write(h.join("hc/screen-exited.json"), "{\"text\":\"$ \"}").unwrap();
+        for at in 0..2 {
+            fs::write(h.join(format!("hc/screen-c{at}.json")), guard_confirm(at)).unwrap();
+        }
         fs::write(h.join("hc/guard"), "0").unwrap();
 
         let done: Value =
@@ -1618,6 +1649,8 @@ fn a_switch_answers_claudes_account_question_with_the_copy() {
                     "keys t7 ctrl+c",
                     "keys t7 ctrl+c",
                     "keys t7 down down",
+                    "keys t7 enter",
+                    "keys t7 up",
                     "keys t7 enter"
                 ]
             );

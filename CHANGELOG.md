@@ -3,6 +3,61 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## Unreleased
+
+### Claude Code's account question: no early "done"
+
+- cswap counts Claude as past its start (not asked, or the copy done) only
+  from its live prompt:
+  - the input box at the bottom of the screen, with only Claude's own
+    indented lines below it;
+  - no dialog anywhere on the screen;
+  - herdr not showing the terminal as blocked or in error;
+  - all of that for a steady second, read after cswap's last key.
+- Before, an old prompt box left higher on the screen (by the Claude that
+  was stopped, or above the question) could pass for Claude at its prompt.
+  cswap then reported a resume or a copy while Claude still asked.
+- Enter on the confirmation goes only while it still names the account the
+  copy named.
+
+### herdr: label writes and footer work run in their own calls
+
+- Names given in the rename dialog reach the terminal's label. The dialog
+  closes first, and the agents list writes the label. Before, the write
+  started in the dialog and was dropped when it closed.
+- The agents list writes every label (names it keeps, sleepers' labels)
+  in a call of its own.
+- The sidebar footer (save, auto-sleep, restore asleep, the PATH check,
+  opening the dashboard) runs its cswap commands in its own calls. Each
+  one frees its "busy" state at a deadline, so a lost answer can't block
+  it for the rest of the session.
+
+## 1.12.4
+
+### herdr: a switch confirmed in its dialog runs
+
+- A switch or a restart confirmed in the "Switch anyway" dialog (sub-agents
+  at work, or a new conversation) now runs. Before, the switch could start
+  as part of the closing dialog, so herdr dropped its answer and the row
+  sat on "switching…" until its deadline.
+- The agents list starts each of its commands (switch, restart, sleep,
+  wake, start an agent, place a pane, reopen, forget, save) in a call of
+  its own, so a popup that closes never takes one with it.
+
+### Claude Code's confirmation of the copy
+
+- After cswap chooses "Copy to … and continue", Claude asks to confirm
+  the copy ("Copy this session to …?"). Its default is Go Back. cswap now
+  chooses Continue when the confirmation names the same account as the
+  copy, and presses Enter only once the cursor is on Continue.
+- A copy counts only once Claude waits at its prompt, still on the new
+  account, and herdr no longer shows the terminal as blocked. Before, the
+  question going away was enough, so cswap reported a copy while Claude
+  still waited on the confirmation.
+- If anything else follows the copy, cswap presses nothing more. The
+  switch reports `started: false` with a note to answer it in the
+  terminal.
+
 ## 1.12.3
 
 ### herdr: switches always settle

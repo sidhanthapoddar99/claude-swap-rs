@@ -310,10 +310,12 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
             .is_some_and(|pid| live.get(&key).is_some_and(|pids| pids.contains(&pid))))
     })?;
     let here = || herdr::runs_on(c, &address, &key);
+    let waits = || herdr::blocked(&address);
     let w = herdr_guard::Watch {
         t: &address,
         before,
         here: &here,
+        blocked: &waits,
     };
     let g = herdr_guard::after_launch(&w, started, held.session.is_some(), claude);
     Ok(Woke {

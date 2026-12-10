@@ -1,6 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, terminals, agents, panes, spaces, focused, checking, hc, exec, home, openOverlay, closeOverlay, notify, nextCommand } from "herdr";
+import { ownCall, Busy } from "./runs.js";
 
 // The sidebar's chrome with two more rows in the footer: cswap, which opens
 // the cswap dashboard in a terminal over the window, and Spaces, which asks
@@ -16,13 +17,23 @@ const ASLEEP = "cswap.asleep";
 // States in which an agent or sub-agent is busy and stays awake.
 const TURN = new Set(["working", "blocked", "error"]);
 
-// cswap by name, then where its installers put it: the app's PATH may lack them.
-async function cswapPath() {
+// cswap by name, then where its installers put it: the app's PATH may lack
+// them. `start(f)` starts each lookup (see starter).
+async function cswapPath(start) {
   for (const bin of ["cswap", `${home()}/.local/bin/cswap`, `${home()}/.cargo/bin/cswap`]) {
-    try { if ((await exec(bin, ["--version"])).code === 0) return bin; } catch { /* try the next */ }
+    try { if ((await start(() => exec(bin, ["--version"]))).code === 0) return bin; } catch { /* try the next */ }
   }
   return null;
 }
+
+// How a program starts: in a call of cx's copy (ownCall) when there is a
+// cx, here and now otherwise.
+const starter = (cx) => (cx ? (f) => ownCall(cx, f) : (f) => f());
+
+// Room for finding cswap (three places, 10 s each) and for an answer that
+// is late rather than lost, on top of a command's own timeout.
+const PROBE_MS = 30000;
+const MARGIN_MS = 15000;
 
 // How long ago, in a few letters: "now", "4 min", "3 h", "2 d".
 function ago(seconds) {
@@ -94,56 +105,67 @@ export default class WorkspaceChrome extends View {
       this.checkPath(cx);
     });
   }
-  async cswap(args, timeout = 30000) {
-    this.bin ??= await cswapPath();
+  // A cswap command. The footer passes its own cx, so its commands never
+  // belong to the restore dialog's calls.
+  async cswap(args, timeout = 30000, cx = null) {
+    const start = starter(cx);
+    this.bin ??= await cswapPath(start);
     if (!this.bin) throw new Error("cswap is not installed");
-    return exec(this.bin, args, { timeout });
+    return start(() => exec(this.bin, args, { timeout }));
+  }
+  // The footer's work in flight: the PATH check, a save, auto-sleep, the
+  // dashboard opening.
+  busy() {
+    return (this.runs ??= new Busy());
   }
   // herdr keeps the PATH it started with. Without cswap's shims on it, an
   // agent started by its bare name runs on its own login. cswap puts that
   // right when its setting allows: it restarts herdr's core, and the programs
   // keep running. Each outcome is said once.
   checkPath(cx) {
-    if (this.pathBusy) return;
-    this.pathBusy = true;
-    cx.spawn(async () => {
-      let said = null;
-      try {
-        const r = await this.cswap(["herdr", "path", "--auto", "--json"], 60000);
-        if (!r.stdout.trim()) throw new Error(r.stderr.trim() || "cswap did not answer");
-        const p = JSON.parse(r.stdout);
-        if (p.state === "skips") {
-          said = {
-            title: `herdr skips cswap for ${p.skips.map(s => s.bin).join(", ")}`,
-            body: p.gave_up
-              ? "An agent herdr starts runs on its own login. cswap restarted herdr's core and that did not help, so it does not try again by itself. Run: cswap herdr path --fix"
-              : "An agent herdr starts runs on its own login. Fix it in cswap, under Integrations, or run: cswap herdr path --fix. cswap does it by itself with \"herdr keeps to cswap\" on in its settings.",
-            level: "error",
-          };
-        } else if (p.fixed) {
-          said = {
-            title: "herdr starts agents through cswap again",
-            body: "herdr's core had started without cswap's shims on its PATH, so cswap restarted it. Running agents kept running.",
-            level: "success",
-          };
-        }
-      } catch (e) {
-        said = { title: "cswap could not check how herdr starts agents", body: String(e?.message ?? e), level: "error" };
-      }
-      const key = said && said.title + said.body;
-      if (said && key !== this.pathSaid) notify(said);
-      // A fix is news every time; a complaint is not, until it has gone away.
-      this.pathSaid = said?.level === "error" ? key : null;
-      this.pathBusy = false;
+    const run = this.busy().start("path", PROBE_MS + 60000 + MARGIN_MS);
+    if (!run) return;
+    cx.spawn(async (cx) => {
+      try { await this.pathCheck(cx); } finally { this.busy().end("path", run); }
     });
+  }
+  // Ask cswap whether herdr starts agents through it, and say so once.
+  async pathCheck(cx) {
+    let said = null;
+    try {
+      const r = await this.cswap(["herdr", "path", "--auto", "--json"], 60000, cx);
+      if (!r.stdout.trim()) throw new Error(r.stderr.trim() || "cswap did not answer");
+      const p = JSON.parse(r.stdout);
+      if (p.state === "skips") {
+        said = {
+          title: `herdr skips cswap for ${p.skips.map(s => s.bin).join(", ")}`,
+          body: p.gave_up
+            ? "An agent herdr starts runs on its own login. cswap restarted herdr's core and that did not help, so it does not try again by itself. Run: cswap herdr path --fix"
+            : "An agent herdr starts runs on its own login. Fix it in cswap, under Integrations, or run: cswap herdr path --fix. cswap does it by itself with \"herdr keeps to cswap\" on in its settings.",
+          level: "error",
+        };
+      } else if (p.fixed) {
+        said = {
+          title: "herdr starts agents through cswap again",
+          body: "herdr's core had started without cswap's shims on its PATH, so cswap restarted it. Running agents kept running.",
+          level: "success",
+        };
+      }
+    } catch (e) {
+      said = { title: "cswap could not check how herdr starts agents", body: String(e?.message ?? e), level: "error" };
+    }
+    const key = said && said.title + said.body;
+    if (said && key !== this.pathSaid) notify(said);
+    // A fix is news every time; a complaint is not, until it has gone away.
+    this.pathSaid = said?.level === "error" ? key : null;
   }
   // Ask cswap to save: when one is due, or now when the button asks.
   checkSave(cx, byHand) {
-    if (this.saving) return;
-    this.saving = true;
+    const run = this.busy().start("save", PROBE_MS + 30000 + MARGIN_MS);
+    if (!run) return;
     cx.spawn(async cx => {
       try {
-        const r = await this.cswap(["herdr", "save", ...(byHand ? [] : ["--auto"]), "--json"]);
+        const r = await this.cswap(["herdr", "save", ...(byHand ? [] : ["--auto"]), "--json"], 30000, cx);
         if (r.code !== 0) throw new Error(r.stderr || "cswap could not save");
         this.saved = JSON.parse(r.stdout);
         this.saveError = null;
@@ -152,8 +174,9 @@ export default class WorkspaceChrome extends View {
       } catch (error) {
         this.saveError = String(error?.message ?? error).trim().split("\n")[0];
         if (byHand) notify({ title: "Not saved", body: this.saveError, level: "error" });
+      } finally {
+        this.busy().end("save", run);
       }
-      this.saving = false;
       cx.notify();
     });
   }
@@ -179,7 +202,7 @@ export default class WorkspaceChrome extends View {
     localStorage.setItem("restoredAsleep", key);
     cx.spawn(async cx => {
       try {
-        const r = await this.cswap(["herdr", "restore", "--asleep", "--json"], 600000);
+        const r = await this.cswap(["herdr", "restore", "--asleep", "--json"], 600000, cx);
         if (!r.stdout.trim()) throw new Error(r.stderr.trim() || "cswap did not answer");
         const done = JSON.parse(r.stdout).terminals ?? [];
         const back = done.filter(row => row.did === "run" || (row.did === "typed" && row.started)).length;
@@ -202,25 +225,29 @@ export default class WorkspaceChrome extends View {
   // helpers at work, an unknown conversation); a refusal is skipped quietly
   // and not tried again until that agent's state changes.
   autoSleep(cx, minutes) {
-    if (this.autoSleeping) return;
+    if (this.busy().has("sleep")) return;
     const due = this.sleepy(minutes);
     if (!due.length) return;
-    this.autoSleeping = true;
+    const run = this.busy().start("sleep", PROBE_MS + due.length * 60000 + MARGIN_MS);
+    if (!run) return;
     cx.spawn(async cx => {
-      for (const address of due) {
-        if (!this.sleepy(minutes).includes(address)) continue;
-        const stamp = this.idleSince(address);
-        try {
-          const r = await this.cswap(["herdr", "sleep", address, "--json"], 60000);
-          if (r.code !== 0) { this.refused.set(address, stamp); continue; }
-          const done = JSON.parse(r.stdout);
-          if (!done.asleep) notify({ title: `${address} stopped, but did not fall asleep`, body: `Start it by hand: ${done.manual}`, level: "warning" });
-        } catch {
-          // cswap did not start: nothing else will either.
-          break;
+      try {
+        for (const address of due) {
+          if (!this.sleepy(minutes).includes(address)) continue;
+          const stamp = this.idleSince(address);
+          try {
+            const r = await this.cswap(["herdr", "sleep", address, "--json"], 60000, cx);
+            if (r.code !== 0) { this.refused.set(address, stamp); continue; }
+            const done = JSON.parse(r.stdout);
+            if (!done.asleep) notify({ title: `${address} stopped, but did not fall asleep`, body: `Start it by hand: ${done.manual}`, level: "warning" });
+          } catch {
+            // cswap did not start: nothing else will either.
+            break;
+          }
         }
+      } finally {
+        this.busy().end("sleep", run);
       }
-      this.autoSleeping = false;
       cx.notify();
     });
   }
@@ -322,7 +349,7 @@ export default class WorkspaceChrome extends View {
     return h_flex().id("cswap-saved").h(32).flex_none().px(16).gap(6).items_center().text_size(11.5)
       .child(div().id("cswap-saved-text").flex_1().min_w(0).truncate().text_color(pending ? t.accent : t.dim)
         .when(Boolean(note), el => el.tooltip(note)).child(text))
-      .child(button("cswap-save-now", this.saving ? "\u2026" : "Save", (_e, cx) => this.checkSave(cx, true)))
+      .child(button("cswap-save-now", this.busy().has("save") ? "\u2026" : "Save", (_e, cx) => this.checkSave(cx, true)))
       .child(button("cswap-restore", "Restore", () => this.openRestore()));
   }
   // ----------------------------------------------------- the restore dialog
@@ -459,17 +486,17 @@ export default class WorkspaceChrome extends View {
   // with a close button over the terminal. One at a time: a dashboard that is
   // still running is shown again instead of starting a second.
   openDashboard(cx) {
-    if (this.opening) return;
-    this.opening = true;
+    const run = this.busy().start("dashboard", PROBE_MS + 30000 + MARGIN_MS);
+    if (!run) return;
     cx.spawn(async cx => {
       try {
         let terminal = terminals().find(t => t.name === DASHBOARD && t.state === "live")?.address;
         if (!terminal) {
           // Found once, as the save and PATH checks find it.
-          this.bin ??= await cswapPath();
+          this.bin ??= await cswapPath(starter(cx));
           const bin = this.bin;
           if (!bin) throw new Error("cswap is not installed");
-          const r = await hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", DASHBOARD, "--cwd", home(), "--", bin, "dashboard", "usage"]);
+          const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", DASHBOARD, "--cwd", home(), "--", bin, "dashboard", "usage"]));
           if (r.code !== 0) throw new Error(r.stderr || "could not start cswap");
           terminal = JSON.parse(r.stdout).address;
         }
@@ -482,8 +509,9 @@ export default class WorkspaceChrome extends View {
         });
       } catch (error) {
         notify({ title: "Could not open cswap", body: String(error?.message ?? error), level: "error" });
+      } finally {
+        this.busy().end("dashboard", run);
       }
-      this.opening = false;
       cx.notify();
     });
   }
