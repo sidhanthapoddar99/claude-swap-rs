@@ -16,8 +16,7 @@ import {
   ASLEEP, AGENT, NAME, PINS, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP, HEAD_GAP,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName,
   inheritedPins, prunedPins, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
-  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors,
-} from "./decide.js";
+  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
 const SPAWN = "cswap.spawn";
@@ -246,17 +245,23 @@ function togglePin(address) {
   setShared(PINS, next);
 }
 
-// cswap by name, then where its installers put it: the app's PATH may lack them.
-// The one that started last time is tried first, so a missing name costs one failed start, once.
-let cswapBin = null;
+// cswap's commands, run once each from a cswap found by its version (see
+// CswapRunner). One runner for every copy of this mod: it keeps only the
+// found path, never a promise a closing copy could leave pending.
+const runner = new CswapRunner(() => ["cswap", `${home()}/.local/bin/cswap`, `${home()}/.cargo/bin/cswap`], exec);
 async function cswap(args, timeout = 30000) {
-  let failed;
-  const bins = ["cswap", `${home()}/.local/bin/cswap`, `${home()}/.cargo/bin/cswap`];
-  for (const bin of cswapBin ? [cswapBin, ...bins.filter(b => b !== cswapBin)] : bins) {
-    try { const r = await exec(bin, args, { timeout }); cswapBin = bin; return r; } catch (e) { failed = e; }
-  }
-  throw failed;
+  return runner.run(args, timeout);
 }
+
+// The rows at work (switching, restarting, falling asleep), as every window
+// sees them.
+const busyRows = () => {
+  const rows = shared(BUSY);
+  return rows && typeof rows === "object" ? rows : {};
+};
+const busyWord = (address) => busyRows()[address]?.word ?? null;
+// How long a row may wait for cswap to be found before its command starts.
+const probeRoom = () => (runner.known() ? 0 : PROBE_MS);
 
 // cswap's own words for a failure, without its name in front.
 const complaint = (r) => (r.stderr || r.stdout || "cswap failed").replace(/^cswap:\s*/, "").trim();
@@ -381,9 +386,6 @@ export default class Agents extends View {
     try { this.legacyPins = JSON.parse(localStorage.getItem("pins") ?? "[]"); } catch { this.legacyPins = []; }
     // Label writes asked for once this session, so a failing one is not retried on every render.
     this.labelsAsked = new Set();
-    // Agents on their way to another account or being restarted, each with
-    // the word its row shows meanwhile.
-    this.switching = new Map();
     // Agents picked with Ctrl+click, for one action on all of them.
     this.selected = new Set();
     // The accounts view: each agent's account in place of its time and status.
@@ -762,13 +764,21 @@ export default class Agents extends View {
 
   // Take a shared job once (by id) in render, clearing it and running the
   // work inside cx.spawn so render itself never calls setShared, run or exec.
-  takeJob(key, seenProp, cx, handler) {
+  // A job that changes things (`once`, the default) runs only in the copy
+  // that clears it: two copies of the list (two windows) would otherwise
+  // both switch the same agent. If that copy closes before its task starts,
+  // the job is still there and another copy takes it. A job every window
+  // should follow (scrolling to a space) runs in each. A job left more than
+  // 10 s is dropped, and `stale` says so.
+  takeJob(key, seenProp, cx, handler, { stale = null, once = true } = {}) {
     const job = shared(key);
     if (!job?.id || job.id === this[seenProp]) return;
     this[seenProp] = job.id;
     cx.spawn(async (cx) => {
-      if (shared(key)?.id === job.id) setShared(key, null);
-      if (Date.now() - job.id > 10000) return;
+      const mine = shared(key)?.id === job.id;
+      if (mine) setShared(key, null);
+      else if (once) return;
+      if (Date.now() - job.id > 10000) { if (mine) stale?.(job); return; }
       await handler(job, cx);
     });
   }
@@ -981,13 +991,14 @@ export default class Agents extends View {
       const what = job.restart ? ["restart", address] : ["switch", address, job.key];
       const args = ["herdr", ...what, "--json", ...(job.fresh ? ["--fresh"] : []), ...(job.force ? ["--force"] : [])];
       // A send waits for a draft someone left in the terminal, so give it time.
-      const r = await cswap(args, 120000);
+      const r = await cswap(args, SWITCH_MS);
       if (r.code !== 0) return { ok: false, title: failed, body: complaint(r), level: "error" };
       const done = JSON.parse(r.stdout);
       const on = job.restart ? done.account : done.to;
-      const talk = done.resumed ? "Same conversation." : "New conversation.";
+      // Claude's account guard: it copies the conversation to the account it runs on.
+      const talk = done.copied ? "Same conversation, which Claude copied to this account." : done.resumed ? "Same conversation." : "New conversation.";
       if (done.started) return { ok: true, title: job.restart ? `${address} restarted on ${on}` : `${address} is on ${on}`, body: talk, level: "success" };
-      return { ok: false, title: `${address}: started on ${on}?`, body: "The launch was typed, but the agent is not seen running yet. Look at the terminal.", level: "warning" };
+      return { ok: false, title: `${address}: started on ${on}?`, body: done.note ? `${done.note}.` : "The launch was typed, but the agent is not seen running yet. Look at the terminal.", level: "warning" };
     } catch (error) {
       return { ok: false, title: failed, body: String(error), level: "error" };
     }
@@ -995,30 +1006,110 @@ export default class Agents extends View {
 
   // The list's side of a switch or a restart: run cswap and say how it went.
   // A selection goes one agent after the other, so no two are stopped at the
-  // same time.
+  // same time. Every row settles: when its run ends, however it ends, or at
+  // its deadline if no answer ever comes (settleLate).
   takeSwitch(cx) {
     this.takeJob(SWITCH, "lastSwitchId", cx, async (job, cx) => {
       if (!job?.addresses?.length) return;
-      const many = job.addresses.length > 1;
+      // An agent at work already is not switched again until it is done.
+      const before = busyRows();
+      const busy = job.addresses.filter((a) => before[a]);
+      if (busy.length) {
+        notify({
+          title: busy.length === 1 ? `${busy[0]} is busy` : `${busy.length} agents are busy`,
+          body: `${busy.map((a) => `${a} is ${before[a].word.replace(/\u2026$/, "")}`).join(", ")}. Try again once that is done.`,
+          level: "warning",
+        });
+      }
+      const addresses = job.addresses.filter((a) => !before[a]);
+      if (!addresses.length) return;
+      const many = addresses.length > 1;
       if (many) this.selected.clear();
-      for (const address of job.addresses) this.switching.set(address, job.restart ? "restarting\u2026" : "switching\u2026");
+      const word = job.restart ? "restarting\u2026" : "switching\u2026";
+      const what = job.restart ? { kind: "restart" } : { kind: "switch", key: job.key, name: job.name };
+      // One after the other: each row's deadline allows for the ones before it.
+      const now = Date.now();
+      const runs = new Map(addresses.map((a) => [a, newRun(now)]));
+      let rows = before;
+      addresses.forEach((a, i) => {
+        rows = busyStart(rows, a, word, probeRoom() + (i + 1) * SWITCH_MS + BUSY_MARGIN_MS, now, runs.get(a), what);
+      });
+      setShared(BUSY, rows);
       cx.notify();
-      const start = job.restart
-        ? (many ? `Restarting ${job.addresses.length} agents\u2026` : `Restarting ${job.addresses[0]}\u2026`)
-        : (many ? `Moving ${job.addresses.length} agents to ${job.name}\u2026` : `Moving ${job.addresses[0]} to ${job.name}\u2026`);
-      notify({ title: start, level: "info", timeout: 5000 });
-      let moved = 0;
-      for (const address of job.addresses) {
-        const how = await this.move(address, job);
-        if (how.ok) moved += 1;
-        // One line each for a single agent or a failure; a group gets one summary.
-        if (!many || !how.ok) notify({ title: how.title, body: how.body, level: how.level });
-        this.switching.delete(address);
+      const end = (a) => {
+        const next = busyEnd(busyRows(), a, runs.get(a));
+        if (next) setShared(BUSY, next);
+      };
+      try {
+        const start = job.restart
+          ? (many ? `Restarting ${addresses.length} agents\u2026` : `Restarting ${addresses[0]}\u2026`)
+          : (many ? `Moving ${addresses.length} agents to ${job.name}\u2026` : `Moving ${addresses[0]} to ${job.name}\u2026`);
+        notify({ title: start, level: "info", timeout: 5000 });
+        let moved = 0;
+        for (const address of addresses) {
+          try {
+            const how = await this.move(address, job);
+            if (how.ok) moved += 1;
+            // One line each for a single agent or a failure; a group gets one summary.
+            if (!many || !how.ok) notify({ title: how.title, body: how.body, level: how.level });
+          } finally {
+            end(address);
+            cx.notify();
+          }
+        }
+        const sum = job.restart ? `${moved} of ${addresses.length} agents restarted` : `${moved} of ${addresses.length} agents are on ${job.name}`;
+        if (many) notify({ title: sum, body: "Each kept its conversation.", level: moved === addresses.length ? "success" : "warning" });
+        if (this.showAccounts) this.loadAccounts(cx);
+      } finally {
+        for (const a of addresses) end(a);
         cx.notify();
       }
-      const sum = job.restart ? `${moved} of ${job.addresses.length} agents restarted` : `${moved} of ${job.addresses.length} agents are on ${job.name}`;
-      if (many) notify({ title: sum, body: "Each kept its conversation.", level: moved === job.addresses.length ? "success" : "warning" });
-      if (this.showAccounts) this.loadAccounts(cx);
+    }, {
+      stale: (job) => notify({
+        title: job.restart ? "Nothing was restarted" : "Nothing was moved",
+        body: "The list took the request too late (after 10 s). Try again.",
+        level: "warning",
+      }),
+    });
+  }
+
+  // Rows whose answer never came: off at their deadline, then cswap is asked
+  // where the agent runs now, and that is what the toast says. Any copy of
+  // the list may do it; the one that takes the rows off says it.
+  settleLate(cx) {
+    const now = Date.now();
+    if (!Object.values(busyRows()).some((r) => !(now < r?.until))) return;
+    cx.spawn(async (cx) => {
+      const { rows, late, changed } = busyOverdue(busyRows(), Date.now());
+      if (!changed) return;
+      setShared(BUSY, rows);
+      for (const row of late) {
+        let info = null;
+        if (row.what?.kind === "switch") {
+          try {
+            const r = await cswap(["herdr", "info", row.address, "--json"], 10000);
+            if (r.code === 0) info = JSON.parse(r.stdout);
+          } catch { info = null; }
+        }
+        const v = lateVerdict(row, info, Date.now());
+        notify({ title: v.title, body: v.body, level: v.level });
+      }
+      cx.notify();
+    });
+  }
+
+  // A timer for the next deadline, so an overdue row goes even when nothing
+  // else redraws the list; kept in step with the rows at every render.
+  syncDeadline(cx) {
+    const at = busyNext(busyRows());
+    if (at === this.deadlineAt) return;
+    this.deadlineTimer?.cancel();
+    this.deadlineTimer = null;
+    this.deadlineAt = at;
+    if (at === null) return;
+    this.deadlineTimer = cx.timer.after(Math.max(0, at - Date.now()) + 250, (cx) => {
+      this.deadlineTimer = null;
+      this.deadlineAt = undefined;
       cx.notify();
     });
   }
@@ -1893,12 +1984,13 @@ export default class Agents extends View {
   // Put one agent to sleep and say how it went. The row reads "falling
   // asleep…" meanwhile, as it reads "restarting…" for a restart.
   sleepNow(address, cx) {
-    if (this.switching.has(address)) return;
-    this.switching.set(address, "falling asleep…");
+    if (busyRows()[address]) return;
+    const run = newRun();
+    setShared(BUSY, busyStart(busyRows(), address, "falling asleep…", probeRoom() + SLEEP_MS + BUSY_MARGIN_MS, Date.now(), run, { kind: "sleep" }));
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const r = await cswap(["herdr", "sleep", address, "--json"], 60000);
+        const r = await cswap(["herdr", "sleep", address, "--json"], SLEEP_MS);
         if (r.code !== 0) notify({ title: `${address} stays awake`, body: complaint(r), level: "warning" });
         else {
           const done = JSON.parse(r.stdout);
@@ -1907,8 +1999,10 @@ export default class Agents extends View {
         }
       } catch (error) {
         notify({ title: `${address} did not sleep`, body: String(error?.message ?? error), level: "error" });
+      } finally {
+        const next = busyEnd(busyRows(), address, run);
+        if (next) setShared(BUSY, next);
       }
-      this.switching.delete(address);
       cx.notify();
     });
   }
@@ -1973,9 +2067,10 @@ export default class Agents extends View {
           notify({ title: `${address} did not wake`, body: remote ? (r.stderr || r.stdout).trim() || "hc keys failed" : complaint(r), level: "error" });
         } else if (!remote) {
           this.lsAsleep?.delete(address);
-          if (!JSON.parse(r.stdout).started) {
+          const done = JSON.parse(r.stdout);
+          if (!done.started) {
             failed = true;
-            notify({ title: `${address}: awake?`, body: "Enter was pressed, but the agent is not seen running yet. Look at the terminal.", level: "warning" });
+            notify({ title: `${address}: awake?`, body: done.note ? `${done.note}.` : "Enter was pressed, but the agent is not seen running yet. Look at the terminal.", level: "warning" });
           }
         }
       } catch (error) {
@@ -2414,12 +2509,12 @@ export default class Agents extends View {
       .child(h_flex().flex_1().min_w(0).gap(5).items_center()
         .child(div().min_w(0).max_w(secondary ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
         .when(Boolean(secondary), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${secondary}`)))
-        .when(this.switching.has(k.address), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(this.switching.get(k.address)))))
+        .when(Boolean(busyWord(k.address)), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyWord(k.address)))))
       .when(subs.length > 0, el => el.child(this.foldButton(t, k.address, subs)))
       .child(this.showAccounts ? this.accountLabel(t, k.address)
         : h_flex().w(26).flex_none().items_center().justify_end()
           .when(!picked && Boolean(when), el => el.child(div().text_size(11).text_color(t.dim).child(duration(now - when)))))
-      .child(this.switching.has(k.address)
+      .child(busyWord(k.address)
         ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
         : this.statusCell(t, st, picked));
   }
@@ -2775,7 +2870,7 @@ export default class Agents extends View {
         this.scroll.scroll_to_item(at);
       }
       cx.notify();
-    });
+    }, { once: false });
   }
 
   // Complete or cancel a list reorder/cross-space move on left mouse-up.
@@ -2857,6 +2952,8 @@ export default class Agents extends View {
     if (props()?.spacesMenu) return spacesMenu(this, t);
     if (props()?.machinesMenu) return machinesMenu(this, t);
     this.takeSwitch(cx);
+    this.settleLate(cx);
+    this.syncDeadline(cx);
     this.takeSleep(cx);
     this.takeSpawn(cx);
     this.takePlace(cx);
@@ -3160,7 +3257,7 @@ export default class Agents extends View {
           .child(div().min_w(0).max_w(where ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
           .when(Boolean(where), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${where}`)))
           // A switch or a restart under way, in words; the status column turns meanwhile.
-          .when(this.switching.has(a.address), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(this.switching.get(a.address)))))
+          .when(Boolean(busyWord(a.address)), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyWord(a.address)))))
         // Under a machine heading the machine goes without saying.
         .when(Boolean(machine) && (!m.headed || isPinned || byPriority), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
@@ -3171,7 +3268,7 @@ export default class Agents extends View {
             .when(!picked && this.hovered === a.address, el => el.child(pin))
             .when(!picked && this.hovered !== a.address && Boolean(when), el => el.child(div().text_size(11).text_color(t.dim).child(duration(now - when)))))
         // ...then the status, 14px; a selected agent wears a check there.
-        .child(this.switching.has(a.address)
+        .child(busyWord(a.address)
           ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
           : this.statusCell(t, a.status, picked));
     };

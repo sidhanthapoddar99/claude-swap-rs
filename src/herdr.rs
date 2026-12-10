@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 
 use crate::cli::{self, Ctx};
 use crate::harness::Harness;
+use crate::herdr_guard;
 use crate::sessions::{self, Live, Talk};
 use crate::store::{Account, Registry};
 use crate::{manage, platform, view};
@@ -462,6 +463,11 @@ pub struct Switched {
     pub session: Option<String>,
     /// Was the agent seen running on the new account?
     pub started: bool,
+    /// Claude copied the conversation to the new account, as its account
+    /// guard asks (the original stays with the account that started it).
+    pub copied: bool,
+    /// What a person should be told: Claude asks something cswap left alone.
+    pub note: Option<String>,
     pub line: String,
 }
 
@@ -510,6 +516,18 @@ pub(crate) fn children_note(t: &str, working: &[String]) -> String {
         },
         working.join(", ")
     )
+}
+
+/// Is the agent on account `key` in front in `t`, live and not a shell?
+pub(crate) fn runs_on(c: &Ctx, t: &str, key: &str) -> Result<bool> {
+    let term = Terminal::get(t)?;
+    if !term.live || term.front_shell {
+        return Ok(false);
+    }
+    let live = sessions::scan(&c.reg);
+    Ok(term
+        .front
+        .is_some_and(|pid| live.get(key).is_some_and(|pids| pids.contains(&pid))))
 }
 
 /// Type the launch at the shell in `t` and wait for the agent to run on
@@ -621,14 +639,31 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
     };
     let line = launch_line(target, &recorded_options(h, r.pid)?, &resume);
     stop_to_shell(&r, &line)?;
-    let started = launch(c, &t, &line, &target.key(), r.terminal.shell)?;
+    // Claude's account question: only one that shows after the launch counts.
+    let asks = h == Harness::Claude && session.is_some();
+    let before = if asks {
+        herdr_guard::snapshot(&t)
+    } else {
+        None
+    };
+    let key = target.key();
+    let started = launch(c, &t, &line, &key, r.terminal.shell)?;
+    let here = || runs_on(c, &t, &key);
+    let w = herdr_guard::Watch {
+        t: &t,
+        before,
+        here: &here,
+    };
+    let g = herdr_guard::after_launch(&w, started, session.is_some(), h == Harness::Claude);
     Ok(Switched {
         terminal: t,
         agent: h,
         from: r.acc.title(),
         to: target.title(),
         session,
-        started,
+        started: g.started,
+        copied: g.copied,
+        note: g.note,
         line,
     })
 }
@@ -824,6 +859,8 @@ pub fn switch_cmd(t: &str, to: &str, allow: Allow, as_json: bool) -> Result<()> 
             "session": s.session,
             "resumed": s.session.is_some(),
             "started": s.started,
+            "copied": s.copied,
+            "note": s.note,
             "line": s.line,
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -841,13 +878,27 @@ pub fn switch_cmd(t: &str, to: &str, allow: Allow, as_json: bool) -> Result<()> 
         s.from,
         c.p.bold(&s.to)
     );
-    if !s.started {
+    say_after_launch(&c, &s);
+    Ok(())
+}
+
+/// The lines after a switch or a restart: Claude's copy, or what is left
+/// to a person.
+fn say_after_launch(c: &Ctx, s: &Switched) {
+    if s.copied {
+        println!(
+            "Claude copied the conversation to {}; the original stays with the account that started it.",
+            s.to
+        );
+    }
+    if let Some(note) = &s.note {
+        println!("{}", c.p.warn(&format!("{note}.")));
+    } else if !s.started {
         println!(
             "{}",
             c.p.warn("The launch was typed, but the agent is not seen running yet: look at the terminal.")
         );
     }
-    Ok(())
 }
 
 /// `cswap herdr restart <terminal>`.
@@ -862,6 +913,8 @@ pub fn restart_cmd(t: &str, allow: Allow, as_json: bool) -> Result<()> {
             "session": s.session,
             "resumed": s.session.is_some(),
             "started": s.started,
+            "copied": s.copied,
+            "note": s.note,
             "line": s.line,
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -878,12 +931,7 @@ pub fn restart_cmd(t: &str, allow: Allow, as_json: bool) -> Result<()> {
         s.agent.name(),
         c.p.bold(&s.to)
     );
-    if !s.started {
-        println!(
-            "{}",
-            c.p.warn("The launch was typed, but the agent is not seen running yet: look at the terminal.")
-        );
-    }
+    say_after_launch(&c, &s);
     Ok(())
 }
 

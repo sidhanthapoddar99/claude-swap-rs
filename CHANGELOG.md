@@ -3,6 +3,51 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.12.3
+
+### herdr: switches always settle
+
+- A switch, a restart or falling asleep in the agents list always ends:
+  with how it went, with the error, or, if no answer comes back from cswap,
+  at its deadline (the command's timeout plus 15 s). Then the row clears,
+  and the toast says where cswap sees the agent running now. Before, a lost
+  answer left the row on "switching…" for good.
+- Every window shows the busy row. If the window that runs the switch
+  closes, another one clears the row at its deadline.
+- An agent that is switching, restarting or falling asleep is not switched
+  again until that is done.
+- The list runs each cswap command once. It finds the cswap program by
+  asking for its version, and keeps only the path it found. Before, a
+  switch that failed or timed out was run again from the next place cswap
+  might be installed, which could stop and start the agent twice. A
+  command runs a second time only when cswap has gone from where it was,
+  so the command never ran.
+- A switch request is run by only one copy of the agents list.
+- A request the list picks up more than 10 s late is dropped with a toast,
+  not silently.
+
+### Claude Code's account question
+
+- Claude Code 2.1.341 asks before it resumes a conversation another account
+  started ("This session belongs to another account"), and its default is
+  Exit. A switch, a restart or a wake now answers it with **Copy to … and
+  continue**: Claude copies the conversation to the account it runs on, and
+  the original stays with the account that started it.
+- cswap presses keys only when it is sure:
+  - The dialog matches exactly: the title as a whole line, the three
+    options in order with one cursor, and nothing below the hint.
+  - The dialog appeared after the launch.
+  - Claude, on the new account, is in front right before each key.
+  - Enter goes only once the screen shows the cursor on the copy.
+- A copy counts only if Claude is still running after it. Anything else is
+  left alone. The command then reports `started: false` with "Claude asks
+  which account keeps the conversation; answer it in t7", and the list
+  shows that line.
+- The watch ends as soon as Claude's prompt shows, so a resume that Claude
+  doesn't question waits no longer than before.
+- `cswap herdr switch`, `restart` and `wake` add `copied` and `note` to
+  their `--json` output.
+
 ## 1.12.2
 
 ### Updates and extensions

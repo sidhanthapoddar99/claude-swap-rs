@@ -167,6 +167,7 @@ impl Env {
             .env("CSWAP_HOME", self.cswap_home())
             .env("CSWAP_PROC", self.home().join("proc"))
             .env("CSWAP_OFFLINE", "1")
+            .env("CSWAP_GUARD_WATCH_MS", "400")
             .env("CSWAP_NO_UPDATE_CHECK", "1")
             .env("CSWAP_FAKE_LOG", self.log_path())
             .env("SHELL", "/bin/bash")
@@ -1125,7 +1126,11 @@ fn a_corrupt_agy_account_does_not_prevent_other_launches_or_listing() {
 /// `hc ls` lists: the terminals under `t7`. With `hc/swallow` the shell has
 /// text at its prompt that swallows the next line sent, until a Ctrl+C
 /// clears it. `hc/argv-<pid>` is the command line herdr shows for the
-/// program in front, as a JSON array.
+/// program in front, as a JSON array. With `hc/guard`, the screen once the
+/// launch is sent is `hc/screen-<guard>.json`: Claude's account question with
+/// the cursor on option 0, 1 or 2, `clear` once Enter chose the copy,
+/// `exited` once Enter chose anything else; Down and Enter move it as Claude
+/// would. Before the launch the screen is a shell prompt.
 const FAKE_HC: &str = r#"#!/bin/sh
 dir="$HOME/hc"
 old=$(cat "$dir/pid")
@@ -1181,12 +1186,26 @@ case "$1" in
       echo ']}'
     fi
     ;;
+  read)
+    if [ -f "$dir/guard" ] && [ -f "$dir/sent" ]; then cat "$dir/screen-$(cat "$dir/guard").json"
+    else printf '{"complete":true,"how":"screen","text":"> "}\n'; fi
+    ;;
   keys)
     echo "$*" >> "$dir/log"
     if kill "$old" 2>/dev/null; then :
     elif [ -f "$dir/swallow" ]; then
       n=$(($(cat "$dir/swallow") - 1))
       if [ "$n" -le 0 ]; then rm "$dir/swallow"; else echo "$n" > "$dir/swallow"; fi
+    fi
+    if [ -f "$dir/guard" ]; then
+      shift 2
+      for k in "$@"; do
+        s=$(cat "$dir/guard")
+        case "$k" in
+          down) case "$s" in 0) echo 1 > "$dir/guard" ;; 1) echo 2 > "$dir/guard" ;; esac ;;
+          enter) if [ "$s" = 2 ]; then echo clear > "$dir/guard"; else echo exited > "$dir/guard"; fi ;;
+        esac
+      done
     fi
     ;;
   keep) echo "$*" >> "$dir/log"; : > "$dir/keep" ;;
@@ -1526,6 +1545,89 @@ fn a_herdr_terminal_moves_to_another_account_and_keeps_its_conversation() {
     assert_eq!(info["account"], "claude-1");
 
     let _ = Command::new("kill").arg(next.to_string()).status();
+}
+
+/// Claude Code's account question, as `hc read --json` gives the screen, with
+/// the cursor on option `at`; `odd` words the copy otherwise.
+fn guard_screen(at: usize, odd: bool) -> String {
+    let copy = if odd {
+        "Continue here"
+    } else {
+        "Copy to work@example.com and continue"
+    };
+    let opts = ["Exit Claude Code", "Change login", copy];
+    let mut text = String::from(
+        "This session belongs to another account\nStarted as another account, Logged in as work@example.com\n",
+    );
+    for (i, words) in opts.iter().enumerate() {
+        let cursor = if i == at { "❯" } else { " " };
+        text.push_str(&format!("{cursor} {}. {words}\n", i + 1));
+    }
+    text.push_str("enter to confirm · esc to exit");
+    serde_json::json!({ "complete": true, "how": "screen", "text": text }).to_string()
+}
+
+/// Claude Code 2.1.341 asks which account keeps a conversation another
+/// account started, and its default is Exit. A switch means "go on here", so
+/// cswap moves to the copy and presses Enter there, and only there; a dialog
+/// worded otherwise is left to a person, and the switch says so.
+#[test]
+fn a_switch_answers_claudes_account_question_with_the_copy() {
+    for odd in [false, true] {
+        let env = Env::new();
+        let next = herdr_terminal(&env, "claude\0");
+        let h = env.home();
+        fs::write(h.join("hc/status"), "idle").unwrap();
+        for at in 0..3 {
+            fs::write(
+                h.join(format!("hc/screen-{at}.json")),
+                guard_screen(at, odd),
+            )
+            .unwrap();
+        }
+        // Claude's prompt once it goes on.
+        let prompt = "────────────\n❯ \n────────────";
+        let plain =
+            serde_json::json!({ "complete": true, "how": "screen", "text": prompt }).to_string();
+        fs::write(h.join("hc/screen-clear.json"), &plain).unwrap();
+        fs::write(h.join("hc/screen-exited.json"), "{\"text\":\"$ \"}").unwrap();
+        fs::write(h.join("hc/guard"), "0").unwrap();
+
+        let done: Value =
+            serde_json::from_str(&env.ok(&["herdr", "switch", "t7", "work", "--json"])).unwrap();
+        let log = fs::read_to_string(h.join("hc/log")).unwrap();
+        let keys: Vec<&str> = log.lines().filter(|l| l.starts_with("keys")).collect();
+        assert_eq!(done["resumed"], true);
+        if odd {
+            assert_eq!(done["started"], false);
+            assert_eq!(done["copied"], false);
+            assert_eq!(
+                done["note"],
+                "Claude asks which account keeps the conversation; answer it in t7"
+            );
+            // Only the stop's presses: nothing on the dialog.
+            assert_eq!(keys, ["keys t7 ctrl+c", "keys t7 ctrl+c"]);
+            assert_eq!(fs::read_to_string(h.join("hc/guard")).unwrap().trim(), "0");
+        } else {
+            assert_eq!(done["started"], true);
+            assert_eq!(done["copied"], true);
+            assert_eq!(done["note"], Value::Null);
+            assert_eq!(
+                keys,
+                [
+                    "keys t7 ctrl+c",
+                    "keys t7 ctrl+c",
+                    "keys t7 down down",
+                    "keys t7 enter"
+                ]
+            );
+            assert_eq!(
+                fs::read_to_string(h.join("hc/guard")).unwrap().trim(),
+                "clear"
+            );
+        }
+        let _ = Command::new("kill").arg(next.to_string()).status();
+    }
 }
 
 /// A restart is a switch onto the account the agent is on: it comes back in

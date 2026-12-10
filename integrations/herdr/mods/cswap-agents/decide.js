@@ -391,3 +391,151 @@ export const needsColor = (t) => t.warning ?? t.ansi3 ?? t.working ?? t.dim;
 // A state's colour: needs input yellow, an error red (the theme's blocked),
 // the rest as the theme names them.
 export const statusColor = (t, s) => (s === "blocked" ? needsColor(t) : s === "error" ? t.blocked : t[s]) ?? t.dim;
+
+// ---- Rows at work: a switch, a restart, falling asleep
+
+// How long a switch or a restart may take: the cswap command's own timeout.
+export const SWITCH_MS = 120000;
+export const SLEEP_MS = 60000;
+// Past the command's timeout, its answer is lost rather than late.
+export const BUSY_MARGIN_MS = 15000;
+// Room for finding cswap first (three places, 10 s each) while its path is
+// not known yet.
+export const PROBE_MS = 30000;
+// A row this far past its deadline is from before herdr restarted: it goes
+// without a toast.
+export const BUSY_FORGET_MS = 300000;
+
+// The rows that read "switching…" and the like live in shared() under BUSY,
+// so every window shows them and any copy of the list can settle them:
+// { [address]: { word, run, at, until, what } }. Each run has its own id: a
+// run ends only its own row, so a late answer never clears a newer run's
+// row, and a row whose answer never comes is taken off at its deadline,
+// however its work went. All pure: the caller reads and writes shared().
+export const BUSY = "cswap.busy";
+
+export const newRun = (now = Date.now()) => `${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+export const busyStart = (rows, address, word, ms, now, run, what = null) =>
+  ({ ...(rows ?? {}), [address]: { word, run, at: now, until: now + ms, what } });
+
+// The rows without run `run` of `address`; null when that row is not there
+// (it was settled already, or a newer run has it).
+export function busyEnd(rows, address, run) {
+  if (rows?.[address]?.run !== run) return null;
+  const next = { ...rows };
+  delete next[address];
+  return next;
+}
+
+// The earliest deadline, so a timer can wake the list for it.
+export function busyNext(rows) {
+  let soon = null;
+  for (const r of Object.values(rows ?? {})) {
+    if (typeof r?.until === "number" && (soon === null || r.until < soon)) soon = r.until;
+  }
+  return soon;
+}
+
+// The rows past their deadline taken off: `late` to settle with a toast;
+// long-forgotten or malformed ones just go.
+export function busyOverdue(rows, now, forget = BUSY_FORGET_MS) {
+  const rest = {};
+  const late = [];
+  let changed = false;
+  for (const [address, r] of Object.entries(rows ?? {})) {
+    if (typeof r?.until !== "number") { changed = true; continue; }
+    if (now < r.until) { rest[address] = r; continue; }
+    changed = true;
+    if (now - r.until <= forget) late.push({ address, ...r });
+  }
+  return { rows: rest, late, changed };
+}
+
+// What to say about a row whose answer never came, from cswap's look at the
+// agent afterwards (`cswap herdr info --json`; null when that failed too).
+export function lateVerdict(late, info, now) {
+  const t = late.address;
+  const after = `${Math.round((now - late.at) / 1000)} s`;
+  const what = late.what ?? {};
+  if (what.kind === "switch" && info?.account) {
+    const on = info.name ?? info.account;
+    if (info.account === what.key) {
+      if (info.status === "blocked") {
+        return { title: `${t} runs on ${what.name} now, and waits for you`, body: `cswap's answer did not come back. Look at ${t}: it may ask which account keeps the conversation.`, level: "warning" };
+      }
+      return { title: `${t} runs on ${what.name} now`, body: "cswap's answer did not come back, but that is where cswap sees it running.", level: "success" };
+    }
+    return { title: `${t} is not on ${what.name}`, body: `No answer from cswap after ${after}. ${t} runs on ${on} now. Try again if it should move.`, level: "warning" };
+  }
+  const how = { switch: "moved", restart: "restarted", sleep: "asleep" }[what.kind] ?? "done";
+  return { title: `${t}: ${how}?`, body: `No answer from cswap after ${after}. Look at the terminal.`, level: "warning" };
+}
+
+// The first of `items` that `works` says yes to, tried in order; throws the
+// last failure (or says none worked) when there is none.
+export async function firstWorking(items, works) {
+  let failed = null;
+  for (const item of items) {
+    try {
+      if (await works(item)) return item;
+    } catch (e) {
+      failed = e;
+    }
+  }
+  throw failed ?? new Error("none of them worked");
+}
+
+// Runs cswap commands. Which cswap to run (by name, then where its
+// installers put it: the app's PATH may lack them) is found by asking each
+// for its version, and only the found path, a string, is kept: never a
+// promise, which a closing copy of the mod could leave pending for good.
+// A command runs once. When it fails, the path is asked again: if it still
+// answers, the command itself failed or timed out and is never run again
+// (a switch would stop and start the agent twice); if it is gone, the
+// command never ran, so it runs once more from wherever cswap is now.
+export class CswapRunner {
+  constructor(candidates, exec) {
+    this.candidates = candidates;
+    this.exec = exec;
+    this.bin = null;
+  }
+
+  known() {
+    return this.bin !== null;
+  }
+
+  async answers(bin, timeout = 10000) {
+    try {
+      return (await this.exec(bin, ["--version"], { timeout })).code === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async path() {
+    if (this.bin) return this.bin;
+    let bin;
+    try {
+      bin = await firstWorking(this.candidates(), (b) => this.answers(b));
+    } catch (e) {
+      throw new Error(`cswap not found (${String(e?.message ?? e)})`);
+    }
+    this.bin = bin;
+    return bin;
+  }
+
+  async run(args, timeout) {
+    const bin = await this.path();
+    try {
+      return await this.exec(bin, args, { timeout });
+    } catch (e) {
+      if (await this.answers(bin, 5000)) throw e;
+      if (this.bin === bin) this.bin = null;
+      let next;
+      try { next = await this.path(); } catch { throw e; }
+      if (next === bin) throw e;
+      return this.exec(next, args, { timeout });
+    }
+  }
+}

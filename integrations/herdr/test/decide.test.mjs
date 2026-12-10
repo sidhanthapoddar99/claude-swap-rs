@@ -8,6 +8,7 @@ import {
   inheritedPins, prunedPins, labelChores, gapAbove, machineFoldKey,
   hiddenSet, shownWorld, renamedKeys, renamedAddresses, renamedFolds, machineRows, needsColor, statusColor,
   pendingKept, PENDING_NAME_MS, spaceByWhere, isSleeperArgv, remoteWakeRefusal, withErrors, renameRefusal,
+  newRun, busyStart, busyEnd, busyNext, busyOverdue, BUSY_FORGET_MS, lateVerdict, firstWorking, CswapRunner, SWITCH_MS, BUSY_MARGIN_MS,
 } from "../mods/cswap-agents/decide.js";
 
 const now = 1_800_000_000_000;
@@ -298,4 +299,143 @@ test("needing input is yellow, an error red, from the theme's own colours", () =
   // A theme's own warning wins; with no yellow at all, working's colour.
   assert.equal(needsColor({ ...graphite, warning: "#ffaa00" }), "#ffaa00");
   assert.equal(needsColor({ working: "#e5c07b" }), "#e5c07b");
+});
+
+test("a switch row settles when its run ends, and at its deadline when no answer comes", () => {
+  const t0 = 1_000_000;
+  const ms = SWITCH_MS + BUSY_MARGIN_MS;
+  const run = newRun(t0);
+  let rows = busyStart({}, "t5fy", "switching…", ms, t0, run, { kind: "switch", key: "claude-2", name: "work" });
+  assert.equal(rows.t5fy.word, "switching…");
+  assert.equal(busyNext(rows), t0 + ms);
+  // The answer that never comes: nothing is overdue before the deadline...
+  assert.deepEqual(busyOverdue(rows, t0 + ms - 1), { rows, late: [], changed: false });
+  // ...and at it the row comes off, with what the toast needs.
+  const due = busyOverdue(rows, t0 + ms);
+  assert.equal(due.changed, true);
+  assert.deepEqual(due.rows, {});
+  assert.deepEqual(due.late.map((r) => [r.address, r.at, r.what.kind]), [["t5fy", t0, "switch"]]);
+  assert.equal(busyNext(due.rows), null);
+  // The lost answer, if it ever arrives, ends nothing.
+  assert.equal(busyEnd(due.rows, "t5fy", run), null);
+  // Ended in time: the row goes.
+  assert.deepEqual(busyEnd(rows, "t5fy", run), {});
+});
+
+test("a late answer never clears a newer run's row", () => {
+  const first = newRun(0);
+  let rows = busyStart({}, "t5", "switching…", 1000, 0, first);
+  rows = busyOverdue(rows, 1000).rows;
+  const second = newRun(2000);
+  assert.notEqual(first, second);
+  rows = busyStart(rows, "t5", "restarting…", 1000, 2000, second);
+  assert.equal(busyEnd(rows, "t5", first), null);
+  assert.equal(rows.t5.word, "restarting…");
+  assert.deepEqual(busyEnd(rows, "t5", second), {});
+  // Other rows stay.
+  rows = busyStart(rows, "t6", "falling asleep…", 1000, 2000, "x");
+  assert.deepEqual(Object.keys(busyEnd(rows, "t5", second)), ["t6"]);
+});
+
+test("rows from long ago, or malformed, go without a toast", () => {
+  const rows = { t1: { word: "switching…", run: "a", at: 0, until: 1000 }, t2: { word: "x" }, t3: { word: "y", run: "c", at: 0, until: 10_000_000 } };
+  const due = busyOverdue(rows, 1000 + BUSY_FORGET_MS + 1);
+  assert.equal(due.changed, true);
+  assert.deepEqual(due.late, []);
+  assert.deepEqual(Object.keys(due.rows), ["t3"]);
+  assert.equal(busyNext(rows), 1000);
+  assert.equal(busyNext(null), null);
+});
+
+test("the toast for a lost answer says where the agent runs now", () => {
+  const row = { address: "t5fy", at: 0, what: { kind: "switch", key: "claude-2", name: "work" } };
+  const now = 135000;
+  const moved = lateVerdict(row, { account: "claude-2", name: "work", status: "idle" }, now);
+  assert.deepEqual([moved.level, moved.title], ["success", "t5fy runs on work now"]);
+  // There, but waiting on a question: not a success.
+  const asks = lateVerdict(row, { account: "claude-2", name: "work", status: "blocked" }, now);
+  assert.equal(asks.level, "warning");
+  assert.match(asks.body, /which account keeps the conversation/);
+  // Elsewhere: where it runs now, not "still".
+  const other = lateVerdict(row, { account: "claude-1", name: "side" }, now);
+  assert.equal(other.title, "t5fy is not on work");
+  assert.match(other.body, /after 135 s\. t5fy runs on side now\./);
+  assert.doesNotMatch(other.body, /still/);
+  // cswap could not be asked either.
+  assert.deepEqual(lateVerdict(row, null, now), { title: "t5fy: moved?", body: "No answer from cswap after 135 s. Look at the terminal.", level: "warning" });
+  assert.equal(lateVerdict({ address: "t2", at: 0, what: { kind: "restart" } }, null, 5000).title, "t2: restarted?");
+  assert.equal(lateVerdict({ address: "t3", at: 0, what: { kind: "sleep" } }, null, 5000).title, "t3: asleep?");
+});
+
+test("the first that works is taken, in order, and a failure says why", async () => {
+  const asked = [];
+  const works = async (bin) => {
+    asked.push(bin);
+    if (bin === "cswap") throw new Error("not on PATH");
+    return bin === "/home/me/.local/bin/cswap";
+  };
+  assert.equal(await firstWorking(["cswap", "/home/me/.local/bin/cswap", "/home/me/.cargo/bin/cswap"], works), "/home/me/.local/bin/cswap");
+  assert.deepEqual(asked, ["cswap", "/home/me/.local/bin/cswap"]);
+  await assert.rejects(firstWorking(["cswap"], works), /not on PATH/);
+  await assert.rejects(firstWorking(["x"], async () => false), /none of them worked/);
+});
+
+// A fake exec: `there` holds the programs that exist; `answer(bin, args)` is
+// what a command gives (a value, a promise, or a throw).
+function fakeExec(there, answer) {
+  const calls = [];
+  const exec = async (bin, args) => {
+    calls.push([bin, ...args].join(" "));
+    if (!there.has(bin)) throw new Error(`${bin}: not found`);
+    if (args[0] === "--version") return { code: 0, stdout: "cswap 1.12.2", stderr: "" };
+    return answer(bin, args);
+  };
+  return { exec, calls };
+}
+const BINS = () => ["cswap", "/h/.local/bin/cswap", "/h/.cargo/bin/cswap"];
+
+test("cswap's path is kept only once found: a lookup that never ends blocks nothing", async () => {
+  const there = new Set(["/h/.local/bin/cswap"]);
+  let hang = true;
+  const calls = [];
+  const exec = (bin, args) => {
+    calls.push([bin, ...args].join(" "));
+    // The first lookup belongs to a closing popup: it never settles.
+    if (hang && args[0] === "--version") { hang = false; return new Promise(() => {}); }
+    if (!there.has(bin)) return Promise.reject(new Error("not found"));
+    return Promise.resolve(args[0] === "--version" ? { code: 0, stdout: "", stderr: "" } : { code: 0, stdout: "ok", stderr: "" });
+  };
+  const runner = new CswapRunner(BINS, exec);
+  runner.path();
+  assert.equal(runner.known(), false);
+  // Another copy's command still finds cswap and runs.
+  assert.equal((await runner.run(["herdr", "ls"], 1000)).stdout, "ok");
+  assert.equal(runner.bin, "/h/.local/bin/cswap");
+  assert.equal(typeof runner.bin, "string");
+});
+
+test("a command that fails or times out is never run again", async () => {
+  const there = new Set(["cswap", "/h/.local/bin/cswap"]);
+  const { exec, calls } = fakeExec(there, () => { throw new Error("timed out after 120000 ms"); });
+  const runner = new CswapRunner(BINS, exec);
+  await assert.rejects(runner.run(["herdr", "switch", "t5", "work"], 120000), /timed out/);
+  assert.deepEqual(calls.filter((c) => c.includes("switch")), ["cswap herdr switch t5 work"]);
+  assert.equal(runner.bin, "cswap");
+});
+
+test("a cswap that went away is found again, and the command runs once from there", async () => {
+  const there = new Set(["/h/.cargo/bin/cswap"]);
+  const { exec, calls } = fakeExec(there, (bin) => ({ code: 0, stdout: bin, stderr: "" }));
+  const runner = new CswapRunner(BINS, exec);
+  assert.equal((await runner.run(["herdr", "ls"])).stdout, "/h/.cargo/bin/cswap");
+  // It moves: removed from cargo's folder, installed in ~/.local/bin.
+  there.delete("/h/.cargo/bin/cswap");
+  there.add("/h/.local/bin/cswap");
+  calls.length = 0;
+  assert.equal((await runner.run(["herdr", "ls"])).stdout, "/h/.local/bin/cswap");
+  assert.deepEqual(calls.filter((c) => c.endsWith("herdr ls")), ["/h/.cargo/bin/cswap herdr ls", "/h/.local/bin/cswap herdr ls"]);
+  assert.equal(runner.bin, "/h/.local/bin/cswap");
+  // Gone everywhere: says so.
+  there.clear();
+  await assert.rejects(runner.run(["herdr", "ls"]), /not found/);
 });

@@ -39,6 +39,7 @@ use serde_json::{json, Value};
 use crate::cli::Ctx;
 use crate::harness::Harness;
 use crate::herdr::{self, hc, Running, Terminal};
+use crate::herdr_guard;
 use crate::herdr_saved::{self, Entry};
 use crate::sessions::{self, Talk};
 use crate::store::{Registry, Settings};
@@ -261,6 +262,10 @@ pub struct Woke {
     pub session: Option<String>,
     /// Was the agent seen running?
     pub started: bool,
+    /// Claude copied the conversation to this account, as its account guard asks.
+    pub copied: bool,
+    /// What a person should be told: Claude asks something cswap left alone.
+    pub note: Option<String>,
 }
 
 /// Wake the agent asleep in `t`, without submitting any draft typed in its
@@ -289,6 +294,13 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
     if let Some(cwd) = held.cwd.as_deref().filter(|d| !Path::new(d).is_dir()) {
         bail!("the folder {address} ran in is gone: {cwd}");
     }
+    // Claude's account question: only one that shows after the wake counts.
+    let claude = acc.harness == Harness::Claude;
+    let before = if claude && held.session.is_some() {
+        herdr_guard::snapshot(&address)
+    } else {
+        None
+    };
     hc(&["keys", &address, WAKE_KEY])?;
     let key = acc.key();
     let started = herdr::wait_for(&address, Duration::from_secs(15), |term| {
@@ -297,12 +309,21 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
             .front
             .is_some_and(|pid| live.get(&key).is_some_and(|pids| pids.contains(&pid))))
     })?;
+    let here = || herdr::runs_on(c, &address, &key);
+    let w = herdr_guard::Watch {
+        t: &address,
+        before,
+        here: &here,
+    };
+    let g = herdr_guard::after_launch(&w, started, held.session.is_some(), claude);
     Ok(Woke {
         terminal: address,
         agent: acc.harness,
         account: acc.title(),
         session: held.session,
-        started,
+        started: g.started,
+        copied: g.copied,
+        note: g.note,
     })
 }
 
@@ -689,6 +710,8 @@ pub fn wake_cmd(t: &str, as_json: bool) -> Result<()> {
             "session": w.session,
             "resumed": w.session.is_some(),
             "started": w.started,
+            "copied": w.copied,
+            "note": w.note,
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -704,7 +727,15 @@ pub fn wake_cmd(t: &str, as_json: bool) -> Result<()> {
         w.agent.name(),
         c.p.bold(&w.account)
     );
-    if !w.started {
+    if w.copied {
+        println!(
+            "Claude copied the conversation to {}; the original stays with the account that started it.",
+            w.account
+        );
+    }
+    if let Some(note) = &w.note {
+        println!("{}", c.p.warn(&format!("{note}.")));
+    } else if !w.started {
         println!(
             "{}",
             c.p.warn("Wake was sent, but the agent is not seen running yet: look at the terminal.")
