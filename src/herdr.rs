@@ -24,8 +24,9 @@
 //! herdr puts a shell in place of a kept terminal's program when that program
 //! is killed, so there cswap turns keeping on and kills the agent.
 
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -81,13 +82,160 @@ pub(crate) fn hc(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// How often a watch reads a terminal: each round starts this long after the
+/// one before, however long its own reads took.
+pub(crate) const POLL: Duration = Duration::from_millis(100);
+
+/// Paces the rounds of a watch to one every `POLL`.
+pub(crate) struct Tick(Instant);
+
+impl Tick {
+    pub(crate) fn new() -> Tick {
+        Tick(Instant::now())
+    }
+
+    /// Sleep until the next round is due.
+    pub(crate) fn wait(&mut self) {
+        let next = self.0 + POLL;
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+            self.0 = next;
+        } else {
+            self.0 = now;
+        }
+    }
+}
+
+/// How long a send may take to type its line: herdr holds a line back for a
+/// person's draft for up to 60 s, then waits 5 s for an agent turn (short in
+/// unit tests).
+const SEND_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(90)
+};
+
+/// A `hc send` that types a launch at a shell. herdr types the line at
+/// once, then waits up to 5 s for an agent turn the text started, which a
+/// shell never starts. That wait is not the launch's, so the send runs
+/// beside the watch for the launch. It is stopped only once its line was
+/// seen on the screen: herdr's docs do not say that a stopped send drops a
+/// line it still holds back, so one that was not seen is waited for.
+struct Typing {
+    child: Child,
+    what: String,
+    ended: bool,
+    begun: Instant,
+    t: String,
+    /// The line, as the screen shows it, without its spaces.
+    line: String,
+    /// How often the screen showed the line before the send; none when the
+    /// screen could not be read then, and so cannot prove the line came.
+    before: Option<usize>,
+    /// Did the screen show the line once more than before the send?
+    seen: bool,
+}
+
+/// How often `screen` shows `line`, both read without their spaces, so a
+/// line the terminal wrapped still counts.
+fn shows(screen: &str, line: &str) -> usize {
+    let flat: String = screen.split_whitespace().collect();
+    if line.is_empty() {
+        return 0;
+    }
+    flat.matches(line).count()
+}
+
+impl Typing {
+    fn start(t: &str, line: &str) -> Result<Typing> {
+        let flat: String = line.split_whitespace().collect();
+        let before = herdr_guard::screen(t).ok().map(|s| shows(&s, &flat));
+        let bin = std::env::var_os("CSWAP_HC").unwrap_or_else(|| "hc".into());
+        let child = Command::new(&bin)
+            .args(["send", t, line])
+            // With no sender, the line is typed as it is, without an `<hc>` tag.
+            .env_remove("HC_TERMINAL_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("herdr's `hc` could not be run: is herdr installed?")?;
+        Ok(Typing {
+            child,
+            what: format!("hc send {t} {line}"),
+            ended: false,
+            begun: Instant::now(),
+            t: t.to_string(),
+            line: flat,
+            before,
+            seen: false,
+        })
+    }
+
+    /// Read the screen for the line, until it was seen once.
+    fn look(&mut self) {
+        let Some(before) = self.before.filter(|_| !self.seen) else {
+            return;
+        };
+        self.seen = herdr_guard::screen(&self.t).is_ok_and(|s| shows(&s, &self.line) > before);
+    }
+
+    /// Has the send ended? Its error, as `hc` gives it, when it failed.
+    fn ended(&mut self) -> Result<bool> {
+        if self.ended {
+            return Ok(true);
+        }
+        match self.child.try_wait()? {
+            None => Ok(false),
+            Some(status) => self.end(status).map(|()| true),
+        }
+    }
+
+    fn end(&mut self, status: ExitStatus) -> Result<()> {
+        self.ended = true;
+        if status.success() {
+            return Ok(());
+        }
+        let mut err = String::new();
+        if let Some(mut out) = self.child.stderr.take() {
+            let _ = out.read_to_string(&mut err);
+        }
+        bail!("{}: {}", self.what, err.trim())
+    }
+}
+
+impl Drop for Typing {
+    /// Once its line was seen, all the send has left is its wait for an
+    /// agent turn, and it is stopped. Otherwise it is waited for, up to
+    /// `SEND_LIMIT` in all.
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        if !self.seen {
+            while self.begun.elapsed() < SEND_LIMIT {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// What herdr says about one terminal.
 pub(crate) struct Terminal {
     pub(crate) address: String,
     pub(crate) live: bool,
     /// `working`, `idle`, `blocked`, `done`; none for a plain program.
     pub(crate) status: Option<String>,
-    /// The program in front, which is the agent while one runs.
+    /// The terminal's own program: its shell, or the agent it was started as.
+    pub(crate) pid: Option<u32>,
+    /// The program in front, which is the agent while one runs, as herdr
+    /// last saw it.
     pub(crate) front: Option<u32>,
     /// Is the program in front a shell, waiting at its prompt?
     pub(crate) front_shell: bool,
@@ -159,6 +307,7 @@ impl Terminal {
             address: v["address"].as_str().unwrap_or(t).to_string(),
             live: v["state"] == "live",
             status: v["status"]["state"].as_str().map(str::to_string),
+            pid: v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()),
             front: v["foreground"]["pid"]
                 .as_u64()
                 .and_then(|p| u32::try_from(p).ok()),
@@ -180,6 +329,37 @@ impl Terminal {
 
     pub(crate) fn busy(&self) -> bool {
         self.status.as_deref().is_some_and(|s| BUSY.contains(&s))
+    }
+
+    /// The program in front as the kernel has it: the leader of the
+    /// terminal's foreground process group. The kernel tells at once; herdr
+    /// sees a new program in front a few hundred ms later. None where the
+    /// kernel cannot be read.
+    pub(crate) fn kernel_front(&self) -> Option<u32> {
+        self.pid.and_then(sessions::foreground_of)
+    }
+
+    /// The programs a launch may be seen running as: the kernel's program in
+    /// front, and herdr's unless it is a shell. herdr names the program that
+    /// reads the terminal, which can be a wrapper's child; the kernel names
+    /// the group's leader.
+    pub(crate) fn seen_in_front(&self) -> Vec<u32> {
+        let herdr = self.front.filter(|_| !self.front_shell);
+        let mut pids: Vec<u32> = self.kernel_front().into_iter().chain(herdr).collect();
+        pids.dedup();
+        pids
+    }
+
+    /// The program keys typed now go to, when cswap can be sure: herdr's
+    /// program in front, not a shell, and the same one the kernel has in
+    /// front where the kernel tells. When the two differ (a child of the
+    /// agent in front, a wrapper, or herdr not caught up yet) none is.
+    pub(crate) fn keys_to(&self) -> Option<u32> {
+        let front = self.front.filter(|_| !self.front_shell)?;
+        match self.kernel_front() {
+            Some(kernel) if kernel != front => None,
+            _ => Some(front),
+        }
     }
 }
 
@@ -260,6 +440,24 @@ pub(crate) fn agent_in<'a>(reg: &'a Registry, live: &Live, pid: u32) -> Option<(
         at = sessions::parent(at)?;
     }
     None
+}
+
+/// `agent_in` read now, from `pid` and its parents alone: what a watch asks
+/// every round.
+pub(crate) fn agent_now(reg: &Registry, pid: u32) -> Option<(&Account, u32)> {
+    let mut at = pid;
+    for _ in 0..8 {
+        if let Some(acc) = sessions::account_of(reg, at).and_then(|key| reg.get(&key)) {
+            return Some((acc, at));
+        }
+        at = sessions::parent(at)?;
+    }
+    None
+}
+
+/// Is the program `pid` the agent on account `key`, now?
+pub(crate) fn runs_as(reg: &Registry, pid: u32, key: &str) -> bool {
+    sessions::account_of(reg, pid).as_deref() == Some(key)
 }
 
 pub(crate) fn running<'a>(c: &'a Ctx, t: &str) -> Result<Running<'a>> {
@@ -401,10 +599,10 @@ fn gone_within(pid: u32, wait: Duration) -> bool {
 /// dialog open. The presses come quicker than an agent forgets the one
 /// before. A signal is the last resort, because some agents leave the
 /// terminal in their own mode when killed.
-fn stop(t: &str, pid: u32) -> Result<()> {
-    for _ in 0..6 {
+fn stop(t: &str, pid: u32, h: Harness) -> Result<()> {
+    for press in 0..6 {
         hc(&["keys", t, "ctrl+c"])?;
-        if gone_within(pid, Duration::from_millis(350)) {
+        if gone_within(pid, after_press(press, h)) {
             return Ok(());
         }
     }
@@ -416,6 +614,17 @@ fn stop(t: &str, pid: u32) -> Result<()> {
         return Ok(());
     }
     bail!("the agent in {t} (pid {pid}) did not stop; nothing else was changed")
+}
+
+/// How long an agent gets to leave after Ctrl+C number `press` (from 0)
+/// before the next. An idle Claude asks for a second press to leave, so it
+/// follows soon; other agents may leave on one, and get their time to.
+fn after_press(press: usize, h: Harness) -> Duration {
+    Duration::from_millis(if press == 0 && h == Harness::Claude {
+        150
+    } else {
+        350
+    })
 }
 
 /// Stop an agent that is the terminal's own program. A clean exit would end
@@ -442,6 +651,7 @@ pub(crate) fn wait_for(
     seen: impl Fn(&Terminal) -> Result<bool>,
 ) -> Result<bool> {
     let until = Instant::now() + wait;
+    let mut tick = Tick::new();
     loop {
         if seen(&Terminal::get(t)?)? {
             return Ok(true);
@@ -449,7 +659,7 @@ pub(crate) fn wait_for(
         if Instant::now() >= until {
             return Ok(false);
         }
-        std::thread::sleep(Duration::from_millis(120));
+        tick.wait();
     }
 }
 
@@ -521,16 +731,25 @@ pub(crate) fn children_note(t: &str, working: &[String]) -> String {
     )
 }
 
-/// Is the agent on account `key` in front in `t`, live and not a shell?
+/// Is the agent on account `key` in front in `t`, live and not a shell,
+/// as herdr and the kernel both have it? What a key needs.
 pub(crate) fn runs_on(c: &Ctx, t: &str, key: &str) -> Result<bool> {
-    let term = Terminal::get(t)?;
-    if !term.live || term.front_shell {
-        return Ok(false);
-    }
-    let live = sessions::scan(&c.reg);
-    Ok(term
-        .front
-        .is_some_and(|pid| live.get(key).is_some_and(|pids| pids.contains(&pid))))
+    Ok(keys_reach(&c.reg, &Terminal::get(t)?, key))
+}
+
+/// `runs_on` for a terminal already read.
+fn keys_reach(reg: &Registry, term: &Terminal, key: &str) -> bool {
+    term.live && term.keys_to().is_some_and(|pid| runs_as(reg, pid, key))
+}
+
+/// Is the agent on account `key` seen running in front in `t`, by the
+/// kernel or by herdr? What a launch is seen by; never enough for a key.
+pub(crate) fn seen_on(reg: &Registry, term: &Terminal, key: &str) -> bool {
+    term.live
+        && term
+            .seen_in_front()
+            .into_iter()
+            .any(|pid| runs_as(reg, pid, key))
 }
 
 /// Does herdr count `t` as stopped on something: its agent waits on a
@@ -539,8 +758,13 @@ pub(crate) fn blocked(t: &str) -> Result<bool> {
     Ok(stopped(Terminal::get(t)?.status.as_deref()))
 }
 
+/// herdr's status for the agent in `t`: `idle`, `working`, `blocked`...
+pub(crate) fn status(t: &str) -> Result<Option<String>> {
+    Ok(Terminal::get(t)?.status)
+}
+
 /// Is herdr's status one where the agent is stopped on something?
-fn stopped(status: Option<&str>) -> bool {
+pub(crate) fn stopped(status: Option<&str>) -> bool {
     matches!(status, Some("blocked" | "error"))
 }
 
@@ -553,11 +777,7 @@ fn stopped(status: Option<&str>) -> bool {
 /// A new shell is not cleared at first: a Ctrl+C would stop it reading its
 /// own rc file. False when the agent is not seen running in the end.
 pub(crate) fn launch(c: &Ctx, t: &str, line: &str, key: &str, clear: bool) -> Result<bool> {
-    launch_until(t, line, clear, |term| {
-        let live = sessions::scan(&c.reg);
-        term.front
-            .is_some_and(|pid| live.get(key).is_some_and(|pids| pids.contains(&pid)))
-    })
+    launch_until(t, line, clear, |term| seen_on(&c.reg, term, key))
 }
 
 /// Type `line` at the shell in `t`, as `launch` does, and wait until `runs`
@@ -576,16 +796,38 @@ pub(crate) fn launch_until(
         if clear || attempt > 0 {
             hc(&["keys", t, "ctrl+c"])?;
         }
-        hc(&["send", t, line])?;
-        let typed = Instant::now();
-        let not_run = std::cell::Cell::new(false);
-        let started = wait_for(t, Duration::from_secs(8), |term| {
-            let ran = runs(term);
-            not_run.set(!ran && term.front_shell && typed.elapsed() >= settle);
-            Ok(ran || not_run.get())
-        })?;
-        if started && !not_run.get() {
-            return Ok(true);
+        let mut send = Typing::start(t, line)?;
+        crate::timing::mark("launch.typed");
+        // The waits count from when the line is surely in: once the send has
+        // ended. Before that herdr may still hold it back for a person's
+        // draft, so the line is neither typed again nor given up on. The
+        // agent may run before the send ends; the launch counts once the
+        // screen showed the line, or the send ended.
+        let mut typed: Option<Instant> = None;
+        let mut tick = Tick::new();
+        loop {
+            send.look();
+            let term = Terminal::get(t)?;
+            if runs(&term) && (send.seen || send.ended()?) {
+                crate::timing::mark("launch.running");
+                return Ok(true);
+            }
+            if typed.is_none() && send.ended()? {
+                typed = Some(Instant::now());
+            }
+            if let Some(at) = typed {
+                let not_run = term.front_shell && at.elapsed() >= settle;
+                if not_run || at.elapsed() >= Duration::from_secs(8) {
+                    break;
+                }
+            }
+            if typed.is_none() && send.begun.elapsed() >= SEND_LIMIT {
+                bail!(
+                    "herdr did not finish typing the launch in {t} within {} s; look at the terminal. The line: {line}",
+                    SEND_LIMIT.as_secs()
+                );
+            }
+            tick.wait();
         }
         // Something other than a shell is in front: the line ran, and what
         // it started is not to be interrupted.
@@ -600,15 +842,17 @@ pub(crate) fn launch_until(
 /// starts it again by hand, said when something goes wrong half way.
 pub(crate) fn stop_to_shell(r: &Running, line: &str) -> Result<()> {
     let t = &r.terminal.address;
-    // A shell takes the front; herdr notices a moment later.
     let old = r.pid;
     let back = if r.terminal.shell {
-        stop(t, old)?;
+        stop(t, old, r.acc.harness)?;
+        crate::timing::mark("stop.exited");
+        // A shell takes the front; herdr notices a moment after the kernel.
+        // The launch is typed only once both have.
         wait_for(t, Duration::from_secs(4), |term| {
             if !term.live {
                 bail!("{t} ended with its agent. Start it again with: {line}");
             }
-            Ok(term.front != Some(old))
+            Ok(term.front != Some(old) && term.kernel_front() != Some(old))
         })?
     } else {
         replace_with_shell(&r.terminal, old)?;
@@ -619,6 +863,7 @@ pub(crate) fn stop_to_shell(r: &Running, line: &str) -> Result<()> {
     if !back {
         bail!("the agent in {t} stopped but no shell came back. Start it again with: {line}");
     }
+    crate::timing::mark("stop.shell");
     Ok(())
 }
 
@@ -652,6 +897,7 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
         ),
     };
     let line = launch_line(target, &recorded_options(h, r.pid)?, &resume);
+    crate::timing::mark("check");
     stop_to_shell(&r, &line)?;
     // Claude's account question: only one that shows after the launch counts.
     let asks = h == Harness::Claude && session.is_some();
@@ -669,6 +915,7 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
         if let Err(e) = crate::herdr_saved::note_running(c, &t, id) {
             eprintln!("cswap: {t} was not written down in the save: {e:#}");
         }
+        crate::timing::mark("save");
     }
     Ok(Switched {
         terminal: t,
@@ -723,15 +970,30 @@ pub(crate) fn land(
     session: Option<&str>,
 ) -> Landed {
     let claude = c.reg.get(key).is_some_and(|a| a.harness == Harness::Claude);
+    // The launch may be seen by the kernel alone. A key needs herdr to see
+    // the same Claude in front, which it does a moment later: the watch
+    // starts once it does. When it never does, the launch counts as not
+    // seen running, as when herdr alone watched it.
+    let started = if started && claude && session.is_some() {
+        let agreed = wait_for(t, Duration::from_secs(3), |term| {
+            Ok(keys_reach(&c.reg, term, key))
+        })
+        .unwrap_or(false);
+        crate::timing::mark("launch.agreed");
+        agreed
+    } else {
+        started
+    };
     let here = || runs_on(c, t, key);
-    let waits = || blocked(t);
+    let says = || status(t);
     let w = herdr_guard::Watch {
         t,
         before,
         here: &here,
-        blocked: &waits,
+        status: &says,
     };
     let g = herdr_guard::after_launch(&w, started, session.is_some(), claude);
+    crate::timing::mark("guard");
     // Claude's own file says which conversation it runs, whatever the watch
     // made of the screen. When Claude asked, a copy may still show the old
     // id for a moment, so it is read again for a little while.
@@ -741,6 +1003,7 @@ pub(crate) fn land(
     } else {
         None
     };
+    crate::timing::mark("session");
     let moved = now.is_some() && now.as_deref() != session;
     if claude && moved && !g.copied {
         // Claude resumed `session` and runs another conversation now: the
@@ -772,13 +1035,15 @@ pub(crate) fn land(
 /// the old id, it is read again for a little while.
 fn session_now(c: &Ctx, t: &str, key: &str, old: Option<&str>, asked: bool) -> Option<String> {
     let until = Instant::now() + Duration::from_secs(3);
+    let mut tick = Tick::new();
     loop {
-        let live = sessions::scan(&c.reg);
         let id = Terminal::get(t)
             .ok()
-            .and_then(|term| term.front)
-            .and_then(|pid| agent_in(&c.reg, &live, pid))
-            .filter(|(acc, _)| acc.key() == key)
+            .and_then(|term| {
+                term.seen_in_front()
+                    .into_iter()
+                    .find_map(|pid| agent_now(&c.reg, pid).filter(|(acc, _)| acc.key() == key))
+            })
             .and_then(
                 |(acc, pid)| match sessions::talk(acc.harness, pid, &acc.config_dir()) {
                     Talk::Open { id, .. } => Some(id),
@@ -788,7 +1053,7 @@ fn session_now(c: &Ctx, t: &str, key: &str, old: Option<&str>, asked: bool) -> O
         if !read_again(asked, id.as_deref(), old) || Instant::now() >= until {
             return id;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        tick.wait();
     }
 }
 
@@ -1022,7 +1287,9 @@ pub fn trace_cmd(lines: usize, grep: Option<&str>) -> Result<()> {
 
 /// `cswap herdr switch <terminal> <account>`.
 pub fn switch_cmd(t: &str, to: &str, allow: Allow, as_json: bool) -> Result<()> {
+    crate::timing::begin();
     let c = Ctx::load()?;
+    crate::timing::mark("load");
     let s = switch(&c, t, to, allow)?;
     if as_json {
         let v = json!({
@@ -1037,6 +1304,7 @@ pub fn switch_cmd(t: &str, to: &str, allow: Allow, as_json: bool) -> Result<()> 
             "copied_from": s.copied_from,
             "note": s.note,
             "line": s.line,
+            "timings": crate::timing::json(),
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -1079,7 +1347,9 @@ fn say_after_launch(c: &Ctx, s: &Switched) {
 
 /// `cswap herdr restart <terminal>`.
 pub fn restart_cmd(t: &str, allow: Allow, as_json: bool) -> Result<()> {
+    crate::timing::begin();
     let c = Ctx::load()?;
+    crate::timing::mark("load");
     let s = restart(&c, t, allow)?;
     if as_json {
         let v = json!({
@@ -1093,6 +1363,7 @@ pub fn restart_cmd(t: &str, allow: Allow, as_json: bool) -> Result<()> {
             "copied_from": s.copied_from,
             "note": s.note,
             "line": s.line,
+            "timings": crate::timing::json(),
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -1263,6 +1534,178 @@ mod tests {
         // Herdr says less of a plain terminal.
         let bare = Terminal::from_json(&json!({"address": "t1", "state": "live"}), "t1");
         assert!(bare.inner_working.is_empty() && bare.front_argv.is_empty() && !bare.asleep_label);
+    }
+
+    /// The kernel's program in front counts only when it runs, leads the
+    /// group, and shares the terminal's session and tty. A key needs herdr
+    /// and the kernel to agree; a launch may be seen by either.
+    #[test]
+    fn keys_need_herdr_and_the_kernel_to_agree_on_the_program_in_front() {
+        let _sb = crate::testutil::Sandbox::new();
+        let proc = sessions::proc_dir();
+        // pid (name) state ppid pgrp session tty_nr tpgid ...
+        let stat = |pid: u32, state: &str, pgrp: i64, session: i64, tty: i64, tpgid: i64| {
+            let dir = proc.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let line = format!("{pid} (a b) {state} 1 {pgrp} {session} {tty} {tpgid} 4194560 0");
+            std::fs::write(dir.join("stat"), line).unwrap();
+        };
+        let term = |pid: Option<u32>, front: u32, name: &str| {
+            let mut v = json!({"address": "t5", "state": "live", "argv": ["/usr/bin/zsh"],
+                "foreground": {"pid": front, "name": name}});
+            if let Some(pid) = pid {
+                v["pid"] = json!(pid);
+            }
+            Terminal::from_json(&v, "t5")
+        };
+        // The shell 70 started Claude as job 80; herdr still has the shell.
+        let shell = || stat(70, "S", 70, 70, 34816, 80);
+        shell();
+        stat(80, "S", 80, 70, 34816, 80);
+        let caught_up = term(Some(70), 80, "claude");
+        let lagging = term(Some(70), 70, "zsh");
+        assert_eq!(lagging.kernel_front(), Some(80));
+        assert_eq!(lagging.seen_in_front(), [80]);
+        assert_eq!(lagging.keys_to(), None);
+        assert_eq!(caught_up.keys_to(), Some(80));
+        // A child of Claude reads the terminal: herdr has it, the kernel has
+        // the leader. Seen running, but no key.
+        let child = term(Some(70), 81, "node");
+        assert_eq!(child.seen_in_front(), [80, 81]);
+        assert_eq!(child.keys_to(), None);
+        // A leader that is not one to trust: herdr's view alone, as before.
+        for (state, pgrp, session, tty) in [
+            ("Z", 80, 70, 34816),  // ended, not yet reaped
+            ("S", 79, 70, 34816),  // leads another group
+            ("S", 80, 200, 34816), // another session
+            ("S", 80, 70, 34820),  // another terminal
+        ] {
+            stat(80, state, pgrp, session, tty, 80);
+            let t = term(Some(70), 80, "claude");
+            assert_eq!(t.kernel_front(), None, "{state} {pgrp} {session} {tty}");
+            assert_eq!(t.keys_to(), Some(80));
+            assert_eq!(term(Some(70), 70, "zsh").seen_in_front(), Vec::<u32>::new());
+        }
+        // No terminal, no group, a leader gone, no pid of its own given.
+        stat(80, "S", 80, 70, 34816, 80);
+        stat(70, "S", 70, 70, 0, 80);
+        assert_eq!(caught_up.kernel_front(), None);
+        stat(70, "S", 70, 70, 34816, -1);
+        assert_eq!(caught_up.kernel_front(), None);
+        stat(70, "S", 70, 70, 34816, 99);
+        assert_eq!(caught_up.kernel_front(), None);
+        shell();
+        assert_eq!(term(None, 80, "claude").kernel_front(), None);
+        assert_eq!(term(None, 80, "claude").keys_to(), Some(80));
+        // herdr's shell never counts, whatever the kernel says.
+        assert_eq!(term(None, 70, "zsh").keys_to(), None);
+    }
+
+    /// herdr types a launch at once and then waits for an agent turn a
+    /// shell never starts. The launch counts without that wait once the
+    /// screen showed its line once more than before; until then the send is
+    /// waited for, and a send that fails says why.
+    #[test]
+    fn only_claude_gets_its_second_ctrl_c_sooner() {
+        assert_eq!(after_press(0, Harness::Claude), Duration::from_millis(150));
+        assert_eq!(after_press(1, Harness::Claude), Duration::from_millis(350));
+        for h in [Harness::Codex, Harness::Grok, Harness::Agy] {
+            assert_eq!(after_press(0, h), Duration::from_millis(350), "{h:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_runs_without_waiting_for_the_sends_own_wait() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = crate::testutil::Sandbox::new();
+        let dir = sb.root().to_path_buf();
+        let hc = dir.join("hc");
+        let script = format!(
+            r#"#!/bin/sh
+d='{}'
+case "$1" in
+  send) [ -f "$d/refuse" ] && {{ echo "t5 is blocked" >&2; exit 1; }}
+        [ -f "$d/hide" ] || echo "$3" >> "$d/screen"
+        touch "$d/runs"
+        exec sleep "$(cat "$d/wait")" ;;
+  read) if [ -f "$d/blind" ]; then rm "$d/blind"; exit 1; fi
+        printf '{{"text":"%s"}}\n' "$(cat "$d/screen" 2>/dev/null | tr '\n' ' ')" ;;
+  get) printf '{{"address":"t5","state":"live","foreground":{{"pid":1,"name":"zsh"}}}}\n' ;;
+esac
+"#,
+            dir.display()
+        );
+        std::fs::write(&hc, script).unwrap();
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CSWAP_HC", &hc);
+        let runs = dir.join("runs");
+        let line = "claude --resume x";
+        let launch = || launch_until("t5", line, false, |_| runs.exists());
+        // Seen on the screen: the send's own wait is not waited for.
+        std::fs::write(dir.join("wait"), "5").unwrap();
+        let begun = Instant::now();
+        assert!(launch().unwrap());
+        assert!(
+            begun.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            begun.elapsed()
+        );
+        // The same line was on the screen already, and the send's own does
+        // not show: the send is waited for, so it cannot type it later.
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::write(dir.join("hide"), "").unwrap();
+        std::fs::write(dir.join("wait"), "1").unwrap();
+        let begun = Instant::now();
+        assert!(launch().unwrap());
+        assert!(
+            begun.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            begun.elapsed()
+        );
+        // The screen could not be read before the send: the line already
+        // on it proves nothing, so the send is waited for.
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::write(dir.join("blind"), "").unwrap();
+        let begun = Instant::now();
+        assert!(launch().unwrap());
+        assert!(
+            begun.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            begun.elapsed()
+        );
+        // A send that typed its line before the limit: the launch goes on
+        // past the limit, until the agent runs.
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::write(dir.join("wait"), "0.5").unwrap();
+        let begun = Instant::now();
+        let late = |_: &Terminal| {
+            runs.exists() && begun.elapsed() > SEND_LIMIT + Duration::from_millis(300)
+        };
+        assert!(launch_until("t5", line, false, late).unwrap());
+        // A send that fails: its error, as hc gives it.
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::write(dir.join("refuse"), "").unwrap();
+        let err = launch_until("t5", "claude", false, |_| false).unwrap_err();
+        assert!(err.to_string().contains("t5 is blocked"), "{err:#}");
+        assert!(!runs.exists());
+    }
+
+    #[test]
+    fn a_line_on_the_screen_is_found_however_it_wraps() {
+        let line: String = "cswap claude --cswap=work --resume 32ef"
+            .split_whitespace()
+            .collect();
+        assert_eq!(
+            shows("$ cswap claude --cswap=work --resume 32ef\n", &line),
+            1
+        );
+        assert_eq!(
+            shows("$ cswap claude --cswap=wo\nrk --resume 32ef", &line),
+            1
+        );
+        assert_eq!(shows("$ cswap claude --cswap=work --resume 32ef\n$ cswap claude --cswap=work --resume 32ef", &line), 2);
+        assert_eq!(shows("$ cswap claude --cswap=home --resume 32ef", &line), 0);
     }
 
     #[test]

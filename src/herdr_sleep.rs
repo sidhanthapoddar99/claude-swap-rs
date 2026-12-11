@@ -310,10 +310,7 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
     hc(&["keys", &address, WAKE_KEY])?;
     let key = acc.key();
     let started = herdr::wait_for(&address, Duration::from_secs(15), |term| {
-        let live = sessions::scan(&c.reg);
-        Ok(term
-            .front
-            .is_some_and(|pid| live.get(&key).is_some_and(|pids| pids.contains(&pid))))
+        Ok(herdr::seen_on(&c.reg, term, &key))
     })?;
     let landed = herdr::land(c, &address, &key, before, started, held.session.as_deref());
     // The next save, restore or wake resumes the conversation it runs now,

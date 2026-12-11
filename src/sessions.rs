@@ -23,7 +23,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::launched_conversations;
 #[cfg(target_os = "linux")]
-pub use linux::scan;
+pub use linux::{account_of, scan};
 
 #[cfg(not(target_os = "linux"))]
 pub fn scan(reg: &Registry) -> Live {
@@ -51,6 +51,16 @@ pub fn scan(reg: &Registry) -> Live {
         pids.sort_unstable();
     }
     live
+}
+
+/// The account whose agent `pid` is. Here that takes the whole list of
+/// launches cswap noted.
+#[cfg(not(target_os = "linux"))]
+pub fn account_of(reg: &Registry, pid: u32) -> Option<String> {
+    scan(reg)
+        .into_iter()
+        .find(|(_, pids)| pids.contains(&pid))
+        .map(|(key, _)| key)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -194,6 +204,50 @@ fn stat(pid: u32) -> Option<String> {
 /// The parent of a process, where the system lets cswap read it.
 pub fn parent(pid: u32) -> Option<u32> {
     stat(pid)?.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// What `/proc/<pid>/stat` says of a process, after its name.
+struct ProcStat {
+    state: char,
+    pgrp: i64,
+    session: i64,
+    tty: i64,
+    /// The foreground process group of its terminal.
+    tpgid: i64,
+}
+
+fn proc_stat(pid: u32) -> Option<ProcStat> {
+    let stat = stat(pid)?;
+    // state ppid pgrp session tty_nr tpgid ...
+    let mut f = stat.split_whitespace();
+    let state = f.next()?.chars().next()?;
+    let mut num = || f.next()?.parse::<i64>().ok();
+    let _ppid = num()?;
+    Some(ProcStat {
+        state,
+        pgrp: num()?,
+        session: num()?,
+        tty: num()?,
+        tpgid: num()?,
+    })
+}
+
+/// The program that gets what is typed in the terminal `pid` runs in: the
+/// leader of the terminal's foreground process group, as the kernel has it
+/// now. Only a leader that runs (not a zombie), leads that group, and sits
+/// in the same session and on the same terminal as `pid` counts: a number
+/// left over from a group that ended may name another program by now. None
+/// where the system does not tell, or when no such program runs.
+pub fn foreground_of(pid: u32) -> Option<u32> {
+    let term = proc_stat(pid)?;
+    if term.tty == 0 {
+        return None;
+    }
+    let leader = u32::try_from(term.tpgid).ok().filter(|&p| p > 0)?;
+    let l = proc_stat(leader)?;
+    let runs = !matches!(l.state, 'Z' | 'X' | 'x');
+    (runs && l.pgrp == term.tpgid && l.session == term.session && l.tty == term.tty)
+        .then_some(leader)
 }
 
 /// A session id as the agents write them: hex digits and dashes.

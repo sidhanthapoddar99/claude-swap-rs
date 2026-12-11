@@ -42,11 +42,18 @@
 //! from its live prompt: the input box at the bottom of the screen, with
 //! only Claude's own status lines below it, read after cswap's last key, no
 //! dialog anywhere on the screen, herdr not counting the terminal as
-//! blocked, and all of that for a steady moment. The question going away
-//! is not enough, nor is an old prompt box left higher on the screen.
-//! Anything else is left to a person, and the launch says so.
+//! blocked, and all of that for a steady moment. The moment is short when
+//! herdr says idle all along, and herdr's status changed since the watch
+//! began, so that idle is about this Claude; otherwise a second. The
+//! question going away is not enough, nor is an old prompt box left higher
+//! on the screen. Anything else is left to a person, and the launch says
+//! so. The watch starts only once herdr sees this Claude in front, as the
+//! kernel does.
+//!
+//! The screen and herdr's status are read every `POLL` (100 ms), from the
+//! launch to the end of the watch.
 
-use crate::herdr::hc;
+use crate::herdr::{hc, stopped, Tick};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -98,7 +105,15 @@ const STEADY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(1)
 };
-const POLL: Duration = Duration::from_millis(150);
+/// As `STEADY`, while herdr says idle all along, once herdr's status
+/// changed since the watch began: herdr says blocked as soon as Claude
+/// shows a dialog, so the two together need fewer reads. An idle that never
+/// changed may still be the Claude before this one's.
+const AGREED: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_millis(300)
+};
 
 fn watch_for() -> Duration {
     std::env::var("CSWAP_GUARD_WATCH_MS")
@@ -362,8 +377,9 @@ pub(crate) struct Watch<'a> {
     pub(crate) before: Option<String>,
     /// Is Claude, on the account it was launched on, in front in `t` now?
     pub(crate) here: &'a dyn Fn() -> Result<bool>,
-    /// Does herdr count `t` as blocked (waiting on a person) now?
-    pub(crate) blocked: &'a dyn Fn() -> Result<bool>,
+    /// herdr's status for `t` now: `idle`, `blocked` (waiting on a
+    /// person)... None when herdr gives none.
+    pub(crate) status: &'a dyn Fn() -> Result<Option<String>>,
 }
 
 /// Press `keys` in `t`, only while Claude is in front. False when it is not.
@@ -381,6 +397,7 @@ fn press(w: &Watch, keys: &[&str]) -> Result<bool> {
 /// most `wait`. The last sight, or none when Claude left.
 fn watch(w: &Watch, wait: Duration, done: impl Fn(&str) -> bool) -> Result<Option<String>> {
     let until = Instant::now() + wait;
+    let mut tick = Tick::new();
     loop {
         if !(w.here)()? {
             return Ok(None);
@@ -389,7 +406,7 @@ fn watch(w: &Watch, wait: Duration, done: impl Fn(&str) -> bool) -> Result<Optio
         if done(&text) || Instant::now() >= until {
             return Ok(Some(text));
         }
-        std::thread::sleep(POLL);
+        tick.wait();
     }
 }
 
@@ -412,17 +429,46 @@ fn confirm_cursor(s: &str, to: &str) -> Option<usize> {
 }
 
 /// Follows how long Claude has been at its live prompt, read after cswap's
-/// last key, with herdr not counting the terminal as blocked.
-struct Steady(Option<Instant>);
+/// last key, with herdr not counting the terminal as blocked; how long
+/// herdr has said idle with it; and whether herdr's status was anything but
+/// idle since the watch began.
+#[derive(Default)]
+struct Steady {
+    ready: Option<Instant>,
+    idle: Option<Instant>,
+    moved: bool,
+}
 
 impl Steady {
-    /// Is Claude at its prompt on this screen, and has it been for `STEADY`?
+    /// Is Claude at its prompt on this screen, and has it been for `STEADY`,
+    /// or for `AGREED` with herdr saying idle all along?
     fn holds(&mut self, w: &Watch, text: &str) -> Result<bool> {
-        if !ready(text) || (w.blocked)()? {
-            self.0 = None;
-            return Ok(false);
+        let status = (w.status)()?;
+        Ok(self.at(Instant::now(), ready(text), status.as_deref()))
+    }
+
+    /// The rule, read at `now`: does the screen show Claude's live prompt
+    /// (`prompt`), and what does herdr say (`status`)?
+    fn at(&mut self, now: Instant, prompt: bool, status: Option<&str>) -> bool {
+        let idle = status == Some("idle");
+        self.moved |= !idle;
+        if !prompt || stopped(status) {
+            self.ready = None;
+            self.idle = None;
+            return false;
         }
-        Ok(self.0.get_or_insert_with(Instant::now).elapsed() >= STEADY)
+        if self.ready.is_none() {
+            crate::timing::mark("guard.prompt");
+        }
+        let ready = *self.ready.get_or_insert(now);
+        if idle && self.moved {
+            if now - *self.idle.get_or_insert(now) >= AGREED {
+                return true;
+            }
+        } else {
+            self.idle = None;
+        }
+        now - ready >= STEADY
     }
 }
 
@@ -459,22 +505,25 @@ pub(crate) fn answer(w: &Watch, wait: Duration) -> Result<Guard> {
     // Only a question that appeared after the launch is answered.
     let fresh = w.before.as_deref().is_some_and(|b| seen(b) == Seen::Clear);
     let until = Instant::now() + wait;
-    let mut steady = Steady(None);
+    let mut steady = Steady::default();
+    let mut tick = Tick::new();
     let text = loop {
         if !(w.here)()? {
             return Ok(Guard::Ended);
         }
         let text = screen(w.t)?;
         if matches!(seen(&text), Seen::Ask { .. }) {
+            crate::timing::mark("guard.asked");
             break text;
         }
         if steady.holds(w, &text)? {
+            crate::timing::mark("guard.steady");
             return Ok(Guard::NotAsked);
         }
         if Instant::now() >= until {
             break text;
         }
-        std::thread::sleep(POLL);
+        tick.wait();
     };
     // A dialog half drawn reads as odd for a moment, so odd counts only at
     // the end of the watch.
@@ -490,12 +539,14 @@ pub(crate) fn answer(w: &Watch, wait: Duration) -> Result<Guard> {
     if let Some(stop) = choose(w, cursor, COPY, |s| ask_cursor(s, &to))? {
         return Ok(stop);
     }
+    crate::timing::mark("guard.copy_chosen");
     // Claude asks to confirm the copy, then waits at its prompt. The
     // question going away is not enough: Claude must be at its live prompt
     // for a steady moment, and herdr must not count it as blocked.
     let mut until = Instant::now() + GONE;
     let mut confirmed = false;
-    let mut steady = Steady(None);
+    let mut steady = Steady::default();
+    let mut tick = Tick::new();
     loop {
         if !(w.here)()? {
             return Ok(Guard::Ended);
@@ -504,6 +555,7 @@ pub(crate) fn answer(w: &Watch, wait: Duration) -> Result<Guard> {
         match seen(&text) {
             // Only the copy cswap chose, and only once.
             Seen::Confirm { cursor, to: named } if !confirmed && named == to => {
+                crate::timing::mark("guard.confirm_seen");
                 if let Some(stop) = choose(w, cursor, GO_ON, |s| confirm_cursor(s, &to))? {
                     return Ok(if stop == Guard::Ended {
                         stop
@@ -512,16 +564,20 @@ pub(crate) fn answer(w: &Watch, wait: Duration) -> Result<Guard> {
                     });
                 }
                 confirmed = true;
+                crate::timing::mark("guard.continue_chosen");
                 until = Instant::now() + GONE;
-                steady = Steady(None);
+                steady = Steady::default();
             }
-            _ if steady.holds(w, &text)? => return Ok(Guard::Copied),
+            _ if steady.holds(w, &text)? => {
+                crate::timing::mark("guard.steady");
+                return Ok(Guard::Copied);
+            }
             _ => {}
         }
         if Instant::now() >= until {
             return Ok(Guard::Waits);
         }
-        std::thread::sleep(POLL);
+        tick.wait();
     }
 }
 
@@ -902,20 +958,34 @@ esac
     const SHORT: Duration = Duration::from_millis(300);
     const BEFORE: &str = "$ ";
 
-    /// Is Claude in front, and does herdr count it blocked, as the fake says?
-    fn checks(dir: &Path) -> (impl Fn() -> Result<bool>, impl Fn() -> Result<bool>) {
+    /// Is Claude in front, and herdr's status, as the fake says: blocked
+    /// while a dialog shows, idle at the prompt only with an `idle` file.
+    #[allow(clippy::type_complexity)]
+    fn checks(
+        dir: &Path,
+    ) -> (
+        impl Fn() -> Result<bool>,
+        impl Fn() -> Result<Option<String>>,
+    ) {
         let d = dir.to_path_buf();
         let here = move || Ok(d.join("here").exists());
         let d = dir.to_path_buf();
-        let blocked = move || {
+        let status = move || {
             let s = fs::read_to_string(d.join("state"))?;
-            Ok(d.join("blocked").exists()
+            let blocked = d.join("blocked").exists()
                 || !matches!(
                     s.trim(),
                     "clear" | "booting" | "exited" | "stale" | "gap" | "flash"
-                ))
+                );
+            Ok(if blocked {
+                Some("blocked".to_string())
+            } else if d.join("idle").exists() {
+                Some("idle".to_string())
+            } else {
+                None
+            })
         };
-        (here, blocked)
+        (here, status)
     }
 
     /// Answer on a fresh fake screen starting at `first`.
@@ -927,7 +997,7 @@ esac
             t: "t5",
             before: before.map(String::from),
             here: &here,
-            blocked: &blocked,
+            status: &blocked,
         };
         answer(&w, SHORT).unwrap()
     }
@@ -996,7 +1066,7 @@ esac
                 t: "t5",
                 before: Some(BEFORE.into()),
                 here: &here,
-                blocked: &blocked,
+                status: &blocked,
             };
             assert_eq!(answer(&w, SHORT).unwrap(), Guard::Waits, "{after}");
             assert_eq!(keys(dir), ["keys t5 enter"], "{after}");
@@ -1012,7 +1082,7 @@ esac
             t: "t5",
             before: Some(BEFORE.into()),
             here: &here,
-            blocked: &blocked,
+            status: &blocked,
         };
         assert_eq!(answer(&w, SHORT).unwrap(), Guard::Waits);
         assert_eq!(keys(dir), ["keys t5 enter"]);
@@ -1104,11 +1174,12 @@ esac
         let _ = fs::remove_file(dir.join("log"));
         fake_hc(dir, "0");
         let no = || Ok(false);
+        let none = || Ok(None);
         let w = Watch {
             t: "t5",
             before: Some(BEFORE.into()),
             here: &no,
-            blocked: &no,
+            status: &none,
         };
         assert_eq!(answer(&w, SHORT).unwrap(), Guard::Ended);
         assert!(keys(dir).is_empty());
@@ -1127,7 +1198,7 @@ esac
             t: "t5",
             before: Some(BEFORE.into()),
             here: &here,
-            blocked: &blocked,
+            status: &blocked,
         };
         let g = guarded(&w, true, true, true, SHORT);
         assert!(!g.started && !g.copied);
@@ -1148,7 +1219,7 @@ esac
             t: "t5",
             before: Some(BEFORE.into()),
             here: &here,
-            blocked: &blocked,
+            status: &blocked,
         };
         let begun = Instant::now();
         assert_eq!(answer(&w, Duration::from_secs(5)).unwrap(), Guard::NotAsked);
@@ -1161,6 +1232,65 @@ esac
         fake_hc(dir, "booting");
         assert_eq!(answer(&w, SHORT).unwrap(), Guard::NotAsked);
         assert!(keys(dir).is_empty());
+    }
+
+    /// The steady moment, read at given times: short only while herdr says
+    /// idle, after its status changed since the watch began; a second
+    /// otherwise. A dialog or herdr saying blocked starts it again.
+    #[test]
+    fn the_prompt_counts_sooner_only_when_herdr_says_idle_after_a_change() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let tick = Duration::from_millis(10);
+        // When does a run of reads with this status say Claude is there?
+        let first_yes = |s: &mut Steady, from: u64, prompt: bool, status: Option<&str>| {
+            (from..from + 3000)
+                .step_by(10)
+                .find(|&n| s.at(ms(n), prompt, status))
+        };
+        let agreed = AGREED.as_millis() as u64;
+        let steady = STEADY.as_millis() as u64;
+        // herdr says idle from the first read: it may be the Claude before.
+        let mut s = Steady::default();
+        assert_eq!(first_yes(&mut s, 0, true, Some("idle")), Some(steady));
+        // herdr says nothing at first, then idle: the short moment.
+        let mut s = Steady::default();
+        assert!(!s.at(ms(0), true, None));
+        assert_eq!(first_yes(&mut s, 50, true, Some("idle")), Some(50 + agreed));
+        // herdr says nothing all along: the whole second.
+        let mut s = Steady::default();
+        assert_eq!(first_yes(&mut s, 0, true, None), Some(steady));
+        // Blocked, then idle at the prompt: short, counted from the idle.
+        let mut s = Steady::default();
+        assert!(!s.at(ms(0), true, Some("blocked")));
+        assert_eq!(
+            first_yes(&mut s, 100, true, Some("idle")),
+            Some(100 + agreed)
+        );
+        // A dialog on the screen stops the count; it starts again after.
+        let mut s = Steady::default();
+        assert!(!s.at(ms(0), true, None));
+        assert!(!s.at(ms(agreed - 10), true, Some("idle")));
+        assert!(!s.at(ms(agreed), false, Some("idle")));
+        assert_eq!(
+            first_yes(&mut s, 400, true, Some("idle")),
+            Some(400 + agreed)
+        );
+        // An error at the prompt never counts.
+        let mut s = Steady::default();
+        assert_eq!(first_yes(&mut s, 0, true, Some("error")), None);
+        assert!(tick < AGREED && AGREED < STEADY);
+    }
+
+    /// The watch still ends with herdr idle all along, after the full moment.
+    #[test]
+    fn a_resume_with_herdr_idle_all_along_still_ends_at_the_prompt() {
+        let sb = Sandbox::new();
+        let dir = sb.root();
+        fs::write(dir.join("idle"), "").unwrap();
+        assert_eq!(run(dir, "clear", Some(BEFORE)), Guard::NotAsked);
+        assert_eq!(run(dir, "2", Some(BEFORE)), Guard::Copied);
+        assert_eq!(keys(dir), ["keys t5 enter", "keys t5 up", "keys t5 enter"]);
     }
 
     #[test]
@@ -1178,7 +1308,7 @@ esac
             t: "t5",
             before: Some(BEFORE.into()),
             here: &here,
-            blocked: &blocked,
+            status: &blocked,
         };
         let g = guarded(&w, true, true, true, SHORT);
         assert_eq!(
