@@ -63,9 +63,29 @@ struct Book {
     forgotten: Vec<Forgot>,
 }
 
+thread_local! {
+    /// This thread holds the state lock now.
+    static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Hold across a read, any launches, and writes to either herdr state file.
+/// Work that already holds it (a restore writing down what it started) runs
+/// on in it: a second hold would wait on the first for good.
 pub(crate) fn with_state_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    fsx::with_lock(&paths::root().join("herdr-state-lock"), f)
+    if HELD.with(std::cell::Cell::get) {
+        return f();
+    }
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            HELD.with(|h| h.set(false));
+        }
+    }
+    fsx::with_lock(&paths::root().join("herdr-state-lock"), || {
+        HELD.with(|h| h.set(true));
+        let _release = Release;
+        f()
+    })
 }
 
 fn file() -> PathBuf {
@@ -378,28 +398,57 @@ fn forget(c: &Ctx, which: &[String]) -> Result<Vec<String>> {
         }
     }
     let picked = with_subs(&all, roots);
-    book.forgotten.retain(|f| now - f.at < KEEP_SECS);
-    let mut sessions = Vec::new();
-    for row in picked {
-        let Some(session) = &row.entry.session else {
-            continue;
-        };
-        sessions.push(session.clone());
-        if !book.forgotten.iter().any(|f| f.matches(&row.entry)) {
-            book.forgotten.push(Forgot {
-                session: session.clone(),
-                agent: Some(row.entry.agent.clone()),
-                at: now,
-            });
-        }
-    }
+    let mut sessions = forget_in(&mut book, picked.iter().map(|row| &row.entry), now);
     if !sessions.is_empty() {
-        merge(&mut book, Vec::new(), &Live::new(0, &[]), now);
         write(&book)?;
     }
     sessions.sort();
     sessions.dedup();
     Ok(sessions)
+}
+
+/// Keep `entries`' conversations out of the book from now on, and take
+/// their rows out. The sessions forgotten.
+fn forget_in<'a>(
+    book: &mut Book,
+    entries: impl Iterator<Item = &'a Entry>,
+    now: i64,
+) -> Vec<String> {
+    book.forgotten.retain(|f| now - f.at < KEEP_SECS);
+    let mut sessions = Vec::new();
+    for e in entries {
+        let Some(session) = &e.session else {
+            continue;
+        };
+        sessions.push(session.clone());
+        if !book.forgotten.iter().any(|f| f.matches(e)) {
+            book.forgotten.push(Forgot {
+                session: session.clone(),
+                agent: Some(e.agent.clone()),
+                at: now,
+            });
+        }
+    }
+    if !sessions.is_empty() {
+        merge(book, Vec::new(), &Live::new(0, &[]), now);
+    }
+    sessions
+}
+
+/// The conversations a reopen brought back as another one: Claude copied
+/// them to the account they run on now, and the copy goes on in their
+/// place, so they are not closed agents to offer any more.
+fn copied_away(done: &[Outcome]) -> impl Iterator<Item = &Entry> {
+    done.iter()
+        .filter(|o| {
+            let back = match &o.did {
+                Did::Run { address } => !address.is_empty(),
+                Did::Typed { started } => *started,
+                _ => false,
+            };
+            back && o.saved.session.is_some() && o.entry.session != o.saved.session
+        })
+        .map(|o| &o.saved)
 }
 
 /// A picked child brings its closed ancestors and their other children.
@@ -437,32 +486,42 @@ fn reopen(c: &Ctx, which: &str) -> Result<Reopened> {
     let mut done = Vec::new();
     let how = How::default();
     for (i, row) in tree.iter().enumerate() {
-        // The one clicked comes back awake; its sub-agents wait asleep.
-        let e = Entry {
-            asleep: i > 0,
-            ..row.entry.clone()
-        };
+        // The one clicked comes back awake; its sub-agents wait asleep. Each
+        // on the account that owns its conversation, so Claude does not ask.
+        let e = herdr_saved::on_owner(
+            c,
+            &Entry {
+                asleep: i > 0,
+                ..row.entry.clone()
+            },
+        );
         if e.asleep && !cfg!(target_os = "linux") {
             continue;
         }
         let parent = row.parent_key.as_ref().and_then(|p| moved.get(p)).cloned();
-        let (did, line) = if e.asleep && parent.is_none() {
+        let (did, line, note, entry) = if e.asleep && parent.is_none() {
             (
                 Did::Skipped("its parent did not reopen".into()),
                 String::new(),
+                None,
+                e.clone(),
             )
         } else {
-            herdr_saved::restore_one(c, &e, Destination::Closed(parent.as_deref()), how)
+            let r = herdr_saved::restore_one(c, &e, Destination::Closed(parent.as_deref()), how);
+            let entry = r.entry(&e);
+            (r.did, r.line, r.note, entry)
         };
         if let Did::Run { address } = &did {
             moved.insert(row.key.clone(), address.clone());
         }
         done.push(Outcome {
             manual: herdr_saved::manual_line(c, &e),
-            entry: e,
+            saved: row.entry.clone(),
+            entry,
             parent,
             did,
             line,
+            note,
         });
         if i == 0 && moved.is_empty() {
             break;
@@ -473,7 +532,13 @@ fn reopen(c: &Ctx, which: &str) -> Result<Reopened> {
         // Save while the lock is still held, before another reopen can list.
         herdr_saved::save_after_restore(&done, how)?;
     }
-    let entry = done[0].entry.clone();
+    if copied_away(&done).next().is_some() {
+        let mut book = read()?;
+        forget_in(&mut book, copied_away(&done), c.now.timestamp());
+        write(&book)?;
+    }
+    // As it was closed: its key is the one the list knows.
+    let entry = done[0].saved.clone();
     Ok(Reopened {
         entry,
         address,
@@ -560,13 +625,17 @@ pub fn reopen_cmd(which: &str, as_json: bool) -> Result<bool> {
                     _ => None,
                 };
                 json!({
-                    "key": conversation_key(&o.entry),
+                    // The key the closed list knows it by, even when it came
+                    // back as Claude's copy, so the list can take it off.
+                    "key": conversation_key(&o.saved),
                     "terminal": o.entry.terminal,
                     "name": o.entry.name,
                     "asleep": o.entry.asleep,
                     "did": did,
                     "why": why,
                     "now": now,
+                    // Claude asks something cswap left to a person.
+                    "note": o.note,
                 })
             })
             .collect();
@@ -597,6 +666,9 @@ pub fn reopen_cmd(which: &str, as_json: bool) -> Result<bool> {
             now,
             why.map_or_else(String::new, |w| format!(": {w}"))
         );
+        if let Some(note) = &o.note {
+            println!("       {note}.");
+        }
     }
     Ok(ok)
 }
@@ -604,6 +676,75 @@ pub fn reopen_cmd(which: &str, as_json: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reopened as Claude's copy: the closed list drops the original, both
+    /// in the book and by the key the reopen reports.
+    #[test]
+    fn a_conversation_reopened_as_a_copy_leaves_the_closed_list() {
+        let old = "0ld00000-0000-4000-8000-000000000001";
+        let copy = "c0py0000-0000-4000-8000-000000000002";
+        let saved = entry("t7", old, None);
+        let outcome = |did: Did, session: &str| Outcome {
+            entry: Entry {
+                session: Some(session.into()),
+                ..saved.clone()
+            },
+            saved: saved.clone(),
+            did,
+            parent: None,
+            line: String::new(),
+            manual: String::new(),
+            note: None,
+        };
+        let copied = outcome(
+            Did::Run {
+                address: "t9".into(),
+            },
+            copy,
+        );
+        let same = outcome(
+            Did::Run {
+                address: "t9".into(),
+            },
+            old,
+        );
+        let failed = outcome(Did::Failed("no".into()), copy);
+        let done = [copied, same, failed];
+        let away: Vec<&Entry> = copied_away(&done).collect();
+        assert_eq!(away, [&saved]);
+        // The original's row goes, and stays gone; another stays.
+        let mut book = Book {
+            closed: vec![
+                row("t7", old, 100),
+                row("t8", "keep0000-0000-4000-8000-000000000003", 100),
+            ],
+            forgotten: Vec::new(),
+        };
+        assert_eq!(forget_in(&mut book, copied_away(&done), 200), [old]);
+        let keys: Vec<&str> = book.closed.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["claude:keep0000-0000-4000-8000-000000000003"]);
+        assert!(book.forgotten.iter().any(|f| f.matches(&saved)));
+        merge(
+            &mut book,
+            vec![row("t7", old, 300)],
+            &Live::new(0, &[]),
+            300,
+        );
+        assert_eq!(book.closed.len(), 1);
+    }
+
+    /// A restore holds the lock and writes down each agent it started,
+    /// which takes the lock again: that must not wait on itself.
+    #[test]
+    fn the_state_lock_can_be_taken_again_inside_itself() {
+        let _sb = crate::testutil::Sandbox::new();
+        let n = with_state_lock(|| with_state_lock(|| Ok(7))).unwrap();
+        assert_eq!(n, 7);
+        // Released after, and after a failure inside too.
+        assert!(with_state_lock(|| -> Result<()> { anyhow::bail!("no") }).is_err());
+        assert!(!HELD.with(std::cell::Cell::get));
+        assert_eq!(with_state_lock(|| Ok(1)).unwrap(), 1);
+    }
 
     fn entry(terminal: &str, session: &str, parent: Option<&str>) -> Entry {
         Entry {

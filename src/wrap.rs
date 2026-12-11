@@ -14,6 +14,12 @@
 //! starts gets the login environment, so it starts on the default too,
 //! whatever account the agent that asked for it runs on.
 //!
+//! A Claude launch that resumes a conversation Claude binds to another
+//! account goes to that account instead, unless the account was named with
+//! `--cswap=` or picked: Claude would otherwise stop to ask, and answering
+//! makes a copy. `claude --resume <id>` typed by a script, through cswap's
+//! PATH shim, is such a launch.
+//!
 //! cswap then `exec`s the real binary, so signals, exit codes and the terminal
 //! are the agent's own. Nothing here touches the network.
 
@@ -91,6 +97,8 @@ enum Via {
     Default,
     Auto,
     Picker,
+    /// The account that owns the conversation the launch resumes.
+    Owner,
 }
 
 fn usable(acc: &Account, settings: &Settings) -> bool {
@@ -189,6 +197,7 @@ fn announce(acc: &Account, via: Via, note: Option<&str>, settings: &Settings) {
         Via::Default => " (default)",
         Via::Auto => " (auto)",
         Via::Picker => "",
+        Via::Owner => " (its conversation's account)",
     };
     let line = format!("cswap ▸ {}{how}", parts.join(" · "));
     let color = std::env::var_os("NO_COLOR").is_none();
@@ -234,6 +243,8 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
         return launch(native.clone(), &hs, &rest, Via::Default, None, &settings)
             .map(|never| match never {});
     }
+    // Nothing named an account: not a flag, not the picker, not a pin.
+    let unnamed = via == Via::Default;
     // Nothing was named: the agent's default.
     let (sel, via) = match (sel, via) {
         (_, Via::Default) => match hs.start.as_str() {
@@ -260,7 +271,51 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    // A conversation Claude binds to another account resumes there, unless
+    // something named the account (`--cswap=`, the picker, `CSWAP_CLAUDE`):
+    // only the default or an automatic start gives way. The native login is
+    // read as it is now, as every other owner check reads it.
+    let mut owners = reg.clone();
+    let (acc, via, note) = match resumed(h, &rest).filter(|_| unnamed) {
+        Some(id) => {
+            crate::view::native_claude_ids(&mut owners);
+            // The account chosen, as it is signed in now too.
+            let wanted = owners.get(&acc.key()).unwrap_or(acc);
+            match crate::claude_owner::owner_instead(&owners, id, wanted, |a| {
+                a.harness.logged_in(&a.config_dir())
+            }) {
+                Some(owner) => (
+                    owner,
+                    Via::Owner,
+                    Some(format!(
+                        "the conversation belongs to {}, so it resumes there",
+                        owner.title()
+                    )),
+                ),
+                None => (acc, via, note),
+            }
+        }
+        None => (acc, via, note),
+    };
     launch(acc.clone(), &hs, &rest, via, note.as_deref(), &settings).map(|never| match never {})
+}
+
+/// The conversation a Claude launch resumes by id: `--resume <id>`,
+/// `--resume=<id>` or `-r <id>`, before any bare `--`.
+fn resumed(h: Harness, args: &[String]) -> Option<&str> {
+    if h != Harness::Claude {
+        return None;
+    }
+    let mut found = None;
+    let mut words = args.iter().take_while(|a| *a != "--");
+    while let Some(word) = words.next() {
+        if let Some(id) = word.strip_prefix("--resume=") {
+            found = Some(id);
+        } else if word == "--resume" || word == "-r" {
+            found = words.next().map(String::as_str);
+        }
+    }
+    found.filter(|id| sessions::is_id(id))
 }
 
 /// Launch `acc` directly with `args` in-process, without re-parsing `--cswap`
@@ -345,6 +400,31 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resumed_conversation_is_read_from_claudes_own_flags() {
+        let id = "8aed1181-175f-4ca4-a9a8-a9f192f76a2e";
+        let other = "3ea5d3ba-3796-4dcd-8252-9b6e5a22568f";
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let of = |h, a: &[&str]| resumed(h, &args(a)).map(str::to_string);
+        assert_eq!(
+            of(Harness::Claude, &["--model", "opus", "--resume", id]),
+            Some(id.into())
+        );
+        assert_eq!(
+            of(Harness::Claude, &[&format!("--resume={id}")]),
+            Some(id.into())
+        );
+        assert_eq!(
+            of(Harness::Claude, &["-r", id, "--resume", other]),
+            Some(other.into())
+        );
+        // A prompt after `--`, a search word, nothing to resume, another agent.
+        assert_eq!(of(Harness::Claude, &["--", "--resume", id]), None);
+        assert_eq!(of(Harness::Claude, &["--resume", "the bug"]), None);
+        assert_eq!(of(Harness::Claude, &["--resume"]), None);
+        assert_eq!(of(Harness::Codex, &["--resume", id]), None);
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()

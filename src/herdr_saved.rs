@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -28,8 +29,8 @@ use crate::cli::Ctx;
 use crate::harness::Harness;
 use crate::herdr::{self, hc, Terminal};
 use crate::sessions::{self, Talk};
-use crate::store::Account;
-use crate::{fsx, herdr_closed, herdr_sleep, paths};
+use crate::store::{Account, Registry};
+use crate::{claude_owner, fsx, herdr_closed, herdr_guard, herdr_sleep, paths};
 
 /// One agent as it ran: enough to start it again where it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,38 +318,93 @@ fn save(c: &Ctx, auto: bool, changed: bool) -> Result<Saved> {
         terminals,
     };
     write_snapshot(old.as_ref(), &snapshot, !auto, started)?;
-    if let Err(error) = crate::usage::spaces::record(
-        &paths::usage_dir(),
-        snapshot
-            .terminals
-            .iter()
-            .zip(locations)
-            .filter_map(|(entry, location)| {
-                let session_id = entry.session.as_ref()?.clone();
-                let (space, tab) = location
-                    .as_deref()
-                    .and_then(|label| label.split_once(" / "))
-                    .map_or((None, None), |(space, tab)| {
-                        (Some(space.to_owned()), Some(tab.to_owned()))
-                    });
-                Some(crate::usage::spaces::Sighting {
-                    agent: entry.agent.clone(),
-                    session_id,
-                    account: entry.account.clone(),
-                    space,
-                    tab,
-                    account_only: false,
-                    first_seen: now,
-                    last_seen: now,
-                })
-            }),
-    ) {
-        eprintln!("cswap: could not save usage locations: {error:#}");
-    }
+    record_sightings(snapshot.terminals.iter().zip(locations), now);
     Ok(Saved {
         snapshot: Some(snapshot),
         wrote,
     })
+}
+
+/// Note for the usage ledger which account each conversation runs on, and
+/// where. Best effort: a save matters more.
+fn record_sightings<'a>(seen: impl Iterator<Item = (&'a Entry, Option<String>)>, now: i64) {
+    if let Err(error) = crate::usage::spaces::record(
+        &paths::usage_dir(),
+        seen.filter_map(|(entry, location)| {
+            let session_id = entry.session.as_ref()?.clone();
+            let (space, tab) = location
+                .as_deref()
+                .and_then(|label| label.split_once(" / "))
+                .map_or((None, None), |(space, tab)| {
+                    (Some(space.to_owned()), Some(tab.to_owned()))
+                });
+            Some(crate::usage::spaces::Sighting {
+                agent: entry.agent.clone(),
+                session_id,
+                account: entry.account.clone(),
+                space,
+                tab,
+                account_only: false,
+                first_seen: now,
+                last_seen: now,
+            })
+        }),
+    ) {
+        eprintln!("cswap: could not save usage locations: {error:#}");
+    }
+}
+
+/// Write down in the last save how the agent in `t` runs now, after a launch
+/// cswap made there (a switch, a restart, a wake): its account and the
+/// conversation it is in, which is Claude's copy when Claude made one. Every
+/// other entry, and when the save was made, stay as they are, so a save from
+/// before a stop is still seen as one. Nothing when there is no save yet or
+/// no agent cswap knows runs in `t`, and nothing unless the agent's own
+/// files still name conversation `id`, which the launch learned: a guess, or
+/// a moment when they name none, is never written over what the save knows.
+pub(crate) fn note_running(c: &Ctx, t: &str, id: &str) -> Result<()> {
+    herdr_closed::with_state_lock(|| {
+        let Some(mut snapshot) = read_snapshot(&file(false))? else {
+            return Ok(());
+        };
+        let term = Terminal::get(t)?;
+        let live = sessions::scan(&c.reg);
+        let Some((acc, pid)) = term
+            .front
+            .and_then(|pid| herdr::agent_in(&c.reg, &live, pid))
+        else {
+            return Ok(());
+        };
+        let entry = entry_of(&term, pid, acc)?;
+        if entry.session.as_deref() != Some(id) {
+            return Ok(());
+        }
+        put(&mut snapshot.terminals, entry.clone());
+        fsx::write_json(&file(false), &snapshot)?;
+        record_sightings(
+            std::iter::once((&entry, term.where_label)),
+            c.now.timestamp(),
+        );
+        Ok(())
+    })
+}
+
+/// `entry` in place of every entry for its terminal, where the first was.
+fn put(terminals: &mut Vec<Entry>, entry: Entry) {
+    let address = entry.terminal.clone();
+    let same = |e: &Entry| e.terminal == address;
+    match terminals.iter().position(same) {
+        Some(at) => {
+            terminals[at] = entry;
+            let mut i = 0;
+            terminals.retain(|e| {
+                let keep = i == at || !same(e);
+                i += 1;
+                keep
+            });
+        }
+        None => terminals.push(entry),
+    }
 }
 
 fn write_snapshot(
@@ -399,43 +455,118 @@ pub(crate) fn save_after_restore(done: &[Outcome], how: How) -> Result<()> {
     let started = core_started(now)?;
     let old = read_snapshot(&file(false))?;
     let mut terminals: Vec<_> = taken(&c)?.into_iter().map(|(entry, _)| entry).collect();
-    let mut extra = Vec::new();
-    for o in done {
-        let address = match &o.did {
-            Did::Typed { started: true } => o.entry.terminal.clone(),
-            Did::Run { address } if !address.is_empty() => address.clone(),
-            _ => continue,
-        };
-        let asleep = how.asleep || o.entry.asleep;
-        let entry = match Terminal::get(&address) {
-            Ok(term) if asleep => asleep_entry(&term, &o.entry),
-            Ok(term) => Entry {
-                terminal: term.address,
-                name: term.name,
-                parent: term.parent,
-                keep: term.keep,
-                outlive: term.outlive,
-                notify: term.notify,
-                asleep: false,
-                space: term.space.or_else(|| o.entry.space.clone()),
-                place: term.where_label.or_else(|| o.entry.place.clone()),
-                ..o.entry.clone()
-            },
-            Err(_) => Entry {
-                terminal: address,
-                parent: o.parent.clone(),
-                asleep,
-                ..o.entry.clone()
-            },
-        };
-        extra.push(entry);
-    }
+    let extra = done.iter().filter_map(|o| restored_entry(o, how)).collect();
     merge_restored(&mut terminals, extra);
     let snapshot = Snapshot {
         saved_at: now,
         terminals,
     };
     write_snapshot(old.as_ref(), &snapshot, true, started)
+}
+
+/// The entry of an agent a restore brought back, where it runs now; none
+/// when it did not come back.
+fn restored_entry(o: &Outcome, how: How) -> Option<Entry> {
+    let address = match &o.did {
+        Did::Typed { started: true } => o.entry.terminal.clone(),
+        Did::Run { address } if !address.is_empty() => address.clone(),
+        _ => return None,
+    };
+    let asleep = how.asleep || o.entry.asleep;
+    Some(match Terminal::get(&address) {
+        Ok(term) if asleep => asleep_entry(&term, &o.entry),
+        Ok(term) => Entry {
+            terminal: term.address,
+            name: term.name,
+            parent: term.parent,
+            keep: term.keep,
+            outlive: term.outlive,
+            notify: term.notify,
+            asleep: false,
+            space: term.space.or_else(|| o.entry.space.clone()),
+            place: term.where_label.or_else(|| o.entry.place.clone()),
+            ..o.entry.clone()
+        },
+        Err(_) => Entry {
+            terminal: address,
+            parent: o.parent.clone(),
+            asleep,
+            ..o.entry.clone()
+        },
+    })
+}
+
+/// After a restore that does not save (some agents named, or the save
+/// before used): each agent that came back takes the place of its own entry
+/// in the last save, the one with the terminal, agent and conversation it
+/// was saved with. No other entry changes, nor when the save was made, nor
+/// the save before. The caller holds the state lock.
+fn note_restored(done: &[Outcome], how: How) -> Result<()> {
+    let Some(mut snapshot) = read_snapshot(&file(false))? else {
+        return Ok(());
+    };
+    if !note_restored_in(&mut snapshot.terminals, done, |o| restored_entry(o, how)) {
+        return Ok(());
+    }
+    fsx::write_json(&file(false), &snapshot)
+}
+
+/// [`note_restored`] on a list: true when an entry changed.
+fn note_restored_in(
+    terminals: &mut Vec<Entry>,
+    done: &[Outcome],
+    entry_of: impl Fn(&Outcome) -> Option<Entry>,
+) -> bool {
+    let mut changed = false;
+    for o in done {
+        let Some(entry) = entry_of(o) else {
+            continue;
+        };
+        let own = |e: &Entry| {
+            e.terminal == o.saved.terminal
+                && e.agent == o.saved.agent
+                && e.session == o.saved.session
+        };
+        let Some(at) = terminals.iter().position(own) else {
+            continue;
+        };
+        changed = true;
+        let address = entry.terminal.clone();
+        terminals[at] = entry;
+        let mut i = 0;
+        terminals.retain(|e| {
+            let keep = i == at || e.terminal != address;
+            i += 1;
+            keep
+        });
+    }
+    changed
+}
+
+/// `e` resuming conversation `id`, which its agent's files named after the
+/// launch (Claude's copy of the one saved).
+fn resuming(e: &Entry, id: &str) -> Entry {
+    let old = e.session.as_deref();
+    let resume = if e.agent == Harness::Claude.id() || e.resume.is_empty() {
+        vec!["--resume".to_string(), id.to_string()]
+    } else {
+        e.resume
+            .iter()
+            .map(|a| {
+                if Some(a.as_str()) == old {
+                    id.to_string()
+                } else {
+                    a.clone()
+                }
+            })
+            .collect()
+    };
+    Entry {
+        conversation: "open".to_string(),
+        session: Some(id.to_string()),
+        resume,
+        ..e.clone()
+    }
 }
 
 /// How a restore is to go about it.
@@ -462,7 +593,11 @@ pub enum Did {
 }
 
 pub struct Outcome {
+    /// What it was restored as: on the account that owns its conversation,
+    /// resuming the conversation it runs now when its files named one.
     pub entry: Entry,
+    /// The entry as the save had it.
+    pub saved: Entry,
     pub did: Did,
     /// The parent's address when this launch was attempted.
     pub parent: Option<String>,
@@ -470,6 +605,53 @@ pub struct Outcome {
     pub line: String,
     /// The line that starts it by hand, in a shell of your own.
     pub manual: String,
+    /// Claude asks something cswap left to a person.
+    pub note: Option<String>,
+}
+
+/// `e` as it resumes without Claude's account question: on the account that
+/// owns its conversation, when Claude binds the conversation to an account
+/// other than the one saved and cswap has that one signed in. Otherwise as
+/// it is: Claude does not ask, or cswap cannot tell, and the guard answers.
+pub(crate) fn on_owner(c: &Ctx, e: &Entry) -> Entry {
+    on_owner_in(&c.reg, e, |a| c.signed_in(a))
+}
+
+/// `on_owner` for a caller without a `Ctx`, such as a sleeper waking:
+/// `usable` says which accounts can start an agent now.
+pub(crate) fn on_owner_in(reg: &Registry, e: &Entry, usable: impl Fn(&Account) -> bool) -> Entry {
+    let owner = e
+        .session
+        .as_deref()
+        .filter(|_| e.agent == Harness::Claude.id())
+        .and_then(|id| match reg.get(&e.account) {
+            Some(saved) => claude_owner::owner_instead(reg, id, saved, &usable),
+            // The saved account is gone; the owner may not be.
+            None => claude_owner::owner(reg, id)
+                .filter(|o| o.bound)
+                .and_then(|o| {
+                    claude_owner::accounts_of(reg, &o.account_uuid)
+                        .into_iter()
+                        .find(|a| usable(a))
+                }),
+        });
+    match owner {
+        Some(acc) => Entry {
+            account: acc.key(),
+            account_name: acc.title(),
+            ..e.clone()
+        },
+        None => e.clone(),
+    }
+}
+
+/// Watch the launch of `e` on `acc` for Claude's account question? Not when
+/// Claude is sure not to ask: the transcript binds the conversation to `acc`.
+fn may_ask(c: &Ctx, e: &Entry, acc: &Account) -> bool {
+    acc.harness == Harness::Claude
+        && e.session
+            .as_deref()
+            .is_some_and(|id| !claude_owner::bound_to(&c.reg, id, acc))
 }
 
 /// The line a person can paste into a shell to start the agent of `e`.
@@ -536,14 +718,48 @@ pub(crate) enum Destination<'a> {
     Closed(Option<&'a str>),
 }
 
-/// Bring one saved agent back.
-pub(crate) fn restore_one(
+/// Bring one saved agent back: what became of it, what was typed or run,
+/// and what Claude asks that cswap left to a person. `e` is resumed on the
+/// account it names; `on_owner` picks the account first.
+pub(crate) fn restore_one(c: &Ctx, e: &Entry, destination: Destination<'_>, how: How) -> Restored {
+    let mut learned = None;
+    let (did, line, note) = launch_saved(c, e, destination, how, &mut learned);
+    Restored {
+        did,
+        line,
+        note,
+        learned,
+    }
+}
+
+/// What came of [`restore_one`].
+pub(crate) struct Restored {
+    pub(crate) did: Did,
+    pub(crate) line: String,
+    pub(crate) note: Option<String>,
+    /// The conversation it runs, as its files named it once it ran or once
+    /// it ran another one than `e` resumed (Claude's copy).
+    pub(crate) learned: Option<String>,
+}
+
+impl Restored {
+    /// `e` as it came back.
+    pub(crate) fn entry(&self, e: &Entry) -> Entry {
+        match &self.learned {
+            Some(id) => resuming(e, id),
+            None => e.clone(),
+        }
+    }
+}
+
+fn launch_saved(
     c: &Ctx,
     e: &Entry,
     destination: Destination<'_>,
     how: How,
-) -> (Did, String) {
-    let skip = |why: String| (Did::Skipped(why), String::new());
+    learned: &mut Option<String>,
+) -> (Did, String, Option<String>) {
+    let skip = |why: String| (Did::Skipped(why), String::new(), None);
     let Some(acc) = Harness::from_id(&e.agent).and_then(|_| c.reg.get(&e.account)) else {
         return skip(format!("the account {} is gone", e.account_name));
     };
@@ -569,7 +785,7 @@ pub(crate) fn restore_one(
             ..e.clone()
         }) {
             Ok(words) => words,
-            Err(err) => return (Did::Failed(err.to_string()), String::new()),
+            Err(err) => return (Did::Failed(err.to_string()), String::new(), None),
         }
     } else {
         launch_words(e, &herdr::selector(acc))
@@ -598,22 +814,47 @@ pub(crate) fn restore_one(
             manual_line(c, e)
         };
         if how.dry_run {
-            return (Did::Typed { started: false }, line);
+            return (Did::Typed { started: false }, line, None);
         }
-        let started = if asleep {
-            herdr::launch_until(&term.address, &line, true, herdr_sleep::is_sleeper)
-        } else {
-            // A label left by a sleeper that ended with herdr's stop.
-            if term.asleep_label {
-                herdr_sleep::unmark(&term.address);
+        if asleep {
+            let did = match herdr::launch_until(&term.address, &line, true, herdr_sleep::is_sleeper)
+            {
+                Ok(started) => Did::Typed { started },
+                Err(e) => Did::Failed(e.to_string()),
+            };
+            return (did, line, None);
+        }
+        // A label left by a sleeper that ended with herdr's stop.
+        if term.asleep_label {
+            herdr_sleep::unmark(&term.address);
+        }
+        let key = acc.key();
+        let watch = may_ask(c, e, acc);
+        let before = watch
+            .then(|| herdr_guard::snapshot(&term.address))
+            .flatten();
+        return match herdr::launch(c, &term.address, &line, &key, true) {
+            Ok(started) if watch => {
+                let landed = herdr::land(
+                    c,
+                    &term.address,
+                    &key,
+                    before,
+                    started,
+                    e.session.as_deref(),
+                );
+                *learned = landed.to_write(e.session.as_deref()).map(str::to_string);
+                (
+                    Did::Typed {
+                        started: landed.started,
+                    },
+                    line,
+                    landed.note,
+                )
             }
-            herdr::launch(c, &term.address, &line, &acc.key(), true)
+            Ok(started) => (Did::Typed { started }, line, None),
+            Err(e) => (Did::Failed(e.to_string()), line, None),
         };
-        let did = match started {
-            Ok(started) => Did::Typed { started },
-            Err(e) => Did::Failed(e.to_string()),
-        };
-        return (did, line);
     }
 
     // It is gone: a new terminal, under the parent it had if that is there.
@@ -661,22 +902,47 @@ pub(crate) fn restore_one(
                 address: String::new(),
             },
             line,
+            None,
         );
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let did = match hc(&refs) {
+    let address = match hc(&refs) {
         Ok(out) => match serde_json::from_str::<Value>(&out).ok().and_then(|v| {
             v["address"]
                 .as_str()
                 .filter(|a| !a.is_empty())
                 .map(str::to_string)
         }) {
-            Some(address) => Did::Run { address },
-            None => Did::Failed("hc run did not say which terminal it started".to_string()),
+            Some(address) => address,
+            None => {
+                let why = "hc run did not say which terminal it started".to_string();
+                return (Did::Failed(why), line, None);
+            }
         },
-        Err(e) => Did::Failed(e.to_string()),
+        Err(e) => return (Did::Failed(e.to_string()), line, None),
     };
-    (did, line)
+    // A new terminal showed nothing before the launch, so a question on it
+    // came after.
+    let note = (!asleep && may_ask(c, e, acc))
+        .then(|| {
+            let key = acc.key();
+            let started = herdr::wait_for(&address, Duration::from_secs(15), |_| {
+                herdr::runs_on(c, &address, &key)
+            })
+            .unwrap_or(false);
+            let landed = herdr::land(
+                c,
+                &address,
+                &key,
+                Some(String::new()),
+                started,
+                e.session.as_deref(),
+            );
+            *learned = landed.to_write(e.session.as_deref()).map(str::to_string);
+            landed.note
+        })
+        .flatten();
+    (Did::Run { address }, line, note)
 }
 
 /// Bring the saved agents back. `only` picks some by address or name.
@@ -714,18 +980,22 @@ fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>
             continue;
         }
         let parent = e.parent.as_ref().map(|p| moved.get(p).unwrap_or(p).clone());
-        let (did, line) = restore_one(c, e, Destination::Saved(parent.as_deref()), how);
-        if let Did::Run { address } = &did {
+        let saved = e.clone();
+        let e = &on_owner(c, e);
+        let r = restore_one(c, e, Destination::Saved(parent.as_deref()), how);
+        if let Did::Run { address } = &r.did {
             if !address.is_empty() {
                 moved.insert(e.terminal.clone(), address.clone());
             }
         }
         out.push(Outcome {
             manual: manual_line(c, e),
-            entry: e.clone(),
+            entry: r.entry(e),
+            saved,
             parent,
-            did,
-            line,
+            did: r.did,
+            line: r.line,
+            note: r.note,
         });
     }
     Ok((snapshot, out))
@@ -841,6 +1111,8 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
         // just launched that are not yet visible in the process scan.
         if !how.dry_run && only.is_empty() && !how.previous {
             save_after_restore(&result.1, how)?;
+        } else if !how.dry_run {
+            note_restored(&result.1, how)?;
         }
         Ok((c, result))
     })?;
@@ -878,6 +1150,8 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
                     "now": address,
                     "started": started,
                     "why": note,
+                    // Claude asks something cswap left to a person.
+                    "note": o.note,
                     "line": o.line,
                     "manual": o.manual,
                     "cwd": o.entry.cwd,
@@ -938,6 +1212,9 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
             Did::Failed(why) => c.p.warn(&format!("{who}: not started: {why}")),
         };
         println!("{}  {what}", c.p.bold(&format!("{:<wide$}", called(e))));
+        if let Some(note) = &o.note {
+            println!("{:<wide$}  {}", "", c.p.warn(&format!("{note}.")));
+        }
         // By hand: the same line works in any shell of your own.
         if how.dry_run {
             let line = if o.line.is_empty() {
@@ -957,6 +1234,142 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sleeper's payload or a save names an account; the conversation is
+    /// bound to another one. It resumes on the owner, keeping all else; a
+    /// gone saved account does not stop that, and an owner that cannot be
+    /// used leaves the entry as it is.
+    #[test]
+    fn an_entry_resumes_on_the_account_its_conversation_is_bound_to() {
+        let sb = crate::testutil::Sandbox::new();
+        let id = "32efd4c2-3347-4240-a60a-61b639bc1ece";
+        let uuid = "81e436b5-0000-4000-8000-000000000002";
+        let native = sb.native(Harness::Claude);
+        let work = crate::manage::create(Harness::Claude, "work").unwrap();
+        work.clone()
+            .update(|m| m.identity.account_id = Some(uuid.into()))
+            .unwrap();
+        let dir = native.join("projects/-home-me-code");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{id}.jsonl")),
+            format!(
+                r#"{{"type":"session-owner","accountUuid":"{uuid}","organizationUuid":"o","via":"login","sessionId":"{id}"}}"#
+            ),
+        )
+        .unwrap();
+        let reg = Registry::load().unwrap();
+        let saved = Entry {
+            account: "claude-0".into(),
+            account_name: "root".into(),
+            session: Some(id.into()),
+            resume: vec!["--resume".into(), id.into()],
+            asleep: true,
+            ..entry("t7", None)
+        };
+        let all = |_: &Account| true;
+        let moved = on_owner_in(&reg, &saved, all);
+        assert_eq!(
+            (moved.account.as_str(), moved.account_name.as_str()),
+            ("claude-1", "work")
+        );
+        assert_eq!(
+            moved,
+            Entry {
+                account: "claude-1".into(),
+                account_name: "work".into(),
+                ..saved.clone()
+            }
+        );
+        let gone = Entry {
+            account: "claude-9".into(),
+            ..saved.clone()
+        };
+        assert_eq!(on_owner_in(&reg, &gone, all).account, "claude-1");
+        assert_eq!(on_owner_in(&reg, &saved, |_: &Account| false), saved);
+        // Codex keeps no owner: as it is.
+        let codex = Entry {
+            agent: "codex".into(),
+            ..saved.clone()
+        };
+        assert_eq!(on_owner_in(&reg, &codex, all), codex);
+    }
+
+    /// A launch's entry takes the place of its terminal's, and leaves no
+    /// twin behind.
+    #[test]
+    fn an_entry_written_after_a_launch_replaces_its_old_one_in_place() {
+        let mut list = vec![
+            entry("t1", None),
+            entry("t7", None),
+            entry("t9", None),
+            entry("t7", None),
+        ];
+        let moved = Entry {
+            session: Some("copy".into()),
+            ..entry("t7", None)
+        };
+        put(&mut list, moved.clone());
+        let order: Vec<&str> = list.iter().map(|e| e.terminal.as_str()).collect();
+        assert_eq!(order, ["t1", "t7", "t9"]);
+        assert_eq!(list[1], moved);
+        // Not in the save: added at the end.
+        put(&mut list, entry("t3", None));
+        assert_eq!(list.len(), 4);
+    }
+
+    /// A restore that does not save puts each agent that came back in place
+    /// of its own entry only: the one with its terminal, agent and
+    /// conversation. Another agent that took the same address keeps its
+    /// entry, and a twin under the new address goes.
+    #[test]
+    fn a_restore_that_does_not_save_changes_only_the_entries_it_restored() {
+        let ours = entry("t7", None);
+        let other = Entry {
+            session: Some("other".into()),
+            ..entry("t7", None)
+        };
+        let outcome = |saved: &Entry, did: Did| Outcome {
+            entry: saved.clone(),
+            saved: saved.clone(),
+            did,
+            parent: None,
+            line: String::new(),
+            manual: String::new(),
+            note: None,
+        };
+        // Came back in a new terminal t2a, in Claude's copy, on its owner.
+        let back = |o: &Outcome| {
+            (!matches!(o.did, Did::Skipped(_))).then(|| Entry {
+                terminal: "t2a".into(),
+                account: "claude-2".into(),
+                ..resuming(&o.saved, "copy")
+            })
+        };
+        let mut list = vec![entry("t1", None), ours.clone(), entry("t2a", None)];
+        let done = [outcome(
+            &ours,
+            Did::Run {
+                address: "t2a".into(),
+            },
+        )];
+        assert!(note_restored_in(&mut list, &done, back));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], entry("t1", None));
+        assert_eq!(list[1].terminal, "t2a");
+        assert_eq!(list[1].session.as_deref(), Some("copy"));
+        assert_eq!(list[1].resume, ["--resume", "copy"]);
+        assert_eq!(list[1].account, "claude-2");
+        // The save has another agent at t7 now: nothing changes.
+        let mut list = vec![other.clone()];
+        assert!(!note_restored_in(&mut list, &done, back));
+        assert_eq!(list, [other]);
+        // An agent that did not come back changes nothing.
+        let mut list = vec![ours.clone()];
+        let skipped = [outcome(&ours, Did::Skipped("gone".into()))];
+        assert!(!note_restored_in(&mut list, &skipped, back));
+        assert_eq!(list, [ours]);
+    }
 
     fn entry(terminal: &str, parent: Option<&str>) -> Entry {
         Entry {

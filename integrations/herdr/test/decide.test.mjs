@@ -9,6 +9,7 @@ import {
   hiddenSet, shownWorld, renamedKeys, renamedAddresses, renamedFolds, machineRows, needsColor, statusColor,
   pendingKept, PENDING_NAME_MS, spaceByWhere, isSleeperArgv, remoteWakeRefusal, withErrors, renameRefusal,
   newRun, busyStart, busyEnd, busyNext, busyOverdue, BUSY_FORGET_MS, lateVerdict, firstWorking, CswapRunner, SWITCH_MS, BUSY_MARGIN_MS,
+  stays, selectionSwitch,
 } from "../mods/cswap-agents/decide.js";
 
 const now = 1_800_000_000_000;
@@ -453,4 +454,22 @@ test("every program the runner starts goes through the caller's start", async ()
   assert.deepEqual(started, [0, 1, 1, 2, 2, 3]);
   // Without one, it starts at once, as before.
   assert.equal((await runner.run(["herdr", "ls"], 1000)).stdout, "ok");
+});
+
+test("a selection moves only the agents that can, and says why when none does", () => {
+  const info = (terminal, account, extra = {}) => ({ terminal, account, conversation: "open", children_working: [], ...extra });
+  const infos = [
+    info("t1", "claude-1"),
+    info("t2", "claude-2"),
+    info("t3", "claude-1", { why_not: "t3 is in the middle of a turn." }),
+    info("t4", "claude-1", { children_working: ["t9"] }),
+    info("t5", "claude-1", { conversation: "unknown" }),
+  ];
+  assert.equal(stays(infos[3]), "sub-agents working");
+  assert.equal(stays(infos[4]), "conversation not found");
+  assert.deepEqual(selectionSwitch(infos, "claude-2"), { addresses: ["t1"], why: null });
+  // Every one that can move is on claude-1 already: nothing to queue.
+  assert.deepEqual(selectionSwitch(infos.filter((i) => i.terminal !== "t2"), "claude-1"), { addresses: [], why: "all that can move are there already" });
+  assert.deepEqual(selectionSwitch(infos.slice(2), "claude-2"), { addresses: [], why: "none can move" });
+  assert.deepEqual(selectionSwitch(null, "claude-2"), { addresses: [], why: "none can move" });
 });

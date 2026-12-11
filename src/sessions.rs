@@ -197,7 +197,7 @@ pub fn parent(pid: u32) -> Option<u32> {
 }
 
 /// A session id as the agents write them: hex digits and dashes.
-fn is_id(text: &str) -> bool {
+pub(crate) fn is_id(text: &str) -> bool {
     text.len() >= 16 && text.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 

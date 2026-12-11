@@ -7,11 +7,16 @@
 // copy cancels the program's answer and leaves it pending for good. Gives
 // back what `fn` gives. The same as cswap-agents/decide.js ownCall, as mods
 // cannot import from each other; the tests hold both.
-export function ownCall(cx, fn) {
+//
+// `owner`, when given, is the view that owns the call. Without it herdr
+// gives the timer to the view whose call is running when ownCall runs,
+// which after an await may be a popup that is closing, and a closed owner
+// drops the timer: the program never starts and its promise never settles.
+export function ownCall(cx, fn, owner) {
   return new Promise((resolve, reject) => {
     cx.timer.after(0, () => {
       try { resolve(fn()); } catch (e) { reject(e); }
-    });
+    }, owner === undefined ? undefined : { owner });
   });
 }
 

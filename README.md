@@ -452,6 +452,7 @@ cswap herdr info t7            the account the agent in terminal t7 runs on
 cswap herdr switch t7 work     stop it, start it on `work`, same conversation
 cswap herdr restart t7         stop it, start it again where it is, same conversation
 cswap herdr menu               every agent with its accounts, as JSON, for a launch menu
+cswap herdr trace              what the agents list asked of cswap lately, and how each ended
 ```
 
 A switch stops the agent, then types the launch on the new account at the shell in its place, with the model and other options it had and the arguments that resume the conversation (`claude --resume <id>`, `codex resume <id>`, `grok --resume <id>`, `agy --conversation <id>`). The terminal, its tab, its place and its sub-agents stay as they are. It works because accounts share their conversations and differ only in the login.
@@ -463,6 +464,8 @@ A restart is a switch onto the account the agent is already on. The agent comes 
 Both refuse when the agent is in the middle of a turn and when cswap cannot tell which conversation the agent is in. `--fresh` allows the second case and starts a new conversation.
 
 Both also refuse while sub-agents of the agent are still working. A sub-agent reports by having herdr type into its parent's terminal, and while the parent is stopped that terminal is a bare shell: the report is lost there. Wait for them, or pass `--force` and check on them afterwards; the layout asks first. `cswap herdr info` lists them. Before the launch is typed cswap clears the prompt, and it types the launch again if the shell swallowed it. Finding the conversation reads `/proc`, so this is Linux only for Codex and Antigravity. Antigravity's `-c` opens the most recent conversation. When its current conversation can be identified from open files, cswap records that ID for moves and restores.
+
+Since Claude Code 2.1.341 a conversation belongs to the account that started it. Resumed on another account, Claude asks what to do, and a switch answers by copying the conversation to the new account. The copy is a new conversation with its own ID. After each switch, restart, wake, reopen and restore, cswap reads the ID Claude runs from its session file and saves that one, so the next restore resumes the copy and Claude does not ask again. A restore, a wake or a reopen resumes a conversation on the account Claude binds it to, even when the save names another. So does a bare `claude --resume <id>` through cswap's shim, unless `--cswap=` names an account. cswap reads the owner from the `session-owner` records in the conversation's transcript and matches it to each account's Claude account ID, which cswap keeps in its own settings. It never opens a login file. A conversation that Claude does not bind (an older one, whose owner records have no `via`) stays on the account the save names, and Claude goes on there without asking.
 
 ### After herdr was stopped: save and restore
 

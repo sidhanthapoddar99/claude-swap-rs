@@ -69,6 +69,13 @@ pub fn cache_dir() -> PathBuf {
     root().join("cache")
 }
 
+/// The herdr agents list's trace of what it asks of cswap. The list writes
+/// it under `~/.cswap` whatever `CSWAP_HOME` says, as herdr's mods do not
+/// see cswap's environment.
+pub fn herdr_trace_file() -> PathBuf {
+    home().join(".cswap").join("logs").join("herdr-list.log")
+}
+
 /// Shorten a path under `$HOME` to `~/…` for display.
 pub fn tilde(path: &std::path::Path) -> String {
     let home = home();

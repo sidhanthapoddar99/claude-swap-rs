@@ -247,7 +247,7 @@ pub(crate) fn agent_of(c: &Ctx, pid: u32) -> Option<(&Account, u32)> {
 }
 
 /// `agent_of` for a caller that has not read everything a command reads.
-fn agent_in<'a>(reg: &'a Registry, live: &Live, pid: u32) -> Option<(&'a Account, u32)> {
+pub(crate) fn agent_in<'a>(reg: &'a Registry, live: &Live, pid: u32) -> Option<(&'a Account, u32)> {
     let mut at = pid;
     for _ in 0..8 {
         let hit = live
@@ -459,8 +459,11 @@ pub struct Switched {
     pub agent: Harness,
     pub from: String,
     pub to: String,
-    /// The conversation it went on with; none when it started a new one.
+    /// The conversation it runs now; none when it started a new one. After
+    /// Claude's copy, the copy.
     pub session: Option<String>,
+    /// The conversation it was launched to resume, when it runs another now.
+    pub copied_from: Option<String>,
     /// Was the agent seen running on the new account?
     pub started: bool,
     /// Claude copied the conversation to the new account, as its account
@@ -659,26 +662,141 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
     };
     let key = target.key();
     let started = launch(c, &t, &line, &key, r.terminal.shell)?;
-    let here = || runs_on(c, &t, &key);
-    let waits = || blocked(&t);
-    let w = herdr_guard::Watch {
-        t: &t,
-        before,
-        here: &here,
-        blocked: &waits,
-    };
-    let g = herdr_guard::after_launch(&w, started, session.is_some(), h == Harness::Claude);
+    let landed = land(c, &t, &key, before, started, session.as_deref());
+    // The next save, restore or wake resumes the conversation it runs now,
+    // as its own files name it.
+    if let Some(id) = landed.to_write(session.as_deref()) {
+        if let Err(e) = crate::herdr_saved::note_running(c, &t, id) {
+            eprintln!("cswap: {t} was not written down in the save: {e:#}");
+        }
+    }
     Ok(Switched {
         terminal: t,
         agent: h,
         from: r.acc.title(),
         to: target.title(),
-        session,
+        copied_from: session.filter(|old| landed.session.as_ref() != Some(old)),
+        session: landed.session,
+        started: landed.started,
+        copied: landed.copied,
+        note: landed.note,
+        line,
+    })
+}
+
+/// What came of a launch that may resume a conversation.
+pub(crate) struct Landed {
+    /// Was the agent seen running, past Claude's question if it asked?
+    pub(crate) started: bool,
+    /// Claude copied the conversation to the account it runs on.
+    pub(crate) copied: bool,
+    /// What a person should be told: Claude asks something cswap left alone.
+    pub(crate) note: Option<String>,
+    /// The conversation it runs now: after a copy, the copy. The one it was
+    /// launched with when that cannot be read.
+    pub(crate) session: Option<String>,
+    /// The conversation the agent's own files say it runs: none when they
+    /// do not say yet. Only this is written down.
+    pub(crate) learned: Option<String>,
+}
+
+impl Landed {
+    /// The conversation to write down for the agent: only one its own files
+    /// named, and only once it runs or runs another one than it resumed.
+    pub(crate) fn to_write(&self, resumed: Option<&str>) -> Option<&str> {
+        let id = self.learned.as_deref()?;
+        (self.started || Some(id) != resumed).then_some(id)
+    }
+}
+
+/// After a launch of `key`'s agent in `t` that resumes `session`: answer
+/// Claude's account question if it asks (`before` is the screen before the
+/// launch), then read which conversation the agent runs now. A copy is a
+/// new conversation that the account it runs on owns, so that is the one
+/// the next resume uses, and Claude does not ask again.
+pub(crate) fn land(
+    c: &Ctx,
+    t: &str,
+    key: &str,
+    before: Option<String>,
+    started: bool,
+    session: Option<&str>,
+) -> Landed {
+    let claude = c.reg.get(key).is_some_and(|a| a.harness == Harness::Claude);
+    let here = || runs_on(c, t, key);
+    let waits = || blocked(t);
+    let w = herdr_guard::Watch {
+        t,
+        before,
+        here: &here,
+        blocked: &waits,
+    };
+    let g = herdr_guard::after_launch(&w, started, session.is_some(), claude);
+    // Claude's own file says which conversation it runs, whatever the watch
+    // made of the screen. When Claude asked, a copy may still show the old
+    // id for a moment, so it is read again for a little while.
+    let asked = g.copied || g.note.is_some();
+    let now = if started && session.is_some() {
+        session_now(c, t, key, session, asked)
+    } else {
+        None
+    };
+    let moved = now.is_some() && now.as_deref() != session;
+    if claude && moved && !g.copied {
+        // Claude resumed `session` and runs another conversation now: the
+        // copy went through, though the watch did not see it end.
+        let clear = herdr_guard::screen(t).is_ok_and(|s| herdr_guard::ready(&s))
+            && !blocked(t).unwrap_or(true);
+        return Landed {
+            started: true,
+            copied: true,
+            note: (!clear).then(|| {
+                format!("Claude copied the conversation, but shows something more in {t}; look at the terminal")
+            }),
+            session: now.clone(),
+            learned: now,
+        };
+    }
+    Landed {
         started: g.started,
         copied: g.copied,
         note: g.note,
-        line,
-    })
+        session: now.clone().or_else(|| session.map(str::to_string)),
+        learned: now,
+    }
+}
+
+/// The conversation of the agent on `key` in front in `t`, from its own
+/// files, as `cswap herdr info` reads it. Claude writes a copy's id a moment
+/// after the copy, so when Claude asked (`asked`) and the file still shows
+/// the old id, it is read again for a little while.
+fn session_now(c: &Ctx, t: &str, key: &str, old: Option<&str>, asked: bool) -> Option<String> {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let live = sessions::scan(&c.reg);
+        let id = Terminal::get(t)
+            .ok()
+            .and_then(|term| term.front)
+            .and_then(|pid| agent_in(&c.reg, &live, pid))
+            .filter(|(acc, _)| acc.key() == key)
+            .and_then(
+                |(acc, pid)| match sessions::talk(acc.harness, pid, &acc.config_dir()) {
+                    Talk::Open { id, .. } => Some(id),
+                    _ => None,
+                },
+            );
+        if !read_again(asked, id.as_deref(), old) || Instant::now() >= until {
+            return id;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// After Claude asked, its files may not name the copy yet: they still name
+/// the original, or nothing for a moment (the file being written, or the
+/// copy's transcript not there yet). Either way, read again.
+fn read_again(asked: bool, id: Option<&str>, old: Option<&str>) -> bool {
+    asked && (id.is_none() || id == old)
 }
 
 // ------------------------------------------------------------------- commands
@@ -824,6 +942,9 @@ pub fn info_cmd(t: &str, as_json: bool) -> Result<()> {
             "status": r.terminal.status,
             "conversation": r.talk.word(),
             "session": session,
+            // Who Claude says owns the conversation, and whether it asks
+            // before it goes on under another account.
+            "owner": session.and_then(|id| owner_json(&c, h, id)),
             "why_not": why_not(&r),
             // Sub-agents in a turn: a switch or a restart needs `--force`.
             "children_working": r.working_under,
@@ -859,6 +980,46 @@ pub fn info_cmd(t: &str, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The owner of Claude conversation `id`, as `cswap herdr info` says it:
+/// cswap's accounts for it (none when cswap has none) and whether Claude
+/// binds the conversation to it.
+fn owner_json(c: &Ctx, h: Harness, id: &str) -> Option<Value> {
+    if h != Harness::Claude {
+        return None;
+    }
+    let o = crate::claude_owner::owner(&c.reg, id)?;
+    let accounts: Vec<String> = crate::claude_owner::accounts_of(&c.reg, &o.account_uuid)
+        .into_iter()
+        .map(Account::key)
+        .collect();
+    Some(json!({ "accounts": accounts, "binds": o.bound }))
+}
+
+/// `cswap herdr trace`: the last `lines` lines of the agents list's trace
+/// (with `grep`, of the ones that hold that text).
+pub fn trace_cmd(lines: usize, grep: Option<&str>) -> Result<()> {
+    let file = crate::paths::herdr_trace_file();
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "No trace yet: {} is not there. The agents list writes it once it runs a cswap command.",
+                file.display()
+            );
+            return Ok(());
+        }
+        Err(e) => bail!("cannot read {}: {e}", file.display()),
+    };
+    let shown: Vec<&str> = text
+        .lines()
+        .filter(|l| grep.is_none_or(|g| l.contains(g)))
+        .collect();
+    for line in &shown[shown.len().saturating_sub(lines)..] {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 /// `cswap herdr switch <terminal> <account>`.
 pub fn switch_cmd(t: &str, to: &str, allow: Allow, as_json: bool) -> Result<()> {
     let c = Ctx::load()?;
@@ -873,6 +1034,7 @@ pub fn switch_cmd(t: &str, to: &str, allow: Allow, as_json: bool) -> Result<()> 
             "resumed": s.session.is_some(),
             "started": s.started,
             "copied": s.copied,
+            "copied_from": s.copied_from,
             "note": s.note,
             "line": s.line,
         });
@@ -900,8 +1062,9 @@ pub fn switch_cmd(t: &str, to: &str, allow: Allow, as_json: bool) -> Result<()> 
 fn say_after_launch(c: &Ctx, s: &Switched) {
     if s.copied {
         println!(
-            "Claude copied the conversation to {}; the original stays with the account that started it.",
-            s.to
+            "Claude copied the conversation to {}{}; the original stays with the account that started it.",
+            s.to,
+            s.session.as_deref().map_or_else(String::new, |id| format!(" as {id}"))
         );
     }
     if let Some(note) = &s.note {
@@ -927,6 +1090,7 @@ pub fn restart_cmd(t: &str, allow: Allow, as_json: bool) -> Result<()> {
             "resumed": s.session.is_some(),
             "started": s.started,
             "copied": s.copied,
+            "copied_from": s.copied_from,
             "note": s.note,
             "line": s.line,
         });
@@ -951,6 +1115,39 @@ pub fn restart_cmd(t: &str, allow: Allow, as_json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After Claude asked, its files are read again while they name the
+    /// original or nothing yet; at once otherwise.
+    #[test]
+    fn claudes_files_are_read_again_until_they_name_the_copy() {
+        let old = Some("old");
+        assert!(read_again(true, Some("old"), old));
+        assert!(read_again(true, None, old));
+        assert!(!read_again(true, Some("copy"), old));
+        assert!(!read_again(false, None, old));
+        assert!(!read_again(false, Some("old"), old));
+    }
+
+    /// Only a conversation the agent's own files named is written down:
+    /// once it runs, or when it is another one than it resumed.
+    #[test]
+    fn only_a_conversation_the_files_named_is_written_down() {
+        let landed = |started: bool, learned: Option<&str>| Landed {
+            started,
+            copied: false,
+            note: None,
+            session: Some("old".into()),
+            learned: learned.map(str::to_string),
+        };
+        assert_eq!(landed(true, Some("old")).to_write(Some("old")), Some("old"));
+        assert_eq!(
+            landed(false, Some("copy")).to_write(Some("old")),
+            Some("copy")
+        );
+        assert_eq!(landed(false, Some("old")).to_write(Some("old")), None);
+        // Nothing named: nothing written, however it went.
+        assert_eq!(landed(true, None).to_write(Some("old")), None);
+    }
     use crate::testutil::Sandbox;
 
     #[test]

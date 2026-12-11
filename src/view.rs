@@ -30,6 +30,23 @@ pub fn facts(reg: &mut Registry) -> (HashSet<String>, HashMap<String, Local>) {
     (logged_in, local)
 }
 
+/// The Claude account each native Claude login is signed in as now, as
+/// [`facts`] sets it for a `Ctx`: it can change outside cswap, and the
+/// stored settings say who it was at the last refresh. For a decision by
+/// account (which account owns a conversation) made outside a `Ctx`. Reads
+/// Claude's `.claude.json` only, never a token file.
+pub fn native_claude_ids(reg: &mut Registry) {
+    for acc in reg
+        .accounts
+        .iter_mut()
+        .filter(|a| a.is_native() && a.harness == crate::harness::Harness::Claude)
+    {
+        if let Some(id) = crate::harness::claude::account_uuid(&acc.config_dir(), true) {
+            acc.meta.identity.account_id = Some(id);
+        }
+    }
+}
+
 /// Is `acc` its agent's default: what a bare launch of the agent uses? An
 /// agent has one default at most, and none when it picks by itself (`auto`).
 pub fn is_default(acc: &Account, hs: &HarnessSettings) -> bool {
