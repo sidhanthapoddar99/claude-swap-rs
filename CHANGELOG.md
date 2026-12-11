@@ -3,6 +3,49 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.12.6
+
+### herdr: a switch or a restart takes 2–3 s, not 8
+
+Measured on one terminal, with Claude Code 2.1.345: a switch where Claude
+copies the conversation took 8.4–8.7 s and now takes 2.0–3.1 s; a restart
+with no question took 7.8 s and now takes 2.3–2.9 s.
+
+- The launch line no longer waits on `hc send`. herdr types the line at
+  once, then waits 5 s for an agent turn, which a shell never starts.
+  cswap watches the launch while the send runs. It stops the send only
+  once the screen showed the line (once more than before the send) and
+  the agent runs. A send whose line was not seen is waited for, so a line
+  herdr still holds back is never left to be typed later. When the screen
+  could not be read before the send, the screen proves nothing and the
+  send is waited for. The line is typed again, or given up on, only after
+  the send has ended, as before. A send that has not typed its line after
+  90 s ends the launch with an error.
+- A launch is seen running as soon as the kernel or herdr has the agent in
+  front. The kernel's program in front is the leader of the terminal's
+  foreground process group, and only one that runs, leads that group, and
+  shares the terminal's session and tty counts. herdr sees a new program
+  150–450 ms later. An agent that a wrapper starts as its child is seen
+  running through herdr's view, so a switch, restart or wake of Codex,
+  Antigravity or Grok reports it started.
+- Keys are as strict as before, and stricter. A key goes in only while
+  herdr has Claude in front, not a shell, and the kernel has the same
+  program in front wherever it can be read. The watch for Claude's
+  question starts once both agree. A Claude under a wrapper never gets a
+  key: its question is left to a person, and the launch says the agent is
+  not seen running.
+- Every watch reads the screen and herdr's status every 100 ms, counted
+  from the start of one read to the next. The check before each key reads
+  only the program in front, not every process.
+- Claude counts as at its prompt after 0.3 s when the screen shows the
+  live prompt and herdr says idle the whole time, but only once herdr's
+  status changed since the watch began. Otherwise it is still 1 s.
+- The second Ctrl+C that stops an idle Claude comes after 150 ms. Other
+  agents still get 350 ms.
+- `cswap herdr switch --json` and `restart --json` give `timings`: each
+  step and when it ended. `CSWAP_TIMINGS=1` prints them to stderr as they
+  happen.
+
 ## 1.12.5
 
 ### herdr: a switch from the sidebar runs

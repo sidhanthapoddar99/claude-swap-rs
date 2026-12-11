@@ -47,6 +47,7 @@ mod sync;
 #[cfg(test)]
 mod testutil;
 mod text;
+mod timing;
 mod tui;
 mod update;
 pub mod usage;

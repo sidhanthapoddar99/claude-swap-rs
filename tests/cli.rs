@@ -1276,7 +1276,8 @@ fn a_corrupt_agy_account_does_not_prevent_other_launches_or_listing() {
 /// `hc ls` lists: the terminals under `t7`. With `hc/swallow` the shell has
 /// text at its prompt that swallows the next line sent, until a Ctrl+C
 /// clears it. `hc/argv-<pid>` is the command line herdr shows for the
-/// program in front, as a JSON array. With `hc/guard`, the screen once the
+/// program in front, as a JSON array. With `hc/term-pid`, herdr names that
+/// pid as the terminal's own program. With `hc/guard`, the screen once the
 /// launch is sent is `hc/screen-<guard>.json`: Claude's account question with
 /// the cursor on option 0, 1 or 2; its confirmation of the copy (`c0` on
 /// Continue, `c1` on Go Back) once Enter chose the copy; `clear` once Enter
@@ -1318,6 +1319,7 @@ case "$1" in
     if [ -f "$dir/keep" ]; then keep=true; else keep=false; fi
     if [ "$front" = 1 ]; then name=zsh; else name=claude; fi
     printf '{"address":"t7","state":"live","keep":%s,"argv":["%s"],' "$keep" "$argv"
+    if [ -f "$dir/term-pid" ]; then printf '"pid":%s,' "$(cat "$dir/term-pid")"; fi
     status=$(cat "$dir/status")
     if [ -f "$dir/guard" ] && [ -f "$dir/sent" ]; then
       case "$(cat "$dir/guard")" in 0|1|2|c0|c1) status=blocked ;; esac
@@ -1445,12 +1447,43 @@ fn herdr_terminal(env: &Env, cmdline: &str) -> u32 {
     next
 }
 
+/// The kernel has a wrapper (`node`, pid 7001) lead the foreground group of
+/// t7's shell (pid 7000), whatever runs under it: herdr's program in front
+/// is the agent the wrapper started, so the two views never agree.
+fn wrapped(env: &Env) {
+    let h = env.home();
+    for (pid, name) in [(7000, "zsh"), (7001, "node")] {
+        let dir = h.join("proc").join(pid.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        // pid (name) state ppid pgrp session tty_nr tpgid ...
+        fs::write(
+            dir.join("stat"),
+            format!("{pid} ({name}) S 1 {pid} 7000 34816 7001 0"),
+        )
+        .unwrap();
+        fs::write(dir.join("comm"), format!("{name}\n")).unwrap();
+    }
+    fs::write(h.join("hc/term-pid"), "7000").unwrap();
+}
+
+/// An agent with no question to answer is seen running by either view; a
+/// wrapper that leads its group does not hide it.
 #[test]
 fn herdr_moves_and_restores_an_agy_conversation_by_id() {
-    for operation in ["switch", "restart", "restore"] {
+    for (operation, wrap) in [
+        ("switch", false),
+        ("restart", false),
+        ("restore", false),
+        ("switch", true),
+        ("restart", true),
+        ("restore", true),
+    ] {
         let env = Env::new();
         env.add_agy();
         let next = herdr_terminal(&env, "agy\0--model\0gemini-4-neon\0-c\0");
+        if wrap {
+            wrapped(&env);
+        }
         let h = env.home();
         let old = fs::read_to_string(h.join("hc/pid")).unwrap();
         let proc = h.join("proc").join(&old);
@@ -1766,6 +1799,38 @@ fn guard_confirm(at: usize) -> String {
     }
     text.push_str("\n\n  enter to confirm · esc to cancel");
     serde_json::json!({ "complete": true, "how": "screen", "text": text }).to_string()
+}
+
+/// A key needs herdr and the kernel to agree on the program in front. With a
+/// wrapper leading Claude's group they never do: Claude's question is left
+/// alone, and the launch counts as not seen running.
+#[test]
+fn a_claude_under_a_wrapper_gets_no_key() {
+    let env = Env::new();
+    let next = herdr_terminal(&env, "claude\0");
+    wrapped(&env);
+    let h = env.home();
+    for at in 0..3 {
+        fs::write(
+            h.join(format!("hc/screen-{at}.json")),
+            guard_screen(at, false),
+        )
+        .unwrap();
+    }
+    fs::write(h.join("hc/guard"), "0").unwrap();
+    let moved: Value =
+        serde_json::from_str(&env.ok(&["herdr", "switch", "t7", "work", "--json"])).unwrap();
+    assert_eq!(moved["started"], false, "{moved}");
+    assert_eq!(moved["copied"], false);
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert!(log.contains("send t7 cswap claude --cswap=work"), "{log}");
+    let pressed: Vec<&str> = log
+        .lines()
+        .filter(|l| l.starts_with("keys t7") && *l != "keys t7 ctrl+c")
+        .collect();
+    assert!(pressed.is_empty(), "{log}");
+    assert_eq!(fs::read_to_string(h.join("hc/guard")).unwrap().trim(), "0");
+    let _ = Command::new("kill").arg(next.to_string()).status();
 }
 
 /// Claude Code 2.1.341 asks which account keeps a conversation another

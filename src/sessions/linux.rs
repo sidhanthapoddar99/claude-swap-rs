@@ -17,46 +17,59 @@ fn agents() -> impl Iterator<Item = (u32, Harness, PathBuf)> {
     fs::read_dir(proc_dir())
         .into_iter()
         .flatten()
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            if pid == std::process::id() {
-                return None;
-            }
-            let path = entry.path();
-            let comm = fs::read_to_string(path.join("comm")).ok()?;
-            let h = Harness::ALL
-                .into_iter()
-                .find(|h| h.spec().bins.contains(&comm.trim()))?;
-            Some((pid, h, path))
+        .filter_map(|entry| agent(entry.ok()?.file_name().to_str()?.parse().ok()?))
+}
+
+/// The process `pid`, when its name is one of a harness's programs.
+fn agent(pid: u32) -> Option<(u32, Harness, PathBuf)> {
+    if pid == std::process::id() {
+        return None;
+    }
+    let path = proc_dir().join(pid.to_string());
+    let comm = fs::read_to_string(path.join("comm")).ok()?;
+    let h = Harness::ALL
+        .into_iter()
+        .find(|h| h.spec().bins.contains(&comm.trim()))?;
+    Some((pid, h, path))
+}
+
+/// The account the agent `pid` of `h` runs on, by the config dir its
+/// environment or command line names.
+fn account_key(reg: &Registry, pid: u32, h: Harness, path: &Path) -> Option<String> {
+    let environ = fs::read(path.join("environ")).ok()?;
+    let args;
+    let dir = if h == Harness::Agy {
+        args = command_line(pid);
+        launch::agy_config_dir(args.get(1..).unwrap_or_default()).map(Path::new)
+    } else {
+        h.spec().home_env.and_then(|name| env_path(&environ, name))
+    };
+    reg.of(h)
+        .find(|a| match dir {
+            Some(dir) => !a.is_native() && a.config_dir() == dir,
+            None => a.is_native(),
         })
+        .map(Account::key)
 }
 
 pub fn scan(reg: &Registry) -> Live {
     let mut live = Live::new();
     for (pid, h, path) in agents() {
-        let Ok(environ) = fs::read(path.join("environ")) else {
-            continue;
-        };
-        let args;
-        let dir = if h == Harness::Agy {
-            args = command_line(pid);
-            launch::agy_config_dir(args.get(1..).unwrap_or_default()).map(Path::new)
-        } else {
-            h.spec().home_env.and_then(|name| env_path(&environ, name))
-        };
-        let account = reg.of(h).find(|a| match dir {
-            Some(dir) => !a.is_native() && a.config_dir() == dir,
-            None => a.is_native(),
-        });
-        if let Some(account) = account {
-            live.entry(account.key()).or_default().push(pid);
+        if let Some(key) = account_key(reg, pid, h, &path) {
+            live.entry(key).or_default().push(pid);
         }
     }
     for pids in live.values_mut() {
         pids.sort_unstable();
     }
     live
+}
+
+/// `scan` for one process: the account whose agent `pid` is, read from that
+/// process alone, so a watch can ask every round.
+pub fn account_of(reg: &Registry, pid: u32) -> Option<String> {
+    let (pid, h, path) = agent(pid)?;
+    account_key(reg, pid, h, &path)
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -267,6 +280,38 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// One process read alone gives the account the whole scan gives it.
+    #[test]
+    fn one_process_is_read_as_the_scan_reads_it() {
+        let _sb = Sandbox::new();
+        let root = account(Harness::Claude, 0);
+        let work = account(Harness::Claude, 1);
+        let codex = account(Harness::Codex, 3);
+        let agy = account(Harness::Agy, 2);
+        process(501, 10, &root, None);
+        process(502, 10, &work, None);
+        process(503, 10, &codex, None);
+        process(504, 10, &agy, None);
+        // Not an agent: a shell.
+        let shell = process(505, 10, &work, None);
+        fs::write(shell.join("comm"), "zsh").unwrap();
+        // An agent on an account cswap does not know.
+        let stranger = process(506, 10, &account(Harness::Claude, 9), None);
+        let reg = Registry::from_accounts(vec![root, work, codex, agy]);
+        let live = scan(&reg);
+        for pid in 500..=507 {
+            let scanned = live
+                .iter()
+                .find(|(_, pids)| pids.contains(&pid))
+                .map(|(key, _)| key.clone());
+            assert_eq!(account_of(&reg, pid), scanned, "pid {pid}");
+        }
+        assert_eq!(account_of(&reg, 502).as_deref(), Some("claude-1"));
+        assert_eq!(account_of(&reg, 505), None);
+        assert!(stranger.is_dir());
+        assert_eq!(account_of(&reg, 506), None);
     }
 
     #[test]
