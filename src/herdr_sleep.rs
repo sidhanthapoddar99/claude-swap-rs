@@ -259,7 +259,10 @@ pub struct Woke {
     pub terminal: String,
     pub agent: Harness,
     pub account: String,
+    /// The conversation it runs now: after Claude's copy, the copy.
     pub session: Option<String>,
+    /// The conversation it woke to resume, when it runs another now.
+    pub copied_from: Option<String>,
     /// Was the agent seen running?
     pub started: bool,
     /// Claude copied the conversation to this account, as its account guard asks.
@@ -278,6 +281,9 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
     }
     let held =
         sleeper_entry(&term.front_argv).with_context(|| format!("{address} is not asleep"))?;
+    // The sleeper wakes on the account that owns its conversation, as
+    // `become_agent` decides it there, so Claude does not ask.
+    let held = herdr_saved::on_owner(c, &held);
     let acc = c.reg.get(&held.account).with_context(|| {
         format!(
             "the account {} is gone, so {address} cannot wake on it",
@@ -309,23 +315,25 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
             .front
             .is_some_and(|pid| live.get(&key).is_some_and(|pids| pids.contains(&pid))))
     })?;
-    let here = || herdr::runs_on(c, &address, &key);
-    let waits = || herdr::blocked(&address);
-    let w = herdr_guard::Watch {
-        t: &address,
-        before,
-        here: &here,
-        blocked: &waits,
-    };
-    let g = herdr_guard::after_launch(&w, started, held.session.is_some(), claude);
+    let landed = herdr::land(c, &address, &key, before, started, held.session.as_deref());
+    // The next save, restore or wake resumes the conversation it runs now,
+    // as its own files name it.
+    if let Some(id) = landed.to_write(held.session.as_deref()) {
+        if let Err(e) = herdr_saved::note_running(c, &address, id) {
+            eprintln!("cswap: {address} was not written down in the save: {e:#}");
+        }
+    }
     Ok(Woke {
         terminal: address,
         agent: acc.harness,
         account: acc.title(),
-        session: held.session,
-        started: g.started,
-        copied: g.copied,
-        note: g.note,
+        copied_from: held
+            .session
+            .filter(|old| landed.session.as_ref() != Some(old)),
+        session: landed.session,
+        started: landed.started,
+        copied: landed.copied,
+        note: landed.note,
     })
 }
 
@@ -564,7 +572,11 @@ fn draw(p: &Paint, e: &Entry, input: &Input, note: Option<&str>) -> Result<()> {
 fn become_agent(e: &Entry, prompt: Option<&str>) -> anyhow::Error {
     let prev_cwd = std::env::current_dir().ok();
     let attempt = || -> Result<std::convert::Infallible> {
-        let reg = Registry::load()?;
+        let mut reg = Registry::load()?;
+        // As `wake` decides it, from the same identities as its `Ctx`: the
+        // account that owns the conversation.
+        crate::view::native_claude_ids(&mut reg);
+        let e = &herdr_saved::on_owner_in(&reg, e, |a| a.harness.logged_in(&a.config_dir()));
         let acc = reg
             .get(&e.account)
             .with_context(|| format!("the account {} is gone", e.account_name))?
@@ -713,6 +725,7 @@ pub fn wake_cmd(t: &str, as_json: bool) -> Result<()> {
             "resumed": w.session.is_some(),
             "started": w.started,
             "copied": w.copied,
+            "copied_from": w.copied_from,
             "note": w.note,
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -731,8 +744,9 @@ pub fn wake_cmd(t: &str, as_json: bool) -> Result<()> {
     );
     if w.copied {
         println!(
-            "Claude copied the conversation to {}; the original stays with the account that started it.",
-            w.account
+            "Claude copied the conversation to {}{}; the original stays with the account that started it.",
+            w.account,
+            w.session.as_deref().map_or_else(String::new, |id| format!(" as {id}"))
         );
     }
     if let Some(note) = &w.note {

@@ -3,7 +3,145 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
-## Unreleased
+## 1.12.5
+
+### herdr: a switch from the sidebar runs
+
+- A switch or a restart chosen in the agents list never started. The
+  list takes the request while it draws itself, and herdr runs that work
+  at once, inside the drawing. Its first redraw there threw ("cx.notify()
+  is not allowed during the render phase"), so the row sat on
+  "switching…" until its deadline and cswap was never run. The same held
+  for every request the list takes (sleep, new sub-agent, place, rename,
+  scroll to a space). Each now starts only once the drawing is done.
+- If a switch fails after its row shows "switching…", the row is freed at
+  once, not at its deadline.
+- The trace gives an error's message, and where it was thrown on its own.
+
+### Claude Code's copies: resumed on their account, and saved by their new ID
+
+- After a switch, restart, wake, reopen or restore that resumes a Claude
+  conversation, cswap reads the conversation ID Claude runs from its
+  session file. After a copy that is the copy's new ID. cswap saves it
+  where the save had the old one, at once, without changing when the save
+  was made. Before, the save kept the old ID, so the next restore resumed
+  the original on the new account and Claude asked again and made another
+  copy.
+- A restore, a wake or a reopen resumes a conversation on the account that
+  Claude binds it to, when the save names another account. So does a bare
+  `claude --resume <id>` through cswap's shim, unless `--cswap=` names the
+  account. A script that types `claude --resume <id>` after a reboot no
+  longer makes copies.
+- cswap reads the owner from the `session-owner` records in the
+  conversation's transcript, and matches it to the Claude account ID it
+  keeps in each account's settings. It never opens a login file. Claude
+  binds only records with `via`, so a conversation without one stays on
+  the account the save names. Claude goes on there without asking.
+- A restore watches for Claude's account question and answers it, as a
+  switch does, unless Claude binds the conversation to the account it
+  starts on.
+- Claude Code 2.1.345 writes the conversation's title into the rule above
+  its prompt (`──── Fix the deploy (Branch) ─`). cswap took that for
+  something other than Claude's prompt. After every copy it waited 8 s,
+  then said Claude still waited for an answer, and the switch reported no
+  copy and saved nothing. A rule with a title now counts, so a switch with
+  a copy takes about 8 s, not 14.
+- Claude's session file has the last word: when Claude runs another
+  conversation than the one it resumed, cswap reports the copy and saves
+  the new ID, whatever it read on the screen. A restore of named terminals
+  saves it too. A restore or reopen that watched for the question no longer
+  waits on its own lock.
+- What cswap writes down is only a conversation the agent's own files
+  named. A launch whose files name none yet (Grok and Antigravity at start,
+  or Claude a moment after a copy) leaves the save as it was, never with an
+  empty conversation. After Claude asked, its files are read again while
+  they name nothing yet, not only while they name the original.
+- A restore no longer writes the save while it runs. A full restore's own
+  save takes the conversation each agent runs now, and the save before is
+  the list it restored from, as it was. A restore of named terminals, or
+  from the save before, puts each agent that came back in place of its own
+  entry only: the one with its terminal, agent and conversation. It changes
+  no other entry, nor when the save was made. Before, it could leave a
+  named agent on the account it no longer runs on, which kept automatic
+  saves from writing.
+- Only a launch that names no account gives way to the conversation's
+  owner: the default, or an automatic start from the settings. `--cswap=`
+  (`auto` too), the picker and a `CSWAP_CLAUDE` pin are kept.
+- The owner check reads who the agent's own Claude login is signed in as
+  now, as every cswap command does, in the PATH shim and in a waking
+  sleeper too. Before, those two used what cswap stored at its last
+  refresh. That holds for the account a launch would use as well, such as
+  the default root login.
+- A closed Claude agent reopened as Claude's copy leaves the closed list.
+  `cswap herdr reopen --json` reports it by the key the list knows (the
+  original conversation), and the original is not offered again.
+- `cswap herdr info --json` gives the conversation's `owner`: cswap's
+  accounts for it, and whether Claude binds it. Switch and wake JSON give
+  `copied_from`, and their text names the copy's ID.
+
+### herdr: a trace of the agents list's work
+
+- The agents list keeps a trace in `~/.cswap/logs/herdr-list.log`, the
+  last 500 lines. It holds each switch request on its way from the menu
+  or the dialog to the list, the busy row and its run ID, and each cswap
+  command: its start, when its program really started, its exit code and
+  the first line of its stderr, or its timeout. `cswap herdr trace`
+  prints it.
+- The list's cswap commands name the list as the owner of the call they
+  start in. Before, the call went to whichever view was running at that
+  moment, which could be a popup that was closing.
+- A switch that fails inside the list with an error says so in a toast.
+  Before, it ended without a word.
+- A click on an account the menu greys out goes in the trace, with the
+  reason. A selection that has nothing to move traces `switch.none` and why,
+  not a switch request.
+- The trace makes its folder again when it is missing, at most every 30 s.
+  Before, one failed attempt stopped the trace for the rest of the session.
+- Every call the list, the footer and the new-agent flow start names the
+  view that owns it, so a closing popup cannot drop it.
+- Rows in a narrow sidebar: the account and time columns give way before
+  the name, which keeps a few letters; the "Needs you" pill never shrinks.
+  Sub-agent rows truncate their name too, and the fold arrow keeps its
+  size.
+
+### herdr: "Needs you" pill in the agents list
+
+- An agent that needs input shows a yellow "Needs you" pill where its
+  status mark sits, in place of the yellow halo with a dot. This covers
+  top-level and pinned rows, agents closed from view, and sub-agent rows,
+  including those under a sleeping parent.
+- The pill's row grows to the left, so the time on that row sits just
+  before the pill. Every other row keeps its mark and time where they were.
+- In a narrow sidebar the name gives way first, then the time or the
+  account. The pill is never cut.
+- Errors keep the red "!". The rail and folded headings have room only for
+  a 14px mark, so they keep the halo.
+
+## 1.12.4
+
+### herdr: a switch confirmed in its dialog runs
+
+- A switch or a restart confirmed in the "Switch anyway" dialog (sub-agents
+  at work, or a new conversation) now runs. Before, the switch could start
+  as part of the closing dialog, so herdr dropped its answer and the row
+  sat on "switching…" until its deadline.
+- The agents list starts each of its commands (switch, restart, sleep,
+  wake, start an agent, place a pane, reopen, forget, save) in a call of
+  its own, so a popup that closes never takes one with it.
+
+### Claude Code's confirmation of the copy
+
+- After cswap chooses "Copy to … and continue", Claude asks to confirm
+  the copy ("Copy this session to …?"). Its default is Go Back. cswap now
+  chooses Continue when the confirmation names the same account as the
+  copy, and presses Enter only once the cursor is on Continue.
+- A copy counts only once Claude waits at its prompt, still on the new
+  account, and herdr no longer shows the terminal as blocked. Before, the
+  question going away was enough, so cswap reported a copy while Claude
+  still waited on the confirmation.
+- If anything else follows the copy, cswap presses nothing more. The
+  switch reports `started: false` with a note to answer it in the
+  terminal.
 
 ### Claude Code's account question: no early "done"
 
@@ -31,32 +169,6 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
   opening the dashboard) runs its cswap commands in its own calls. Each
   one frees its "busy" state at a deadline, so a lost answer can't block
   it for the rest of the session.
-
-## 1.12.4
-
-### herdr: a switch confirmed in its dialog runs
-
-- A switch or a restart confirmed in the "Switch anyway" dialog (sub-agents
-  at work, or a new conversation) now runs. Before, the switch could start
-  as part of the closing dialog, so herdr dropped its answer and the row
-  sat on "switching…" until its deadline.
-- The agents list starts each of its commands (switch, restart, sleep,
-  wake, start an agent, place a pane, reopen, forget, save) in a call of
-  its own, so a popup that closes never takes one with it.
-
-### Claude Code's confirmation of the copy
-
-- After cswap chooses "Copy to … and continue", Claude asks to confirm
-  the copy ("Copy this session to …?"). Its default is Go Back. cswap now
-  chooses Continue when the confirmation names the same account as the
-  copy, and presses Enter only once the cursor is on Continue.
-- A copy counts only once Claude waits at its prompt, still on the new
-  account, and herdr no longer shows the terminal as blocked. Before, the
-  question going away was enough, so cswap reported a copy while Claude
-  still waited on the confirmation.
-- If anything else follows the copy, cswap presses nothing more. The
-  switch reports `started: false` with a note to answer it in the
-  terminal.
 
 ## 1.12.3
 

@@ -412,6 +412,29 @@ export const BUSY_FORGET_MS = 300000;
 // run ends only its own row, so a late answer never clears a newer run's
 // row, and a row whose answer never comes is taken off at its deadline,
 // however its work went. All pure: the caller reads and writes shared().
+// The sub-agents under an agent that are in a turn (`cswap herdr info`'s
+// `children_working`). They report to it by having herdr type into its
+// terminal, and while it is stopped that text lands in a bare shell and is
+// lost. So such an agent is asked about first, and in a selection it stays
+// as it is.
+export const working = (info) => info?.children_working ?? [];
+
+// Why a selected agent stays where it is, if it does.
+export const stays = (i) => i.error ?? i.why_not
+  ?? (i.conversation === "unknown" ? "conversation not found" : null)
+  ?? (working(i).length ? "sub-agents working" : null);
+
+// A switch of the selected agents (`cswap herdr info` of each) to account
+// `key`: the ones that can move and are not there already. When none is
+// left, `why` says so: all that can move are there already, or none can.
+export function selectionSwitch(infos, key) {
+  const movable = (infos ?? []).filter((i) => !stays(i));
+  const addresses = movable.filter((i) => i.account !== key).map((i) => i.terminal);
+  if (addresses.length) return { addresses, why: null };
+  const why = movable.length ? "all that can move are there already" : "none can move";
+  return { addresses, why };
+}
+
 export const BUSY = "cswap.busy";
 
 export const newRun = (now = Date.now()) => `${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -507,11 +530,16 @@ const startHere = (f) => f();
 // good: a switch asked for there was lost that way, its row stuck on
 // "switching…". Gives back what `fn` gives. (cswap-chrome/runs.js has the
 // same, as mods cannot import from each other; the tests hold both.)
-export function ownCall(cx, fn) {
+//
+// `owner`, when given, is the view that owns the call. Without it herdr
+// gives the timer to the view whose call is running when ownCall runs,
+// which after an await may be a popup that is closing, and a closed owner
+// drops the timer: the program never starts and its promise never settles.
+export function ownCall(cx, fn, owner) {
   return new Promise((resolve, reject) => {
     cx.timer.after(0, () => {
       try { resolve(fn()); } catch (e) { reject(e); }
-    });
+    }, owner === undefined ? undefined : { owner });
   });
 }
 

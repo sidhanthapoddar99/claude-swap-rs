@@ -9,14 +9,15 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, machines, checking, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, settings, hc, notify, exec, home, nextCommand } from "herdr";
+import { agents, terminals, panes, focused, spaces, machines, checking, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, settings, hc, notify, exec, home, nextCommand, readTextFile, writeTextFile } from "herdr";
 import { GOTO, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight, hiddenMachines } from "./spaces.js";
 import { initMachinesMenu, machinesMenu, machinesMenuHeight } from "./machines.js";
+import { TraceLog, traceLine, firstLine } from "./trace.js";
 import {
   ASLEEP, AGENT, NAME, PINS, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP, HEAD_GAP,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName,
   inheritedPins, prunedPins, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
-  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, ownCall, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
+  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, working, stays, selectionSwitch, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, ownCall, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
 const SPAWN = "cswap.spawn";
@@ -42,18 +43,19 @@ function whereTab(k) {
 // Set labels on a terminal, on whichever computer it runs. Best effort: a
 // failure leaves the label as it was. Never during `herdr-app check`. With
 // `cx`, hc starts in a call of that cx's copy (ownCall): the list passes its
-// own, so a closing popup never takes the write with it.
-function setLabels(address, labels, cx = null) {
+// own cx and itself as `owner`, so a closing popup never takes the write
+// with it.
+function setLabels(address, labels, cx = null, owner = undefined) {
   if (checking() || !address || !labels.length) return Promise.resolve(false);
   const label = () => hc(["label", address, ...labels]);
-  return (cx ? ownCall(cx, label) : label()).then((r) => r.code === 0, () => false);
+  return (cx ? ownCall(cx, label, owner) : label()).then((r) => r.code === 0, () => false);
 }
 
 // Put a name on this computer's own terminal, where every computer's list
 // reads it. Only the owner writes a terminal's labels: another computer's
 // terminal keeps its name in this computer's record only. Until the label
 // comes back, the name given here wins (PENDING_NAMES).
-function labelName(address, name, cx = null) {
+function labelName(address, name, cx = null, owner = undefined) {
   if (machineOf(address)) return;
   const want = typeof name === "string" ? name.trim() : "";
   const have = (terminals().find((k) => k.address === address)?.labels?.[NAME] ?? "").trim();
@@ -62,17 +64,17 @@ function labelName(address, name, cx = null) {
   if (PENDING_NAMES.get(address) === want) return;
   PENDING_NAMES.set(address, want);
   PENDING_AT.set(address, Date.now());
-  setLabels(address, [`${NAME}=${want}`], cx).then((ok) => {
+  setLabels(address, [`${NAME}=${want}`], cx, owner).then((ok) => {
     if (!ok && PENDING_NAMES.get(address) === want) { PENDING_NAMES.delete(address); PENDING_AT.delete(address); }
   });
 }
 
-function rememberName(address, name, cx = null) {
+function rememberName(address, name, cx = null, owner = undefined) {
   const cleanName = typeof name === "string" ? name.trim() : "";
   if (!address || !cleanName) return;
   const cur = shared(NAMES) ?? {};
   if (cur[address] !== cleanName) setShared(NAMES, { ...cur, [address]: cleanName });
-  labelName(address, cleanName, cx);
+  labelName(address, cleanName, cx, owner);
 }
 
 // An agent's current shown name: its tab name when alone in a named tab (or a
@@ -252,14 +254,66 @@ function togglePin(address) {
   setShared(PINS, next);
 }
 
+// A trace of what this mod asks of cswap and how each switch request
+// travels (trace.js), in ~/.cswap/logs/herdr-list.log; `cswap herdr trace`
+// prints it. Every copy adds lines (module code is shared), and the list
+// writes them once a second (flushTrace). Never while herdr checks the mod.
+const TRACE_DIR = () => `${home()}/.cswap/logs`;
+const TRACE_FILE = () => `${TRACE_DIR()}/herdr-list.log`;
+const TRACE = new TraceLog({
+  read: () => readTextFile(TRACE_FILE()),
+  write: (text, old) => writeTextFile(TRACE_FILE(), text, old),
+  mkdir: () => exec("mkdir", ["-p", TRACE_DIR()], { timeout: 5000 }).then((r) => {
+    if (r.code !== 0) throw new Error(firstLine(r.stderr) || "mkdir failed");
+  }),
+});
+function trace(event, fields) {
+  if (checking()) return;
+  TRACE.add(traceLine(Date.now(), event, fields));
+}
+
 // cswap's commands, run once each from a cswap found by its version (see
 // CswapRunner). One runner for every copy of this mod: it keeps only the
 // found path, never a promise a closing copy could leave pending. With `cx`,
 // each program starts in a call of that cx's copy (ownCall): the list passes
-// its own, so its commands never belong to a popup.
-const runner = new CswapRunner(() => ["cswap", `${home()}/.local/bin/cswap`, `${home()}/.cargo/bin/cswap`], exec);
-async function cswap(args, timeout = 30000, cx = null) {
-  return runner.run(args, timeout, cx ? (f) => ownCall(cx, f) : undefined);
+// its own, so its commands never belong to a popup, and names itself as the
+// call's `owner`. `run` names the command in the trace: a busy row's run.
+// The trace has the command (cmd.start, cmd.end or cmd.fail) and each
+// program it started: exec.queued when it waits for its call, exec.start
+// when it really starts, exec.exit or exec.reject when it ends.
+let lastExec = null;
+const runner = new CswapRunner(() => ["cswap", `${home()}/.local/bin/cswap`, `${home()}/.cargo/bin/cswap`], (bin, args, opts) => {
+  lastExec = [bin, ...args].join(" ");
+  return exec(bin, args, opts);
+});
+let cmdCount = 0;
+async function cswap(args, timeout = 30000, cx = null, { owner, run } = {}) {
+  const id = run ?? `c${++cmdCount}`;
+  const t0 = Date.now();
+  trace("cmd.start", { run: id, args: args.join(" "), timeout, owned: cx ? (owner ? "view" : "running") : "none" });
+  const start = (f) => {
+    if (cx) trace("exec.queued", { run: id });
+    const go = () => {
+      const s = Date.now();
+      lastExec = null;
+      const p = f();
+      trace("exec.start", { run: id, cmd: lastExec, waited: cx ? s - t0 : null });
+      Promise.resolve(p).then(
+        (r) => trace("exec.exit", { run: id, code: r?.code, ms: Date.now() - s, err: firstLine(r?.stderr) }),
+        (e) => trace("exec.reject", { run: id, ms: Date.now() - s, err: firstLine(e?.message ?? e) }),
+      );
+      return p;
+    };
+    return cx ? ownCall(cx, go, owner) : go();
+  };
+  try {
+    const r = await runner.run(args, timeout, start);
+    trace("cmd.end", { run: id, code: r?.code, ms: Date.now() - t0, err: r?.code ? firstLine(r?.stderr || r?.stdout) : null });
+    return r;
+  } catch (e) {
+    trace("cmd.fail", { run: id, ms: Date.now() - t0, err: firstLine(e?.message ?? e) });
+    throw e;
+  }
 }
 
 // The rows at work (switching, restarting, falling asleep), as every window
@@ -275,16 +329,6 @@ const probeRoom = () => (runner.known() ? 0 : PROBE_MS);
 // cswap's own words for a failure, without its name in front.
 const complaint = (r) => (r.stderr || r.stdout || "cswap failed").replace(/^cswap:\s*/, "").trim();
 
-// The sub-agents under an agent that are in a turn. They report to it by
-// having herdr type into its terminal, and while it is stopped that text
-// lands in a bare shell and is lost. So such an agent is asked about first,
-// and in a selection it stays as it is.
-const working = (info) => info?.children_working ?? [];
-
-// Why a selected agent stays where it is, if it does.
-const stays = (i) => i.error ?? i.why_not
-  ?? (i.conversation === "unknown" ? "conversation not found" : null)
-  ?? (working(i).length ? "sub-agents working" : null);
 
 // The selected agents a restart can take now: on this machine, known to
 // cswap, between turns, in a conversation cswap can find, and with no
@@ -418,6 +462,11 @@ export default class Agents extends View {
     this.reopening = new Set();
     this.lastAgents = null;
     if (!checking()) this.loadClosed(cx);
+    // The trace's writer: lines wait in memory until this writes them.
+    if (!checking()) {
+      trace("list.start", { cswap: runner.bin });
+      this.traceTimer = cx.timer.every(1000, (cx) => this.flushTrace(cx));
+    }
     this.justDraggedAt = 0;
     this.knownNames = new Map();
     this.syncingNames = false;
@@ -552,7 +601,7 @@ export default class Agents extends View {
     for (const c of chores) this.labelsAsked.add(c.key);
     cx.spawn(async (cx) => {
       if (backfill) setShared(NAMES_LABELLED, true);
-      for (const c of chores) await setLabels(c.address, c.labels, cx);
+      for (const c of chores) await setLabels(c.address, c.labels, cx, this);
     });
   }
 
@@ -733,7 +782,7 @@ export default class Agents extends View {
     const asked = Date.now();
     cx.spawn(async cx => {
       try {
-        const r = await cswap(["herdr", "ls", "--json"], 30000, cx);
+        const r = await cswap(["herdr", "ls", "--json"], 30000, cx, { owner: this });
         if (r.code === 0) {
           const rows = JSON.parse(r.stdout);
           this.lsAsleep = new Map(rows.filter(a => a.asleep).map(a => [a.terminal, a]));
@@ -751,14 +800,26 @@ export default class Agents extends View {
   }
 
   // An agent's account, in a column of one width on every row, where the time is otherwise.
+  // Like the time, it gives way before the name does (see timeColumn).
   accountLabel(t, address) {
     const name = this.accountOf.get(address);
-    return div().w(this.accountWidth ?? 48).flex_none().truncate().text_right().text_size(11).text_color(name ? t.muted : t.dim).child(name ?? "\u2013");
+    return div().w(this.accountWidth ?? 48).min_w(0).flex_shrink(COLUMN_SHRINK).truncate().text_right().text_size(11).text_color(name ? t.muted : t.dim).child(name ?? "\u2013");
+  }
+
+  // The time column, 26px on every row. When the row is too narrow, it and
+  // the account give way first (COLUMN_SHRINK), then the name, which keeps
+  // NAME_BASIS px until they are gone; the status pill never does.
+  timeColumn() {
+    return h_flex().w(26).min_w(0).flex_shrink(COLUMN_SHRINK).overflow_x_hidden().items_center().justify_end();
   }
 
   // The status column: 14px on every row and in every view, so a change of
   // state never moves the text beside it. A selected row shows its check here.
+  // An agent that needs input shows the "Needs you" pill: on that row the
+  // column grows to the left, so its right edge, and the other rows' marks
+  // and times, stay where they are. The pill never shrinks; the name gives way.
   statusCell(t, status, picked = false) {
+    if (status === "blocked" && !picked) return this.status(t, { status });
     return h_flex().w(14).flex_none().items_center().justify_center()
       .child(picked ? svg("mods/workspace-chrome/check.svg").size(13).text_color(t.foreground) : this.status(t, { status }, true));
   }
@@ -779,16 +840,33 @@ export default class Agents extends View {
   // the job is still there and another copy takes it. A job every window
   // should follow (scrolling to a space) runs in each. A job left more than
   // 10 s is dropped, and `stale` says so.
-  takeJob(key, seenProp, cx, handler, { stale = null, once = true } = {}) {
+  // With `traced`, each step goes in the trace under that name. A handler
+  // that throws is traced, and `failed` says so to the person.
+  takeJob(key, seenProp, cx, handler, { stale = null, once = true, traced = null, failed = null } = {}) {
     const job = shared(key);
     if (!job?.id || job.id === this[seenProp]) return;
     this[seenProp] = job.id;
+    if (traced) trace(`${traced}.seen`, { id: job.id, age: Date.now() - job.id });
     cx.spawn(async (cx) => {
       const mine = shared(key)?.id === job.id;
+      if (traced) trace(`${traced}.take`, { id: job.id, mine, age: Date.now() - job.id });
       if (mine) setShared(key, null);
       else if (once) return;
-      if (Date.now() - job.id > 10000) { if (mine) stale?.(job); return; }
-      await handler(job, cx);
+      // render calls takeJob, and spawn runs its body at once, inside that
+      // render. A handler that asks for a redraw there throws ("cx.notify()
+      // is not allowed during the render phase"), so leave render first.
+      await cx.sleep(1);
+      if (Date.now() - job.id > 10000) {
+        if (traced) trace(`${traced}.stale`, { id: job.id, mine });
+        if (mine) stale?.(job);
+        return;
+      }
+      try {
+        await handler(job, cx);
+      } catch (e) {
+        if (traced) trace(`${traced}.error`, { id: job.id, err: firstLine(e?.message ?? e, 400), at: firstLine(String(e?.stack ?? "").trim(), 400) });
+        failed?.(job, e);
+      }
     });
   }
 
@@ -805,17 +883,17 @@ export default class Agents extends View {
         if (argv.length) {
           // As the + menu starts an agent: in the person's shell, which stays when the agent ends.
           // Read once: the person's shell does not change while herdr runs.
-          this.shell ??= (await ownCall(cx, () => exec("sh", ["-c", 'printf %s "$SHELL"']))).stdout.trim();
+          this.shell ??= (await ownCall(cx, () => exec("sh", ["-c", 'printf %s "$SHELL"']), this)).stdout.trim();
           const shell = this.shell;
           if (/\/(zsh|bash)$/.test(shell)) argv = [shell, "-ic", '"$@"; exec "$0" -i', shell, ...argv];
           else keep = ["--keep"];
         }
-        const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--parent", job.parent, "--cwd", cwd, ...keep, ...(argv.length ? ["--", ...argv] : [])]));
+        const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--parent", job.parent, "--cwd", cwd, ...keep, ...(argv.length ? ["--", ...argv] : [])]), this);
         if (r.code !== 0) throw new Error(r.stderr || "hc run failed");
         const child = JSON.parse(r.stdout).address;
         run("terminal.peek", { terminal: child });
         const note = `[herdr] The user started a sub-agent under you: ${job.label} in terminal ${child}. It has no task yet. Give it one with hc send ${child} "<task>", read it with hc read ${child}, wait for it with hc wait ${child}.`;
-        const told = await ownCall(cx, () => hc(["send", job.parent, note]));
+        const told = await ownCall(cx, () => hc(["send", job.parent, note]), this);
         if (told.code !== 0) notify({ title: `${job.parent} was not told about ${child}`, body: told.stderr.trim(), level: "warning" });
       } catch (error) {
         notify({ title: `Could not start ${job.label} under ${job.parent}`, body: String(error?.message ?? error), level: "error" });
@@ -837,6 +915,7 @@ export default class Agents extends View {
         if (r.code === 0) this.account = JSON.parse(r.stdout);
         else this.accountError = "no cswap account";
       } catch { this.accountError = "cswap not found"; }
+      trace("menu.info", { addr: address, account: this.account?.account, why_not: this.account?.why_not, kids: working(this.account).length || null, error: this.accountError });
       cx.notify();
     });
   }
@@ -862,10 +941,14 @@ export default class Agents extends View {
     closeOverlay(props().overlay);
     if (props().infos) {
       // Only the agents that can move and are not there already.
-      const addresses = props().infos
-        .filter(i => !stays(i) && i.account !== acc.key)
-        .map(i => i.terminal);
-      if (addresses.length) setShared(SWITCH, { id: Date.now(), addresses, key: acc.key, name: acc.name, fresh: false, force: false });
+      const { addresses, why } = selectionSwitch(props().infos, acc.key);
+      if (!addresses.length) {
+        trace("switch.none", { to: acc.key, from: "selection", why });
+        return;
+      }
+      const id = Date.now();
+      trace("switch.ask", { id, addrs: addresses.join(","), to: acc.key, from: "selection" });
+      setShared(SWITCH, { id, addresses, key: acc.key, name: acc.name, fresh: false, force: false });
       return;
     }
     this.askOrGo(info, { addresses: [address], key: acc.key, name: acc.name });
@@ -878,9 +961,12 @@ export default class Agents extends View {
     const fresh = info.conversation === "unknown";
     const force = working(info).length > 0;
     if (!fresh && !force) {
-      setShared(SWITCH, { id: Date.now(), ...job, fresh: false, force: false });
+      const id = Date.now();
+      trace(job.restart ? "restart.ask" : "switch.ask", { id, addrs: job.addresses.join(","), to: job.key });
+      setShared(SWITCH, { id, ...job, fresh: false, force: false });
       return;
     }
+    trace(job.restart ? "restart.dialog" : "switch.dialog", { addrs: job.addresses.join(","), to: job.key, fresh, force });
     openOverlay({
       mod: "cswap-agents", kind: "dialog", width: 460, height: fresh && force ? 290 : force ? 230 : 210,
       props: { agentAddress: info.terminal, accounts: info, confirmSwitch: { ...job, fresh, force } },
@@ -915,6 +1001,7 @@ export default class Agents extends View {
       .h(31).px(8).gap(8).rounded(4).items_center()
       .text_color(can(acc) || all(acc) ? t.foreground : t.dim)
       .when(can(acc), el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => this.requestSwitch(acc, cx)))
+      .when(!can(acc), el => el.on_click(() => trace("menu.refused", { addr: info.terminal, to: acc.key, why: !acc.signed_in ? "not signed in" : acc.current ? "in use" : info.why_not ?? "cannot move" })))
       .when(this.menuIndex === index && can(acc), el => el.bg(t.hover))
       .child(h_flex().w(14).flex_none().items_center().justify_center()
         .when(all(acc), el => el.child(svg("mods/workspace-chrome/check.svg").size(13).text_color(t.foreground))))
@@ -948,12 +1035,17 @@ export default class Agents extends View {
   switchConfirmation(t) {
     const info = props().accounts;
     const to = props().confirmSwitch;
-    const cancel = () => closeOverlay(props().overlay);
+    const cancel = () => {
+      trace("switch.cancel", { addrs: to.addresses.join(","), to: to.key });
+      closeOverlay(props().overlay);
+    };
     // Close first, then hand the job over, as the account popup does: the
     // list's work must not start while this dialog still gets calls.
     const go = () => {
+      const id = Date.now();
+      trace(to.restart ? "restart.ask" : "switch.ask", { id, addrs: to.addresses.join(","), to: to.key, from: "dialog" });
       closeOverlay(props().overlay);
-      setShared(SWITCH, { ...to, id: Date.now() });
+      setShared(SWITCH, { ...to, id });
     };
     const kids = working(info);
     const title = to.force
@@ -996,13 +1088,13 @@ export default class Agents extends View {
   }
 
   // Move or restart one agent and say how it went.
-  async move(address, job, cx) {
+  async move(address, job, cx, run) {
     const failed = job.restart ? `${address} was not restarted` : `${address} was not moved`;
     try {
       const what = job.restart ? ["restart", address] : ["switch", address, job.key];
       const args = ["herdr", ...what, "--json", ...(job.fresh ? ["--fresh"] : []), ...(job.force ? ["--force"] : [])];
       // A send waits for a draft someone left in the terminal, so give it time.
-      const r = await cswap(args, SWITCH_MS, cx);
+      const r = await cswap(args, SWITCH_MS, cx, { owner: this, run });
       if (r.code !== 0) return { ok: false, title: failed, body: complaint(r), level: "error" };
       const done = JSON.parse(r.stdout);
       const on = job.restart ? done.account : done.to;
@@ -1046,12 +1138,14 @@ export default class Agents extends View {
         rows = busyStart(rows, a, word, probeRoom() + (i + 1) * SWITCH_MS + BUSY_MARGIN_MS, now, runs.get(a), what);
       });
       setShared(BUSY, rows);
-      cx.notify();
+      for (const a of addresses) trace("busy.start", { addr: a, run: runs.get(a), word, until: rows[a]?.until - now });
       const end = (a) => {
         const next = busyEnd(busyRows(), a, runs.get(a));
-        if (next) setShared(BUSY, next);
+        if (next) { setShared(BUSY, next); trace("busy.end", { addr: a, run: runs.get(a) }); }
       };
+      // Inside the try: whatever fails from here, the finally frees the rows.
       try {
+        cx.notify();
         const start = job.restart
           ? (many ? `Restarting ${addresses.length} agents\u2026` : `Restarting ${addresses[0]}\u2026`)
           : (many ? `Moving ${addresses.length} agents to ${job.name}\u2026` : `Moving ${addresses[0]} to ${job.name}\u2026`);
@@ -1059,7 +1153,8 @@ export default class Agents extends View {
         let moved = 0;
         for (const address of addresses) {
           try {
-            const how = await this.move(address, job, cx);
+            const how = await this.move(address, job, cx, runs.get(address));
+            trace("switch.done", { addr: address, run: runs.get(address), ok: how.ok, title: how.title, body: how.ok ? null : how.body });
             if (how.ok) moved += 1;
             // One line each for a single agent or a failure; a group gets one summary.
             if (!many || !how.ok) notify({ title: how.title, body: how.body, level: how.level });
@@ -1076,10 +1171,16 @@ export default class Agents extends View {
         cx.notify();
       }
     }, {
+      traced: "switch",
       stale: (job) => notify({
         title: job.restart ? "Nothing was restarted" : "Nothing was moved",
         body: "The list took the request too late (after 10 s). Try again.",
         level: "warning",
+      }),
+      failed: (job, e) => notify({
+        title: job.restart ? "The restart failed" : "The switch failed",
+        body: `${firstLine(e?.message ?? e)}. The trace has more: cswap herdr trace.`,
+        level: "error",
       }),
     });
   }
@@ -1091,6 +1192,7 @@ export default class Agents extends View {
     const now = Date.now();
     if (!Object.values(busyRows()).some((r) => !(now < r?.until))) return;
     cx.spawn(async (cx) => {
+      await cx.sleep(1); // out of render first: cx.notify() throws there
       const { rows, late, changed } = busyOverdue(busyRows(), Date.now());
       if (!changed) return;
       setShared(BUSY, rows);
@@ -1098,15 +1200,22 @@ export default class Agents extends View {
         let info = null;
         if (row.what?.kind === "switch") {
           try {
-            const r = await cswap(["herdr", "info", row.address, "--json"], 10000, cx);
+            const r = await cswap(["herdr", "info", row.address, "--json"], 10000, cx, { owner: this, run: row.run });
             if (r.code === 0) info = JSON.parse(r.stdout);
           } catch { info = null; }
         }
         const v = lateVerdict(row, info, Date.now());
+        trace("busy.late", { addr: row.address, run: row.run, kind: row.what?.kind, said: v.title });
         notify({ title: v.title, body: v.body, level: v.level });
       }
       cx.notify();
     });
+  }
+
+  // Write the trace's waiting lines, from the list's own call.
+  flushTrace(cx) {
+    if (!TRACE.due()) return;
+    TRACE.flush(Date.now(), (f) => ownCall(cx, f, this));
   }
 
   // A timer for the next deadline, so an overdue row goes even when nothing
@@ -1165,7 +1274,7 @@ export default class Agents extends View {
   // The list's side of a rename: the label every computer's list reads.
   takeRename(cx) {
     this.takeJob(RENAME, "lastRenameId", cx, (job, cx) => {
-      if (job?.address) labelName(job.address, job.name ?? "", cx);
+      if (job?.address) labelName(job.address, job.name ?? "", cx, this);
     });
   }
 
@@ -1570,7 +1679,7 @@ export default class Agents extends View {
     const oldTab = sp.flatMap((s) => s.tabs).find((tb) => tb.id === oldTabId);
     const oldTabName = oldTab?.named ? oldTab.name?.trim() : null;
     const leavingName = shownNameOf(address, ps, sp, all);
-    if (leavingName) rememberName(address, leavingName, cx);
+    if (leavingName) rememberName(address, leavingName, cx, this);
     const top = !isSubTerm(address, all);
     run("terminal.park", { terminal: address });
     const parked = await waitUntil(cx, () => !panes().some((p) => p.terminal === address), PLACE_TIMEOUT);
@@ -1578,7 +1687,7 @@ export default class Agents extends View {
       forgetPeek(address);
       this.renameRemainingTab(oldTabId, oldTabName, leavingName);
       if (top) {
-        try { await ownCall(cx, () => hc(["keep", address])); } catch { /* best effort */ }
+        try { await ownCall(cx, () => hc(["keep", address]), this); } catch { /* best effort */ }
       }
     }
     return parked;
@@ -1659,10 +1768,10 @@ export default class Agents extends View {
 
     // Remember both names before the tab becomes a split.
     const movingName = shownNameOf(address, ps, sp, all);
-    if (movingName) rememberName(address, movingName, cx);
+    if (movingName) rememberName(address, movingName, cx, this);
     if (liveHost.terminal) {
       const hostName = shownNameOf(liveHost.terminal, ps, sp, all);
-      if (hostName) rememberName(liveHost.terminal, hostName, cx);
+      if (hostName) rememberName(liveHost.terminal, hostName, cx, this);
     }
 
     // Show the parent's space and tab if not currently visible.
@@ -1770,7 +1879,7 @@ export default class Agents extends View {
       const prevTab = activeSpace?.tabs.find((tb) => tb.active)?.id ?? null;
       const rememberedTabName = tab.named && tab.name?.trim() && tab.name.trim() !== own.program?.name ? tab.name.trim() : null;
       const finalName = rememberedTabName || shownNameOf(own.terminal, ps, sp, all);
-      if (finalName) rememberName(own.terminal, finalName, cx);
+      if (finalName) rememberName(own.terminal, finalName, cx, this);
       if ((shared(VIEWS)?.arranged ?? []).some((e) => e.placed === own.terminal)) {
         saveViews((v) => { v.arranged = v.arranged.filter((e) => e.placed !== own.terminal); });
       }
@@ -1784,7 +1893,7 @@ export default class Agents extends View {
       }
       const liveTargetSp = spaces().find((s) => s.id === targetSp.id);
       if (!liveTargetSp) {
-        if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal])); } catch {} }
+        if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal]), this); } catch {} }
         notify({ title: `${own.terminal} was not moved`, body: `${targetSp.name} is gone. The agent is still running.`, level: "warning" });
         return;
       }
@@ -1792,7 +1901,7 @@ export default class Agents extends View {
         run("space.select", { id: targetSp.id });
         const selected = await waitUntil(cx, () => Boolean(spaces().find((s) => s.id === targetSp.id)?.active), PLACE_TIMEOUT);
         if (!selected) {
-          if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal])); } catch {} }
+          if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal]), this); } catch {} }
           notify({ title: `${own.terminal} was not moved`, body: `Could not switch to ${targetSp.name}. The agent is still running.`, level: "warning" });
           return;
         }
@@ -1800,7 +1909,7 @@ export default class Agents extends View {
       run("terminal.keep", { terminal: own.terminal, place: "tab" });
       const kept = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === own.terminal)), PLACE_TIMEOUT);
       if (!kept) {
-        if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal])); } catch {} }
+        if (wasTop) { try { await ownCall(cx, () => hc(["keep", own.terminal]), this); } catch {} }
         notify({ title: `${own.terminal} was not moved`, body: `herdr did not create a tab in ${targetSp.name} in time. The agent is still running.`, level: "warning" });
         return;
       }
@@ -1834,7 +1943,7 @@ export default class Agents extends View {
       const sp = spaces();
       const all = terminals();
       const name = shownNameOf(job.terminal, ps, sp, all);
-      if (name) rememberName(job.terminal, name, cx);
+      if (name) rememberName(job.terminal, name, cx, this);
       if ((shared(VIEWS)?.arranged ?? []).some((e) => e.placed === job.terminal)) {
         saveViews((v) => { v.arranged = v.arranged.filter((e) => e.placed !== job.terminal); });
       }
@@ -1886,10 +1995,10 @@ export default class Agents extends View {
     }
     // Remember both terminals' current names before either tab changes shape.
     const movingName = shownNameOf(job.terminal, ps, sp, all);
-    if (movingName) rememberName(job.terminal, movingName, cx);
+    if (movingName) rememberName(job.terminal, movingName, cx, this);
     if (target.terminal) {
       const targetName = shownNameOf(target.terminal, ps, sp, all);
-      if (targetName) rememberName(target.terminal, targetName, cx);
+      if (targetName) rememberName(target.terminal, targetName, cx, this);
     }
     // Unzoom whichever pane in the target tab is zoomed before placing beside it.
     const zoomed = ps.find((p) => p.tab === target.tab && p.zoomed);
@@ -1912,7 +2021,7 @@ export default class Agents extends View {
     }
     const liveTarget = panes().find((p) => p.pane === job.target);
     if (!liveTarget) {
-      if (own && wasTop) { try { await ownCall(cx, () => hc(["keep", job.terminal])); } catch {} }
+      if (own && wasTop) { try { await ownCall(cx, () => hc(["keep", job.terminal]), this); } catch {} }
       notify({ title: `${job.terminal} was not placed`, body: "The pane it was dropped on is gone.", level: "warning" });
       return;
     }
@@ -1922,7 +2031,7 @@ export default class Agents extends View {
     run("terminal.keep", { terminal: job.terminal, place: job.zone === "top" || job.zone === "bottom" ? "down" : "right" });
     const placed = await waitUntil(cx, () => Boolean(panes().find((p) => p.terminal === job.terminal && p.tab === liveTarget.tab)), PLACE_TIMEOUT);
     if (!placed) {
-      if (own && wasTop) { try { await ownCall(cx, () => hc(["keep", job.terminal])); } catch {} }
+      if (own && wasTop) { try { await ownCall(cx, () => hc(["keep", job.terminal]), this); } catch {} }
       notify({ title: `${job.terminal} was not placed`, body: "herdr did not finish in time. Try the drag again.", level: "warning" });
       return;
     }
@@ -2010,7 +2119,7 @@ export default class Agents extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const r = await cswap(["herdr", "sleep", address, "--json"], SLEEP_MS, cx);
+        const r = await cswap(["herdr", "sleep", address, "--json"], SLEEP_MS, cx, { owner: this });
         if (r.code !== 0) notify({ title: `${address} stays awake`, body: complaint(r), level: "warning" });
         else {
           const done = JSON.parse(r.stdout);
@@ -2046,7 +2155,7 @@ export default class Agents extends View {
   // presses the key itself through herdr.
   // Why a wake key must not go to another computer's terminal now, or null.
   async remoteWakeRefusal(address, cx) {
-    const got = await ownCall(cx, () => hc(["get", address, "--json"]));
+    const got = await ownCall(cx, () => hc(["get", address, "--json"]), this);
     if (got.code !== 0) return (got.stderr || got.stdout).trim() || "hc get failed";
     try {
       return remoteWakeRefusal(JSON.parse(got.stdout));
@@ -2078,7 +2187,7 @@ export default class Agents extends View {
         // Another computer's sleeper wakes on its key, pressed only once its
         // label and the program in front agree that cswap's sleeper is there.
         const why = remote ? await this.remoteWakeRefusal(address, cx) : null;
-        const r = why ? null : remote ? await ownCall(cx, () => hc(["keys", address, WAKE_KEY])) : await cswap(["herdr", "wake", address, "--json"], 60000, cx);
+        const r = why ? null : remote ? await ownCall(cx, () => hc(["keys", address, WAKE_KEY]), this) : await cswap(["herdr", "wake", address, "--json"], 60000, cx, { owner: this });
         if (why) {
           failed = true;
           notify({ title: `${address} was not woken`, body: `No key was pressed: ${why}.`, level: "warning" });
@@ -2182,7 +2291,7 @@ export default class Agents extends View {
     this.closedBusy = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await cswap(["herdr", "closed", "--json"], 60000, cx);
+        const r = await cswap(["herdr", "closed", "--json"], 60000, cx, { owner: this });
         if (r.code === 0 && r.stdout.trim()) this.setClosed(JSON.parse(r.stdout).closed ?? []);
       } catch {}
       this.closedBusy = false;
@@ -2207,7 +2316,7 @@ export default class Agents extends View {
     if (this.saveTimer) return;
     this.saveTimer = cx.timer.after(5000, (cx) => {
       this.saveTimer = null;
-      cx.spawn(async (cx) => { try { await cswap(["herdr", "save", "--changed", "--json"], 60000, cx); } catch {} });
+      cx.spawn(async (cx) => { try { await cswap(["herdr", "save", "--changed", "--json"], 60000, cx, { owner: this }); } catch {} });
     });
   }
 
@@ -2280,12 +2389,12 @@ export default class Agents extends View {
     cx.spawn(async (cx) => {
       let placing = false;
       try {
-        const r = await cswap(["herdr", "reopen", root.key, "--json"], 120000, cx);
+        const r = await cswap(["herdr", "reopen", root.key, "--json"], 120000, cx, { owner: this });
         const out = r.stdout.trim() ? JSON.parse(r.stdout) : null;
         if (!out?.ok || !out.address) {
           notify({ title: `${name ?? root.terminal} did not reopen`, body: out?.terminals?.[0]?.why ?? complaint(r), level: "error" });
         } else {
-          if (name) rememberName(out.address, name, cx);
+          if (name) rememberName(out.address, name, cx, this);
           // Its row gives way to the agent's own at once, not at the next read.
           const back = new Set((out.terminals ?? []).filter((x) => x.now).map((x) => x.key));
           this.setClosed((this.closed ?? []).filter((k) => !back.has(k.key)));
@@ -2319,7 +2428,7 @@ export default class Agents extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await cswap(["herdr", "closed", "--forget", c.key, "--json"], 30000, cx);
+        const r = await cswap(["herdr", "closed", "--forget", c.key, "--json"], 30000, cx, { owner: this });
         if (r.code !== 0) notify({ title: `${c.name ?? c.terminal} was not forgotten`, body: complaint(r), level: "error" });
       } catch (error) {
         notify({ title: `${c.name ?? c.terminal} was not forgotten`, body: String(error?.message ?? error), level: "error" });
@@ -2371,11 +2480,11 @@ export default class Agents extends View {
       .on_click((_e, cx) => this.reopen(c, cx))
       .when(sub, (el) => el.children(treeLines(t, lines)))
       .child(pic ? (sub ? div().mr(8).child(pic) : pic) : div().size(sub ? 0 : 16).flex_none())
-      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+      .child(h_flex().flex_1().flex_basis(NAME_BASIS).min_w(0).gap(5).items_center()
         .child(div().min_w(0).truncate().text_color(t.muted).child(where ? `${where} · ${name}` : name))
         .when(reopening && !sub, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("reopening…"))))
       .when(!sub && subs.length > 0, (el) => el.child(this.foldButton(t, id, subs.map((s) => ({ t: { address: s.c.key } })))))
-      .when(!sub, (el) => el.child(h_flex().w(26).flex_none().items_center().justify_end()
+      .when(!sub, (el) => el.child(this.timeColumn()
         .child(div().text_size(11).text_color(t.dim).child(ago))))
       .child(status.when(sub, (el) => el.ml(9)));
   }
@@ -2428,13 +2537,13 @@ export default class Agents extends View {
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(address, cx, { asleep: true }); })
       .when(sub, el => el.children(treeLines(t, lines)))
       .child(pic ? (sub ? div().mr(8).child(pic) : pic) : div().size(sub ? 0 : 16).flex_none())
-      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+      .child(h_flex().flex_1().flex_basis(NAME_BASIS).min_w(0).gap(5).items_center()
         .child(div().min_w(0).truncate().text_color(t.muted).child(where ? `${where} · ${name}` : name))
         .when(waking, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child("waking…"))))
       .when(!sub && subs.length > 0, el => el.child(this.foldButton(t, address, subs)))
       // The same fixed columns as the agent and sub-agent rows.
       .when(this.showAccounts, el => el.child(this.accountLabel(t, address).when(sub, el => el.ml(9))))
-      .when(!sub && !this.showAccounts, el => el.child(h_flex().w(26).flex_none().items_center().justify_end()
+      .when(!sub && !this.showAccounts, el => el.child(this.timeColumn()
         .child(div().text_size(11).text_color(t.dim).child(slept))))
       .child((waking
         ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
@@ -2526,13 +2635,13 @@ export default class Agents extends View {
       .on_mouse_down("left", (e) => viewPress(k.address, e, { listEnabled: !named && !this.showAccounts }))
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .child(pic ?? div().size(16).flex_none())
-      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+      .child(h_flex().flex_1().flex_basis(NAME_BASIS).min_w(0).gap(5).items_center()
         .child(div().min_w(0).max_w(secondary ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
         .when(Boolean(secondary), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${secondary}`)))
         .when(Boolean(busyWord(k.address)), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyWord(k.address)))))
       .when(subs.length > 0, el => el.child(this.foldButton(t, k.address, subs)))
       .child(this.showAccounts ? this.accountLabel(t, k.address)
-        : h_flex().w(26).flex_none().items_center().justify_end()
+        : this.timeColumn()
           .when(!picked && Boolean(when), el => el.child(div().text_size(11).text_color(t.dim).child(duration(now - when)))))
       .child(busyWord(k.address)
         ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
@@ -2547,6 +2656,7 @@ export default class Agents extends View {
     const open = !this.folded.has(address);
     return div()
       .id(`fold-${address}`)
+      .flex_none()
       .h(18)
       .px(3)
       .gap(3)
@@ -2600,22 +2710,23 @@ export default class Agents extends View {
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .children(treeLines(t, s.lines))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(nameOf(k.address, k) || k.name || k.template || k.program?.name || k.address))
+      .child(div().flex_1().flex_basis(NAME_BASIS).min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(nameOf(k.address, k) || k.name || k.template || k.program?.name || k.address))
       // The same columns as an agent row, which has a 9px gap between them.
       .when(this.showAccounts, el => el.child(this.accountLabel(t, k.address).ml(9)))
       .child(this.statusCell(t, st, picked).ml(9));
   }
 
-  // A row's state mark. Needs input: a yellow halo with a dot (a pill saying
-  // "Needs you" where there is room); an error: a red "!" ("Error"). Working
-  // spins; idle is a ring, done a dot. `compact`: the 14 px status cell.
+  // A state mark. Needs input: a pill saying "Needs you" (in 14 px, as in the
+  // rail and on a folded heading, a yellow halo with a dot); an error: a red
+  // "!" ("Error" where there is room). Working spins; idle is a ring, done a
+  // dot. `compact`: 14 px.
   status(t, a, compact = false) {
     const color = statusColor(t, a.status);
     if (a.status === "asleep") return div().flex_none().text_size(10.5).child("\u{1F4A4}");
     if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
     if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded_full().bg(color + "33").flex().items_center().justify_center().child(div().size(6).rounded_full().bg(color));
     if (a.status === "error" && compact) return div().size(14).flex_none().rounded(4).bg(color + "26").text_size(10.5).font_bold().text_color(color).flex().items_center().justify_center().child("!");
-    if (a.status === "blocked" || a.status === "error") return div().flex_none().px(6).h(18).rounded(5).bg(color + "26").text_size(10.5).font_semibold().text_color(color).flex().items_center().child(a.status === "error" ? "Error" : "Needs you");
+    if (a.status === "blocked" || a.status === "error") return div().flex_none().whitespace_nowrap().px(6).h(18).rounded(5).bg(color + "26").text_size(10.5).font_semibold().text_color(color).flex().items_center().child(a.status === "error" ? "Error" : "Needs you");
     // Idle: a ring; done: a dot.
     if (a.status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
     return div().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : t.dim + "00");
@@ -3058,11 +3169,11 @@ export default class Agents extends View {
           let changed = false;
           for (const [addr, val] of nameSet) {
             if (curNames[addr] !== val) { curNames[addr] = val; changed = true; }
-            labelName(addr, val, cx);
+            labelName(addr, val, cx, this);
           }
           for (const addr of nameDrop) {
             if (addr in curNames) { delete curNames[addr]; changed = true; }
-            labelName(addr, "", cx);
+            labelName(addr, "", cx, this);
           }
           if (changed) setShared(NAMES, curNames);
         } finally {
@@ -3274,7 +3385,7 @@ export default class Agents extends View {
               this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
               cx.notify();
             })).child(pic)))
-        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+        .child(h_flex().flex_1().flex_basis(NAME_BASIS).min_w(0).gap(5).items_center()
           .child(div().min_w(0).max_w(where ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
           .when(Boolean(where), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${where}`)))
           // A switch or a restart under way, in words; the status column turns meanwhile.
@@ -3285,7 +3396,7 @@ export default class Agents extends View {
         // Fixed columns, so nothing moves when a time, a state or the view changes:
         // the account (accounts view) or the time, 26px, with the pin there while hovered...
         .child(this.showAccounts ? this.accountLabel(t, a.address)
-          : h_flex().w(26).flex_none().items_center().justify_end()
+          : this.timeColumn()
             .when(!picked && this.hovered === a.address, el => el.child(pin))
             .when(!picked && this.hovered !== a.address && Boolean(when), el => el.child(div().text_size(11).text_color(t.dim).child(duration(now - when)))))
         // ...then the status, 14px; a selected agent wears a check there.
@@ -3584,6 +3695,12 @@ class KeptSet extends Set {
 // GROUP_GAP, HEAD_GAP, SPACE_GAP and gapAbove), with the rules they follow.
 // Tree lines start under the centre of the agent's 16 px icon (row padding 8).
 const TREE_X = 16;
+// A row too narrow for all it shows: the time and account columns shrink
+// this many times faster than the name, which starts from NAME_BASIS px, so
+// the name keeps a few letters until those columns are gone. The status pill
+// never shrinks.
+const NAME_BASIS = 32;
+const COLUMN_SHRINK = 50;
 // A level is as wide as the step from one icon's centre to the next one's:
 // the elbow, a 2 px gap, and half the 14 px sub-agent icon.
 const TREE_ELBOW = 7;

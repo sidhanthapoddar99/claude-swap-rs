@@ -26,9 +26,9 @@ async function cswapPath(start) {
   return null;
 }
 
-// How a program starts: in a call of cx's copy (ownCall) when there is a
-// cx, here and now otherwise.
-const starter = (cx) => (cx ? (f) => ownCall(cx, f) : (f) => f());
+// How a program starts: in a call of cx's copy (ownCall), owned by the view
+// `owner`, when there is a cx; here and now otherwise.
+const starter = (cx, owner) => (cx ? (f) => ownCall(cx, f, owner) : (f) => f());
 
 // Room for finding cswap (three places, 10 s each) and for an answer that
 // is late rather than lost, on top of a command's own timeout.
@@ -108,7 +108,7 @@ export default class WorkspaceChrome extends View {
   // A cswap command. The footer passes its own cx, so its commands never
   // belong to the restore dialog's calls.
   async cswap(args, timeout = 30000, cx = null) {
-    const start = starter(cx);
+    const start = starter(cx, this);
     this.bin ??= await cswapPath(start);
     if (!this.bin) throw new Error("cswap is not installed");
     return start(() => exec(this.bin, args, { timeout }));
@@ -493,10 +493,10 @@ export default class WorkspaceChrome extends View {
         let terminal = terminals().find(t => t.name === DASHBOARD && t.state === "live")?.address;
         if (!terminal) {
           // Found once, as the save and PATH checks find it.
-          this.bin ??= await cswapPath(starter(cx));
+          this.bin ??= await cswapPath(starter(cx, this));
           const bin = this.bin;
           if (!bin) throw new Error("cswap is not installed");
-          const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", DASHBOARD, "--cwd", home(), "--", bin, "dashboard", "usage"]));
+          const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", DASHBOARD, "--cwd", home(), "--", bin, "dashboard", "usage"]), this);
           if (r.code !== 0) throw new Error(r.stderr || "could not start cswap");
           terminal = JSON.parse(r.stdout).address;
         }

@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 mod agent_info;
 mod agent_install;
+mod claude_owner;
 mod cli;
 mod extensions;
 mod fsx;
@@ -150,6 +151,16 @@ enum HerdrCmd {
         /// Print JSON
         #[arg(long)]
         json: bool,
+    },
+    /// What the agents list asked of cswap lately, and how each ended: the
+    /// trace it keeps in ~/.cswap/logs/herdr-list.log
+    Trace {
+        /// How many of the last lines to print
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+        /// Only the lines with this text, such as a terminal or a run id
+        #[arg(long)]
+        grep: Option<String>,
     },
     /// The account the agent in a terminal runs on
     Info {
@@ -976,6 +987,7 @@ fn run() -> Result<ExitCode> {
             HerdrCmd::Menu => herdr::menu_cmd()?,
             HerdrCmd::Ls { json } => herdr::ls_cmd(json)?,
             HerdrCmd::Info { terminal, json } => herdr::info_cmd(&terminal, json)?,
+            HerdrCmd::Trace { lines, grep } => herdr::trace_cmd(lines, grep.as_deref())?,
             HerdrCmd::Switch {
                 terminal,
                 account,

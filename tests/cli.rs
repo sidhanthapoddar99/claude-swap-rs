@@ -552,6 +552,156 @@ fn the_default_and_the_pin_variable_choose_the_account() {
     env.fails(&["use", "claude", "nobody"]);
 }
 
+/// Since Claude Code 2.1.341 a conversation belongs to the account that
+/// started it. A launch that no one named an account for, such as a script's
+/// `claude --resume <id>` through the shim, resumes on that account, so
+/// Claude does not stop to ask and copy it.
+#[test]
+fn a_bare_resume_goes_to_the_account_that_owns_the_conversation() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    let id = "8aed1181-175f-4ca4-a9a8-a9f192f76a2e";
+    let work_uuid = "81e436b5-0000-4000-8000-000000000002";
+    let settings = env.account_dir("claude-1").join("settings.json");
+    let mut meta: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    meta["identity"]["account_id"] = serde_json::json!(work_uuid);
+    fs::write(&settings, meta.to_string()).unwrap();
+    let transcript = |via: &str| {
+        let dir = env.home().join(".claude/projects/-home-me-code");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{id}.jsonl")),
+            format!(
+                "{{\"type\":\"session-owner\",\"accountUuid\":\"{work_uuid}\",\"organizationUuid\":\"o\"{via},\"sessionId\":\"{id}\"}}\n"
+            ),
+        )
+        .unwrap();
+    };
+    transcript(r#","via":"login""#);
+    env.log();
+
+    // The default is the agent's own login, but the conversation is work's.
+    env.ok(&["claude", "--model", "opus", "--resume", id]);
+    let log = env.log();
+    assert!(log.contains("CSWAP_ACCOUNT=claude-1\n"), "{log}");
+    assert!(
+        log.contains(&format!("arg: opus\narg: --resume\narg: {id}\n")),
+        "{log}"
+    );
+    // Through the PATH shim, as a script types it.
+    env.ok(&["shims", "on", "claude"]);
+    let out = env.bare("claude", &["-r", id]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-1\n"));
+
+    // An account named on the command line is kept: a switch does that.
+    env.ok(&["claude", "--cswap=0", "--resume", id]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-0\n"));
+    // So is a pin for the shell, and an automatic pick asked for by name.
+    let out = env
+        .cmd(&["claude", "--resume", id])
+        .env("CSWAP_CLAUDE", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-0\n"));
+    // What an automatic pick chooses here, with nothing to resume.
+    let picked = |args: &[&str]| -> String {
+        env.ok(args);
+        let log = env.log();
+        let line = log
+            .lines()
+            .find(|l| l.starts_with("CSWAP_ACCOUNT="))
+            .unwrap();
+        line.to_string()
+    };
+    let auto = picked(&["claude", "--cswap=auto"]);
+    assert_eq!(picked(&["claude", "--cswap=auto", "--resume", id]), auto);
+    // An automatic start that nobody asked for gives way, as the default does.
+    env.ok(&["use", "claude", "auto"]);
+    assert_eq!(
+        picked(&["claude", "--resume", id]),
+        "CSWAP_ACCOUNT=claude-1"
+    );
+    env.ok(&["use", "claude", "default"]);
+    // A conversation Claude does not bind stays on the default.
+    transcript("");
+    env.ok(&["claude", "--resume", id]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-0\n"));
+}
+
+/// Who the agent's own login is signed in as can change outside cswap. The
+/// owner check reads it as it is now, as every cswap command does, not as
+/// cswap stored it at its last refresh.
+#[test]
+fn a_bare_resume_reads_the_agents_own_login_as_it_is_now() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    env.ok(&["use", "claude", "work"]);
+    let id = "8aed1181-175f-4ca4-a9a8-a9f192f76a2e";
+    let (a, b) = (
+        "aaaaaaaa-0000-4000-8000-00000000000a",
+        "bbbbbbbb-0000-4000-8000-00000000000b",
+    );
+    let dir = env.home().join(".claude/projects/-home-me-code");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("{id}.jsonl")),
+        format!(
+            "{{\"type\":\"session-owner\",\"accountUuid\":\"{a}\",\"organizationUuid\":\"o\",\"via\":\"login\",\"sessionId\":\"{id}\"}}\n"
+        ),
+    )
+    .unwrap();
+    let root = |stored: &str, now: &str| {
+        let mut meta: Value = serde_json::from_str(
+            &fs::read_to_string(env.account_dir("claude-1").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        meta["id"] = 0.into();
+        meta["label"] = "".into();
+        meta["identity"] = serde_json::json!({ "email": "own@example.com", "account_id": stored });
+        fs::create_dir_all(env.account_dir("claude-0")).unwrap();
+        fs::write(
+            env.account_dir("claude-0").join("settings.json"),
+            meta.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            env.home().join(".claude.json"),
+            format!(
+                r#"{{"oauthAccount":{{"emailAddress":"own@example.com","accountUuid":"{now}"}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    env.log();
+    // The default is root itself. Stored as A but signed in as B now, while
+    // work is A: the conversation is work's, so it goes there.
+    env.ok(&["use", "claude", "default"]);
+    let work = env.account_dir("claude-1").join("settings.json");
+    let mut meta: Value = serde_json::from_str(&fs::read_to_string(&work).unwrap()).unwrap();
+    meta["identity"]["account_id"] = a.into();
+    fs::write(&work, meta.to_string()).unwrap();
+    root(a, b);
+    env.ok(&["claude", "--resume", id]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-1\n"));
+    // Stored as nobody, signed in as A now: root is A, and stays.
+    root("", a);
+    env.ok(&["claude", "--resume", id]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-0\n"));
+    meta["identity"]["account_id"] = serde_json::Value::Null;
+    fs::write(&work, meta.to_string()).unwrap();
+    env.ok(&["use", "claude", "work"]);
+    // Stored as A, signed in as B now: no account here owns it.
+    root(a, b);
+    env.ok(&["claude", "--resume", id]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-1\n"));
+    // Stored as B, signed in as A now: it resumes on root.
+    root(b, a);
+    env.ok(&["claude", "--resume", id]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-0\n"));
+}
+
 #[test]
 fn start_with_default_and_an_agent_needs_no_terminal() {
     let env = Env::new();
@@ -1245,6 +1395,8 @@ fn orphan() -> u32 {
 }
 
 const SESSION: &str = "32efd4c2-3347-4240-a60a-61b639bc1ece";
+/// Claude's copy of `SESSION` to another account.
+const COPY: &str = "3ea5d3ba-3796-4dcd-8252-9b6e5a22568f";
 
 /// A home with a `work` account beside the root login, herdr's stand-in on
 /// the PATH, and Claude Code running in terminal t7 on the root login with
@@ -1507,6 +1659,28 @@ fn an_agent_that_is_its_terminals_own_program_is_switched_without_ending_the_ter
     let _ = Command::new("kill").arg(next.to_string()).status();
 }
 
+/// The agents list keeps a trace of what it asks of cswap; `cswap herdr
+/// trace` prints its end, or one run's lines.
+#[test]
+fn herdr_trace_prints_the_end_of_the_lists_trace() {
+    let env = Env::new();
+    assert!(env.ok(&["herdr", "trace"]).contains("No trace yet"));
+    let dir = env.home().join(".cswap/logs");
+    fs::create_dir_all(&dir).unwrap();
+    let lines: Vec<String> = (0..5)
+        .map(|i| format!("2026-12-11T18:47:2{i}.000Z cmd.start run=r{} args=x", i % 2))
+        .collect();
+    fs::write(dir.join("herdr-list.log"), lines.join("\n") + "\n").unwrap();
+    assert_eq!(
+        env.ok(&["herdr", "trace", "--lines", "2"]),
+        format!("{}\n{}\n", lines[3], lines[4])
+    );
+    assert_eq!(
+        env.ok(&["herdr", "trace", "--grep", "run=r1"]),
+        format!("{}\n{}\n", lines[1], lines[3])
+    );
+}
+
 #[test]
 fn a_herdr_terminal_moves_to_another_account_and_keeps_its_conversation() {
     let env = Env::new();
@@ -1599,9 +1773,12 @@ fn guard_confirm(at: usize) -> String {
 /// cswap moves to the copy and presses Enter there, and only there; then it
 /// confirms the copy with Continue (Claude's default there is Go Back). A
 /// dialog worded otherwise is left to a person, and the switch says so.
+/// Claude's session file has the last word on the copy: when it names the
+/// copy, the switch says so and saves it, even if the screen never settled.
 #[test]
 fn a_switch_answers_claudes_account_question_with_the_copy() {
-    for odd in [false, true] {
+    for case in ["plain", "odd", "unsettled"] {
+        let odd = case == "odd";
         let env = Env::new();
         let next = herdr_terminal(&env, "claude\0");
         let h = env.home();
@@ -1613,8 +1790,13 @@ fn a_switch_answers_claudes_account_question_with_the_copy() {
             )
             .unwrap();
         }
-        // Claude's prompt once it goes on.
-        let prompt = "────────────\n❯ \n────────────";
+        // Claude's prompt once it goes on: Claude Code 2.1.345 names the
+        // copy in the rule above it. Unsettled, something else shows.
+        let prompt = if case == "unsettled" {
+            "✻ Copying the conversation…".to_string()
+        } else {
+            format!("∷ Copied to work@example.com.\n{} Fix the deploy (Branch) ─\n❯ \n{}\n  ⏵⏵ auto mode on", "─".repeat(40), "─".repeat(44))
+        };
         let plain =
             serde_json::json!({ "complete": true, "how": "screen", "text": prompt }).to_string();
         fs::write(h.join("hc/screen-clear.json"), &plain).unwrap();
@@ -1623,12 +1805,57 @@ fn a_switch_answers_claudes_account_question_with_the_copy() {
             fs::write(h.join(format!("hc/screen-c{at}.json")), guard_confirm(at)).unwrap();
         }
         fs::write(h.join("hc/guard"), "0").unwrap();
+        // The copy is a new conversation, on work: Claude names it in its
+        // session file once it goes on. Asking, it names the original.
+        let work_dir = env.account_dir("claude-1").join("config_dir");
+        fs::create_dir_all(work_dir.join("sessions")).unwrap();
+        let runs = if odd { SESSION } else { COPY };
+        fs::write(
+            work_dir.join(format!("sessions/{next}.json")),
+            format!(r#"{{"pid":{next},"sessionId":"{runs}"}}"#),
+        )
+        .unwrap();
+        fs::create_dir_all(h.join(".claude/projects/proj-a")).unwrap();
+        fs::write(
+            h.join(format!(".claude/projects/proj-a/{COPY}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+        // A save from before the switch.
+        env.ok(&["herdr", "save", "--json"]);
+        let saved_at = |h: &Path| -> Value {
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(h.join(".cswap/herdr-saved.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        let before = saved_at(h);
+        assert_eq!(before["terminals"][0]["session"], SESSION);
 
         let done: Value =
             serde_json::from_str(&env.ok(&["herdr", "switch", "t7", "work", "--json"])).unwrap();
         let log = fs::read_to_string(h.join("hc/log")).unwrap();
         let keys: Vec<&str> = log.lines().filter(|l| l.starts_with("keys")).collect();
         assert_eq!(done["resumed"], true);
+        let after = saved_at(h);
+        if odd {
+            // Left to a person: the save is left as it was.
+            assert_eq!(done["session"], SESSION);
+            assert_eq!(done["copied_from"], Value::Null);
+            assert_eq!(after, before);
+        } else {
+            // The copy is what the agent runs, and what the save resumes
+            // next, on the account that owns it. When the save was made
+            // stays as it was.
+            assert_eq!(done["session"], COPY);
+            assert_eq!(done["copied_from"], SESSION);
+            let t7 = &after["terminals"][0];
+            assert_eq!(t7["session"], COPY);
+            assert_eq!(t7["account"], "claude-1");
+            assert_eq!(t7["resume"], serde_json::json!(["--resume", COPY]));
+            assert_eq!(after["saved_at"], before["saved_at"]);
+            assert_eq!(after["terminals"].as_array().unwrap().len(), 1);
+        }
         if odd {
             assert_eq!(done["started"], false);
             assert_eq!(done["copied"], false);
@@ -1642,7 +1869,14 @@ fn a_switch_answers_claudes_account_question_with_the_copy() {
         } else {
             assert_eq!(done["started"], true);
             assert_eq!(done["copied"], true);
-            assert_eq!(done["note"], Value::Null);
+            if case == "unsettled" {
+                assert_eq!(
+                    done["note"],
+                    "Claude copied the conversation, but shows something more in t7; look at the terminal"
+                );
+            } else {
+                assert_eq!(done["note"], Value::Null);
+            }
             assert_eq!(
                 keys,
                 [
@@ -1661,6 +1895,27 @@ fn a_switch_answers_claudes_account_question_with_the_copy() {
         }
         let _ = Command::new("kill").arg(next.to_string()).status();
     }
+}
+
+/// The agent runs, but its files name no conversation yet: the save keeps
+/// the one it had, and nothing is written over it.
+#[test]
+fn a_switch_that_learns_no_conversation_leaves_the_save_alone() {
+    let env = Env::new();
+    let next = herdr_terminal(&env, "claude\0");
+    let h = env.home();
+    env.ok(&["herdr", "save", "--json"]);
+    let file = env.cswap_home().join("herdr-saved.json");
+    let before = fs::read_to_string(&file).unwrap();
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "switch", "t7", "work", "--json"])).unwrap();
+    assert_eq!(done["started"], true);
+    assert_eq!(done["session"], SESSION);
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    let saved: Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(saved["terminals"][0]["session"], SESSION);
+    let _ = h;
+    let _ = Command::new("kill").arg(next.to_string()).status();
 }
 
 /// A restart is a switch onto the account the agent is on: it comes back in
@@ -1782,6 +2037,106 @@ fn a_saved_agent_is_started_again_in_its_terminal_after_a_stop() {
     assert_eq!(again["terminals"][0]["did"], "skipped");
 
     let _ = Command::new("kill").arg(next.to_string()).status();
+}
+
+/// A save names root, but Claude binds the conversation to work (it was
+/// copied there, or started there): a restore resumes it on work, where
+/// Claude does not ask. A conversation Claude does not bind stays on root.
+#[test]
+fn a_restore_resumes_a_conversation_on_the_account_that_owns_it() {
+    for (bound, named) in [(true, false), (false, false), (true, true), (false, true)] {
+        let env = Env::new();
+        let next = herdr_terminal(&env, "claude\0--model\0opus\0");
+        let h = env.home();
+        if !bound {
+            // What the agent looks like once it runs again: on root.
+            fs::write(h.join("hc/next-proc/environ"), "HC_TERMINAL_ID=t7\0").unwrap();
+        }
+        let saved: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
+        assert_eq!(saved["terminals"][0]["account"], "claude-0");
+        let uuid = "81e436b5-0000-4000-8000-000000000002";
+        let settings = env.account_dir("claude-1").join("settings.json");
+        let mut meta: Value =
+            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        meta["identity"]["account_id"] = serde_json::json!(uuid);
+        fs::write(&settings, meta.to_string()).unwrap();
+        let via = if bound { r#","via":"login""# } else { "" };
+        fs::write(
+            h.join(format!(".claude/projects/proj-a/{SESSION}.jsonl")),
+            format!(
+                "{{\"type\":\"session-owner\",\"accountUuid\":\"{uuid}\",\"organizationUuid\":\"o\"{via},\"sessionId\":\"{SESSION}\"}}\n"
+            ),
+        )
+        .unwrap();
+        // The stop.
+        let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+        let _ = Command::new("kill").arg(old.trim()).status();
+        fs::remove_dir_all(h.join("proc").join(old.trim())).unwrap();
+        fs::write(h.join("hc/uptime"), "0").unwrap();
+        let file = env.cswap_home().join("herdr-saved.json");
+        let prev = env.cswap_home().join("herdr-saved.prev.json");
+        let read =
+            |p: &Path| -> Value { serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap() };
+        if named {
+            // Another agent in the save, whose terminal is gone too.
+            let mut save = read(&file);
+            let mut other = save["terminals"][0].clone();
+            other["terminal"] = "t8".into();
+            other["session"] = "0bd1e7c5-0000-4000-8000-000000000008".into();
+            save["terminals"].as_array_mut().unwrap().push(other);
+            fs::write(&file, save.to_string()).unwrap();
+        }
+        let before = read(&file);
+        let prev_before = fs::read_to_string(&prev).ok();
+
+        let plan: Value =
+            serde_json::from_str(&env.ok(&["herdr", "restore", "--dry-run", "--json"])).unwrap();
+        let row = &plan["terminals"][0];
+        let (account, selector) = if bound {
+            ("work", "work")
+        } else {
+            ("root", "root")
+        };
+        assert_eq!(row["account"], account);
+        let line = row["line"].as_str().unwrap();
+        assert!(
+            line.ends_with(&format!(
+                "cswap claude --cswap={selector} --model opus --resume {SESSION}"
+            )),
+            "{line}"
+        );
+        assert_eq!(row["manual"], line);
+
+        let args: &[&str] = if named {
+            &["herdr", "restore", "t7", "--json"]
+        } else {
+            &["herdr", "restore", "--json"]
+        };
+        let done: Value = serde_json::from_str(&env.ok(args)).unwrap();
+        assert_eq!(done["terminals"][0]["account"], account);
+        let log = fs::read_to_string(h.join("hc/log")).unwrap();
+        assert!(
+            log.contains(&format!("--cswap={selector} --model opus")),
+            "{log}"
+        );
+        let after = read(&file);
+        if named {
+            // No save follows a named restore: only t7's own entry changes,
+            // to where and how it runs now. The other entry, when the save
+            // was made, and the save before stay as they were.
+            let key = if bound { "claude-1" } else { "claude-0" };
+            assert_eq!(after["terminals"][0]["account"], key);
+            assert_eq!(after["terminals"][0]["session"], SESSION);
+            assert_eq!(after["terminals"][1], before["terminals"][1]);
+            assert_eq!(after["saved_at"], before["saved_at"]);
+            assert_eq!(fs::read_to_string(&prev).ok(), prev_before);
+        } else {
+            // A restore's save keeps the list it restored from as the save
+            // before, as it was.
+            assert_eq!(read(&prev)["terminals"], before["terminals"]);
+        }
+        let _ = Command::new("kill").arg(next.to_string()).status();
+    }
 }
 
 /// A worker that herdr did not keep is gone after a stop.

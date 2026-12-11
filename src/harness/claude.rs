@@ -185,6 +185,15 @@ fn plan_name(tier: &str) -> String {
     }
 }
 
+/// The Claude account a login is signed in as now (`oauthAccount` in Claude's
+/// own `.claude.json`, which [`local`] reads too), without its token file.
+pub fn account_uuid(config_dir: &Path, native: bool) -> Option<String> {
+    let config = fsx::read_value(&claude_json(config_dir, native))?;
+    s(config
+        .get("oauthAccount")
+        .and_then(|a| a.get("accountUuid")))
+}
+
 pub fn local(config_dir: &Path, native: bool) -> Local {
     let config = fsx::read_value(&claude_json(config_dir, native));
     let account = config.as_ref().and_then(|c| c.get("oauthAccount"));

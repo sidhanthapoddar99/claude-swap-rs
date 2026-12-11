@@ -120,10 +120,14 @@ fn is_frame(line: &str) -> bool {
         .all(|c| c.is_whitespace() || ('\u{2500}'..='\u{259F}').contains(&c) || c == '|')
 }
 
-/// A horizontal rule, as Claude draws above and below its prompt.
+/// A horizontal rule, as Claude draws above and below its prompt. Claude
+/// Code 2.1.345 writes the conversation's title into the rule above it
+/// (`──── Fix the deploy (Branch) ─`, as after a copy), so words may sit
+/// between its ends.
 fn is_rule(line: &str) -> bool {
     let t = line.trim();
-    t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
+    let rule = |c: char| c == '─' || c == '━';
+    t.chars().filter(|&c| rule(c)).count() >= 10 && t.starts_with(rule) && t.ends_with(rule)
 }
 
 fn is_hint(line: &str) -> bool {
@@ -716,6 +720,28 @@ mod tests {
         assert!(!ready(&format!("{}\n{PROMPT}", confirm(0, TO))));
         // A stale dialog with a shell below it: not a dialog to answer.
         assert_eq!(seen(&format!("{}\n$ ", dialog(2))), Seen::Odd);
+    }
+
+    /// After a copy, Claude Code 2.1.345 names the conversation in the rule
+    /// above its prompt, as read from a live terminal. That is its prompt.
+    #[test]
+    fn a_rule_with_the_conversations_title_still_frames_the_prompt() {
+        let rule = "─".repeat(60);
+        let screen = format!(
+            "❯ Reply with just the word ok.\n\n● ok\n\n✻ Cooked for 1s · done 7:27 PM\n\n∷ Copied to {TO}. The original stays with the account that started it.\n\n\n{rule} Reply with just the word ok. (Branch) ─\n❯ \n{rule}──\n  Opus 5.5 │ ✻ high │ 38k/400k 9%\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 3 agents"
+        );
+        assert!(ready(&screen));
+        assert_eq!(seen(&screen), Seen::Clear);
+        // Words alone, or a rule cut short, are not a rule.
+        assert!(!ready(&format!("Reply (Branch)\n❯ \n{rule}\n  Opus 5.5")));
+        assert!(!ready(&format!("── Reply ─\n❯ \n{rule}\n  Opus 5.5")));
+        // The question Claude 2.1.345 draws in place of the prompt box,
+        // after that conversation: still the question.
+        let question = format!(
+            "❯ Reply with just the word ok.\n● ok\n{}\n  This session belongs to another account\n  Started as    another account\n  Logged in as  {TO}\n\n  ❯ Exit Claude Code\n    Change login\n    Copy to {TO} and continue\n\n  enter to confirm · esc to exit\n",
+            "▔".repeat(60)
+        );
+        assert_eq!(seen(&question), ask(0));
     }
 
     #[test]
