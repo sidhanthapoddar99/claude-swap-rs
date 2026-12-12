@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import {
   ASLEEP, AGENT, NAME, HERDR_PIN, UNKNOWN_AGENT, SPACE_GAP, HEAD_GAP,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName,
-  inheritedPins, prunedPins, labelChores, gapAbove, machineFoldKey,
+  inheritedPins, prunedPins, togglePin, splitPinned, labelChores, gapAbove, machineFoldKey,
   hiddenSet, shownWorld, renamedKeys, renamedAddresses, renamedFolds, machineRows, needsColor, statusColor,
   pendingKept, PENDING_NAME_MS, spaceByWhere, isSleeperArgv, remoteWakeRefusal, withErrors, renameRefusal,
   newRun, busyStart, busyEnd, busyNext, busyOverdue, BUSY_FORGET_MS, lateVerdict, firstWorking, CswapRunner, SWITCH_MS, BUSY_MARGIN_MS,
@@ -127,6 +127,43 @@ test("a pin ends with its terminal, and waits while its computer is out of reach
   assert.equal(prunedPins({ t1: 1 }, all), null);
   // A start with nothing listed drops nothing.
   assert.equal(prunedPins(pins, []), null);
+});
+
+test("local and remote pins survive sleep, the shell in between, and an external wake", () => {
+  const pins = { t1: 1, "devbox/t1": 2 };
+  const sleeping = Object.keys(pins).map((address) => sleeper(address));
+  const awake = sleeping.map((k) => ({ ...k, status: "idle", labels: {}, program: { key: "codex", agent: true } }));
+  const shells = sleeping.map((k) => ({ ...k, labels: {}, program: { key: "bash", agent: false } }));
+  const other = sleeper("t2");
+
+  for (const state of [awake, shells, sleeping, awake]) {
+    assert.equal(prunedPins(pins, [...state, other]), null);
+  }
+
+  const entries = [...sleeping, other].map((k) => ({ k }));
+  assert.deepEqual(splitPinned(entries, pins, (e) => e.k.address), [entries.slice(0, 2), entries.slice(2)]);
+  // A wake simply puts the agent back at the same address, with no pin to move.
+  assert.deepEqual(splitPinned(awake, pins), [awake, []]);
+});
+
+test("unpinning a sleeper removes only its pin, and keeps it off when it wakes", () => {
+  const k = sleeper("devbox/t1");
+  const pins = { t1: 1, "devbox/t1": 2 };
+  const next = togglePin(pins, k.address, now);
+  assert.deepEqual(next, { t1: 1 });
+  assert.deepEqual(pins, { t1: 1, "devbox/t1": 2 });
+  assert.deepEqual(splitPinned([k], next), [[], [k]]);
+  const awake = { address: k.address, state: "live", status: "idle" };
+  assert.deepEqual(splitPinned([awake], next), [[], [awake]]);
+  assert.deepEqual(togglePin(next, k.address, now), { t1: 1, "devbox/t1": now });
+});
+
+test("a renamed computer keeps its sleeping agent's pin", () => {
+  const pins = renamedAddresses({ "devbox/t1": 1, t1: 2 }, "devbox", "desk");
+  const k = sleeper("desk/t1");
+  assert.deepEqual(pins, { "desk/t1": 1, t1: 2 });
+  assert.equal(prunedPins(pins, [k]), null);
+  assert.deepEqual(splitPinned([k], pins), [[k], []]);
 });
 
 test("this computer fixes its own terminals' labels, never another's", () => {

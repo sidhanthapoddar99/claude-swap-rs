@@ -16,7 +16,7 @@ import { TraceLog, traceLine, firstLine } from "./trace.js";
 import {
   ASLEEP, AGENT, NAME, PINS, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP, HEAD_GAP,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName,
-  inheritedPins, prunedPins, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
+  inheritedPins, prunedPins, togglePin, splitPinned, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
   pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, working, stays, selectionSwitch, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, ownCall, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
@@ -247,12 +247,6 @@ const closedPlaceHint = (row, places) => {
 // Pins are this computer's own: { address: ms }. Herdr's terminal.pin label
 // would show on every computer that looks at the terminal.
 const pinsHere = () => shared(PINS) ?? {};
-function togglePin(address) {
-  const next = { ...pinsHere() };
-  if (next[address] != null) delete next[address];
-  else next[address] = Date.now();
-  setShared(PINS, next);
-}
 
 // A trace of what this mod asks of cswap and how each switch request
 // travels (trace.js), in ~/.cswap/logs/herdr-list.log; `cswap herdr trace`
@@ -660,7 +654,8 @@ export default class Agents extends View {
       return;
     }
     if (this.selected.size) { this.selected.clear(); cx.notify(); }
-    openOverlay({ mod: "cswap-agents", kind: "popup", width: 264, height: 372, props: { agentAddress: address, ...extra } });
+    const canUnpin = pinsHere()[address] != null;
+    openOverlay({ mod: "cswap-agents", kind: "popup", width: 264, height: canUnpin ? 403 : 372, props: { agentAddress: address, ...extra, canUnpin } });
   }
 
   // Ctrl+click (Cmd on a Mac) puts an agent in the selection or takes it
@@ -1547,6 +1542,14 @@ export default class Agents extends View {
     const sleepNote = asleep ? "" : this.sleepNote();
     const canSleep = asleep || (Boolean(this.account) && !sleepNote);
     const sleepAction = cx => { if (canSleep) this.requestSleep(asleep, cx); };
+    const canUnpin = Boolean(props().canUnpin);
+    const last = canUnpin ? 11 : 10;
+    const unpin = () => {
+      const address = this.menuAddress();
+      const pins = pinsHere();
+      if (pins[address] != null) setShared(PINS, togglePin(pins, address));
+      closeOverlay(props().overlay);
+    };
     return v_flex()
       .id("agent-context-menu")
       .track_focus(this.menuHandle)
@@ -1555,10 +1558,11 @@ export default class Agents extends View {
       .bg(t.popover)
       .text_size(12.8)
       .on_key_down((e, cx) => {
-        if (e.key === "down") this.menuIndex = (this.menuIndex + 1) % 11;
-        else if (e.key === "up") this.menuIndex = this.menuIndex <= 0 ? 10 : this.menuIndex - 1;
+        if (e.key === "down") this.menuIndex = (this.menuIndex + 1) % (last + 1);
+        else if (e.key === "up") this.menuIndex = this.menuIndex <= 0 ? last : this.menuIndex - 1;
         else if (e.key === "enter" || e.key === "space") {
-          if (this.menuIndex === 10) this.requestCloseAgentTree(cx);
+          if (this.menuIndex === 11) unpin();
+          else if (this.menuIndex === 10) this.requestCloseAgentTree(cx);
           else if (this.menuIndex === 9) sleepAction(cx);
           else if (this.menuIndex === 8) this.requestRestart(cx);
           else if (this.menuIndex === 7) this.openOpenAsMenu(cx);
@@ -1587,7 +1591,8 @@ export default class Agents extends View {
       .child(div().mx(4).my(4).h(1).bg(t.border))
       .child(item("restart-agent", "Restart agent", 8, cx => this.requestRestart(cx), restartNote, canRestart))
       .child(item("sleep-agent", asleep ? "Wake" : "Sleep", 9, sleepAction, sleepNote, canSleep))
-      .child(item("close-agent-tree", "Close agent tree…", 10, cx => this.requestCloseAgentTree(cx)));
+      .child(item("close-agent-tree", "Close agent tree…", 10, cx => this.requestCloseAgentTree(cx)))
+      .when(canUnpin, el => el.child(item("unpin-agent", "Unpin", 11, unpin)));
   }
 
   // Why Sleep is off for this agent, in a few words, or "" when it can sleep.
@@ -2489,6 +2494,33 @@ export default class Agents extends View {
       .child(status.when(sub, (el) => el.ml(9)));
   }
 
+  hoverRow(address, on, cx) {
+    if (on) this.hovered = address;
+    else if (this.hovered === address) this.hovered = null;
+    cx.notify();
+  }
+
+  pinButton(t, address, pinned) {
+    return div()
+      .id(`pin-${address}`)
+      .flex_none()
+      .p(2)
+      .rounded(4)
+      .text_color(t.dim)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(pinned ? "Unpin" : "Pin to the top")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        setShared(PINS, togglePin(pinsHere(), address));
+        // The row moves away from under the pointer, and no hover-out comes.
+        this.hovered = null;
+        cx.notify();
+      })
+      .child(svg(`mods/workspace-chrome/${pinned ? "pin-off" : "pin"}.svg`).size(13));
+  }
+
   // A sleeping agent's row: dimmed, its time asleep in the time column and
   // 💤 in the status column, so it lines up with the rows around it. A click
   // wakes it and shows it; a right-click opens the agent menu with Wake in
@@ -2505,6 +2537,8 @@ export default class Agents extends View {
     const waking = this.waking.has(address);
     const at = this.asleep.get(address);
     const slept = at ? duration(Date.now() - at * 1000) : "";
+    const pinned = pinsHere()[address] != null;
+    const showPin = (pinned || Boolean(dragMeta?.tab)) && this.hovered === address;
     const listDragging = VIEW_PRESS?.mode === "list";
     const overEdge = listDragging && !sub && VIEW_PRESS.over?.kind === "row" && VIEW_PRESS.over.address === address ? VIEW_PRESS.over.edge : null;
     return h_flex()
@@ -2523,6 +2557,7 @@ export default class Agents extends View {
         div().absolute().left(8).right(8).h(2).bg(t.accent)
           .when(overEdge === "top", (l) => l.top(0))
           .when(overEdge === "bottom", (l) => l.bottom(0))))
+      .on_hover((on, cx) => this.hoverRow(address, on, cx))
       .on_mouse_move((e, cx) => {
         if (VIEW_PRESS?.mode !== "list") return;
         if (!sub && dragMeta?.listEnabled && dragMeta.tab) {
@@ -2544,7 +2579,7 @@ export default class Agents extends View {
       // The same fixed columns as the agent and sub-agent rows.
       .when(this.showAccounts, el => el.child(this.accountLabel(t, address).when(sub, el => el.ml(9))))
       .when(!sub && !this.showAccounts, el => el.child(this.timeColumn()
-        .child(div().text_size(11).text_color(t.dim).child(slept))))
+        .child(showPin ? this.pinButton(t, address, pinned) : div().text_size(11).text_color(t.dim).child(slept))))
       .child((waking
         ? h_flex().w(14).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900))
         : this.statusCell(t, "asleep")).when(sub, el => el.ml(9)));
@@ -2608,7 +2643,7 @@ export default class Agents extends View {
   // its view mode; the agent menu unhides it or shows it beside a pane.
   hiddenRow(t, k, named, sp, now, subs = []) {
     const where = named ? spaceOf(k, sp)?.name : null;
-    if (this.asleep.has(k.address)) return this.sleepRow(t, k, { where });
+    if (this.asleep.has(k.address)) return this.sleepRow(t, k, { where, subs });
     const pic = icon(k.program, 16, t.foreground);
     const name = nameOf(k.address, k) || k.name || tellingTitle(k.title, k.program) || whereTab(k) || k.program?.name || k.address;
     const st = kidStatus(k, this.listed);
@@ -2760,21 +2795,12 @@ export default class Agents extends View {
     const paneOf = new Map(ags.map((a) => [a.address, a.pane]));
     const live = new Map(all.filter((k) => k.state === "live").map((k) => [k.address, k]));
     const savedOf = (address) => savedName(address, live.get(address), namesObj, PENDING_NAMES);
-    const kids = new Map();
-    for (const k of live.values()) {
-      if (!k.parent || !live.has(k.parent)) continue;
-      if (!kids.has(k.parent)) kids.set(k.parent, []);
-      kids.get(k.parent).push(k);
-    }
-    const trees = new Map();
-    const treeOf = (addr) => {
-      if (!trees.has(addr)) trees.set(addr, this.tree(kids, addr));
-      return trees.get(addr);
-    };
-    // Hidden agents: running, with no pane and no live parent to list them under.
-    // A sleeping agent runs cswap, not the agent, so it counts by its label.
+    // Pinned agents without a pane still belong under Pinned. Other agents
+    // without a pane appear under their parent or in the optional hidden rows.
     const withPane = new Set(ps.map((p) => p.terminal).filter(Boolean));
-    const hidden = [...live.values()].filter((k) => (k.program?.agent || this.asleep.has(k.address)) && !withPane.has(k.address) && !(k.parent && live.has(k.parent)));
+    const withoutPane = [...live.values()].filter((k) => !withPane.has(k.address) && (k.program?.agent || this.asleep.has(k.address)));
+    const [pinnedHidden, unpinnedHidden] = splitPinned(withoutPane, pins);
+    const hidden = unpinnedHidden.filter((k) => !live.has(k.parent));
     const shownHidden = this.showHidden ? hidden : [];
     // Agents whose terminal ended. One with no closed parent is a row in the
     // space it was in, at its old tab's place; its closed sub-agents sit under it.
@@ -2823,12 +2849,31 @@ export default class Agents extends View {
         sleepPaneEntries.push({ k, pane, tab, space, label });
       }
     }
+    const [pinnedSleep, unpinnedSleep] = splitPinned(sleepPaneEntries, pins, (e) => e.k.address);
+    // Pinned rows are roots of their own trees, awake or asleep.
+    const pinnedRoots = new Set([
+      ...ags.filter((a) => pins[a.address] != null).map((a) => a.address),
+      ...pinnedSleep.map((e) => e.k.address),
+      ...pinnedHidden.map((k) => k.address),
+    ]);
+    const kids = new Map();
+    for (const k of live.values()) {
+      if (!live.has(k.parent) || pinnedRoots.has(k.address)) continue;
+      if (!kids.has(k.parent)) kids.set(k.parent, []);
+      kids.get(k.parent).push(k);
+    }
+    const trees = new Map();
+    const treeOf = (addr) => {
+      if (!trees.has(addr)) trees.set(addr, this.tree(kids, addr));
+      return trees.get(addr);
+    };
     // A sub-agent with a pane of its own (awake or asleep) is listed once:
-    // under its parent, whenever ANY live ancestor is drawn with its tree.
+    // under its parent, whenever any live ancestor is drawn with its tree.
     // The rail draws no trees, so there it keeps a row of its own.
     const drawn = new Set([
       ...ags.map((a) => a.address),
       ...sleepPaneEntries.map((e) => e.k.address),
+      ...pinnedHidden.map((k) => k.address),
       ...shownHidden.map((k) => k.address),
     ]);
     const hasDrawnAncestor = (addr) => {
@@ -2841,16 +2886,15 @@ export default class Agents extends View {
       }
       return false;
     };
-    const nested = new Set(collapsed ? [] : ags.filter((a) => hasDrawnAncestor(a.address)).map((a) => a.address));
-    const nestedSleep = new Set(collapsed ? [] : sleepPaneEntries.filter((e) => hasDrawnAncestor(e.k.address)).map((e) => e.k.address));
-    const topSleep = sleepPaneEntries.filter((e) => !nestedSleep.has(e.k.address));
+    const nested = new Set(collapsed ? [] : ags.filter((a) => !pinnedRoots.has(a.address) && hasDrawnAncestor(a.address)).map((a) => a.address));
+    const nestedSleep = new Set(collapsed ? [] : unpinnedSleep.filter((e) => hasDrawnAncestor(e.k.address)).map((e) => e.k.address));
+    const topSleep = unpinnedSleep.filter((e) => !nestedSleep.has(e.k.address));
 
     let list = ags.filter((a) => !nested.has(a.address));
     const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...treeOf(a.address).map((s) => RANK[kidStatus(s.t, listed)] ?? 0))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
-    const pinned = list.filter((a) => pins[a.address] != null);
-    const rest = list.filter((a) => pins[a.address] == null);
+    const [pinned, rest] = splitPinned(list, pins);
     list = [...pinned, ...rest];
     // agent.next and the rest go down the list as drawn, sub-agents with a pane included.
     const order = list.flatMap((a) => [a.address, ...treeOf(a.address).map((s) => s.t.address).filter((x) => nested.has(x))]);
@@ -2887,7 +2931,8 @@ export default class Agents extends View {
     }
 
     // Groups in list order: pinned, then priority sections or spaces.
-    let groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
+    const pinnedGroup = { id: "pinned", label: "Pinned", status: null, members: pinned, sleepers: pinnedSleep, hidden: pinnedHidden };
+    let groups = groupTotal(pinnedGroup) ? [pinnedGroup] : [];
     // Tabs with no awake or sleeping agent in them (a shell, a program) get a
     // plain tab row. Every awake or sleeping agent in a split tab gets its own row.
     const withAgent = new Set([...ags.map((a) => a.tab), ...(this.sleepTabs?.keys() ?? [])]);
@@ -2895,7 +2940,7 @@ export default class Agents extends View {
       ...ags.filter((a) => nested.has(a.address)).map((a) => a.tab),
       ...sleepPaneEntries.filter((e) => nestedSleep.has(e.k.address)).map((e) => e.tab.id),
     ]);
-    const pinnedSpaces = new Set(pinned.map((a) => a.space));
+    const pinnedSpaces = new Set([...pinned.map((a) => a.space), ...pinnedSleep.map((e) => e.space.id)]);
     const plainOf = (s) => s.tabs.filter((tb) => !withAgent.has(tb.id)).map((tb) => {
       const mine = panesOf.get(tb.id) ?? [];
       return { tab: tb, space: s, lead: mine.find((p) => p.focused) ?? mine[0] };
@@ -2971,7 +3016,7 @@ export default class Agents extends View {
     }
 
     this.modelKey = key;
-    this.cached = { list, order, listed, paneOf, treeOf, closedTree, labelOf, detail, groups, hidden, headed: groups.some((g) => g.machine) };
+    this.cached = { list, pinnedGroup, order, listed, paneOf, treeOf, closedTree, labelOf, detail, groups, hidden, headed: groups.some((g) => g.machine) };
     return this.cached;
   }
 
@@ -3268,9 +3313,9 @@ export default class Agents extends View {
       };
     };
 
-    const withKids = (a, i) => {
-      const subs = collapsed ? [] : m.treeOf(a.address);
-      const r = row(a, i, subs);
+    const withKids = (a) => {
+      const subs = m.treeOf(a.address);
+      const r = row(a, subs);
       if (this.folded.has(a.address)) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address)))];
     };
@@ -3281,47 +3326,29 @@ export default class Agents extends View {
     const label = (a) => m.labelOf.get(a.address) ?? "";
     const detail = m.detail;
 
-    const row = (a, i, subs = []) => {
+    const railRow = (address, index, status, activate) => h_flex()
+      .id(`ag-${address}`)
+      .h(26)
+      .px(8)
+      .flex_none()
+      .items_center()
+      .gap(4)
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => activate(cx))
+      .on_mouse_down("right", (_e, cx) => this.openAgentMenu(address, cx, status === "asleep" ? { asleep: true } : null))
+      .child(h_flex().flex_1().min_w(0).justify_end().text_color(t.muted)
+        .child(index == null ? svg("mods/workspace-chrome/pin.svg").size(11) : String(index + 1)))
+      .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, { status }, true)));
+
+    const row = (a, subs) => {
       const pic = icon(a.program, 16, t.foreground);
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = machineOf(a.address);
-      if (collapsed) {
-        return h_flex()
-          .id(`ag-${a.address}`)
-          .h(26)
-          .px(8)
-          .flex_none()
-          .items_center()
-          .gap(4)
-          .hover((s) => s.bg(t.hover))
-          .on_click(() => run("pane.focus", { pane: a.pane }))
-          .on_mouse_down("right", (_e, cx) => this.openAgentMenu(a.address, cx))
-          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
-          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
-      }
       const when = this.since(a);
       const idle = a.status === "idle" && !a.focused;
       const isPinned = pinsHere()[a.address] != null;
       const picked = this.selected.has(a.address);
-      const pin = div()
-        .id(`pin-${a.address}`)
-        .flex_none()
-        .p(2)
-        .rounded(4)
-        .text_color(t.dim)
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip(isPinned ? "Unpin" : "Pin to the top")
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => {
-          cx.stop_propagation();
-          togglePin(a.address);
-          // The row moves away from under the pointer, and no hover-out comes.
-          this.hovered = null;
-          cx.notify();
-        })
-        .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
@@ -3360,11 +3387,7 @@ export default class Agents extends View {
             .when(overEdge === "bottom", (l) => l.bottom(0))))
         // In the accounts view the time gives way to the account; it stays in the tooltip.
         .when(this.showAccounts && Boolean(when), (el) => el.tooltip(`${a.status} for ${duration(now - when)}`))
-        .on_hover((on, cx) => {
-          if (on) this.hovered = a.address;
-          else if (this.hovered === a.address) this.hovered = null;
-          cx.notify();
-        })
+        .on_hover((on, cx) => this.hoverRow(a.address, on, cx))
         .on_mouse_move((e, cx) => {
           if (VIEW_PRESS?.mode !== "list") return;
           if (listReorderOn && !isPinned) {
@@ -3397,7 +3420,7 @@ export default class Agents extends View {
         // the account (accounts view) or the time, 26px, with the pin there while hovered...
         .child(this.showAccounts ? this.accountLabel(t, a.address)
           : this.timeColumn()
-            .when(!picked && this.hovered === a.address, el => el.child(pin))
+            .when(!picked && this.hovered === a.address, el => el.child(this.pinButton(t, a.address, isPinned)))
             .when(!picked && this.hovered !== a.address && Boolean(when), el => el.child(div().text_size(11).text_color(t.dim).child(duration(now - when)))))
         // ...then the status, 14px; a selected agent wears a check there.
         .child(busyWord(a.address)
@@ -3469,12 +3492,13 @@ export default class Agents extends View {
     const at = (tab) => tabAt.get(tab) ?? Infinity;
     const kidsOf = (address) => this.folded.has(address) ? [] : m.treeOf(address).map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address)));
     const body = (g) => {
+      const pinned = g.id === "pinned";
       const entries = [
-        ...g.members.map((a, i) => ({ at: at(a.tab), rows: () => withKids(a, i) })),
+        ...g.members.map((a) => ({ at: at(a.tab), rows: () => withKids(a) })),
         ...(g.sleepers ?? []).map((e) => ({ at: at(e.tab.id), rows: () => [
           this.sleepRow(t, e.k, {
             label: e.label,
-            where: byPriority ? e.space.name : null,
+            where: byPriority || pinned ? e.space.name : null,
             sp: data.sp,
             subs: m.treeOf(e.k.address),
             dragMeta: {
@@ -3483,15 +3507,15 @@ export default class Agents extends View {
               machine: e.space.machine ?? null,
               paneCount: panesByTab.get(e.tab.id)?.length ?? 1,
               sub: false,
-              pinned: false,
-              listEnabled: listReorderOn,
+              pinned,
+              listEnabled: listReorderOn && !pinned,
             },
           }),
           ...kidsOf(e.k.address),
         ] })),
         ...(g.tabs ?? []).map((p) => ({ at: at(p.tab.id), rows: () => [this.tabRow(t, p, byPriority)] })),
         ...(g.hidden ?? []).map((k) => ({ at: Infinity, rows: () => [
-          this.hiddenRow(t, k, byPriority, data.sp, now, m.treeOf(k.address)),
+          this.hiddenRow(t, k, byPriority || pinned, data.sp, now, m.treeOf(k.address)),
           ...kidsOf(k.address),
         ] })),
         // A closed agent goes just before the tab that took its old place.
@@ -3532,9 +3556,17 @@ export default class Agents extends View {
     // so the boxes still match the groups. The space above each box comes
     // from what was drawn before it (decide.js gapAbove).
     let drawnLast = null;
-    const rows = collapsed
-      ? list.flatMap(withKids)
-      : m.groups.map((g) => {
+    const railRows = () => {
+      const { members, sleepers, hidden } = m.pinnedGroup;
+      const awake = list.map((a, i) => railRow(a.address, i, a.status, () => run("pane.focus", { pane: a.pane })));
+      const otherPins = [...sleepers.map((e) => e.k), ...hidden].map((k) => {
+        const asleep = this.asleep.has(k.address);
+        return railRow(k.address, null, asleep ? "asleep" : kidStatus(k, this.listed),
+          (cx) => asleep ? this.wake(k.address, cx) : this.peek(k.address, cx));
+      });
+      return [...awake.slice(0, members.length), ...otherPins, ...awake.slice(members.length)];
+    };
+    const rows = collapsed ? railRows() : m.groups.map((g) => {
         if (g.machine) {
           const el = machineRow(g, gapAbove(drawnLast, "machine"), drawnLast !== null);
           drawnLast = "machine";

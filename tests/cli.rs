@@ -6,8 +6,10 @@
 //! the network. No run has a terminal, so no picker is ever entered.
 #![cfg(unix)]
 
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -165,6 +167,11 @@ impl Env {
         c.env_clear()
             .env("HOME", self.home())
             .env("CSWAP_HOME", self.cswap_home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                self.home().canonicalize().unwrap(),
+            )
             .env("CSWAP_PROC", self.home().join("proc"))
             .env("CSWAP_OFFLINE", "1")
             .env("CSWAP_GUARD_WATCH_MS", "400")
@@ -413,6 +420,404 @@ fn claude_trust_only_changes_the_chosen_cswap_account() {
         expected
     );
     assert_eq!(fs::read(&root).unwrap(), root_before);
+}
+
+fn fixture_git(env: &Env, dir: &Path, args: &[&str]) {
+    let out = env
+        .program("git")
+        .env(
+            "PATH",
+            std::env::var_os("PATH").expect("git is required on PATH"),
+        )
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+}
+
+fn empty_git_commit(env: &Env, repo: &Path) {
+    fixture_git(
+        env,
+        repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            "initial",
+        ],
+    );
+}
+
+fn add_linked_checkout(env: &Env, repo: &Path, linked: &Path) -> PathBuf {
+    fixture_git(
+        env,
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let dir = linked.join("nested");
+    fs::create_dir(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn new_git_repo(env: &Env, repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    fixture_git(env, repo, &["init", "-q"]);
+    empty_git_commit(env, repo);
+}
+
+fn claude_worktree(env: &Env) -> (PathBuf, PathBuf, PathBuf) {
+    let parent = env.home().join("workspace");
+    let repo = parent.join("main repo");
+    new_git_repo(env, &repo);
+    let dir = add_linked_checkout(env, &repo, &parent.join("linked checkout"));
+    (
+        parent.canonicalize().unwrap(),
+        repo.canonicalize().unwrap(),
+        dir,
+    )
+}
+
+fn launch_claude_in(env: &Env, dir: &Path, selector: &str) {
+    let out = env
+        .cmd(&["claude", selector, "hello"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
+fn claude_trust_uses_the_main_repo_for_a_linked_worktree() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    env.harness_settings("claude", json!({"trust_folder": true}));
+    let (parent, repo, dir) = claude_worktree(&env);
+    let account = env.account_dir("claude-1").join("config_dir/.claude.json");
+    let mut original = json!({
+        "projects": { parent.to_str().unwrap(): { "hasTrustDialogAccepted": true } }
+    });
+    fs::write(&account, original.to_string()).unwrap();
+    launch_claude_in(&env, &dir, "--cswap=work");
+    for path in [&repo, &dir] {
+        original["projects"][path.to_str().unwrap()]["hasTrustDialogAccepted"] = json!(true);
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&account).unwrap()).unwrap(),
+        original
+    );
+
+    // A root already trusted by Claude covers the linked worktree on its own.
+    original["projects"]
+        .as_object_mut()
+        .unwrap()
+        .remove(dir.to_str().unwrap());
+    let compact = original.to_string();
+    fs::write(&account, &compact).unwrap();
+    launch_claude_in(&env, &dir, "--cswap=work");
+    assert_eq!(fs::read_to_string(&account).unwrap(), compact);
+}
+
+#[test]
+fn claude_shares_only_an_explicit_import_approval_for_the_repo() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    assert!(env
+        .cmd(&["add", "claude", "other"])
+        .env("CSWAP_FAKE_EMAIL", "other@example.com")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let (parent, repo, dir) = claude_worktree(&env);
+    let root = repo.to_str().unwrap();
+    let account = env.account_dir("claude-1").join("config_dir/.claude.json");
+    let donor = env.account_dir("claude-2").join("config_dir/.claude.json");
+    let native = env.home().join(".claude.json");
+    let native_before = fs::read(&native).unwrap();
+    let original = json!({ "projects": { root: { "hasTrustDialogAccepted": true, "keep": 42 } } });
+    fs::write(&account, original.to_string()).unwrap();
+    let mut source = json!({ "projects": {
+        parent.to_str().unwrap(): { "hasClaudeMdExternalIncludesApproved": true },
+        root: { "hasClaudeMdExternalIncludesApproved": false,
+                "hasClaudeMdExternalIncludesWarningShown": true, "other": "donor only" }
+    } });
+    fs::write(&donor, source.to_string()).unwrap();
+    env.harness_settings("claude", json!({"trust_folder": true}));
+    launch_claude_in(&env, &dir, "--cswap=work");
+    assert_eq!(fs::read_to_string(&account).unwrap(), original.to_string());
+
+    source["projects"][root]["hasClaudeMdExternalIncludesApproved"] = json!(true);
+    let donor_before = source.to_string();
+    fs::write(&donor, &donor_before).unwrap();
+    env.harness_settings("claude", json!({"trust_folder": false}));
+    launch_claude_in(&env, &dir, "--cswap=work");
+    assert_eq!(fs::read_to_string(&account).unwrap(), original.to_string());
+
+    env.harness_settings("claude", json!({"trust_folder": true}));
+    launch_claude_in(&env, &dir, "--cswap=root");
+    assert_eq!(fs::read(&native).unwrap(), native_before);
+    launch_claude_in(&env, &dir, "--cswap=work");
+    let mut expected = original;
+    expected["projects"][root]["hasClaudeMdExternalIncludesApproved"] = json!(true);
+    expected["projects"][root]["hasClaudeMdExternalIncludesWarningShown"] = json!(true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&account).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read_to_string(&donor).unwrap(), donor_before);
+    assert_eq!(fs::read(&native).unwrap(), native_before);
+
+    expected["projects"][root]["hasClaudeMdExternalIncludesApproved"] = json!(false);
+    fs::write(&account, expected.to_string()).unwrap();
+    launch_claude_in(&env, &dir, "--cswap=work");
+    assert_eq!(fs::read_to_string(&account).unwrap(), expected.to_string());
+}
+
+#[test]
+fn claude_can_read_a_native_import_approval_without_changing_it() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    env.harness_settings("claude", json!({"trust_folder": true}));
+    let (_, repo, dir) = claude_worktree(&env);
+    let root = repo.to_str().unwrap();
+    let native = env.home().join(".claude.json");
+    let native_before =
+        json!({ "projects": { root: { "hasClaudeMdExternalIncludesApproved": true } } })
+            .to_string();
+    fs::write(&native, &native_before).unwrap();
+    launch_claude_in(&env, &dir, "--cswap=work");
+    let account = env.account_dir("claude-1").join("config_dir/.claude.json");
+    let config: Value = serde_json::from_slice(&fs::read(&account).unwrap()).unwrap();
+    assert_eq!(
+        config["projects"][root],
+        json!({
+            "hasTrustDialogAccepted": true,
+            "hasClaudeMdExternalIncludesApproved": true,
+            "hasClaudeMdExternalIncludesWarningShown": true
+        })
+    );
+    assert_eq!(fs::read_to_string(&native).unwrap(), native_before);
+}
+
+fn trust_test_account(env: &Env) -> PathBuf {
+    env.ok(&["add", "claude", "work"]);
+    env.harness_settings("claude", json!({"trust_folder": true}));
+    let file = env.account_dir("claude-1").join("config_dir/.claude.json");
+    fs::write(&file, b"{}").unwrap();
+    file
+}
+
+fn assert_linked_checkout_stays_local(env: &Env, dir: &Path, unrelated: &Path) {
+    let file = trust_test_account(env);
+    let wrong = unrelated.canonicalize().unwrap();
+    fs::write(
+        env.home().join(".claude.json"),
+        json!({ "projects": {
+            wrong.to_str().unwrap(): { "hasClaudeMdExternalIncludesApproved": true }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    launch_claude_in(env, dir, "--cswap=work");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap(),
+        json!({ "projects": {
+            dir.parent().unwrap().to_str().unwrap(): { "hasTrustDialogAccepted": true },
+            dir.to_str().unwrap(): { "hasTrustDialogAccepted": true }
+        }})
+    );
+}
+
+#[test]
+fn claude_uses_the_linked_checkout_when_the_common_dir_is_bare() {
+    let env = Env::new();
+    let repo = env.home().join("source");
+    new_git_repo(&env, &repo);
+    let storage = env.home().join("storage");
+    fs::create_dir(&storage).unwrap();
+    // Even a bare repository named exactly .git has no main working tree.
+    fixture_git(
+        &env,
+        &storage,
+        &["clone", "-q", "--bare", repo.to_str().unwrap(), ".git"],
+    );
+    let dir = add_linked_checkout(&env, &storage.join(".git"), &env.home().join("linked"));
+    assert_linked_checkout_stays_local(&env, &dir, &storage);
+}
+
+#[test]
+fn claude_uses_the_linked_checkout_when_the_git_directory_is_separate() {
+    let env = Env::new();
+    let repo = env.home().join("main");
+    let storage = env.home().join("storage");
+    fs::create_dir(&storage).unwrap();
+    fixture_git(
+        &env,
+        env.home(),
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            storage.join("repo.git").to_str().unwrap(),
+            repo.to_str().unwrap(),
+        ],
+    );
+    empty_git_commit(&env, &repo);
+    let dir = add_linked_checkout(&env, &repo, &env.home().join("linked"));
+    assert_linked_checkout_stays_local(&env, &dir, &storage);
+}
+
+#[test]
+fn claude_uses_the_linked_checkout_for_a_submodule_worktree() {
+    let env = Env::new();
+    let source = env.home().join("source");
+    let repo = env.home().join("super");
+    new_git_repo(&env, &source);
+    new_git_repo(&env, &repo);
+    fixture_git(
+        &env,
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            source.to_str().unwrap(),
+            "libs/sub",
+        ],
+    );
+    let dir = add_linked_checkout(&env, &repo.join("libs/sub"), &env.home().join("linked"));
+    assert_linked_checkout_stays_local(&env, &dir, &repo.join(".git/modules/libs"));
+}
+
+#[test]
+fn claude_keeps_the_visible_main_root_for_a_symlinked_git_directory() {
+    let env = Env::new();
+    let repo = env.home().join("main");
+    let storage = env.home().join("storage");
+    let metadata = storage.join("gitdir");
+    new_git_repo(&env, &repo);
+    fs::create_dir(&storage).unwrap();
+    fs::rename(repo.join(".git"), &metadata).unwrap();
+    std::os::unix::fs::symlink(&metadata, repo.join(".git")).unwrap();
+    let dir = add_linked_checkout(&env, &repo, &env.home().join("linked"));
+    let gitfile = dir.parent().unwrap().join(".git");
+    let linked_admin = fs::read_to_string(&gitfile).unwrap();
+    let linked_admin = Path::new(linked_admin.trim_end().strip_prefix("gitdir: ").unwrap());
+
+    // A pointer that only names the physical store can't prove the main root.
+    let suffix = fs::canonicalize(linked_admin).unwrap();
+    fs::write(&gitfile, format!("gitdir: {}\n", suffix.display())).unwrap();
+    assert_linked_checkout_stays_local(&env, &dir, &storage);
+
+    // A pointer through the checkout's own .git still names the checkout.
+    let through_main = repo.join(".git").join(
+        suffix
+            .strip_prefix(metadata.canonicalize().unwrap())
+            .unwrap(),
+    );
+    fs::write(&gitfile, format!("gitdir: {}\n", through_main.display())).unwrap();
+    let file = env.account_dir("claude-1").join("config_dir/.claude.json");
+    fs::write(&file, b"{}").unwrap();
+    launch_claude_in(&env, &dir, "--cswap=work");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap(),
+        json!({ "projects": {
+            repo.canonicalize().unwrap().to_str().unwrap(): { "hasTrustDialogAccepted": true },
+            dir.to_str().unwrap(): { "hasTrustDialogAccepted": true }
+        }})
+    );
+}
+
+#[test]
+fn claude_falls_back_to_folder_trust_for_a_broken_gitfile_without_running_git() {
+    let env = Env::new();
+    let file = trust_test_account(&env);
+    let repo = env.home().join("broken");
+    let dir = repo.join("nested");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(repo.join(".git"), b"gitdir: missing\n").unwrap();
+    write_executable(
+        &env.home().join("bin/git"),
+        "#!/bin/sh\ntouch \"$HOME/git-ran\"\nexit 1\n",
+    );
+    let parent = env.home().canonicalize().unwrap();
+    let original =
+        json!({ "projects": { parent.to_str().unwrap(): { "hasTrustDialogAccepted": true } } });
+    fs::write(&file, original.to_string()).unwrap();
+    launch_claude_in(&env, &dir, "--cswap=work");
+    assert_eq!(fs::read_to_string(&file).unwrap(), original.to_string());
+
+    fs::write(&file, b"{}").unwrap();
+    launch_claude_in(&env, &dir, "--cswap=work");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap(),
+        json!({ "projects": { dir.canonicalize().unwrap().to_str().unwrap(): { "hasTrustDialogAccepted": true } } })
+    );
+    assert!(!env.home().join("git-ran").exists());
+}
+
+#[test]
+fn claude_can_launch_in_a_non_utf8_subdirectory() {
+    let env = Env::new();
+    let file = trust_test_account(&env);
+    let repo = env.home().join("repo");
+    new_git_repo(&env, &repo);
+    let folder = repo.join(OsString::from_vec(vec![0xff]));
+    fs::create_dir(&folder).unwrap();
+    launch_claude_in(&env, &folder, "--cswap=work");
+    assert_eq!(fs::read(&file).unwrap(), b"{}");
+}
+
+#[test]
+fn claude_add_dir_preserves_folder_scope_and_does_not_import_approvals() {
+    let env = Env::new();
+    let file = trust_test_account(&env);
+    let (_, repo, _) = claude_worktree(&env);
+    let added = repo.join("docs");
+    fs::create_dir(&added).unwrap();
+    let cwd = env.home().join("outside");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(
+        env.home().join(".claude.json"),
+        json!({ "projects": {
+            repo.to_str().unwrap(): { "hasClaudeMdExternalIncludesApproved": true }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let out = env
+        .cmd(&[
+            "claude",
+            "--cswap=work",
+            "hello",
+            "--add-dir",
+            added.to_str().unwrap(),
+        ])
+        .current_dir(&cwd)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap(),
+        json!({ "projects": {
+            cwd.canonicalize().unwrap().to_str().unwrap(): { "hasTrustDialogAccepted": true },
+            added.to_str().unwrap(): { "hasTrustDialogAccepted": true }
+        }})
+    );
 }
 
 #[test]

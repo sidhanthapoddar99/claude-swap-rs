@@ -156,9 +156,25 @@ export function inheritedPins(all, legacy = []) {
   return [...out];
 }
 
-// A pin ends with its terminal, as herdr's own did. A terminal is gone when it
-// is listed finished, or not listed while its computer lists other live
-// terminals: an unreachable computer lists none, and its pins wait.
+export function togglePin(pins, address, now = Date.now()) {
+  const next = { ...pins };
+  if (next[address] != null) delete next[address];
+  else next[address] = now;
+  return next;
+}
+
+export function splitPinned(rows, pins, addressOf = (row) => row.address) {
+  const pinned = [];
+  const rest = [];
+  for (const row of rows) {
+    (pins[addressOf(row)] != null ? pinned : rest).push(row);
+  }
+  return [pinned, rest];
+}
+
+// Sleep and wake replace the program in a live terminal at the same address.
+// A pin ends when the terminal is finished, or missing while its computer
+// lists other live terminals. The pins of an unreachable computer wait.
 // Returns the pins left, or null when none goes.
 export function prunedPins(pins, all) {
   const byAddress = new Map((all ?? []).map((k) => [k.address, k]));
