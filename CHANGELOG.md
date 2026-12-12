@@ -3,6 +3,24 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.12.7
+
+### Claude Code's folder trust, by repository
+
+- With Claude folder trust on, cswap trusts the Git repository root when you
+  start in a checkout. A linked worktree uses the main checkout when Git's
+  metadata identifies it. Added folders and folders outside Git can inherit
+  trust from their parent folders.
+- The same setting reuses explicit external `CLAUDE.md` import approvals for
+  that repository from your other Claude accounts, including the root login.
+  Each account keeps its own explicit refusals. cswap leaves the root login's
+  settings untouched.
+
+### herdr: pinned agents stay pinned while asleep
+
+- Pinned agents stay in herdr's Pinned section while asleep and after waking.
+  You can unpin an agent while it sleeps.
+
 ## 1.12.6
 
 ### herdr: a switch or a restart takes 2–3 s, not 8
