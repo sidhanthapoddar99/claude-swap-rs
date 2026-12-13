@@ -801,16 +801,22 @@ fn ask(question: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
-fn after_sign_in(key: &str) -> Result<()> {
-    let reg = Registry::load()?;
-    let acc = reg.get(key).context("the account is gone")?;
+/// Check the current sign-ins, including accounts saved before cswap stored
+/// both parts of a Claude or Codex login.
+fn sign_in_registry(h: Harness) -> Result<Registry> {
+    let mut reg = Registry::load()?;
+    refresh::observe_logins(&mut reg, h);
+    Ok(reg)
+}
+
+fn after_sign_in(reg: &Registry, acc: &Account) -> Result<()> {
     let p = Paint::stdout();
     let who = match acc.email() {
         "" => String::new(),
         e => format!(" as {e}"),
     };
     println!("{} {} is signed in{who}.", p.ok("✓"), acc.title());
-    if let Some(other) = manage::duplicate_of(&reg, acc) {
+    if let Some(other) = manage::duplicate_of(reg, acc) {
         println!(
             "{} {} holds the same login. Keep one of the two: they share one limit, \
              and one login in two places stops working when it renews.",
@@ -834,7 +840,6 @@ pub fn add(agent: &str, name: Option<&str>) -> Result<()> {
         None => ask(&format!("Name for the new {} account:", h.name()))?,
     };
     let mut acc = manage::create(h, &name)?;
-    let key = acc.key();
     eprintln!("{}", manage::sign_in_banner(&acc));
     let undo = |acc: &Account| {
         let _ = manage::remove(acc, &Live::new());
@@ -843,16 +848,17 @@ pub fn add(agent: &str, name: Option<&str>) -> Result<()> {
         Ok(true) => {
             // One account per login. The agent's own default is the one
             // place the same login may also sit.
-            let reg = Registry::load()?;
-            if let Some(other) = manage::duplicate_of(&reg, &acc) {
-                let (other, who) = (other.title(), acc.email().to_string());
+            let reg = sign_in_registry(h)?;
+            let signed_in = reg.get(&acc.key()).context("the account is gone")?;
+            if let Some(other) = manage::duplicate_of(&reg, signed_in) {
+                let (other, who) = (other.title(), signed_in.email().to_string());
                 undo(&acc);
                 bail!(
                     "{other} already holds the login {who}, so '{name}' was not added. \
                      One account per login"
                 );
             }
-            after_sign_in(&key)
+            after_sign_in(&reg, signed_in)
         }
         Ok(false) => {
             undo(&acc);
@@ -884,7 +890,9 @@ pub fn login(account: &str) -> Result<()> {
     if !manage::sign_in(acc)? {
         bail!("the sign-in was not completed. {key} is unchanged");
     }
-    after_sign_in(&key)
+    let reg = sign_in_registry(acc.harness)?;
+    let acc = reg.get(&key).context("the account is gone")?;
+    after_sign_in(&reg, acc)
 }
 
 pub fn remove(account: &str, yes: bool) -> Result<()> {

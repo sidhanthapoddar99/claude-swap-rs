@@ -53,6 +53,12 @@ impl Source {
             None
         }
     }
+
+    /// Every account whose folder holds the file. A shared folder is seen
+    /// through each account that links it.
+    pub fn accounts(&self) -> impl Iterator<Item = &str> {
+        self.accounts.iter().map(String::as_str)
+    }
 }
 
 type Files = BTreeMap<(PathBuf, Kind), Source>;

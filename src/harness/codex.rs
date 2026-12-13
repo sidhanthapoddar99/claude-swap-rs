@@ -146,16 +146,25 @@ fn billing_from(claims: &Value) -> Option<Billing> {
 }
 
 pub fn local(config_dir: &Path) -> Local {
-    let Some(a) = auth(config_dir) else {
-        return Local::default();
-    };
-    let id = token(&a, "id_token").and_then(http::jwt_claims);
-    let access = token(&a, "access_token").and_then(http::jwt_claims);
-    let claims = id
+    auth(config_dir)
         .as_ref()
-        .and_then(|c| c.get(AUTH_CLAIMS))
-        .or_else(|| access.as_ref().and_then(|c| c.get(AUTH_CLAIMS)));
-    let s = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
+        .map_or_else(Local::default, local_from_auth)
+}
+
+fn local_from_auth(auth: &Value) -> Local {
+    let id = token(auth, "id_token").and_then(http::jwt_claims);
+    let access = token(auth, "access_token").and_then(http::jwt_claims);
+    let id_auth = id.as_ref().and_then(|c| c.get(AUTH_CLAIMS));
+    let access_auth = access.as_ref().and_then(|c| c.get(AUTH_CLAIMS));
+    let claims = id_auth.or(access_auth);
+    let s = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let auth_field = |key| {
+        s(id_auth.and_then(|c| c.get(key))).or_else(|| s(access_auth.and_then(|c| c.get(key))))
+    };
 
     let email = s(id.as_ref().and_then(|c| c.get("email"))).or_else(|| {
         s(access
@@ -175,11 +184,16 @@ pub fn local(config_dir: &Path) -> Local {
     Local {
         identity: Identity {
             email,
-            account_id: token(&a, "account_id")
+            account_id: token(auth, "account_id")
                 .map(String::from)
-                .or_else(|| s(claims.and_then(|c| c.get("chatgpt_account_id")))),
+                .or_else(|| auth_field("chatgpt_account_id")),
+            user_id: auth_field("chatgpt_user_id")
+                .or_else(|| auth_field("user_id"))
+                .or_else(|| s(id.as_ref().and_then(|c| c.get("sub"))))
+                .or_else(|| s(access.as_ref().and_then(|c| c.get("sub")))),
             org,
             name: s(id.as_ref().and_then(|c| c.get("name"))),
+            ..Identity::default()
         },
         plan: s(claims.and_then(|c| c.get("chatgpt_plan_type"))).map(|p| plan_name(&p)),
         token_expires: access
@@ -207,7 +221,7 @@ pub fn fetch(config_dir: &Path) -> Fetch<Fetched> {
             "API-key login: usage limits apply to ChatGPT logins only",
         ));
     };
-    let mut local = local(config_dir);
+    let mut local = local_from_auth(&a);
     if expired(local.token_expires) {
         return Err(FetchError::new(
             Why::Expired,
@@ -508,6 +522,40 @@ mod tests {
             plan_name("self_serve_business_prolite"),
             "Self Serve Business Prolite"
         );
+    }
+
+    #[test]
+    fn person_claims_are_independent_of_the_selected_workspace() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+        let jwt = |claims: Value| format!("h.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let auth = json!({"tokens": {
+            "account_id": "selected-workspace",
+            "id_token": jwt(json!({"sub": "fallback", (AUTH_CLAIMS): {
+                "chatgpt_account_id": "id-workspace", "chatgpt_user_id": "id-user"
+            }})),
+            "access_token": jwt(json!({(AUTH_CLAIMS): {
+                "chatgpt_account_id": "access-workspace", "chatgpt_user_id": "access-user"
+            }}))
+        }});
+        let identity = local_from_auth(&auth).identity;
+        assert_eq!(identity.account_id.as_deref(), Some("selected-workspace"));
+        assert_eq!(identity.user_id.as_deref(), Some("id-user"));
+
+        let auth = json!({"tokens": {
+            "id_token": jwt(json!({"sub": "fallback", (AUTH_CLAIMS): {"chatgpt_plan_type": "plus"}})),
+            "access_token": jwt(json!({(AUTH_CLAIMS): {
+                "chatgpt_account_id": "access-workspace", "user_id": "access-user"
+            }}))
+        }});
+        let identity = local_from_auth(&auth).identity;
+        assert_eq!(identity.account_id.as_deref(), Some("access-workspace"));
+        assert_eq!(identity.user_id.as_deref(), Some("access-user"));
+
+        let auth = json!({"tokens": {"id_token": jwt(json!({"sub": "subject"}))}});
+        let identity = local_from_auth(&auth).identity;
+        assert_eq!(identity.user_id.as_deref(), Some("subject"));
+        assert_eq!(identity.account_id, None);
     }
 }
 

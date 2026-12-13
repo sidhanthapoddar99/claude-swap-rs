@@ -293,12 +293,22 @@ fn daily(
     Ok(daily)
 }
 
+/// The registry with each Codex login as it is on disk now, in memory only,
+/// as the account list and `cswap add` see it. Saved settings can lag the
+/// login or predate the fields that tell two people in one workspace apart.
+fn current(registry: &Registry) -> Registry {
+    let mut current = registry.clone();
+    crate::refresh::observe_logins(&mut current, crate::harness::Harness::Codex);
+    current
+}
+
 fn refresh(
     dir: &Path,
     registry: &Registry,
     force: bool,
     mut cycles: Option<&mut CycleTotals>,
 ) -> Result<(Vec<DailyRow>, Scan)> {
+    let registry = &current(registry);
     fsx::with_lock(&dir.join("ledger-lock"), || {
         let path = dir.join("ledger.json");
         let read = || match Cache::load(&path) {

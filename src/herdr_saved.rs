@@ -630,7 +630,7 @@ pub(crate) fn on_owner_in(reg: &Registry, e: &Entry, usable: impl Fn(&Account) -
             None => claude_owner::owner(reg, id)
                 .filter(|o| o.bound)
                 .and_then(|o| {
-                    claude_owner::accounts_of(reg, &o.account_uuid)
+                    claude_owner::accounts_of(reg, &o)
                         .into_iter()
                         .find(|a| usable(a))
                 }),

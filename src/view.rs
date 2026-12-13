@@ -4,15 +4,16 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use std::collections::{HashMap, HashSet};
 
-use crate::harness::Local;
+use crate::harness::{Harness, Local};
 use crate::model::{self, Snapshot, Window, WindowKind};
 use crate::store::{self, Account, HarnessSettings, Registry};
 
 /// Which accounts are signed in, and what each login says about itself. Read
 /// from disk in one pass, so drawing does not touch files.
 ///
-/// An agent's own login can change without cswap seeing it, so for account 0
-/// what is on disk now replaces what the last fetch stored (in memory only).
+/// Compare scoped logins using the current person and workspace, including
+/// when old settings lack a field. A root login that names no id now pairs
+/// with no account. This view only updates accounts in memory.
 pub fn facts(reg: &mut Registry) -> (HashSet<String>, HashMap<String, Local>) {
     let mut logged_in = HashSet::new();
     let mut local = HashMap::new();
@@ -22,9 +23,7 @@ pub fn facts(reg: &mut Registry) -> (HashSet<String>, HashMap<String, Local>) {
             logged_in.insert(acc.key());
         }
         let l = acc.harness.local(&dir, acc.is_native());
-        if acc.is_native() {
-            crate::refresh::merge(&mut acc.meta, &l);
-        }
+        crate::refresh::observe_now(acc, &l);
         local.insert(acc.key(), l);
     }
     (logged_in, local)
@@ -39,10 +38,13 @@ pub fn native_claude_ids(reg: &mut Registry) {
     for acc in reg
         .accounts
         .iter_mut()
-        .filter(|a| a.is_native() && a.harness == crate::harness::Harness::Claude)
+        .filter(|a| a.is_native() && a.harness == Harness::Claude)
     {
-        if let Some(id) = crate::harness::claude::account_uuid(&acc.config_dir(), true) {
+        if let Some((id, org)) = crate::harness::claude::account_ids(&acc.config_dir(), true) {
+            // The organization is read with the account, so a stale one
+            // from the last login cannot pair with the new account.
             acc.meta.identity.account_id = Some(id);
+            acc.meta.identity.org_id = org;
         }
     }
 }

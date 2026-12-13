@@ -224,9 +224,6 @@ pub fn sign_in_banner(acc: &Account) -> String {
 
 /// Does another cswap account of the same harness already hold this login?
 pub fn duplicate_of<'a>(reg: &'a Registry, acc: &Account) -> Option<&'a Account> {
-    let id = acc.meta.identity.account_id.as_deref();
-    let email = acc.meta.identity.email.as_deref();
-    let _ = (id, email);
     reg.of(acc.harness)
         .filter(|o| !o.is_native() && o.meta.id != acc.meta.id)
         .find(|o| same_login(acc, o))
@@ -234,12 +231,28 @@ pub fn duplicate_of<'a>(reg: &'a Registry, acc: &Account) -> Option<&'a Account>
 
 /// Do two accounts of one agent hold the same login?
 pub fn same_login(a: &Account, b: &Account) -> bool {
+    if a.harness != b.harness {
+        return false;
+    }
     let (ia, ib) = (&a.meta.identity, &b.meta.identity);
-    // Two workspaces of one email are different accounts, so an id on both
-    // sides decides; the email is the fallback.
-    match (ia.account_id.as_deref(), ib.account_id.as_deref()) {
-        (Some(x), Some(y)) => x == y,
-        _ => ia.email.is_some() && ia.email == ib.email,
+    let known_match = |x: &Option<String>, y: &Option<String>| {
+        x.as_deref().is_some_and(|v| !v.is_empty()) && x == y
+    };
+    // A partial scoped identity does not establish a duplicate, including
+    // older settings that only recorded account_id or email.
+    match a.harness {
+        Harness::Codex => {
+            known_match(&ia.user_id, &ib.user_id) && known_match(&ia.account_id, &ib.account_id)
+        }
+        Harness::Claude => {
+            known_match(&ia.account_id, &ib.account_id) && known_match(&ia.org_id, &ib.org_id)
+        }
+        Harness::Grok | Harness::Agy => {
+            match (ia.account_id.as_deref(), ib.account_id.as_deref()) {
+                (Some(x), Some(y)) if !x.is_empty() && !y.is_empty() => x == y,
+                _ => known_match(&ia.email, &ib.email),
+            }
+        }
     }
 }
 
@@ -434,21 +447,45 @@ mod tests {
         sb.native(Harness::Claude);
         let mut work = create(Harness::Claude, "work").unwrap();
         let mut home = create(Harness::Claude, "home").unwrap();
-        work.update(|m| m.identity.email = Some("me@x.io".into()))
-            .unwrap();
-        home.update(|m| m.identity.email = Some("me@x.io".into()))
-            .unwrap();
+        let login = store::Identity {
+            email: Some("me@x.io".into()),
+            account_id: Some("person-a".into()),
+            org_id: Some("org-a".into()),
+            ..store::Identity::default()
+        };
+        work.update(|m| m.identity = login.clone()).unwrap();
+        home.update(|m| m.identity = login.clone()).unwrap();
         let mut reg = Registry::load().unwrap();
         // The agent's default may hold the same login as an account.
-        reg.get_mut("claude-0").unwrap().meta.identity.email = Some("me@x.io".into());
+        reg.get_mut("claude-0").unwrap().meta.identity = login;
         let own = reg.get("claude-0").unwrap();
         assert_eq!(duplicate_of(&reg, own).unwrap().key(), work.key());
         assert_eq!(duplicate_of(&reg, &home).unwrap().key(), work.key());
         assert_eq!(duplicate_of(&reg, &work).unwrap().key(), home.key());
-        home.update(|m| m.identity.email = Some("other@x.io".into()))
+        home.update(|m| m.identity.org_id = Some("org-b".into()))
             .unwrap();
         let reg = Registry::load().unwrap();
         assert!(duplicate_of(&reg, &work).is_none());
+    }
+
+    #[test]
+    fn an_old_scoped_identity_does_not_establish_a_duplicate() {
+        for (harness, field) in [(Harness::Claude, "org_id"), (Harness::Codex, "user_id")] {
+            let old = serde_json::json!({"identity": {"email": "me@example.com", "account_id": "old-id"}});
+            let mut current = old.clone();
+            current["identity"][field] = "new-id".into();
+            let old = Account {
+                harness,
+                meta: serde_json::from_value(old).unwrap(),
+            };
+            let current = Account {
+                harness,
+                meta: serde_json::from_value(current).unwrap(),
+            };
+            assert!(!same_login(&old, &current));
+            assert!(!same_login(&old, &old));
+            assert!(same_login(&current, &current));
+        }
     }
 
     #[test]

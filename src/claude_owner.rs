@@ -18,9 +18,13 @@
 //! and no copy. Resumed on the account it names, a conversation's records
 //! get `via`.)
 //!
-//! An account is told by Claude's `accountUuid`, which cswap keeps for each
-//! account (`identity.account_id`, read from Claude's profile when it signs
-//! in), so no login file is opened here. Only transcripts are read: every
+//! An account is told by Claude's `accountUuid` and `organizationUuid`,
+//! which cswap keeps for each account (`identity.account_id` and
+//! `identity.org_id`, read from Claude's profile when it signs in), so no
+//! login file is opened here. One person can hold accounts in two
+//! organizations, so the organization decides between them when both the
+//! record and the account know it. When either does not, the person alone
+//! decides, as before cswap kept the organization. Only transcripts are read: every
 //! account's `projects` folder is usually the one shared folder, so where a
 //! transcript lies says nothing about its owner.
 
@@ -36,6 +40,9 @@ use crate::store::{Account, Registry};
 pub(crate) struct Owner {
     /// Claude's id for the account.
     pub(crate) account_uuid: String,
+    /// Claude's id for the organization the account is in, when the record
+    /// names one.
+    pub(crate) organization_uuid: Option<String>,
     /// Does Claude ask before it resumes the conversation on another account?
     pub(crate) bound: bool,
 }
@@ -88,8 +95,13 @@ fn owner_line(line: &[u8], id: &str) -> Option<Owner> {
         return None;
     }
     let account_uuid = v["accountUuid"].as_str().filter(|s| !s.is_empty())?;
+    let organization_uuid = v["organizationUuid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     Some(Owner {
         account_uuid: account_uuid.to_string(),
+        organization_uuid,
         bound: v["via"].as_str().is_some_and(|s| !s.is_empty()),
     })
 }
@@ -148,26 +160,56 @@ pub(crate) fn owner(reg: &Registry, id: &str) -> Option<Owner> {
     owner_in(&transcript(reg, id)?, id)
 }
 
-/// cswap's Claude accounts for Claude's account `uuid`: the accounts cswap
-/// made first, then the agent's own login when it is the same account.
-pub(crate) fn accounts_of<'a>(reg: &'a Registry, uuid: &str) -> Vec<&'a Account> {
-    let mut out: Vec<&Account> = reg
+/// cswap's Claude accounts that `owner` names: the accounts in the
+/// owner's organization first, then those that do not know their
+/// organization; within each, the accounts cswap made first, then the
+/// agent's own login when it is the same account.
+pub(crate) fn accounts_of<'a>(reg: &'a Registry, owner: &Owner) -> Vec<&'a Account> {
+    let mut out: Vec<(Fit, &Account)> = reg
         .of(Harness::Claude)
-        .filter(|a| a.meta.identity.account_id.as_deref() == Some(uuid))
+        .filter_map(|a| fit(owner, a).map(|f| (f, a)))
         .collect();
-    out.sort_by_key(|a| a.is_native());
-    out
+    out.sort_by_key(|(f, a)| (*f, a.is_native()));
+    out.into_iter().map(|(_, a)| a).collect()
 }
 
-/// Is `acc` the account `owner` names?
+/// How well an account fits the owner it is the same person as. The order
+/// is the order of preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// The record and the account name the same organization.
+    Organization,
+    /// One side does not know the organization, so only the person matches.
+    Person,
+}
+
+/// How `acc` fits the account `owner` names: None when the person or a
+/// known organization differs.
+fn fit(owner: &Owner, acc: &Account) -> Option<Fit> {
+    let id = &acc.meta.identity;
+    if id.account_id.as_deref() != Some(owner.account_uuid.as_str()) {
+        return None;
+    }
+    let ours = id.org_id.as_deref().filter(|s| !s.is_empty());
+    match (owner.organization_uuid.as_deref(), ours) {
+        (Some(theirs), Some(ours)) if theirs == ours => Some(Fit::Organization),
+        (Some(_), Some(_)) => None,
+        _ => Some(Fit::Person),
+    }
+}
+
+/// Is `acc` the account `owner` names? The person must match. The
+/// organization must match too when both sides know it.
 fn names(owner: &Owner, acc: &Account) -> bool {
-    acc.meta.identity.account_id.as_deref() == Some(owner.account_uuid.as_str())
+    fit(owner, acc).is_some()
 }
 
 /// The account to resume a conversation owned by `owner` on, in place of
 /// `wanted`, so that Claude does not ask. None keeps `wanted`: the owner is
 /// not known or does not bind, `wanted` is the owner, or cswap has no account
-/// for the owner that `usable` accepts.
+/// for the owner that `usable` accepts. A `wanted` that matches only by the
+/// person, because one side does not know the organization, gives way to a
+/// usable account in the owner's own organization.
 pub(crate) fn instead<'a>(
     reg: &'a Registry,
     owner: Option<&Owner>,
@@ -175,12 +217,17 @@ pub(crate) fn instead<'a>(
     usable: impl Fn(&Account) -> bool,
 ) -> Option<&'a Account> {
     let owner = owner.filter(|o| o.bound)?;
-    if wanted.harness != Harness::Claude || names(owner, wanted) {
+    if wanted.harness != Harness::Claude {
         return None;
     }
-    accounts_of(reg, &owner.account_uuid)
+    let better = |f: Fit| match fit(owner, wanted) {
+        None => true,
+        Some(w) => f < w,
+    };
+    accounts_of(reg, owner)
         .into_iter()
-        .find(|a| usable(a))
+        .filter(|a| a.key() != wanted.key())
+        .find(|a| fit(owner, a).is_some_and(better) && usable(a))
 }
 
 /// `instead` for conversation `id`, read from its transcript.
@@ -243,6 +290,7 @@ mod tests {
             owner_in(&path, ID),
             Some(Owner {
                 account_uuid: ME.into(),
+                organization_uuid: Some("o".into()),
                 bound: true
             })
         );
@@ -264,6 +312,7 @@ mod tests {
             owner_in(&path, ID),
             Some(Owner {
                 account_uuid: ME.into(),
+                organization_uuid: Some("o".into()),
                 bound: true
             })
         );
@@ -275,6 +324,7 @@ mod tests {
             owner_in(&loose, ID),
             Some(Owner {
                 account_uuid: WORK.into(),
+                organization_uuid: Some("o".into()),
                 bound: false
             })
         );
@@ -328,6 +378,7 @@ mod tests {
         let bound = |uuid: &str| {
             Some(Owner {
                 account_uuid: uuid.into(),
+                organization_uuid: None,
                 bound: true,
             })
         };
@@ -355,6 +406,7 @@ mod tests {
         // cannot be used, or none: the launch stays where it was asked.
         let loose = Owner {
             account_uuid: WORK.into(),
+            organization_uuid: None,
             bound: false,
         };
         assert!(instead(&reg, Some(&loose), me, all).is_none());
@@ -383,5 +435,89 @@ mod tests {
         assert!(!bound_to(&reg, ID, me));
         // A name that is not a conversation id is never looked for.
         assert!(owner(&reg, "../../.credentials").is_none());
+    }
+
+    #[test]
+    fn one_person_in_two_organizations_is_told_apart_by_the_organization() {
+        let sb = Sandbox::new();
+        sb.native(Harness::Claude);
+        // `old` was saved first, so it comes first in the registry.
+        for name in ["old", "personal", "team"] {
+            crate::manage::create(Harness::Claude, name).unwrap();
+        }
+        for acc in Registry::load().unwrap().of(Harness::Claude) {
+            let (uuid, org) = match acc.meta.label.as_str() {
+                "personal" => (ME, Some("org-personal")),
+                "team" => (ME, Some("org-team")),
+                // Saved before cswap kept the organization.
+                "old" => (ME, None),
+                _ => (WORK, Some("org-work")),
+            };
+            acc.clone()
+                .update(|m| {
+                    m.identity.account_id = Some(uuid.into());
+                    m.identity.org_id = org.map(String::from);
+                })
+                .unwrap();
+        }
+        let reg = Registry::load().unwrap();
+        let (personal, team, old) = (
+            by_label(&reg, "personal"),
+            by_label(&reg, "team"),
+            by_label(&reg, "old"),
+        );
+        let all = |_: &Account| true;
+        let owner = |org: Option<&str>| Owner {
+            account_uuid: ME.into(),
+            organization_uuid: org.map(String::from),
+            bound: true,
+        };
+        let keys =
+            |accounts: Vec<&Account>| accounts.into_iter().map(Account::key).collect::<Vec<_>>();
+
+        // A team conversation resumed on the personal account goes to the
+        // team account, and stays on it.
+        let in_team = owner(Some("org-team"));
+        assert_eq!(
+            instead(&reg, Some(&in_team), personal, all).map(Account::key),
+            Some(team.key())
+        );
+        assert!(instead(&reg, Some(&in_team), team, all).is_none());
+        assert!(names(&in_team, team));
+        assert!(!names(&in_team, personal));
+        // An account that does not know its organization still matches, but
+        // after the account in the conversation's organization: resumed on
+        // it, or from elsewhere, the conversation goes to the team account.
+        assert!(names(&in_team, old));
+        assert_eq!(keys(accounts_of(&reg, &in_team)), [team.key(), old.key()]);
+        assert_eq!(
+            instead(&reg, Some(&in_team), old, all).map(Account::key),
+            Some(team.key())
+        );
+        // When the team account cannot be used, it stays where it is, and
+        // from the personal account it goes to the one that may be right.
+        let not_team = |a: &Account| a.key() != team.key();
+        assert!(instead(&reg, Some(&in_team), old, not_team).is_none());
+        assert_eq!(
+            instead(&reg, Some(&in_team), personal, not_team).map(Account::key),
+            Some(old.key())
+        );
+        // A record that names no organization: the person alone decides.
+        let anywhere = owner(None);
+        assert!(instead(&reg, Some(&anywhere), personal, all).is_none());
+        assert_eq!(accounts_of(&reg, &anywhere).len(), 3);
+
+        // The agent's own login is read as it is now, organization included.
+        crate::fsx::write_json(
+            &crate::paths::home().join(".claude.json"),
+            &serde_json::json!({"oauthAccount": {"accountUuid": ME, "organizationUuid": "org-team"}}),
+        )
+        .unwrap();
+        let mut now = reg.clone();
+        crate::view::native_claude_ids(&mut now);
+        let root = by_label(&now, "root");
+        assert_eq!(root.meta.identity.org_id.as_deref(), Some("org-team"));
+        assert!(names(&in_team, root));
+        assert!(!names(&owner(Some("org-personal")), root));
     }
 }

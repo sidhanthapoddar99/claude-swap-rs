@@ -11,34 +11,69 @@
 use chrono::{DateTime, Duration, Utc};
 use std::time::SystemTime;
 
-use crate::harness::Local;
+use crate::harness::{Harness, Local};
 use crate::http::FetchError;
 use crate::manage;
 use crate::model::Source;
-use crate::store::{Account, AccountMeta, Registry, Settings};
+use crate::store::{Account, AccountMeta, Identity, Registry, Settings};
 use crate::usage::samples::{self, SampleSource};
 
-/// Fold what a login says about itself into the stored account. A field the
-/// login does not report keeps its stored value, and anything entered by hand
-/// is left alone.
-pub fn merge(meta: &mut AccountMeta, local: &Local) {
+/// Record the login from one observation. Missing membership fields cannot
+/// complete a pair with values from an earlier login.
+pub fn merge_identity(meta: &mut AccountMeta, observed: &Identity) {
     let id = &mut meta.identity;
-    if local.identity.email.is_some() {
-        // A different login: the usage stored so far is someone else's.
-        if id.email.is_some() && id.email != local.identity.email {
-            meta.refresh.data = None;
-        }
-        id.email = local.identity.email.clone();
+    let conflict = |before: &Option<String>, now: &Option<String>| {
+        before
+            .as_deref()
+            .zip(now.as_deref())
+            .is_some_and(|(a, b)| a != b)
+    };
+    if conflict(&id.email, &observed.email)
+        || conflict(&id.account_id, &observed.account_id)
+        || conflict(&id.user_id, &observed.user_id)
+        || conflict(&id.org_id, &observed.org_id)
+    {
+        meta.refresh.data = None;
+        *id = observed.clone();
+        return;
     }
-    if local.identity.account_id.is_some() {
-        id.account_id = local.identity.account_id.clone();
+    if observed.email.is_some() {
+        id.email = observed.email.clone();
     }
-    if local.identity.org.is_some() {
-        id.org = local.identity.org.clone();
+    // An observation without any id (no login file, a keyring or API-key
+    // login, a file caught mid-write) keeps what was stored. One with an id
+    // replaces the whole pair, so a stale half cannot outlive its login.
+    if has_id(observed) {
+        id.account_id = observed.account_id.clone();
+        id.user_id = observed.user_id.clone();
+        id.org_id = observed.org_id.clone();
     }
-    if local.identity.name.is_some() {
-        id.name = local.identity.name.clone();
+    if observed.org.is_some() {
+        id.org = observed.org.clone();
     }
+    if observed.name.is_some() {
+        id.name = observed.name.clone();
+    }
+}
+
+/// Does an observation name any id of a login?
+fn has_id(observed: &Identity) -> bool {
+    observed.account_id.is_some() || observed.user_id.is_some() || observed.org_id.is_some()
+}
+
+/// Does a login read from disk now say who it is, as far as telling two
+/// logins apart needs? A Claude or Codex login is told by its ids, so one
+/// that names none (signed out, an API key, a keyring) holds no login cswap
+/// can pair, whatever the settings remember of the last one. Grok and
+/// Antigravity are told by fields an empty read keeps, as before.
+pub fn names_itself(harness: Harness, observed: &Identity) -> bool {
+    !matches!(harness, Harness::Claude | Harness::Codex) || has_id(observed)
+}
+
+/// Fold what a login says about itself into the stored account. Keep plan
+/// and billing details entered by hand.
+pub fn merge(meta: &mut AccountMeta, local: &Local) {
+    merge_identity(meta, &local.identity);
     if local.plan.is_some() && (meta.plan_source == Source::Api || meta.plan.is_none()) {
         meta.plan = local.plan.clone();
         meta.plan_source = Source::Api;
@@ -50,6 +85,42 @@ pub fn merge(meta: &mut AccountMeta, local: &Local) {
             meta.billing = b.clone();
             meta.billing.renews_on = date;
         }
+    }
+}
+
+/// Apply what a login on disk says now to an account in memory only. The
+/// agent's own login takes all of it, because it can change outside cswap.
+/// A Claude or Codex account takes its identity, so accounts saved before
+/// cswap kept both halves of a login compare by the login they hold now.
+pub fn observe(acc: &mut Account, local: &Local) {
+    if acc.is_native() {
+        merge(&mut acc.meta, local);
+    } else if matches!(acc.harness, Harness::Claude | Harness::Codex) {
+        merge_identity(&mut acc.meta, &local.identity);
+    }
+}
+
+/// [`observe`], to compare the agent's own login with the accounts as it is
+/// now: a root login that does not [name itself](names_itself) drops the ids
+/// its settings remember, in memory, so it pairs with no account and takes
+/// no account's usage. An account cswap made keeps them: its login cannot
+/// change outside cswap, and its last one still tells duplicates apart.
+pub fn observe_now(acc: &mut Account, local: &Local) {
+    observe(acc, local);
+    if acc.is_native() && !names_itself(acc.harness, &local.identity) {
+        let id = &mut acc.meta.identity;
+        id.account_id = None;
+        id.user_id = None;
+        id.org_id = None;
+    }
+}
+
+/// [`observe`] every account of one agent, reading each login from disk.
+/// Nothing is saved.
+pub fn observe_logins(reg: &mut Registry, harness: Harness) {
+    for acc in reg.accounts.iter_mut().filter(|a| a.harness == harness) {
+        let local = acc.harness.local(&acc.config_dir(), acc.is_native());
+        observe(acc, &local);
     }
 }
 
@@ -195,11 +266,12 @@ pub fn carrier<'a>(all: &'a [Account], root: &Account) -> Option<&'a Account> {
 }
 
 fn same_usage(a: &Account, b: &Account) -> bool {
-    let orgs = match (&a.meta.identity.org, &b.meta.identity.org) {
-        (Some(x), Some(y)) => x == y,
-        _ => true,
-    };
-    manage::same_login(a, b) && orgs
+    manage::same_login(a, b)
+        && (matches!(a.harness, Harness::Claude | Harness::Codex)
+            || match (&a.meta.identity.org, &b.meta.identity.org) {
+                (Some(x), Some(y)) => x == y,
+                _ => true,
+            })
 }
 
 /// Choose this round's accounts. The dashboard groups nearby fetches once
@@ -265,7 +337,15 @@ pub fn fetch(
             .iter_mut()
             .filter(|r| r.is_native() && r.harness == done.harness)
         {
+            // A root login that is signed out, or signed in without ids (an
+            // API key), holds no login to share now, whatever its settings
+            // remember of the last one.
             let local = root.harness.local(&root.config_dir(), true);
+            if !root.harness.logged_in(&root.config_dir())
+                || !names_itself(root.harness, &local.identity)
+            {
+                continue;
+            }
             merge(&mut root.meta, &local);
             if !same_usage(root, &done) {
                 continue;
@@ -352,6 +432,211 @@ mod tests {
         merge(&mut meta, &who("b@example.com"));
         assert!(meta.refresh.data.is_none());
         assert_eq!(meta.identity.email.as_deref(), Some("b@example.com"));
+    }
+
+    #[test]
+    fn local_refresh_saves_claude_organization_and_replaces_it_on_relogin() {
+        let sb = Sandbox::new();
+        sb.native(Harness::Claude);
+        let mut account = manage::create(Harness::Claude, "work").unwrap();
+        sb.login(&account);
+        account
+            .update(|m| m.identity.account_id = Some("person".into()))
+            .unwrap();
+        let file = account.config_dir().join(".claude.json");
+        let profile = |org: &str| {
+            serde_json::json!({"oauthAccount": {
+                "accountUuid":"person", "emailAddress":"me@example.com", "organizationUuid":org
+            }})
+        };
+        crate::fsx::write_json(&file, &profile("org-a")).unwrap();
+        refresh_local(&mut account).unwrap();
+        let stored = Registry::load().unwrap();
+        assert_eq!(
+            stored
+                .get("claude-1")
+                .unwrap()
+                .meta
+                .identity
+                .org_id
+                .as_deref(),
+            Some("org-a")
+        );
+
+        account
+            .update(|m| m.refresh.data = Some(crate::testutil::week(10.0, 20.0, 48)))
+            .unwrap();
+        crate::fsx::write_json(&file, &profile("org-b")).unwrap();
+        refresh_local(&mut account).unwrap();
+        assert!(account.snapshot().is_none());
+        assert_eq!(account.meta.identity.account_id.as_deref(), Some("person"));
+        assert_eq!(account.meta.identity.org_id.as_deref(), Some("org-b"));
+
+        crate::fsx::write_json(
+            &file,
+            &serde_json::json!({"oauthAccount": {"accountUuid":"person"}}),
+        )
+        .unwrap();
+        refresh_local(&mut account).unwrap();
+        assert_eq!(account.meta.identity.account_id.as_deref(), Some("person"));
+        assert!(account.meta.identity.org_id.is_none());
+    }
+
+    #[test]
+    fn codex_usage_requires_the_same_person_and_workspace() {
+        let mut root = acc(0);
+        root.harness = Harness::Codex;
+        root.meta.identity = Identity {
+            email: Some("me@example.com".into()),
+            account_id: Some("space-a".into()),
+            user_id: Some("person-a".into()),
+            ..Identity::default()
+        };
+        let mut other = root.clone();
+        assert!(same_usage(&root, &other));
+        other.meta.identity.user_id = Some("person-b".into());
+        assert!(!same_usage(&root, &other));
+        other.meta.identity.user_id = None;
+        assert!(!same_usage(&root, &other));
+        other
+            .meta
+            .identity
+            .user_id
+            .clone_from(&root.meta.identity.user_id);
+        other.meta.identity.account_id = Some("space-b".into());
+        assert!(!same_usage(&root, &other));
+    }
+
+    fn codex_login_of(person: &str) -> Identity {
+        Identity {
+            email: Some("me@example.com".into()),
+            account_id: Some("space-a".into()),
+            user_id: Some(person.into()),
+            ..Identity::default()
+        }
+    }
+
+    #[test]
+    fn an_empty_observation_keeps_the_stored_login() {
+        for stored in [
+            codex_login_of("person-a"),
+            Identity {
+                account_id: Some("person".into()),
+                org_id: Some("org-a".into()),
+                ..Identity::default()
+            },
+        ] {
+            let mut meta = AccountMeta {
+                identity: stored.clone(),
+                ..AccountMeta::default()
+            };
+            meta.refresh.data = Some(crate::testutil::week(10.0, 20.0, 48));
+            // No login file, a keyring login, or one caught mid-write.
+            merge(&mut meta, &Local::default());
+            assert_eq!(meta.identity, stored);
+            assert!(meta.refresh.data.is_some());
+        }
+        // A login that names its workspace but not its person clears the
+        // person, so a stale half cannot pair with the new workspace.
+        let mut meta = AccountMeta {
+            identity: codex_login_of("person-a"),
+            ..AccountMeta::default()
+        };
+        let partial = Identity {
+            account_id: Some("space-a".into()),
+            ..Identity::default()
+        };
+        merge_identity(&mut meta, &partial);
+        assert!(meta.identity.user_id.is_none());
+        assert_eq!(meta.identity.email.as_deref(), Some("me@example.com"));
+    }
+
+    #[test]
+    fn a_signed_out_account_keeps_its_login_and_is_still_a_duplicate() {
+        let sb = Sandbox::new();
+        sb.native(Harness::Codex);
+        let mut work = manage::create(Harness::Codex, "work").unwrap();
+        let home = manage::create(Harness::Codex, "home").unwrap();
+        for acc in [&work, &home] {
+            acc.clone()
+                .update(|m| m.identity = codex_login_of("person-a"))
+                .unwrap();
+        }
+        crate::testutil::codex_login(&home.config_dir(), "space-a", "person-a", "me@example.com");
+        // `work` has no login file now: refreshing it from disk keeps what
+        // was saved, and the two accounts are still seen as one login.
+        refresh_local(&mut work).unwrap();
+        let mut reg = Registry::load().unwrap();
+        assert_eq!(
+            reg.get("codex-1").unwrap().meta.identity,
+            codex_login_of("person-a")
+        );
+        crate::view::facts(&mut reg);
+        let home = reg.get("codex-2").unwrap();
+        assert_eq!(
+            manage::duplicate_of(&reg, home)
+                .map(Account::key)
+                .as_deref(),
+            Some("codex-1")
+        );
+    }
+
+    #[test]
+    fn a_signed_out_root_login_does_not_take_another_accounts_usage() {
+        let sb = Sandbox::new();
+        let native = sb.native(Harness::Codex);
+        let work = manage::create(Harness::Codex, "work").unwrap();
+        crate::testutil::codex_login(&work.config_dir(), "space-a", "person-a", "me@example.com");
+        let mut reg = Registry::load().unwrap();
+        for acc in &mut reg.accounts {
+            acc.update(|m| m.identity = codex_login_of("person-a"))
+                .unwrap();
+        }
+        let root_error = || {
+            Registry::load()
+                .unwrap()
+                .get("codex-0")
+                .unwrap()
+                .meta
+                .refresh
+                .error
+                .clone()
+        };
+        // The root login is signed out: its settings remember the same
+        // login, but it holds none now.
+        assert!(fetch("codex-1", None, SampleSource::Refresh).is_err());
+        let work = Registry::load().unwrap().get("codex-1").unwrap().clone();
+        assert!(!work.meta.refresh.needs_user, "the fetch failed offline");
+        assert!(work.meta.refresh.error.is_some());
+        assert_eq!(root_error(), None);
+        // Signed in with an API key, it holds no ChatGPT login: the IDs its
+        // settings remember from the last one do not pair it with `work`.
+        std::fs::write(native.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-fake"}"#).unwrap();
+        assert!(crate::harness::Harness::Codex.logged_in(&native));
+        assert!(fetch("codex-1", None, SampleSource::Refresh).is_err());
+        assert_eq!(root_error(), None);
+        let stored = Registry::load().unwrap();
+        assert_eq!(
+            stored.get("codex-0").unwrap().meta.identity,
+            codex_login_of("person-a"),
+            "the IDs stay saved for when the login comes back"
+        );
+        let mut now = stored;
+        crate::view::facts(&mut now);
+        let root = now.get("codex-0").unwrap();
+        assert!(carrier(&now.accounts, root).is_none());
+        assert!(manage::duplicate_of(&now, root).is_none());
+        // Signed in to the same login, it takes the answer.
+        crate::testutil::codex_login(&native, "space-a", "person-a", "me@example.com");
+        assert!(fetch("codex-1", None, SampleSource::Refresh).is_err());
+        assert_eq!(root_error(), work.meta.refresh.error);
+        let mut now = Registry::load().unwrap();
+        crate::view::facts(&mut now);
+        let root = now.get("codex-0").unwrap();
+        assert_eq!(
+            carrier(&now.accounts, root).map(Account::key).as_deref(),
+            Some("codex-1")
+        );
     }
 
     #[test]
@@ -458,16 +743,18 @@ mod tests {
         let sb = Sandbox::new();
         let s = Settings::default();
         let now = Utc::now();
-        let who = |email: &str| Identity {
-            email: Some(email.into()),
+        let who = |org: &str| Identity {
+            email: Some("me@example.com".into()),
+            account_id: Some("person".into()),
+            org_id: Some(org.into()),
             ..Identity::default()
         };
         let mut root = acc(0);
-        root.meta.identity = who("me@example.com");
+        root.meta.identity = who("org-a");
         let mut same = acc(1);
-        same.meta.identity = who("me@example.com");
+        same.meta.identity = who("org-a");
         let mut other = acc(2);
-        other.meta.identity = who("you@example.com");
+        other.meta.identity = who("org-b");
         for a in [&root, &same, &other] {
             sb.login(a);
         }

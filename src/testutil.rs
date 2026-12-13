@@ -87,6 +87,24 @@ impl Sandbox {
     }
 }
 
+/// Write a fake Codex login into `dir`: the person `person` in the ChatGPT
+/// workspace `workspace`. The tokens are made up and sign nothing.
+pub fn codex_login(dir: &Path, workspace: &str, person: &str, email: &str) {
+    use base64::Engine;
+    let claims = serde_json::json!({
+        "email": email,
+        "https://api.openai.com/auth": {"chatgpt_account_id": workspace, "chatgpt_user_id": person},
+    });
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    let auth = serde_json::json!({"tokens": {
+        "id_token": format!("h.{payload}.sig"),
+        "access_token": "a.b.c",
+        "account_id": workspace,
+    }});
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("auth.json"), auth.to_string()).unwrap();
+}
+
 // ------------------------------------------------------------------ a demo
 
 use chrono::{Duration, Utc};
@@ -127,7 +145,7 @@ log="${CSWAP_FAKE_LOG:-/dev/null}"
 case "$name $*" in
   "claude auth login")
     printf '%s' '{"claudeAiOauth":{"accessToken":"tok","refreshToken":"r","expiresAt":4102444800000}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
-    printf '%s' '{"oauthAccount":{"emailAddress":"new@example.com"}}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+    printf '%s' '{"oauthAccount":{"emailAddress":"new@example.com","accountUuid":"person-test","organizationUuid":"org-test"}}' > "$CLAUDE_CONFIG_DIR/.claude.json"
     echo "Login successful." ;;
   "codex login")
     if [ -n "${CSWAP_FAKE_FAIL:-}" ]; then echo "login cancelled"; exit 1; fi
