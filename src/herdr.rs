@@ -1253,7 +1253,7 @@ fn owner_json(c: &Ctx, h: Harness, id: &str) -> Option<Value> {
         return None;
     }
     let o = crate::claude_owner::owner(&c.reg, id)?;
-    let accounts: Vec<String> = crate::claude_owner::accounts_of(&c.reg, &o.account_uuid)
+    let accounts: Vec<String> = crate::claude_owner::accounts_of(&c.reg, &o)
         .into_iter()
         .map(Account::key)
         .collect();

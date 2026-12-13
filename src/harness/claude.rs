@@ -185,13 +185,14 @@ fn plan_name(tier: &str) -> String {
     }
 }
 
-/// The Claude account a login is signed in as now (`oauthAccount` in Claude's
-/// own `.claude.json`, which [`local`] reads too), without its token file.
-pub fn account_uuid(config_dir: &Path, native: bool) -> Option<String> {
+/// The Claude account a login is signed in as now, and its organization when
+/// the profile names one (`oauthAccount` in Claude's own `.claude.json`,
+/// which [`local`] reads too), without its token file.
+pub fn account_ids(config_dir: &Path, native: bool) -> Option<(String, Option<String>)> {
     let config = fsx::read_value(&claude_json(config_dir, native))?;
-    s(config
-        .get("oauthAccount")
-        .and_then(|a| a.get("accountUuid")))
+    let account = config.get("oauthAccount");
+    let uuid = s(account.and_then(|a| a.get("accountUuid")))?;
+    Some((uuid, s(account.and_then(|a| a.get("organizationUuid")))))
 }
 
 pub fn local(config_dir: &Path, native: bool) -> Local {
@@ -222,11 +223,13 @@ pub fn local(config_dir: &Path, native: bool) -> Local {
         identity: Identity {
             email: get("emailAddress"),
             account_id: get("accountUuid"),
+            org_id: get("organizationUuid"),
             org: get("organizationName").filter(|o| {
                 // A personal plan's organisation is just "<email>'s Organization".
                 !o.contains("'s Organi")
             }),
             name: get("displayName").or_else(|| get("fullName")),
+            ..Identity::default()
         },
         plan,
         token_expires: ms("expiresAt"),

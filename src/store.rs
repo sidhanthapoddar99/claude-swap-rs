@@ -221,11 +221,18 @@ impl HarnessSettings {
 
 // -------------------------------------------------------------------- account
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Identity {
     pub email: Option<String>,
+    /// Claude's person UUID, Codex's workspace ID, or Grok's user ID.
     pub account_id: Option<String>,
+    /// Codex's person ID, independent of the selected workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// Claude's organization UUID, including for personal logins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     pub org: Option<String>,
     pub name: Option<String>,
 }

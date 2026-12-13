@@ -99,6 +99,7 @@ pub fn local(config_dir: &Path) -> Local {
             account_id: str_of(&e, "user_id"),
             org: str_of(&e, "team_name").or_else(|| str_of(&e, "organization_name")),
             name: str_of(&e, "first_name"),
+            ..Identity::default()
         },
         plan,
         token_expires: str_of(&e, "expires_at").as_deref().and_then(rfc3339),

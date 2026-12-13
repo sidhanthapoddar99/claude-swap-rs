@@ -35,10 +35,10 @@ fi
 case "$name $*" in
   "claude auth login")
     printf '%s' '{"claudeAiOauth":{"accessToken":"tok-new","refreshToken":"r","expiresAt":4102444800000}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
-    printf '{"oauthAccount":{"emailAddress":"%s"}}' "${CSWAP_FAKE_EMAIL:-new@example.com}" > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
+    printf '{"oauthAccount":{"emailAddress":"%s","accountUuid":"%s","organizationUuid":"%s"}}' "${CSWAP_FAKE_EMAIL:-new@example.com}" "${CSWAP_FAKE_UUID:-}" "${CSWAP_FAKE_ORG:-}" > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
   "codex login")
     if [ -n "${CSWAP_FAKE_FAIL:-}" ]; then echo "login cancelled"; exit 1; fi
-    printf '{"tokens":{"access_token":"a.b.c","account_id":"%s"}}' "${CSWAP_FAKE_ACCT:-acct-new}" > "$CODEX_HOME/auth.json" ;;
+    printf '{"tokens":{"access_token":"a.b.c","account_id":"%s","id_token":"%s"}}' "${CSWAP_FAKE_ACCT:-acct-new}" "${CSWAP_FAKE_ID_TOKEN:-}" > "$CODEX_HOME/auth.json" ;;
   "agy "*"/usage --output-format json") cat "$CSWAP_FAKE_AGY_USAGE" ;;
   *) echo "$name ran" ;;
 esac
@@ -1179,8 +1179,17 @@ fn the_agents_own_logins_are_roots_and_not_accounts() {
         assert_eq!(d["same_login_as"], Value::Null);
     }
 
-    // An account that signs in as the same person: the one pairing allowed.
-    env.add_claude("mine", "own@example.com");
+    // The native login and one managed account may hold the same login.
+    fs::write(env.home().join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"own@example.com","accountUuid":"person-a","organizationUuid":"org-a"}}"#).unwrap();
+    assert!(env
+        .cmd(&["add", "claude", "mine"])
+        .env("CSWAP_FAKE_EMAIL", "own@example.com")
+        .env("CSWAP_FAKE_UUID", "person-a")
+        .env("CSWAP_FAKE_ORG", "org-a")
+        .output()
+        .unwrap()
+        .status
+        .success());
     let keys: Vec<String> = env
         .list()
         .iter()
@@ -1205,6 +1214,9 @@ fn the_agents_own_logins_are_roots_and_not_accounts() {
         let out = env.ok(cmd).to_lowercase();
         assert!(!out.contains("native"), "cswap {cmd:?}\n{out}");
     }
+    // The same Claude person in another organization is a separate login.
+    fs::write(env.home().join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"own@example.com","accountUuid":"person-a","organizationUuid":"org-b"}}"#).unwrap();
+    assert_eq!(env.account("claude-0")["same_login_as"], Value::Null);
 }
 
 #[test]
@@ -1239,17 +1251,19 @@ fn every_account_has_a_name() {
 }
 
 #[test]
-fn a_login_is_held_by_one_account_only() {
+fn a_claude_login_is_unique_to_a_person_and_organization() {
     let env = Env::new();
-    env.add_claude("work", "a@example.com");
-    env.log();
+    let add = |name: &str, org: &str| {
+        env.cmd(&["add", "claude", name])
+            .env("CSWAP_FAKE_EMAIL", "a@example.com")
+            .env("CSWAP_FAKE_UUID", "person-a")
+            .env("CSWAP_FAKE_ORG", org)
+            .output()
+            .unwrap()
+    };
+    assert!(add("work", "org-a").status.success());
 
-    // Signing in as the same person again adds nothing.
-    let out = env
-        .cmd(&["add", "claude", "again"])
-        .env("CSWAP_FAKE_EMAIL", "a@example.com")
-        .output()
-        .unwrap();
+    let out = add("again", "org-a");
     assert!(!out.status.success());
     let err = text(&out.stderr);
     assert!(
@@ -1258,19 +1272,84 @@ fn a_login_is_held_by_one_account_only() {
     );
     assert!(!env.account_dir("claude-2").exists());
     assert_eq!(env.list().len(), 1);
-    // The name is free, for the login that is someone else's.
-    env.add_claude("again", "b@example.com");
-    assert_eq!(env.account("claude-2")["email"], "b@example.com");
+    let out = add("again", "org-b");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let saved: Value = serde_json::from_slice(
+        &fs::read(env.account_dir("claude-2").join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["identity"]["account_id"], "person-a");
+    assert_eq!(saved["identity"]["org_id"], "org-b");
+}
 
-    // Codex tells logins apart by the account behind them.
-    env.ok(&["add", "codex", "team"]);
-    let err = env.fails(&["add", "codex", "team2"]);
-    assert!(err.contains("team already holds"), "{err}");
-    let out = env
-        .cmd(&["add", "codex", "team2"])
-        .env("CSWAP_FAKE_ACCT", "acct-other")
+fn fake_codex_token(person: Option<&str>, workspace: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    let payload = json!({
+        "email": "same@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": person,
+            "chatgpt_account_id": workspace
+        }
+    });
+    format!("h.{}.sig", URL_SAFE_NO_PAD.encode(payload.to_string()))
+}
+
+fn codex_sign_in(env: &Env, args: &[&str], person: Option<&str>, workspace: &str) -> Output {
+    env.cmd(args)
+        .env("CSWAP_FAKE_ACCT", workspace)
+        .env("CSWAP_FAKE_ID_TOKEN", fake_codex_token(person, workspace))
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn a_codex_login_is_unique_to_a_person_and_workspace() {
+    let env = Env::new();
+    let add = |name, person, workspace| {
+        codex_sign_in(&env, &["add", "codex", name], Some(person), workspace)
+    };
+    for (name, person, workspace) in [
+        ("work", "person-a", "space-a"),
+        ("coworker", "person-b", "space-a"),
+        ("personal", "person-a", "space-b"),
+    ] {
+        let out = add(name, person, workspace);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+    let out = add("duplicate", "person-a", "space-a");
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("work already holds"), "{err}");
+    assert!(!env.account_dir("codex-4").exists());
+
+    let out = codex_sign_in(&env, &["login", "coworker"], Some("person-a"), "space-a");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("work holds the same login"));
+}
+
+#[test]
+fn codex_checks_a_legacy_profile_using_the_current_login_when_available() {
+    let env = Env::new();
+    let add = |name, person| codex_sign_in(&env, &["add", "codex", name], person, "space-a");
+    assert!(add("work", Some("person-a")).status.success());
+    let dir = env.account_dir("codex-1");
+    let file = dir.join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    settings["identity"]
+        .as_object_mut()
+        .unwrap()
+        .remove("user_id");
+    fs::write(&file, settings.to_string()).unwrap();
+
+    let out = add("duplicate", Some("person-a"));
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("work already holds"));
+
+    let auth = json!({"tokens": {"access_token": "a.b.c", "account_id": "space-a",
+        "id_token": fake_codex_token(None, "space-a") }});
+    fs::write(dir.join("config_dir/auth.json"), auth.to_string()).unwrap();
+    let out = add("new", Some("person-a"));
     assert!(out.status.success(), "{}", text(&out.stderr));
 }
 
@@ -1801,6 +1880,21 @@ fn orphan() -> u32 {
     text(&out.stdout).trim().parse().unwrap()
 }
 
+/// End process `pid` and wait until it is gone, so that herdr's stand-in,
+/// which asks `kill -0` what runs in a terminal, no longer sees it.
+fn stop(pid: &str) {
+    let _ = Command::new("kill").arg(pid).status();
+    while Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 const SESSION: &str = "32efd4c2-3347-4240-a60a-61b639bc1ece";
 /// Claude's copy of `SESSION` to another account.
 const COPY: &str = "3ea5d3ba-3796-4dcd-8252-9b6e5a22568f";
@@ -2017,16 +2111,7 @@ fn herdr_moves_and_restores_an_agy_conversation_by_id() {
                 serde_json::json!(["--conversation", SESSION])
             );
             // The old terminal is an empty shell when the restore starts.
-            let _ = Command::new("kill").arg(&old).status();
-            while Command::new("kill")
-                .args(["-0", &old])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-            {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+            stop(&old);
             fs::remove_dir_all(proc).unwrap();
             let restored: Value =
                 serde_json::from_str(&env.ok(&["herdr", "restore", "--json"])).unwrap();
@@ -2458,16 +2543,7 @@ fn a_saved_agent_is_started_again_in_its_terminal_after_a_stop() {
 
     // The stop: the agent ends, and herdr's terminals are another set.
     let old = fs::read_to_string(h.join("hc/pid")).unwrap();
-    let _ = Command::new("kill").arg(old.trim()).status();
-    while Command::new("kill")
-        .args(["-0", old.trim()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    stop(old.trim());
     fs::remove_dir_all(h.join("proc").join(old.trim())).unwrap();
     fs::write(h.join("hc/uptime"), "0").unwrap();
 
@@ -2540,7 +2616,7 @@ fn a_restore_resumes_a_conversation_on_the_account_that_owns_it() {
         .unwrap();
         // The stop.
         let old = fs::read_to_string(h.join("hc/pid")).unwrap();
-        let _ = Command::new("kill").arg(old.trim()).status();
+        stop(old.trim());
         fs::remove_dir_all(h.join("proc").join(old.trim())).unwrap();
         fs::write(h.join("hc/uptime"), "0").unwrap();
         let file = env.cswap_home().join("herdr-saved.json");
@@ -3172,16 +3248,7 @@ fn a_restore_brings_the_saved_agents_back_asleep() {
 
     // The stop: the agent ends, and its kept terminal is a shell again.
     let old = fs::read_to_string(h.join("hc/pid")).unwrap();
-    let _ = Command::new("kill").arg(old.trim()).status();
-    while Command::new("kill")
-        .args(["-0", old.trim()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    stop(old.trim());
     fs::remove_dir_all(h.join("proc").join(old.trim())).unwrap();
     fs::write(h.join("hc/uptime"), "0").unwrap();
 

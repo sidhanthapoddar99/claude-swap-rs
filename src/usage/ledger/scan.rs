@@ -94,9 +94,14 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub fn read(dir: &Path, registry: &Registry, spaces: [u8; 32]) -> Result<Self> {
-        let identities = registry
-            .of(crate::harness::Harness::Codex)
-            .filter_map(|account| Some((account.key(), account.meta.identity.account_id.clone()?)))
+        // A change of place rebuilds the ledger. An account whose workspace
+        // is not known is recorded with none, apart from a root alias left out.
+        let logins = super::attribution::codex_logins(registry);
+        let identities = logins
+            .workspaces
+            .into_iter()
+            .flat_map(|(id, keys)| keys.into_iter().map(move |key| (key, id.to_owned())))
+            .chain(logins.unknown.into_iter().map(|key| (key, String::new())))
             .collect();
         Ok(Self {
             prices: Stamp::read(&dir.join("prices.json"))?,
@@ -104,7 +109,7 @@ impl Inputs {
             timezone: Timezone::local()?,
             identities,
             pricing_snapshot: crate::usage::prices::SNAPSHOT.to_owned(),
-            attribution_version: 2,
+            attribution_version: 4,
             price_rules: 1,
         })
     }

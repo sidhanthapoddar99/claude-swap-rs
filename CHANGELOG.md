@@ -3,6 +3,29 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.12.8
+
+### One account per login: person plus workspace or organization
+
+- Two people in one ChatGPT Business workspace could not both be added: cswap
+  took the shared workspace ID for the login.
+- A Codex login is identified by its person and workspace. A Claude login is
+  identified by its person and organization. Different logins can now be added
+  even when they share a workspace or Claude user. Duplicate checks and shared
+  usage require both IDs to match. Older accounts pick up the new IDs when
+  cswap refreshes their local login.
+- The token ledger reads each Codex login as it is signed in now, so a
+  coworker's account in the same workspace no longer takes your rollouts.
+  While any account that sees a rollout has no known workspace, the
+  workspace alone no longer decides who made it, so a shared `sessions`
+  folder cannot credit your rollouts to a coworker.
+- A missing or unreadable login file no longer wipes the IDs cswap saved for
+  an account. A root login that is signed out, or signed in with an API key,
+  no longer takes another account's usage or pairs with it in the list.
+- Resuming a Claude conversation picks the account in the conversation's
+  organization when one person has accounts in two organizations, ahead of
+  an account whose organization cswap has not read yet.
+
 ## 1.12.7
 
 ### Claude Code's folder trust, by repository
