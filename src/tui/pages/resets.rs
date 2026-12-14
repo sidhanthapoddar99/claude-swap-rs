@@ -25,7 +25,7 @@ use ratatui::Frame;
 use super::{dot, head, paint_row, row_style, scroll_start};
 use crate::tui::app::{Action, App, Focus};
 use crate::tui::widgets::{self, card, card_note, fit, Hits};
-use crate::view;
+use crate::view::{self, main_window};
 
 pub use crate::view::{Event as Row, Kind};
 
@@ -165,6 +165,12 @@ fn account_cell(app: &App, key: &str, w: usize) -> Vec<Span<'static>> {
     }
 }
 
+/// The pace mark on the bar of a row: that of its account's week.
+fn pace(app: &App, row: &Row) -> Option<f64> {
+    let acc = app.reg.get(&row.key)?;
+    super::even_pace(app, acc, main_window(acc.snapshot()?)?, Utc::now())
+}
+
 /// The last column: how full the account's week is. For a renewal, where
 /// usage says nothing, its cycle.
 fn last_cell(app: &App, row: &Row, c: &Cols) -> Vec<Span<'static>> {
@@ -194,7 +200,7 @@ fn last_cell(app: &App, row: &Row, c: &Cols) -> Vec<Span<'static>> {
         (_, Some(used)) => {
             let mut spans = Vec::new();
             if c.bar > 0 {
-                spans.extend(widgets::bar(t, used, c.bar, row.pace));
+                spans.extend(widgets::bar(t, used, c.bar, pace(app, row)));
                 spans.push(Span::raw(" "));
             }
             spans.push(widgets::pct_span(t, used));

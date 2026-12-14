@@ -522,7 +522,7 @@ fn trace_run(c: &mut Canvas, plot: &Plot, run: &[Point]) {
 pub fn pace_words(used: f64, goal: f64) -> (String, Tone) {
     if used >= 99.5 {
         ("used up".to_string(), Tone::Bad)
-    } else if goal >= 100.0 {
+    } else if goal > 100.0 {
         ("runs out before the reset".to_string(), Tone::Bad)
     } else {
         (format!("~{goal:.0}% at reset"), tone(goal))
@@ -649,7 +649,7 @@ pub fn kind_mark(t: &Theme, kind: ResetKind) -> (&'static str, Color) {
     match kind {
         ResetKind::Planned => ("P", t.text()),
         ResetKind::Early => ("E", t.warn()),
-        ResetKind::Restored => ("↺", t.info()),
+        ResetKind::Restored | ResetKind::Partial | ResetKind::Unclear => ("↺", t.info()),
     }
 }
 
@@ -676,7 +676,7 @@ fn marks(c: &mut Canvas, plot: &Plot, t: &Theme) {
     }
     for (x, here) in &cells {
         if let [e] = here.as_slice() {
-            if e.kind == ResetKind::Restored {
+            if e.kind.within_a_window() {
                 let gain = format!("+{:.0}", (e.before - e.after).max(0.0));
                 c.label(x + 1, 0, &gain, t.s(t.info()));
             }
@@ -1078,6 +1078,7 @@ mod tests {
             kind: ResetKind::Planned,
             before: 95.0,
             after: 2.0,
+            unread: Duration::hours(1),
         });
         let plot = Plot {
             series: &s,
@@ -1238,6 +1239,7 @@ mod tests {
                 kind,
                 before: 60.0,
                 after: 20.0,
+                unread: Duration::hours(1),
             });
         }
         let plot = Plot {

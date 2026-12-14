@@ -171,8 +171,10 @@ fn the_wheel_and_the_page_keys_scroll_the_list_and_leave_the_arrows() {
     assert_ne!(wheel, before);
     key(&mut app, KeyCode::PageDown);
     assert!(!app.analytics.cycles.focused);
-    assert!(screen(&mut app, 120, 40).contains("3–7 of 7"));
-    key(&mut app, KeyCode::PageUp);
+    assert!(screen(&mut app, 120, 40).contains("7–11 of 12"));
+    for _ in 0..2 {
+        key(&mut app, KeyCode::PageUp);
+    }
     assert_eq!(screen(&mut app, 120, 40), before);
     // The arrows are still the accounts'.
     key(&mut app, KeyCode::Down);
@@ -391,7 +393,7 @@ fn the_smallest_screen_gives_its_rows_to_the_tab_and_cuts_no_amount() {
     let line = text.lines().find(|l| l.contains("▌● work")).unwrap();
     assert!(line.contains("38% of the week"), "{text}");
     assert!(line.contains("2 of 4"), "{text}");
-    for says in ["c cycles", "100%", "50%", "0%", "▅ read", "↺ restored"] {
+    for says in ["c cycles", "100%", "50%", "0%", "▅ read", "↺ mid-week"] {
         assert!(text.contains(says), "lacks {says}\n{text}");
     }
     // A taller one has every account again, the values whole.
@@ -459,7 +461,7 @@ fn a_bar_short_of_a_week_says_so() {
     }
     // Whole weeks have nothing to mark.
     app.analytics.set_view(Choice::Week.view());
-    assert!(!screen(&mut app, 120, 40).contains("partial"));
+    assert!(!screen(&mut app, 120, 40).contains("partial week"));
 }
 
 #[test]

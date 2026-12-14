@@ -5,7 +5,7 @@
 //! Each row has two halves, labelled over the columns: the account's
 //! current period as the vendor counts it, from every computer on the
 //! account (the bar, when it resets, where the pace lands), and what this
-//! computer used of it since the period began.
+//! computer used of it since the account's latest reset.
 
 use chrono::{DateTime, Utc};
 use ratatui::layout::Rect;
@@ -14,13 +14,16 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::data::{self, Sum};
+use super::data::{self, CycleRow, Sum};
 use super::{chart, fmt};
 use crate::model::{Window, WindowKind};
 use crate::store::Account;
 use crate::tui::app::{Action, App, Focus};
-use crate::tui::pages::{dot, head, name_cell, no_data, paint_row, range_note, row_style};
+use crate::tui::pages::{
+    dot, even_pace, head, name_cell, no_data, paint_row, range_note, row_style,
+};
 use crate::tui::widgets::{self, card, fit, fit_right, Hits};
+use crate::usage::resets::JITTER;
 
 const GAP: usize = 2;
 const PCT: usize = 4;
@@ -194,19 +197,35 @@ pub fn period_word(w: &Window) -> String {
     }
 }
 
-/// This computer's tokens and dollars on `acc` in its current cycle.
+/// This computer's tokens and dollars on `acc` in its current cycle: since
+/// its latest reset, as the cycle table counts it.
 pub fn this_period(app: &App, acc: &Account) -> Option<Sum> {
     let now = Utc::now();
-    let usage = app.analytics.data.as_ref()?.usage.as_ref().ok()?;
-    let start = data::cycle_start(window(app, acc, now)?, now)?;
-    data::cycle_sum(usage, &acc.key(), start, None)
+    open_cycle(app, acc, window(app, acc, now)?, now)?
+        .tokens
+        .clone()
+}
+
+/// The cycle in progress of `acc`, whose limit is `w` now, with what this
+/// computer used in it. `None` until the page has read it, and when a reset
+/// came since: the cycle that began there is not read yet.
+fn open_cycle<'a>(
+    app: &'a App,
+    acc: &Account,
+    w: &Window,
+    now: DateTime<Utc>,
+) -> Option<&'a CycleRow> {
+    let d = app.analytics.data.as_ref()?;
+    let start = app.cycle_starts.of(acc, w, now)?;
+    d.open_cycle(&acc.key())
+        .filter(|c| start.reset.is_none_or(|r| (c.start - r).abs() <= JITTER))
 }
 
 /// Where the pace lands at the reset, in words that fit eight cells: an
 /// estimate, so `~`, and a dash until enough of the cycle has passed.
 fn pace_cell(app: &App, acc: &Account, w: &Window, now: DateTime<Utc>) -> Span<'static> {
     let t = &app.theme;
-    let (text, color) = match pace(acc, w, now) {
+    let (text, color) = match pace(app, acc, w, now) {
         Pace::UsedUp => ("used up".to_string(), t.bad()),
         Pace::RunsOut => ("runs out".to_string(), t.bad()),
         Pace::Lands(p) => (format!("~{p:.0}%"), chart::level(t, p)),
@@ -223,11 +242,13 @@ enum Pace {
 }
 
 /// The projection from the last reading, as of when it was taken.
-fn pace(acc: &Account, w: &Window, now: DateTime<Utc>) -> Pace {
+fn pace(app: &App, acc: &Account, w: &Window, now: DateTime<Utc>) -> Pace {
     let read_at = acc.snapshot().map_or(now, |s| s.fetched_at);
-    match data::projection(w, read_at) {
+    let start = app.cycle_starts.of(acc, w, now);
+    let lands = start.and_then(|start| start.lands(w, read_at));
+    match lands {
         _ if w.used_now(now) >= 99.5 => Pace::UsedUp,
-        Some(p) if p >= 100.0 => Pace::RunsOut,
+        Some(p) if p > 100.0 => Pace::RunsOut,
         Some(p) => Pace::Lands(p),
         None => Pace::Unknown,
     }
@@ -271,7 +292,8 @@ fn row(app: &App, acc: &Account, c: &Cols, selected: bool, now: DateTime<Utc>) -
         Some(w) => {
             let used = w.used_now(now);
             if c.bar > 0 {
-                spans.extend(chart::dots(t, used, c.bar, w.elapsed_pct(now)));
+                let even = even_pace(app, acc, w, now);
+                spans.extend(chart::dots(t, used, c.bar, even));
                 spans.push(Span::raw(" "));
             }
             spans.push(Span::styled(
@@ -316,7 +338,7 @@ fn standing(app: &App, now: DateTime<Utc>) -> (String, Style) {
     let accounts = &app.reg.accounts;
     let (mut out, mut short) = (0, 0);
     for acc in accounts {
-        match window(app, acc, now).map(|w| pace(acc, w, now)) {
+        match window(app, acc, now).map(|w| pace(app, acc, w, now)) {
             Some(Pace::UsedUp) => out += 1,
             Some(Pace::RunsOut) => short += 1,
             _ => {}
@@ -401,7 +423,7 @@ fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
         names.push(head(t, "AGENT", c.agent));
     }
     names.push(Span::raw(" ".repeat(GAP)));
-    let period = if c.word { "CYCLE" } else { "WEEKLY CYCLE" };
+    let period = if c.word { "LIMIT" } else { "WEEKLY LIMIT" };
     names.push(head(t, period, c.period_w() + GAP));
     names.push(head(t, "RESETS", IN + GAP));
     names.push(head(t, &fit_right("AT RESET", PACE), PACE));
@@ -452,7 +474,7 @@ fn cols(app: &App, w: usize) -> Cols {
         .unwrap_or(USD_MIN);
     let c = Cols::new(w, longest, agent, !weeks, usd);
     // Too narrow to say "weekly" over the column: each row says it.
-    if !c.word && c.period_w() + GAP < widgets::width("WEEKLY CYCLE") + 1 {
+    if !c.word && c.period_w() + GAP < widgets::width("WEEKLY LIMIT") + 1 {
         return Cols::new(w, longest, agent, true, usd);
     }
     c

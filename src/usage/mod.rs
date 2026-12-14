@@ -1,7 +1,9 @@
 //! Usage analytics: account-wide quota observations and reset history, and
 //! this computer's tokens and their list-price value.
 
+pub(crate) mod cycles;
 pub mod ledger;
+pub mod pace;
 pub mod prices;
 pub mod resets;
 pub mod sampler;
@@ -14,16 +16,48 @@ mod codex_logs;
 
 pub use samples::{latest, samples};
 
-use crate::store::Settings;
-use samples::WindowId;
+use chrono::{DateTime, Utc};
 
-pub fn resets(key: &str) -> anyhow::Result<Vec<resets::Reset>> {
-    Ok(resets::detect(&samples(key, None)?))
+use crate::model::{Snapshot, Window};
+use crate::store::{Account, Settings};
+use samples::{Sample, SampleSource, WindowId};
+
+/// An account's readings up to now, the one it is shown by among them.
+pub(crate) fn readings(account: &Account, now: DateTime<Utc>) -> anyhow::Result<Vec<Sample>> {
+    let mut readings = samples(&account.key(), None)?;
+    readings.retain(|s| s.t <= now);
+    if let Some(snapshot) = account.snapshot().filter(|s| s.fetched_at <= now) {
+        let at = readings.partition_point(|s| s.t < snapshot.fetched_at);
+        if readings.get(at).is_none_or(|s| s.t != snapshot.fetched_at) {
+            let reading = Sample::from_snapshot(snapshot, SampleSource::Dashboard);
+            readings.insert(at, reading);
+        }
+    }
+    Ok(readings)
 }
 
-pub fn cycles(key: &str, window: &WindowId) -> anyhow::Result<Vec<resets::Cycle>> {
-    let settings = Settings::load()?;
-    Ok(resets::cycles(&samples(key, None)?, window, &settings))
+/// When the vendor says the window in progress began. `None` when the last
+/// fetch failed, or its window is over: then what runs now is not known.
+pub(crate) fn live_start(
+    account: &Account,
+    window: &WindowId,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if account.meta.refresh.error.is_some() {
+        return None;
+    }
+    let snapshot = account.snapshot()?;
+    let w = snapshot
+        .windows
+        .iter()
+        .find(|w| resets::identity(&WindowId::of(snapshot, w)) == *window)?;
+    window_start(snapshot, w, now)
+}
+
+/// When the window in progress of a snapshot began: by the time it was read,
+/// since it ran then.
+fn window_start(snapshot: &Snapshot, w: &Window, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    Some(w.began(now)?.min(snapshot.fetched_at))
 }
 
 pub(crate) fn forget_account(key: &str) -> anyhow::Result<()> {
@@ -60,7 +94,10 @@ pub fn resets_cmd(account: Option<&str>, json: bool) -> anyhow::Result<()> {
     struct AccountResets {
         account: String,
         resets: Vec<resets::Reset>,
-        cycles: Vec<resets::Cycle>,
+        /// The closed ones only, so each has an end.
+        cycles: Vec<cycles::Cycle>,
+        /// The one going on now of each limit.
+        open_cycles: Vec<cycles::Cycle>,
     }
 
     let registry = Registry::load()?;
@@ -69,15 +106,29 @@ pub fn resets_cmd(account: Option<&str>, json: bool) -> anyhow::Result<()> {
         Some(account) => vec![registry.find_any(account)?],
         None => registry.accounts.iter().collect(),
     };
+    let now = Utc::now();
     let mut output = Vec::new();
     for account in accounts {
         let key = account.key();
-        let (resets, cycles) = resets::summarize(&samples(&key, None)?, Some(&settings));
-        output.push(AccountResets {
+        let mut found = AccountResets {
             account: key,
-            resets,
-            cycles,
-        });
+            resets: Vec::new(),
+            cycles: Vec::new(),
+            open_cycles: Vec::new(),
+        };
+        for (window, trend) in resets::trends(&readings(account, now)?, &settings) {
+            let live = live_start(account, &window, now);
+            let (closed, open): (Vec<_>, Vec<_>) = cycles::cycles(&window, &trend, live)
+                .into_iter()
+                .partition(|c| c.end.is_some());
+            found.cycles.extend(closed);
+            found.open_cycles.extend(open);
+            found.resets.extend(trend.resets);
+        }
+        found
+            .resets
+            .sort_by(|a, b| (a.by, a.after, &a.window).cmp(&(b.by, b.after, &b.window)));
+        output.push(found);
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -92,33 +143,38 @@ pub fn resets_cmd(account: Option<&str>, json: bool) -> anyhow::Result<()> {
             let used = reset
                 .used_before
                 .map_or_else(|| "unknown".into(), |n| format!("{n:.1}%"));
-            let timing = match reset.kind {
-                Some(resets::ResetKind::Scheduled) => "scheduled",
-                Some(resets::ResetKind::Early) => "early",
-                None => "unknown timing",
-            };
             println!(
-                "  {} reset between {} and {} · {timing} · {used} used before · {}s gap",
+                "  {} reset between {} and {} · {} · {used} used before · {}s gap",
                 window_name(&reset.window),
                 reset.after,
                 reset.by,
+                reset.kind.word(),
                 reset.gap_secs,
             );
         }
-        for cycle in account.cycles {
+        for cycle in account.cycles.into_iter().chain(account.open_cycles) {
             let peak = cycle
                 .peak_used
                 .map_or_else(|| "unknown".into(), |n| format!("{n:.1}%"));
             let end = cycle
                 .used_at_end
                 .map_or_else(|| "unknown".into(), |n| format!("{n:.1}%"));
+            let open = cycle.end.is_none();
             println!(
-                "  {} cycle {} to {} · {peak} peak · {end} at end · {} samples{}",
+                "  {} cycle {} to {} · {}{peak} peak · {end} {} · {} samples{}",
                 window_name(&cycle.window),
                 cycle.start,
-                cycle.end,
+                cycle.end.map_or_else(|| "now".into(), |t| t.to_string()),
+                cycle
+                    .ended
+                    .map_or_else(String::new, |k| format!("ended {} · ", k.word())),
+                if open { "so far" } else { "at end" },
                 cycle.samples,
-                if cycle.complete { "" } else { " · incomplete" },
+                if open || cycle.complete {
+                    ""
+                } else {
+                    " · incomplete"
+                },
             );
         }
     }

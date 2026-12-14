@@ -1,5 +1,5 @@
-//! The cycle table: the cycles of plan usage, newest first, under the filter
-//! on every tab. When each began and ended, how it ended, how full it got,
+//! The cycle table: the cycles of plan usage, each from one reset to the next
+//! of any kind, newest first, under the filter on every tab. When each began and ended, how it ended, how full it got,
 //! what it gained, and what this computer used in it and on which model. One
 //! account's, or with Overview picked every account's, each with its name.
 //! Enter or a double click on a row makes that cycle the filter of every tab.
@@ -28,10 +28,10 @@ const DATES: usize = 15;
 const TIME: usize = 15;
 const PCT: usize = 4;
 const PEAK: usize = 4;
-/// `312%`, `1250%`.
+/// Its heading.
 const GAINED: usize = 6;
-/// `planned ↺12`.
-const ENDED: usize = 11;
+/// `restored`.
+const ENDED: usize = 8;
 const TOK: usize = 6;
 const USD: usize = 7;
 const PER: usize = 8;
@@ -448,16 +448,7 @@ fn line(app: &App, l: &Listed, c: &Cols, picked: bool, chosen: bool) -> Line<'st
     }
     spans.push(Span::raw(" ".repeat(GAP)));
     let (word, style) = ended(app, row);
-    let restores = if row.restores > 0 {
-        format!(" ↺{}", row.restores)
-    } else {
-        String::new()
-    };
-    spans.push(Span::styled(word.to_string(), style));
-    spans.push(Span::styled(restores.clone(), t.s(t.info())));
-    spans.push(Span::raw(
-        " ".repeat(ENDED.saturating_sub(width(word) + width(&restores))),
-    ));
+    spans.push(Span::styled(fit(word, ENDED), style));
     spans.push(Span::raw(" ".repeat(GAP)));
     spans.extend(computer(app, row, c));
     if c.model > 0 {
@@ -467,15 +458,11 @@ fn line(app: &App, l: &Listed, c: &Cols, picked: bool, chosen: bool) -> Line<'st
     Line::from(spans)
 }
 
-/// Every rise in the cycle added up. More than a whole cycle's worth stands
-/// out: it is what the restores gave.
+/// Every rise in the cycle added up.
 fn gained(app: &App, row: &CycleRow) -> Span<'static> {
     let t = &app.theme;
     let (text, style) = if row.readings == 0 {
         ("–".to_string(), t.s_faint())
-    } else if row.gained > 100.5 {
-        let style = t.s(t.info()).add_modifier(Modifier::BOLD);
-        (format!("{:.0}%", row.gained), style)
     } else {
         (format!("{:.0}%", row.gained), t.s_text())
     };
@@ -717,9 +704,6 @@ fn one_line(
     }
     let (word, style) = ended(app, l.row);
     left.push(Span::styled(format!("  {word}"), style));
-    if l.row.restores > 0 {
-        left.push(Span::styled(format!(" ↺{}", l.row.restores), t.s(t.info())));
-    }
     let place = format!("{} of {} ", i + 1, rows.len());
     let pw = (width(&place) as u16).min(area.width);
     let w = area.width.saturating_sub(pw + 1);
@@ -734,15 +718,15 @@ fn one_line(
     hits.add(line, Action::AnalyticsCycle(i));
 }
 
-/// How a cycle ended, in a word.
+/// The reset that ended a cycle, in a word.
 fn ended(app: &App, row: &CycleRow) -> (&'static str, Style) {
     let t = &app.theme;
-    match row.end_kind {
-        _ if row.end.is_none() => ("now", t.s(t.info())),
-        Some(ResetKind::Planned) => ("planned", t.s_dim()),
-        Some(ResetKind::Early) => ("early", t.s(t.warn()).add_modifier(Modifier::BOLD)),
-        Some(ResetKind::Restored) | None => ("–", t.s_faint()),
-    }
+    let style = match row.end_kind {
+        None | Some(ResetKind::Restored | ResetKind::Partial | ResetKind::Unclear) => t.s(t.info()),
+        Some(ResetKind::Planned) => t.s_dim(),
+        Some(ResetKind::Early) => t.s(t.warn()).add_modifier(Modifier::BOLD),
+    };
+    (crate::usage::cycles::ended(row.end_kind), style)
 }
 
 #[cfg(test)]

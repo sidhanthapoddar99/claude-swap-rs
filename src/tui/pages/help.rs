@@ -95,7 +95,7 @@ fn keys() -> Vec<Section> {
                 ("t T  [ ]", "next / previous tab, as in Settings"),
                 (
                     "r",
-                    "the time filter of every tab: 24hr (one day, midnight to midnight), 7d, 30d, 3mo, all, or cycle, the one going on now",
+                    "the time filter of every tab: 24hr (one day, midnight to midnight), 7d, 30d, 3mo, all, or cycle, the one going on now: since the latest reset",
                 ),
                 (
                     "← →",
@@ -136,20 +136,24 @@ fn keys() -> Vec<Section> {
             ],
         ),
         section(
-            "Cycle table · Analytics page",
+            "Cycles · Analytics page",
             &[
                 (
                     "a cycle",
-                    "one period of an account's followed limit, from one reset to the next",
+                    "from one reset to the next, of any kind. A week given back on Monday is two cycles, though it still resets on Friday",
                 ),
                 ("USED  PEAK", "how full it was at its end, and at its fullest"),
                 (
                     "GAINED",
-                    "every rise in the cycle added up, so restores can take it past 100%; with readings missing it is the least it was",
+                    "every rise in the cycle added up; with readings missing it is the least it was",
                 ),
                 (
                     "ENDED",
-                    "planned: at the time the vendor gave · early: before it · ↺: how many restores it had",
+                    "the reset that ended it: planned, at the time the vendor gave · early, before it, with a new week from there · restored, given back within the week · partial, only a part given back, such as 80% to 40% · reset, when a gap in the readings hides how much was given back (the last three are ↺ on the chart, and MID-WEEK in the table of Overview)",
+                ),
+                (
+                    "AT RESET  ~",
+                    "where the use lands at the reset if it goes on as it has in this cycle, so since the latest reset of any kind",
                 ),
                 (
                     "$ PER 1%",

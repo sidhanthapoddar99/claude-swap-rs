@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::harness::{Harness, Local};
 use crate::model::{self, Snapshot, Window, WindowKind};
 use crate::store::{self, Account, HarnessSettings, Registry};
+use crate::usage::cycles::CycleStart;
 
 /// Which accounts are signed in, and what each login says about itself. Read
 /// from disk in one pass, so drawing does not touch files.
@@ -186,20 +187,17 @@ pub fn state(acc: &Account, signed_in: bool, fetching: bool, now: DateTime<Utc>)
 }
 
 /// A short warning when the limit will be hit before it resets, and nothing
-/// otherwise: the bar and its pace marker already show the rest.
-pub fn pace_warning(w: &Window, now: DateTime<Utc>) -> Option<String> {
-    let used = w.used_now(now);
-    let (reset, secs) = (w.resets_at?, w.window_secs?);
-    if used >= 99.5 || used <= 0.0 || w.elapsed_pct(now)? < 5.0 {
+/// otherwise: the bar and its pace marker already show the rest. `start` is
+/// where the cycle in progress began, and `read_at` when `w` was read.
+pub fn pace_warning(w: &Window, start: CycleStart, read_at: DateTime<Utc>) -> Option<String> {
+    if w.used_pct >= 99.5 {
         return None;
     }
-    if w.projected_pct(now)? < 100.0 {
-        return None;
-    }
-    let start = reset - Duration::seconds(secs);
-    let elapsed_secs = (now - start).num_seconds() as f64;
-    let runs_out = start + Duration::seconds((elapsed_secs * 100.0 / used) as i64);
-    Some(format!("runs out {} early", model::until(reset, runs_out)))
+    let runs_out = start.runs_out(w, read_at)?;
+    Some(format!(
+        "runs out {} early",
+        model::until(w.resets_at?, runs_out)
+    ))
 }
 
 fn money(c: &crate::model::Credits, v: f64) -> String {
@@ -253,8 +251,6 @@ pub struct Event {
     /// How full the account's weekly limit is. One number for the account,
     /// never split by model.
     pub used: Option<f64>,
-    /// How much of that week has passed, for the pace marker on the bar.
-    pub pace: Option<f64>,
 }
 
 impl Event {
@@ -344,14 +340,6 @@ pub fn reset_name(scope: &str) -> String {
     }
 }
 
-/// How full an account's weekly limit is, and how much of the week has passed.
-fn week_of(acc: &Account, now: DateTime<Utc>) -> (Option<f64>, Option<f64>) {
-    match acc.snapshot().and_then(main_window) {
-        Some(w) => (Some(w.used_now(now)), w.elapsed_pct(now)),
-        None => (None, None),
-    }
-}
-
 /// The spare resets one account holds, soonest to expire first; the ones
 /// that never expire come last. Resets with the same name and the same expiry
 /// are one line, and `count` says how many.
@@ -367,7 +355,8 @@ pub fn grants_of(acc: &Account, now: DateTime<Utc>) -> Vec<Event> {
             None => merged.push((name, g.expires_at, g.count)),
         }
     }
-    let (used, pace) = week_of(acc, now);
+    let week = acc.snapshot().and_then(main_window);
+    let used = week.map(|w| w.used_now(now));
     let mut out: Vec<Event> = merged
         .into_iter()
         .map(|(name, at, count)| Event {
@@ -379,7 +368,6 @@ pub fn grants_of(acc: &Account, now: DateTime<Utc>) -> Vec<Event> {
             count: Some(count),
             note: String::new(),
             used,
-            pace,
         })
         .collect();
     out.sort_by_key(|r| (r.at.is_none(), r.at));
@@ -431,7 +419,6 @@ pub fn limit_resets(reg: &Registry, logged_in: &HashSet<String>, now: DateTime<U
             count: None,
             note: String::new(),
             used: Some(w.used_now(now)),
-            pace: w.elapsed_pct(now),
         });
     }
     out.sort_by_key(|r| r.at);
@@ -468,7 +455,6 @@ pub fn renewals(reg: &Registry) -> Vec<Event> {
                     .unwrap_or_default()
             },
             used: None,
-            pace: None,
         });
     }
     out.sort_by_key(|r| r.at);
@@ -553,7 +539,7 @@ mod tests {
         // The usage is the week's own figure, never a model's.
         assert_eq!(events[1].used.map(f64::round), Some(40.0));
         assert_eq!(events[0].used.map(f64::round), Some(10.0));
-        assert!(events.iter().all(|e| e.note.is_empty() && e.pace.is_some()));
+        assert!(events.iter().all(|e| e.note.is_empty()));
     }
 
     #[test]
@@ -669,7 +655,6 @@ mod tests {
             count: None,
             note: String::new(),
             used: None,
-            pace: None,
         };
         assert!(at(20).date(now, true).contains(':'));
         assert!(at(47).date(now, true).contains(':'));
@@ -769,17 +754,32 @@ mod tests {
             resets_at: Some(now + Duration::hours(reset_h)),
             window_secs: Some(604800),
         };
+        let warning = |w: &Window, left_over: f64, began_h: i64| {
+            let at = now - Duration::hours(began_h);
+            let start = CycleStart {
+                at,
+                left_over,
+                reset: None,
+            };
+            pace_warning(w, start, now)
+        };
         // Half the week gone and 40% used: on pace, nothing to say.
-        assert_eq!(pace_warning(&win(40.0, 84), now), None);
+        assert_eq!(warning(&win(40.0, 84), 0.0, 84), None);
         // Half the week gone and 80% used: out with a good day to spare.
-        let text = pace_warning(&win(80.0, 84), now).unwrap();
+        let text = warning(&win(80.0, 84), 0.0, 84).unwrap();
         assert!(
             text.starts_with("runs out ") && text.ends_with(" early"),
             "{text}"
         );
+        // The same 40%, all used since a restore a day and a half ago.
+        assert!(warning(&win(40.0, 84), 0.0, 36).is_some());
+        // The same 80%, when a partial reset left 70% of it.
+        assert_eq!(warning(&win(80.0, 84), 70.0, 84), None);
+        // At 100% just at the reset it lasts: never `runs out 0m early`.
+        assert_eq!(warning(&win(50.0, 84), 0.0, 84), None);
         // Already used up, or only just started: the bar says it.
-        assert_eq!(pace_warning(&win(100.0, 84), now), None);
-        assert_eq!(pace_warning(&win(3.0, 167), now), None);
+        assert_eq!(warning(&win(100.0, 84), 0.0, 84), None);
+        assert_eq!(warning(&win(3.0, 167), 0.0, 1), None);
     }
 
     #[test]

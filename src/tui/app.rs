@@ -552,6 +552,8 @@ pub struct App {
 
     tx: Sender<Msg>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    /// Where the cycle in progress of each limit began, for its pace.
+    pub cycle_starts: crate::usage::pace::Starts,
     last_reload: Instant,
     last_scan: Instant,
     last_due_check: Instant,
@@ -645,6 +647,7 @@ impl App {
             quit: false,
             tx,
             workers: Vec::new(),
+            cycle_starts: crate::usage::pace::Starts::default(),
             last_reload: now,
             last_scan: now,
             last_due_check: now - Duration::from_secs(60),
@@ -681,6 +684,7 @@ impl App {
         let mut d = Derived::default();
         (d.logged_in, d.local) = crate::view::facts(&mut self.all);
         self.reg = Registry::from_accounts(self.all.profiles().cloned().collect());
+        self.cycle_starts.refresh(&self.all.accounts, now);
         for h in Harness::ALL {
             let accounts: Vec<&Account> = self.reg.of(h).collect();
             d.picks

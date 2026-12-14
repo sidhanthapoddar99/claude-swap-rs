@@ -141,13 +141,25 @@ pub fn resets_in(w: &Window, now: DateTime<Utc>) -> String {
     }
 }
 
+/// The mark on the bar of `w`, a limit of `acc`: the use that would reach 100%
+/// just at the reset, from the latest reset of any kind.
+pub fn even_pace(app: &App, acc: &Account, w: &Window, now: DateTime<Utc>) -> Option<f64> {
+    app.cycle_starts.of(acc, w, now)?.even(w, now)
+}
+
 /// The cells of one usage window, the same on every page so the columns line
 /// up: the bar, the percent used, and how long until it resets. The width is
 /// always `bar_w + 1 + 4 + 2 + IN_W`.
-pub fn window_cells(app: &App, w: &Window, bar_w: usize, now: DateTime<Utc>) -> Vec<Span<'static>> {
+pub fn window_cells(
+    app: &App,
+    acc: &Account,
+    w: &Window,
+    bar_w: usize,
+    now: DateTime<Utc>,
+) -> Vec<Span<'static>> {
     let t = &app.theme;
     let used = w.used_now(now);
-    let mut spans = widgets::bar(t, used, bar_w, w.elapsed_pct(now));
+    let mut spans = widgets::bar(t, used, bar_w, even_pace(app, acc, w, now));
     spans.push(Span::raw(" "));
     spans.push(widgets::pct_span(t, used));
     spans.push(Span::raw("  "));
@@ -269,7 +281,7 @@ pub fn limit_lines(
             Span::raw(" "),
         ];
         if c.bar > 0 {
-            cells.extend(window_cells(app, win, c.bar, now));
+            cells.extend(window_cells(app, acc, win, c.bar, now));
         } else {
             cells.push(widgets::pct_span(t, win.used_now(now)));
             cells.push(Span::raw("  "));
@@ -288,7 +300,11 @@ pub fn limit_lines(
         rows.push(cells);
         // Said only when the limit will be hit before it resets: the bar and
         // its pace marker already show everything else.
-        if let Some(warning) = crate::view::pace_warning(win, now) {
+        let warning = app
+            .cycle_starts
+            .of(acc, win, now)
+            .and_then(|start| crate::view::pace_warning(win, start, snap.fetched_at));
+        if let Some(warning) = warning {
             rows.push(vec![
                 Span::raw(" ".repeat(c.label + 1)),
                 Span::styled(widgets::truncate(&warning, note_w), t.s(t.warn())),

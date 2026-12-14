@@ -6,14 +6,15 @@ use chrono::{Duration, NaiveDate, Utc};
 use ratatui::crossterm::event::KeyCode;
 use std::collections::HashMap;
 
-use super::data::{
-    CycleRow, Data, Event, ModelShare, Point, Quota, QuotaHistory, ResetKind, Series, Usage,
-};
-use super::{Choice, GroupBy, Tab};
+use super::data::{CycleRow, Data, ModelShare, QuotaHistory, ResetKind, Series, Usage};
+use super::{rows, Choice, GroupBy, Tab};
+use crate::model::Window;
 use crate::tui::app::{Action, App, Focus, Modal, Page};
 use crate::tui::tests::{app, key, screen, show};
+use crate::usage::cycles::{current_cycle_start, cycles};
 use crate::usage::ledger::{Entry, Totals};
-use crate::usage::samples::WindowId;
+use crate::usage::resets;
+use crate::usage::samples::{Sample, SampleSource, SampleWindow, WindowId};
 use crate::usage::tokens::Tokens;
 
 const SIZES: [(u16, u16); 3] = [(120, 40), (100, 30), (160, 50)];
@@ -117,9 +118,10 @@ pub(super) fn usage(today: NaiveDate, unpriced: bool) -> Vec<Entry> {
     out
 }
 
-/// One made-up cycle: how many hours it ran, where it ended, the restores
-/// in it as (fraction of the cycle, before, after), whether it ended
-/// early, and a stretch with no readings, as fractions of the cycle.
+/// One made-up window: how many hours it ran, where it ended, the restores
+/// and partial resets in it as (fraction of the window, before, after), each
+/// of which cuts it in two cycles, whether it ended early, and a stretch with
+/// no readings, as fractions of the window.
 struct Spec {
     hours: i64,
     end: f64,
@@ -139,8 +141,8 @@ const fn spec(hours: i64, end: f64) -> Spec {
 }
 
 /// The work account: six closed weeks, one cut short by an early reset,
-/// one given back five times, one with half a day unread; then the cycle
-/// in progress at 38%.
+/// one given back five times, so six cycles, one with half a day unread; then
+/// the cycle in progress at 38%. Twelve cycles in all.
 const WORK: [Spec; 7] = [
     spec(168, 62.0),
     spec(168, 88.0),
@@ -157,6 +159,8 @@ const WORK: [Spec; 7] = [
             (0.78, 100.0, 63.0),
             (0.82, 99.0, 58.0),
         ],
+        // Four hours with no reading before the last one.
+        gap: Some((0.795, 0.82)),
         ..spec(168, 100.0)
     },
     Spec {
@@ -166,7 +170,8 @@ const WORK: [Spec; 7] = [
     spec(168, 38.0),
 ];
 
-/// The side account: two closed weeks, one restore, now used up.
+/// The side account: two closed weeks, one given back a part halfway, now
+/// used up. Four cycles in all.
 const SIDE: [Spec; 3] = [
     spec(168, 70.0),
     Spec {
@@ -176,16 +181,11 @@ const SIDE: [Spec; 3] = [
     spec(168, 100.0),
 ];
 
-/// Readings every half hour, cycle after cycle, the last one running to
-/// `deadline`; with the rows the load derives from them.
-fn history(
-    key: &str,
-    specs: &[Spec],
-    deadline: chrono::DateTime<Utc>,
-    projection: Option<f64>,
-    entries: &[Entry],
-) -> QuotaHistory {
+/// Readings every half hour, window after window, the last one running to
+/// the deadline of `w`.
+fn readings(specs: &[Spec], w: &Window) -> Vec<Sample> {
     let now = Utc::now();
+    let deadline = w.resets_at.unwrap();
     let step = Duration::minutes(30);
     // Each cycle's start and end, back from the one running now.
     let mut bounds = Vec::new();
@@ -196,10 +196,24 @@ fn history(
         end = start;
     }
     bounds.reverse();
-    let (mut points, mut gaps, mut events, mut rows) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (i, (spec, &(start, end))) in specs.iter().zip(&bounds).enumerate() {
-        let open = i + 1 == specs.len();
+    let week = Duration::weeks(1);
+    let id = window_id(w);
+    let sample = |t, used_pct, resets_at| Sample {
+        t,
+        source: SampleSource::Background,
+        also_observed_by: Vec::new(),
+        preferred_quota_group: None,
+        windows: vec![SampleWindow {
+            id: id.clone(),
+            used_pct,
+            resets_at: Some(resets_at),
+            window_secs: Some(week.num_seconds()),
+        }],
+        credits: None,
+    };
+    // One reading of the week before the first one, so its reset is seen.
+    let mut samples = vec![sample(bounds[0].0 - step, 50.0, bounds[0].0)];
+    for (spec, &(start, end)) in specs.iter().zip(&bounds) {
         let len = (end - start).num_seconds() as f64;
         let at = |frac: f64| start + Duration::seconds((len * frac) as i64);
         let mut times = Vec::new();
@@ -213,16 +227,16 @@ fn history(
         }
         // The segments between restores, each rising from where the last
         // one left off, faster in the day than at night.
-        let mut cuts: Vec<(usize, f64, f64)> = Vec::new();
-        for &(frac, before, after) in spec.restores {
-            let k = times.partition_point(|t| *t < at(frac));
-            cuts.push((k, before, after));
-        }
+        let restores: Vec<(usize, f64, f64)> = spec
+            .restores
+            .iter()
+            .map(|&(frac, before, after)| (times.partition_point(|t| *t < at(frac)), before, after))
+            .collect();
         let mut values = vec![0.0; times.len()];
         let mut from = 0;
         let mut low = 0.5;
-        for seg in 0..=cuts.len() {
-            let (to, high) = cuts
+        for seg in 0..=restores.len() {
+            let (to, high) = restores
                 .get(seg)
                 .map_or((times.len(), spec.end), |c| (c.0, c.1));
             let weight = |t: &chrono::DateTime<Utc>| {
@@ -242,116 +256,84 @@ fn history(
                 }
                 values[k] = low + (high - low) * if total > 0.0 { run / total } else { 1.0 };
             }
-            if let Some(&(k, before, after)) = cuts.get(seg) {
+            if let Some(&(k, before, after)) = restores.get(seg) {
                 if k > 0 && k < times.len() {
                     values[k - 1] = before;
-                    events.push(Event {
-                        t: times[k],
-                        kind: ResetKind::Restored,
-                        before,
-                        after,
-                    });
                 }
                 low = after;
             }
             from = to;
         }
-        for w in times.windows(2) {
-            if w[1] - w[0] > Duration::hours(3) {
-                gaps.push((w[0], w[1]));
-            }
-        }
-        // How the cycle before this one ended: the drop to this one's
-        // first reading.
-        if i > 0 {
-            if let (Some(&t), Some(prev)) = (times.first(), points.last()) {
-                let prev: &Point = prev;
-                events.push(Event {
-                    t,
-                    kind: if specs[i - 1].early {
-                        ResetKind::Early
-                    } else {
-                        ResetKind::Planned
-                    },
-                    before: prev.used,
-                    after: values[0],
-                });
-            }
-        }
-        let gained = values.first().copied().unwrap_or(0.0)
-            + values
-                .windows(2)
-                .map(|w| (w[1] - w[0]).max(0.0))
-                .sum::<f64>();
-        let longest_gap = times
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .max()
-            .unwrap_or_else(Duration::zero);
-        let (day0, day1) = (super::fmt::local_day(start), super::fmt::local_day(end));
-        let keep = |e: &Entry| e.account == key && e.day >= day0 && (open || e.day < day1);
-        let tokens = super::data::sum(entries, keep);
-        let models = super::data::groups(entries, GroupBy::Model, keep)
-            .into_iter()
-            .map(|(model, s)| ModelShare {
-                model,
-                tokens: s.tokens,
-                value: s,
-            })
-            .collect();
-        rows.push(CycleRow {
-            start,
-            end: (!open).then_some(end),
-            end_kind: (!open).then_some(if spec.early {
-                ResetKind::Early
-            } else {
-                ResetKind::Planned
-            }),
-            used_at_end: values.last().copied(),
-            peak: values.iter().copied().reduce(f64::max),
-            gained,
-            restores: spec.restores.len(),
-            restored_points: spec.restores.iter().map(|r| r.1 - r.2).sum(),
-            restore_times: cuts
-                .iter()
-                .filter_map(|&(i, _, _)| times.get(i).copied())
-                .collect(),
-            readings: times.len(),
-            longest_gap,
-            tokens: Some(tokens),
-            models,
-        });
-        points.extend(
+        // An early reset comes before the deadline the readings gave.
+        let due = if spec.early { start + week } else { end };
+        samples.extend(
             times
                 .into_iter()
                 .zip(values)
-                .map(|(t, used)| Point { t, used }),
+                .map(|(t, used)| sample(t, used, due)),
         );
     }
-    events.sort_by_key(|e| e.t);
-    rows.reverse();
+    samples
+}
+
+fn window_id(w: &Window) -> WindowId {
+    WindowId {
+        kind: w.kind,
+        label: w.label.clone(),
+        quota_group: None,
+    }
+}
+
+/// What the load finds in the readings: the resets and the rows.
+fn history(
+    key: &str,
+    samples: &[Sample],
+    w: &Window,
+    read_at: chrono::DateTime<Utc>,
+    entries: &[Entry],
+) -> QuotaHistory {
+    let now = Utc::now();
+    let id = window_id(w);
+    let trend = resets::trend(samples, &id, &crate::store::Settings::default());
+    let live = w.began(now);
+    let cycles = cycles(&id, &trend, live);
+    let start = current_cycle_start(&cycles, live.unwrap()).unwrap();
+    let projection = start.lands(w, read_at);
+    let mut rows = rows::rows(&cycles, &trend.points, key, None, now);
+    for row in &mut rows {
+        use_in(row, key, entries);
+    }
     QuotaHistory {
         series: Series {
-            window: WindowId {
-                kind: crate::model::WindowKind::Weekly,
-                label: "weekly".into(),
-                quota_group: None,
-            },
-            points,
-            gaps,
-            events,
-            deadline: Some(deadline),
+            window: id,
+            points: trend.points,
+            gaps: trend.gaps,
+            events: trend.events,
+            deadline: w.resets_at,
             projection,
         },
         cycles: rows,
     }
 }
 
+/// Give a cycle the fixture's usage, which has whole days only.
+fn use_in(row: &mut CycleRow, key: &str, entries: &[Entry]) {
+    let first = super::fmt::local_day(row.start);
+    let end = row.end.map(super::fmt::local_day);
+    let keep = |e: &Entry| e.account == key && e.day >= first && end.is_none_or(|end| e.day < end);
+    row.tokens = Some(super::data::sum(entries, keep));
+    row.models = super::data::groups(entries, GroupBy::Model, keep)
+        .into_iter()
+        .map(|(model, value)| ModelShare {
+            model,
+            tokens: value.tokens,
+            value,
+        })
+        .collect();
+}
+
 fn data(entries: Vec<Entry>) -> Data {
     let now = Utc::now();
-    let mut quotas = HashMap::new();
-    quotas.insert("claude-1".to_string(), Quota::default());
-    quotas.insert("claude-2".to_string(), Quota::default());
     Data {
         loaded_at: now,
         today: now.with_timezone(&chrono::Local).date_naive(),
@@ -360,7 +342,7 @@ fn data(entries: Vec<Entry>) -> Data {
             skipped: 0,
             ..Usage::default()
         }),
-        quotas,
+        unread: HashMap::new(),
         history: Default::default(),
     }
 }
@@ -376,8 +358,14 @@ fn with_history(app: &App, d: &mut Data) {
     for (key, specs) in [("claude-1", &WORK[..]), ("claude-2", &SIDE[..])] {
         let acc = app.reg.get(key).unwrap();
         let w = super::data::followed(acc.snapshot().unwrap()).unwrap();
-        let projection = super::data::projection(w, acc.snapshot().unwrap().fetched_at);
-        let h = history(key, specs, w.resets_at.unwrap(), projection, &entries);
+        let samples = readings(specs, w);
+        let h = history(
+            key,
+            &samples,
+            w,
+            acc.snapshot().unwrap().fetched_at,
+            &entries,
+        );
         d.history.insert(key.to_string(), h);
     }
 }
@@ -390,17 +378,6 @@ pub(super) fn demo(unpriced: bool) -> (crate::testutil::Sandbox, App) {
     app.dispatch(Action::Go(Page::Analytics));
     let today = Utc::now().with_timezone(&chrono::Local).date_naive();
     let mut d = data(usage(today, unpriced));
-    // Each signed-in account's cycle in progress, with this computer's
-    // use of it: the fixture's days from the one the cycle began.
-    for key in ["claude-1", "claude-2"] {
-        let acc = app.reg.get(key).unwrap();
-        let window = super::data::current_window(acc, d.loaded_at).unwrap();
-        let start = super::data::cycle_start(window, d.loaded_at).unwrap();
-        let usage = d.usage.as_mut().unwrap();
-        let from = super::fmt::local_day(start);
-        let s = super::data::sum(&usage.entries, |e| e.account == key && e.day >= from);
-        usage.cycles.set(key, start, s.detail, s.priced);
-    }
     with_history(&app, &mut d);
     app.analytics.data = Some(d);
     (sb, app)
@@ -451,7 +428,7 @@ fn analytics_the_selector_is_one_table_with_overview_first() {
             "team",
             "account, all computers",
             "this computer",
-            "CYCLE",
+            "LIMIT",
             "RESETS",
             "AT RESET",
             "TOKENS",
@@ -484,7 +461,7 @@ fn analytics_the_selector_is_one_table_with_overview_first() {
         assert_tidy(&text, "selector");
     }
     let text = screen(&mut app, 120, 40);
-    assert!(text.contains("WEEKLY CYCLE"), "{text}");
+    assert!(text.contains("WEEKLY LIMIT"), "{text}");
     // The table reaches the card's right edge at any width: the value is
     // the last cell, and the same at every width. Its amount isn't pinned,
     // because the demo cycle starts a week before now, so the hour the test
@@ -645,7 +622,7 @@ fn analytics_a_month_is_never_called_a_week() {
         let text = screen(&mut app, w, h);
         show(&format!("analytics a monthly account {w}x{h}"), &text);
         assert!(
-            text.contains(" CYCLE ") && !text.contains("WEEKLY"),
+            text.contains(" LIMIT ") && !text.contains("WEEKLY"),
             "{text}"
         );
         let row = text.lines().find(|l| l.contains(" team ")).unwrap();
@@ -1064,11 +1041,7 @@ fn analytics_the_usage_chart_shows_drops_marks_and_the_pace() {
         assert_tidy(&text, "% usage");
     }
     let text = screen(&mut app, 160, 50);
-    // The restored week: five restores, its rises add up past 100%.
-    let week = text.lines().find(|l| l.contains("↺5")).unwrap();
-    assert!(week.contains("398%") && week.contains("planned"), "{week}");
-    // The early one, and the cycle in progress first.
-    assert!(text.lines().any(|l| l.contains("early")), "{text}");
+    // The cycle in progress first.
     let first = text
         .lines()
         .find(|l| {
@@ -1084,6 +1057,268 @@ fn analytics_the_usage_chart_shows_drops_marks_and_the_pace() {
         text.contains("$ PER 1%") && text.contains("GAINED"),
         "{text}"
     );
+}
+
+#[test]
+fn analytics_every_reset_ends_a_row_of_the_table() {
+    let (_sb, mut app) = demo(false);
+    pick(&mut app, "work");
+    // The week given back five times is six cycles, after the early one.
+    let ended: Vec<_> = super::cycle_rows(&app)
+        .iter()
+        .map(|l| l.row.end_kind)
+        .collect();
+    use ResetKind::{Early, Partial, Planned, Restored, Unclear};
+    let week = [
+        Planned, Unclear, Partial, Restored, Partial, Restored, Early,
+    ];
+    assert_eq!(ended[2..9], week.map(Some));
+    assert!(super::cycle_rows(&app)
+        .iter()
+        .all(|l| l.row.gained <= 100.0));
+    let first = screen(&mut app, 160, 50);
+    key(&mut app, KeyCode::PageDown);
+    let text = first + &screen(&mut app, 160, 50);
+    show("analytics, the week of five restores", &text);
+    for word in ["planned", "early", "restored", "partial", "reset"] {
+        assert!(text.contains(&format!("%  {word} ")), "{word}\n{text}");
+    }
+    assert!(!text.contains(" ↺"), "no counts of restores\n{text}");
+}
+
+/// The demo, with the side account's week given back on its third day and
+/// `used` percent used again since: it is the fourth day now. The readings are
+/// on disk, as the sampler leaves them.
+pub(super) fn side_given_back(used: f64) -> (crate::testutil::Sandbox, App, Window) {
+    let specs = [
+        spec(168, 90.0),
+        Spec {
+            restores: &[(3.0 / 7.0, 85.0, 0.0)],
+            ..spec(168, used)
+        },
+    ];
+    let (sb, mut app) = demo(false);
+    let mut acc = app.reg.get("claude-2").unwrap().clone();
+    let mut snapshot = acc.snapshot().unwrap().clone();
+    let w = {
+        let id = window_id(super::data::followed(&snapshot).unwrap());
+        let week = snapshot.windows.iter_mut().find(|w| window_id(w) == id);
+        let week = week.unwrap();
+        week.used_pct = used;
+        week.clone()
+    };
+    let read_at = snapshot.fetched_at;
+    acc.update(|m| m.refresh.data = Some(snapshot)).unwrap();
+    let samples = readings(&specs, &w);
+    crate::usage::samples::write(&acc, samples.clone(), Utc::now(), 30).unwrap();
+    app.reload();
+    let d = app.analytics.data.as_mut().unwrap();
+    let h = history("claude-2", &samples, &w, read_at, &[]);
+    d.history.insert("claude-2".into(), h);
+    (sb, app, w)
+}
+
+fn side_row(text: &str) -> &str {
+    text.lines()
+        .find(|l| l.contains("● side") && l.contains("2d"))
+        .unwrap_or_else(|| panic!("no side account\n{text}"))
+}
+
+#[test]
+fn analytics_at_reset_and_the_pace_count_from_a_restore_within_the_week() {
+    let (_sb, mut app, w) = side_given_back(20.0);
+    let acc = app.reg.get("claude-2").unwrap().clone();
+    let read_at = acc.snapshot().unwrap().fetched_at;
+    let open = super::cycle_rows(&app)
+        .iter()
+        .find(|l| l.account == "claude-2")
+        .unwrap()
+        .row
+        .clone();
+    let monday = w.began(read_at).unwrap() + Duration::days(3);
+    assert!(
+        (open.start - monday).abs() <= Duration::minutes(30),
+        "{open:?}"
+    );
+    // What the pages count from is the start of the row in the table.
+    let start = app.cycle_starts.of(&acc, &w, Utc::now()).unwrap();
+    let counted = (start.reset, start.at, start.left_over);
+    assert_eq!(counted, (Some(open.start), open.start, open.left_over));
+    let days = |a: chrono::DateTime<Utc>, b: chrono::DateTime<Utc>| {
+        (b - a).num_seconds() as f64 / 86_400.0
+    };
+    let reset = w.resets_at.unwrap();
+    let lands = 20.0 * days(open.start, reset) / days(open.start, read_at);
+    let by_the_week = 20.0 * 7.0 / days(w.began(read_at).unwrap(), read_at);
+    assert!(lands > by_the_week + 20.0, "{lands} {by_the_week}");
+
+    pick(&mut app, "side");
+    on(&mut app, Tab::Usage);
+    app.analytics.set_view(Choice::Week.view());
+    let text = screen(&mut app, 160, 50);
+    show("analytics, a week given back on its third day", &text);
+    assert!(
+        side_row(&text).contains(&format!("~{lands:.0}%")),
+        "{lands}\n{text}"
+    );
+    assert!(
+        text.contains(&format!("~{lands:.0}% at reset")),
+        "{lands}\n{text}"
+    );
+
+    // Given back again since the page read its data. The new cycle is too
+    // young for a pace, and what this computer used in it is not read yet.
+    let mut acc = acc;
+    let mut snapshot = acc.snapshot().unwrap().clone();
+    snapshot.fetched_at = Utc::now();
+    for w in &mut snapshot.windows {
+        w.used_pct = 1.0;
+    }
+    acc.update(|m| m.refresh.data = Some(snapshot)).unwrap();
+    app.reload();
+    let text = screen(&mut app, 160, 50);
+    let row = side_row(&text);
+    assert!(!row.contains('~') && row.contains("1%"), "{row}");
+    let acc = app.reg.get("claude-2").unwrap();
+    assert_eq!(super::selector::this_period(&app, acc), None);
+}
+
+#[test]
+fn analytics_a_reset_found_after_the_load_does_not_show_the_old_cycles_tokens() {
+    // The vendor reset the week early a minute before the page read its data,
+    // and the fetch that shows it came only after.
+    let (_sb, mut app) = demo(false);
+    let acc = app.reg.get("claude-2").unwrap().clone();
+    assert!(super::selector::this_period(&app, &acc).unwrap().tokens > 0);
+    let loaded_at = app.analytics.data.as_ref().unwrap().loaded_at;
+    let anchor = loaded_at - Duration::minutes(1);
+    let mut snapshot = acc.snapshot().unwrap().clone();
+    snapshot.fetched_at = loaded_at - Duration::minutes(10);
+    let before = Sample::from_snapshot(&snapshot, SampleSource::Background);
+    crate::usage::samples::write(&acc, [before], Utc::now(), 30).unwrap();
+    snapshot.fetched_at = Utc::now();
+    for w in &mut snapshot.windows {
+        w.used_pct = 1.0;
+        w.resets_at = Some(anchor + Duration::seconds(w.window_secs.unwrap()));
+    }
+    let mut acc = acc;
+    acc.update(|m| m.refresh.data = Some(snapshot)).unwrap();
+    app.reload();
+    let acc = app.reg.get("claude-2").unwrap();
+    let w = super::data::current_window(acc, Utc::now()).unwrap();
+    let start = app.cycle_starts.of(acc, w, Utc::now()).unwrap();
+    assert!(start.at < loaded_at, "{start:?}");
+    assert_eq!(super::selector::this_period(&app, acc), None);
+}
+
+#[test]
+fn every_page_counts_the_pace_from_the_latest_reset_of_any_kind() {
+    use crate::tui::theme::{BAR_FULL, BAR_PACE};
+    // 40% in a day, since it was given back: it runs out long before the
+    // reset. Over the four days of the week it would last.
+    let (_sb, mut app, w) = side_given_back(40.0);
+    let now = Utc::now();
+    let acc = app.reg.get("claude-2").unwrap().clone();
+    let even = crate::tui::pages::even_pace(&app, &acc, &w, now).unwrap();
+    let passed = (now - w.began(now).unwrap()).num_seconds() as f64 / 604_800.0 * 100.0;
+    assert!(even < 30.0 && passed > 50.0, "{even} {passed}");
+
+    // The mark of the first bar on a line, as a percent of its width.
+    let mark = |line: &str| {
+        let bar: Vec<String> = line
+            .chars()
+            .map(String::from)
+            .skip_while(|c| c != BAR_FULL && c != BAR_PACE)
+            .take_while(|c| c == BAR_FULL || c == BAR_PACE)
+            .collect();
+        let at = bar.iter().position(|c| c == BAR_PACE).expect("a mark");
+        (
+            at as f64 / bar.len() as f64 * 100.0,
+            100.0 / bar.len() as f64,
+        )
+    };
+    for page in [Page::Overview, Page::Usage, Page::Resets] {
+        app.dispatch(Action::Go(page));
+        let text = screen(&mut app, 160, 50);
+        show("the pace since the latest reset", &text);
+        let row = text
+            .lines()
+            .find(|l| l.contains("side") && l.contains("40%"))
+            .unwrap_or_else(|| panic!("no side account\n{text}"));
+        let (at, cell) = mark(row);
+        assert!(at <= even && even < at + cell + 0.1, "{even} {row}");
+        assert_eq!(text.contains("runs out"), page == Page::Usage, "{text}");
+    }
+    // The limits of the Summary tab, and the selector above them.
+    app.dispatch(Action::Go(Page::Analytics));
+    pick(&mut app, "side");
+    on(&mut app, Tab::Summary);
+    let text = screen(&mut app, 160, 50);
+    show("analytics, runs out early", &text);
+    assert!(side_row(&text).contains("runs out"), "{text}");
+    assert!(text.contains(" early"), "{text}");
+    let (_, limits) = text.split_once("Limits · all computers").unwrap();
+    let row = limits.lines().find(|l| l.contains("40%")).unwrap();
+    let (at, cell) = mark(row);
+    assert!(at <= even && even < at + cell + 0.1, "{even} {row}");
+}
+
+#[test]
+fn analytics_a_reset_after_a_long_gap_says_why_its_kind_is_not_known() {
+    let (_sb, mut app) = demo(false);
+    pick(&mut app, "work");
+    on(&mut app, Tab::Usage);
+    app.analytics.set_view(Choice::Month.view());
+    // Wherever the crosshair meets it.
+    let found = (0..150).find_map(|column| {
+        app.analytics.cursor = Some(column);
+        let text = screen(&mut app, 160, 50);
+        text.contains("↺ reset 99% → 58%").then_some(text)
+    });
+    let text = found.expect("a column with the reset");
+    show("analytics, a reset of a kind that is not known", &text);
+    assert!(
+        text.contains("58% · kind not known · no reading for 4."),
+        "{text}"
+    );
+}
+
+#[test]
+fn analytics_the_cycle_filter_is_since_the_latest_reset_of_any_kind() {
+    // The side account's week was given back a part halfway: that part is a
+    // cycle of its own, next to the one before it.
+    let (_sb, mut app) = demo(false);
+    pick(&mut app, "side");
+    on(&mut app, Tab::Usage);
+    let rows: Vec<_> = super::cycle_rows(&app)
+        .iter()
+        .map(|l| l.row.clone())
+        .collect();
+    assert_eq!(rows.len(), 4);
+    app.analytics.set_view(Choice::Cycle.view());
+    let span = |app: &App| super::shown(app).unwrap();
+    assert_eq!(span(&app).from, rows[0].start);
+    // ← goes over the partial reset as over any other.
+    for row in &rows[1..] {
+        screen(&mut app, 160, 50);
+        key(&mut app, KeyCode::Left);
+        assert_eq!((span(&app).from, Some(span(&app).to)), (row.start, row.end));
+    }
+    assert_eq!(rows[2].end_kind, Some(ResetKind::Partial));
+    // Given back within the week in progress, the cycle began there, and so
+    // do the tokens of the account table.
+    let d = app.analytics.data.as_mut().unwrap();
+    let open = &mut d.history.get_mut("claude-2").unwrap().cycles[0];
+    open.start = Utc::now() - Duration::hours(5);
+    open.tokens = Some(super::data::Sum {
+        tokens: 777,
+        ..Default::default()
+    });
+    let start = open.start;
+    app.analytics.set_view(Choice::Cycle.view());
+    assert_eq!(span(&app).from, start);
+    let acc = app.reg.get("claude-2").unwrap();
+    assert_eq!(super::selector::this_period(&app, acc).unwrap().tokens, 777);
 }
 
 #[test]
@@ -1189,7 +1424,7 @@ fn analytics_the_usage_overview_puts_every_account_on_one_axis() {
     for word in [
         "PLANNED",
         "EARLY",
-        "RESTORED",
+        "MID-WEEK",
         "AT END",
         "GAINED",
         "cycle average",
@@ -1303,8 +1538,10 @@ fn analytics_shows_a_cycle_within_one_day() {
     on(&mut app, Tab::Usage);
     app.analytics.set_view(Choice::All.view());
     pick(&mut app, "work");
-    screen(&mut app, 120, 40);
-    key(&mut app, KeyCode::PageDown);
+    for _ in 0..2 {
+        screen(&mut app, 120, 40);
+        key(&mut app, KeyCode::PageDown);
+    }
     let text = screen(&mut app, 120, 40);
     assert!(
         text.lines()
@@ -1345,7 +1582,7 @@ fn analytics_the_cycles_scroll_with_page_keys() {
     let text = screen(&mut app, 120, 40);
     show("analytics % usage, cycles scrolled", &text);
     assert!(
-        !rows(&text).contains(" now ") && text.contains("6–10 of 27"),
+        !rows(&text).contains(" now ") && text.contains("6–10 of 32"),
         "{text}"
     );
     // Picking another account starts its list from the top.

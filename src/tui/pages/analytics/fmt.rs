@@ -1,7 +1,7 @@
 //! How the Analytics tabs write numbers, dates and names, and the small
 //! pieces several of them draw: one copy each, so the tabs agree.
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -184,6 +184,18 @@ pub fn clock(t: DateTime<Utc>, clock_24h: bool) -> String {
         local.format("%H:%M").to_string()
     } else {
         local.format("%-I:%M %p").to_string().to_lowercase()
+    }
+}
+
+/// A stretch of time in one unit: `45m`, `4.8h`, `3.2 days`.
+pub fn long(d: Duration) -> String {
+    let hours = d.num_minutes() as f64 / 60.0;
+    if hours < 1.0 {
+        format!("{}m", d.num_minutes())
+    } else if hours < 48.0 {
+        format!("{hours:.1}h")
+    } else {
+        format!("{:.1} days", hours / 24.0)
     }
 }
 

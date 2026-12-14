@@ -1605,6 +1605,169 @@ fn usage_sample_records_every_window_and_reuses_the_last_attempt() {
     assert_eq!(resets[0]["cycles"], serde_json::json!([]));
 }
 
+type Time = chrono::DateTime<chrono::Utc>;
+
+/// Give `agy-1` readings of its week on disk, each with its time, the percent
+/// and the deadline. The last one is what its last fetch read.
+fn read_week(env: &Env, readings: &[(Time, f64, Time)]) {
+    let window = |used: f64, due: Time| {
+        serde_json::json!([{
+            "kind": "weekly", "label": "week", "quota_group": null,
+            "used_pct": used, "resets_at": due, "window_secs": 604_800
+        }])
+    };
+    let samples = env.cswap_home().join("usage/samples/agy-1");
+    fs::create_dir_all(&samples).unwrap();
+    for &(t, used, due) in readings {
+        use std::io::Write;
+        let sample = serde_json::json!({
+            "t": t, "source": "background", "windows": window(used, due)
+        });
+        let path = samples.join(format!("{}.jsonl", t.date_naive()));
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{sample}").unwrap();
+    }
+    let &(read_at, used, due) = readings.last().unwrap();
+    let settings = env.account_dir("agy-1").join("settings.json");
+    let mut saved: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    saved["refresh"] = serde_json::json!({ "data": {
+        "fetched_at": read_at, "windows": window(used, due)
+    }});
+    fs::write(&settings, saved.to_string()).unwrap();
+}
+
+#[test]
+fn usage_resets_has_the_cycles_of_the_analytics_page() {
+    // The week resets on Friday. On Monday its use is given back, on Tuesday
+    // a part of it, and Friday is still when it resets. It is Wednesday.
+    let env = Env::new();
+    env.add_agy();
+    let now = chrono::Utc::now();
+    let friday = now - chrono::Duration::days(5);
+    let day = |days: i64| friday + chrono::Duration::days(days);
+    let minutes = |t: Time, n| t + chrono::Duration::minutes(n);
+    let next = day(7);
+    let readings = [
+        (minutes(friday, -5), 90.0, friday),
+        (minutes(friday, 5), 1.0, next),
+        (minutes(day(3), -5), 85.0, next),
+        (day(3), 0.0, next),
+        (minutes(day(4), -5), 80.0, next),
+        (day(4), 40.0, next),
+        (minutes(now, -5), 55.0, next),
+    ];
+    read_week(&env, &readings);
+
+    let found: Value =
+        serde_json::from_str(&env.ok(&["usage", "resets", "agy-1", "--json"])).unwrap();
+    let each = |list: &str, field: &str| -> Vec<Value> {
+        let list = found[0][list].as_array().unwrap();
+        list.iter().map(|c| c[field].clone()).collect()
+    };
+    assert_eq!(each("cycles", "ended"), ["restored", "partial"]);
+    assert_eq!(each("cycles", "used_at_end"), [85.0, 80.0]);
+    assert_eq!(each("cycles", "peak_used"), [85.0, 80.0]);
+    assert_eq!(each("cycles", "samples"), [2, 2]);
+    assert_eq!(each("cycles", "window")[0]["kind"], "weekly");
+    // Each ends where the next begins. Only closed ones are here, so scripts
+    // find an end in every one; the open one has a list of its own.
+    let times = |list: [Time; 2]| list.map(|t| serde_json::json!(t));
+    assert_eq!(each("cycles", "start"), times([friday, day(3)]));
+    assert_eq!(each("cycles", "end"), times([day(3), day(4)]));
+    assert_eq!(each("open_cycles", "start"), [serde_json::json!(day(4))]);
+    assert_eq!(each("open_cycles", "used_at_end"), [55.0]);
+    let open = found[0]["open_cycles"][0].as_object().unwrap();
+    assert!(!open.contains_key("end") && !open.contains_key("ended"));
+    // The resets keep the words they had, with the two new ones beside them.
+    assert_eq!(each("resets", "kind"), ["scheduled", "restored", "partial"]);
+    assert_eq!(each("resets", "used_before"), [90.0, 85.0, 80.0]);
+
+    let said = env.ok(&["usage", "resets", "agy-1"]);
+    for words in [
+        "· planned · 90.0% used before",
+        "· partial · 80.0% used before",
+        "· ended restored · 85.0% peak",
+        "to now · 55.0% peak · 55.0% so far",
+    ] {
+        assert!(said.contains(words), "{words}\n{said}");
+    }
+}
+
+#[test]
+fn usage_warns_by_the_pace_since_the_latest_reset_of_any_kind() {
+    // The week resets on Friday. On Sunday a reset came with no reading for
+    // 4.8 hours, so how much it gave back is not known. On Monday all of it was
+    // given back, also seen hours later. By Wednesday 60% is used again.
+    let env = Env::new();
+    env.add_agy();
+    let now = chrono::Utc::now();
+    let friday = now - chrono::Duration::days(5);
+    let hour = |hours: i64| friday + chrono::Duration::hours(hours);
+    let next = hour(7 * 24);
+    read_week(
+        &env,
+        &[
+            (hour(1), 5.0, next),
+            (hour(48), 99.0, next),
+            (hour(48) + chrono::Duration::minutes(288), 38.0, next),
+            (hour(66), 70.0, next),
+            (hour(72), 2.0, next),
+            (now, 60.0, next),
+        ],
+    );
+    let found: Value =
+        serde_json::from_str(&env.ok(&["usage", "resets", "agy-1", "--json"])).unwrap();
+    let words = |list: &str, field: &str| -> Vec<Value> {
+        let list = found[0][list].as_array().unwrap();
+        list.iter().map(|c| c[field].clone()).collect()
+    };
+    assert_eq!(words("cycles", "ended"), ["reset", "restored"]);
+    assert_eq!(words("resets", "kind"), ["reset", "restored"]);
+    assert_eq!(words("open_cycles", "used_at_end"), [60.0]);
+    assert_eq!(words("resets", "gap_secs"), [17_280, 21_600]);
+    let said = env.ok(&["usage", "resets", "agy-1"]);
+    assert!(said.contains("· reset · 99.0% used before"), "{said}");
+    assert!(said.contains("· ended reset · 99.0% peak"), "{said}");
+
+    // 30% a day since Monday is used up 16 hours before Friday. Counted from
+    // the Friday before it is 12% a day, and would last.
+    let said = env.ok(&["usage", "agy-1"]);
+    assert!(said.contains("runs out 16h"), "{said}");
+}
+
+#[test]
+fn usage_resets_calls_a_planned_reset_scheduled_in_both_lists() {
+    let env = Env::new();
+    env.add_agy();
+    let friday = chrono::Utc::now() - chrono::Duration::days(9);
+    let hour = |hours: i64| friday + chrono::Duration::hours(hours);
+    let found = || -> Value {
+        serde_json::from_str(&env.ok(&["usage", "resets", "agy-1", "--json"])).unwrap()
+    };
+    // With no reading there is no cycle, and each list is there and empty.
+    for list in ["resets", "cycles", "open_cycles"] {
+        assert_eq!(found()[0][list], serde_json::json!([]), "{list}");
+    }
+    read_week(
+        &env,
+        &[
+            (hour(-1), 70.0, friday),
+            (hour(1), 2.0, hour(168)),
+            (hour(167), 90.0, hour(168)),
+            (hour(169), 1.0, hour(336)),
+        ],
+    );
+    let found = found();
+    assert_eq!(found[0]["cycles"].as_array().unwrap().len(), 1);
+    assert_eq!(found[0]["cycles"][0]["ended"], "scheduled");
+    assert_eq!(found[0]["resets"][1]["kind"], "scheduled");
+    assert!(found[0]["cycles"][0]["end"].is_string());
+}
+
 #[test]
 fn bare_refresh_fetches_usage() {
     let env = Env::new();

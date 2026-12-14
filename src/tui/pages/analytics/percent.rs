@@ -87,9 +87,8 @@ fn account(
 /// Why an account has no chart.
 fn no_history(f: &mut Frame, area: Rect, app: &App, d: &Data, acc: &Account) {
     let error = d
-        .quotas
+        .unread
         .get(&acc.key())
-        .and_then(|q| q.error.as_deref())
         .filter(|e| !e.contains("no recorded quota window"));
     match error {
         Some(e) => super::super::empty(
@@ -363,24 +362,14 @@ fn time(app: &App, at: DateTime<Utc>) -> Vec<Span<'static>> {
     vec![sep(app), Span::styled(text, app.theme.s_bold())]
 }
 
-/// The cycle a time is in, and the restores in it until then.
+/// The cycle a time is in.
 fn cycle_note(app: &App, cycles: &[CycleRow], at: DateTime<Utc>) -> Vec<Span<'static>> {
     let t = &app.theme;
     let Some(c) = cycle_at(cycles, at).map(|i| &cycles[i]) else {
         return Vec::new();
     };
     let dates = cycles::dates(c, fmt::local_day(Utc::now()));
-    let mut out = vec![sep(app), Span::styled(format!("cycle {dates}"), t.s_dim())];
-    let restores = c.restores_so_far(at);
-    if restores > 0 {
-        let s = if restores == 1 { "" } else { "s" };
-        out.push(sep(app));
-        out.push(Span::styled(
-            format!("{restores} restore{s} so far"),
-            t.s(t.info()),
-        ));
-    }
-    out
+    vec![sep(app), Span::styled(format!("cycle {dates}"), t.s_dim())]
 }
 
 /// One reset alone: what it was, when, and from where to where. Several in
@@ -396,11 +385,19 @@ fn resets(app: &App, events: &[Event]) -> Vec<Span<'static>> {
             ResetKind::Planned => "planned reset",
             ResetKind::Early => "early reset",
             ResetKind::Restored => "restored",
+            ResetKind::Partial => "partial reset",
+            ResetKind::Unclear => "reset",
         };
         let mut out = vec![
             Span::styled(format!("{glyph} {word} "), bold(color)),
             Span::styled(format!("{:.0}% → {:.0}%", e.before, e.after), t.s_text()),
         ];
+        if e.kind == ResetKind::Unclear {
+            let unread = format!("no reading for {}", fmt::long(e.unread));
+            for text in ["kind not known".to_string(), unread] {
+                out.extend([sep(app), Span::styled(text, t.s_dim())]);
+            }
+        }
         out.extend(time(app, e.t));
         return out;
     }
@@ -507,6 +504,9 @@ fn at_rest(
     out
 }
 
+/// Every reset under the one mark of those within the week.
+const EVERY: &str = "restored, partial or reset";
+
 /// What the shapes, the marks and the colours mean, in the longest words
 /// that fit: the shapes first, since they say what was read. The sparklines
 /// of Overview have no marks and no pace, and dot their gaps.
@@ -524,11 +524,11 @@ fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
         let (glyph, color) = chart::kind_mark(t, kind);
         item(glyph, t.s(color), text)
     };
-    let shapes = |of_readings: [Vec<Span<'static>>; 3]| {
+    let shapes = |of_readings: [Vec<Span<'static>>; 3], mid_week: &'static str| {
         let mut out = Vec::from(of_readings);
         out.push(reset(ResetKind::Planned, "planned"));
         out.push(reset(ResetKind::Early, "early"));
-        out.push(reset(ResetKind::Restored, "restored"));
+        out.push(reset(ResetKind::Restored, mid_week));
         out
     };
     // The colours of the scale, which the percents beside the chart name
@@ -539,23 +539,29 @@ fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
     levels.push(Span::raw("  "));
     levels.extend(item("━", t.s(t.bad()), "80%+"));
     let mut full = if big {
-        shapes([
-            sure(Sure::Measured, "measured"),
-            sure(Sure::Inferred, "no readings"),
-            sure(Sure::Pace, "projected pace"),
-        ])
+        shapes(
+            [
+                sure(Sure::Measured, "measured"),
+                sure(Sure::Inferred, "no readings"),
+                sure(Sure::Pace, "projected pace"),
+            ],
+            EVERY,
+        )
     } else {
         vec![item("⠒⠒", t.s_faint(), "no readings")]
     };
     let marks = full.clone();
     full.push(levels);
-    let short = big.then(|| {
-        shapes([
-            brief(chart::READ, Sure::Measured, "read"),
-            brief(chart::NO_READINGS, Sure::Inferred, "gap"),
-            brief(chart::LANDING, Sure::Pace, "pace"),
-        ])
-    });
+    let short = |mid_week| {
+        shapes(
+            [
+                brief(chart::READ, Sure::Measured, "read"),
+                brief(chart::NO_READINGS, Sure::Inferred, "gap"),
+                brief(chart::LANDING, Sure::Pace, "pace"),
+            ],
+            mid_week,
+        )
+    };
     let join = |items: &[Vec<Span<'static>>], gap: &str| {
         let mut line = Vec::new();
         for (i, group) in items.iter().enumerate() {
@@ -567,7 +573,9 @@ fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
         Line::from(line)
     };
     let mut forms = vec![join(&full, "   "), join(&marks, "   "), join(&marks, "  ")];
-    if let Some(mut short) = short {
+    if big {
+        forms.push(join(&short(EVERY), "  "));
+        let mut short = short("mid-week");
         forms.push(join(&short, "  "));
         // Closer together before any of them goes.
         forms.push(join(&short, " "));
@@ -601,7 +609,7 @@ const AT_END: usize = 6;
 const GAIN: usize = 6;
 const PLANNED: usize = 7;
 const EARLY: usize = 5;
-const RESTORED: usize = 8;
+const MID_WEEK: usize = 8;
 const RESETS_SHORT: usize = 10;
 
 impl Wide {
@@ -619,7 +627,7 @@ impl Wide {
                 }
                 + GAP
                 + if resets {
-                    PLANNED + GAP + EARLY + GAP + RESTORED
+                    PLANNED + GAP + EARLY + GAP + MID_WEEK
                 } else {
                     RESETS_SHORT
                 }
@@ -688,7 +696,7 @@ fn brief<'a>(d: &'a Data, key: &str, span: &filter::Span) -> Brief<'a> {
         resets[match e.kind {
             ResetKind::Planned => 0,
             ResetKind::Early => 1,
-            ResetKind::Restored => 2,
+            ResetKind::Restored | ResetKind::Partial | ResetKind::Unclear => 2,
         }] += 1;
     }
     Brief {
@@ -815,11 +823,11 @@ fn overview_header(app: &App, c: &Wide) -> [Line<'static>; 2] {
         top.extend(fmt::group_head(
             t,
             &["resets in range", "resets"],
-            PLANNED + GAP + EARLY + GAP + RESTORED,
+            PLANNED + GAP + EARLY + GAP + MID_WEEK,
         ));
         names.push(head(t, &fit_right("PLANNED", PLANNED), PLANNED + GAP));
         names.push(head(t, &fit_right("EARLY", EARLY), EARLY + GAP));
-        names.push(head(t, &fit_right("RESTORED", RESTORED), RESTORED));
+        names.push(head(t, &fit_right("MID-WEEK", MID_WEEK), MID_WEEK));
     } else {
         names.push(head(t, &fit_right("RESETS", RESETS_SHORT), RESETS_SHORT));
     }
@@ -876,10 +884,6 @@ fn overview_row(
         spans.push(pct(b.at_end, AT_END));
         spans.push(Span::raw(" ".repeat(GAP)));
         spans.push(match b.gained {
-            Some(g) if g > 100.5 => Span::styled(
-                fit_right(&format!("{g:.0}%"), GAIN),
-                t.s(t.info()).add_modifier(Modifier::BOLD),
-            ),
             Some(g) => Span::styled(fit_right(&format!("{g:.0}%"), GAIN), t.s_text()),
             None => Span::styled(fit_right("–", GAIN), t.s_faint()),
         });
@@ -900,7 +904,7 @@ fn overview_row(
         spans.push(Span::raw(" ".repeat(GAP)));
         spans.push(count(early, EARLY, t.s(t.warn())));
         spans.push(Span::raw(" ".repeat(GAP)));
-        spans.push(count(restored, RESTORED, t.s(t.info())));
+        spans.push(count(restored, MID_WEEK, t.s(t.info())));
     } else if b.series.is_some() {
         let parts = [
             (planned, ResetKind::Planned),

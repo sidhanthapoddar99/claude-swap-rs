@@ -3,6 +3,65 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.13.1
+
+### Analytics: a cycle runs from one reset to the next, of any kind
+
+- A cycle now begins and ends at any reset: a planned one, an early one, or
+  one that gives usage back within the week. When a week that resets on
+  Friday is given back on Monday, Friday to Monday is one cycle and Monday to
+  Friday the next. Before, the table folded a restore into its week as a
+  count (`planned ↺5`), and GAINED could pass 100%.
+- ENDED says which reset ended the cycle: `planned`, `early`, `restored`, or
+  `partial` for one that gave back only a part, such as 80% to 40%. A fall of
+  less than five points is taken as noise in the reading.
+- It says `reset` when more than 30 minutes passed between the readings around
+  it and the first one after is over 10%: all of it may have been given back
+  and some used again. On the chart the crosshair says why: `kind not known · no
+  reading for 4.8h`.
+- `% usage` of Overview counts those three together under MID-WEEK, and the
+  chart's legend names them all. The column was RESTORED.
+- The `cycle` filter is the time since the latest reset of any kind. So are
+  the tokens and the value beside each account, whose percent column is now
+  headed WEEKLY LIMIT. ←→ step over every reset.
+- AT RESET, the pace on the % chart and the mark on each account's bar count
+  from the start of the cycle, and after a partial reset from what it left.
+  Before, they counted from the start of the week and read too low once usage
+  had been given back.
+- After a planned reset, the cycle begins at the reset also when the account
+  stood idle first. Before, it began at the first use.
+- The % chart still shows the weekly limit, with its resets marked as before.
+
+### The pace counts from the latest reset on every page
+
+- The pace mark on the bars of Overview, Usage, Accounts, Root and Resets, the
+  limits on the Summary tab, and the `runs out … early` warning, also in `cswap
+  usage`, count from the latest reset of any kind, as AT RESET does. Before,
+  they counted from the start of the week, so after usage had been given back
+  the mark stood too far along and the warning could stay away.
+- An account that stood idle after a reset counts its pace from the start of
+  the vendor's new week, which begins at the first use. The idle time is in its
+  cycle, but no part of the pace.
+- A limit that would reach 100% within a minute of its reset lasts to it, and
+  is not said to run out.
+- The warning now waits as long as AT RESET does: for a day, or a quarter of
+  the time to the reset when that is under four days, and never under 15
+  minutes. Before, it waited for a
+  twentieth of the limit's whole period.
+
+### `cswap usage resets` has the same cycles
+
+- Its cycles are cut at every kind of reset too, for every limit. In the JSON
+  each cycle has a new field, `ended`: the `kind` of the reset that ended it,
+  in the same words.
+- The JSON has a new list, `open_cycles`: the cycle going on now of each limit,
+  with no `end` and no `ended`. `cycles` still has closed ones only, each with
+  its `end`. The text lists the open ones last.
+- Its resets list the ones within a week too, with the `kind` `restored`,
+  `partial` or `reset` (it is not known how much was given back). A planned one
+  is still `scheduled`, and every other field is as it was. `used_before` and
+  `peak_used` are of the cycle the reset ended.
+
 ## 1.13.0
 
 ### Analytics: one time filter, and back through time

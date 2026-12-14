@@ -301,7 +301,7 @@ fn the_readout_tells_readings_from_estimates_the_pace_and_resets() {
     };
     // Half a day with no readings, two weeks back.
     let s = series(&app);
-    let (a, b) = s.gaps[0];
+    let (a, b) = *s.gaps.iter().max_by_key(|(a, b)| *b - *a).unwrap();
     let gap = read(&mut app, a + (b - a) / 2);
     assert!(
         gap.contains("~") && gap.contains("╌╌ estimate, no readings"),
@@ -460,13 +460,16 @@ fn the_cycles_are_picked_with_the_keys_on_every_tab() {
     assert!(app.modal.is_some());
 }
 
+/// What the table says of how a cycle ended.
+const ENDED: [&str; 6] = ["now", "planned", "early", "restored", "partial", "reset"];
+
 /// The rows of the cycle table on a screen, between its title and its end.
 fn table(text: &str) -> Vec<String> {
     text.lines()
         .skip_while(|l| !l.contains("╭ Cycles · newest first"))
         .skip(1)
         .take_while(|l| !l.contains('╰'))
-        .filter(|l| ["now", "planned", "early"].iter().any(|w| l.contains(w)))
+        .filter(|l| ENDED.iter().any(|w| l.contains(w)))
         .map(str::to_string)
         .collect()
 }
@@ -559,14 +562,14 @@ fn the_smallest_screen_has_the_table_on_one_line() {
         let text = screen(&mut app, 84, 22);
         show(&format!("the smallest screen, {tab:?}"), &text);
         assert!(
-            text.contains("c cycles") && text.contains("1 of 7"),
+            text.contains("c cycles") && text.contains("1 of 12"),
             "{tab:?}\n{text}"
         );
         assert!(!text.contains("Cycles · newest"), "{text}");
         // The wheel over it and the page keys go through them.
         let at = target(&app, |a| matches!(a, Action::AnalyticsCycle(0)));
         mouse(&mut app, MouseEventKind::ScrollDown, at);
-        assert!(screen(&mut app, 84, 22).contains("2 of 7"), "{tab:?}");
+        assert!(screen(&mut app, 84, 22).contains("2 of 12"), "{tab:?}");
         // So do the arrows, and Enter picks the one shown.
         key(&mut app, KeyCode::Char('c'));
         key(&mut app, KeyCode::Home);
@@ -574,14 +577,14 @@ fn the_smallest_screen_has_the_table_on_one_line() {
         key(&mut app, KeyCode::Down);
         let text = screen(&mut app, 84, 22);
         assert!(
-            text.contains("↑↓ cycles") && text.contains("3 of 7"),
+            text.contains("↑↓ cycles") && text.contains("3 of 12"),
             "{text}"
         );
         key(&mut app, KeyCode::Enter);
         assert_eq!(start(&app), super::cycle_rows(&app)[2].row.start);
         let text = screen(&mut app, 84, 22);
         assert!(
-            text.contains("3 of 7") && text.contains(" cycle · "),
+            text.contains("3 of 12") && text.contains(" cycle · "),
             "{text}"
         );
         // A double click picks it too.
