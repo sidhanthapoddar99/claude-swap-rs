@@ -37,23 +37,18 @@ fn entry(
         model: model.into(),
         project: project.into(),
         space: space.into(),
-        totals: Totals {
-            tokens: Tokens {
+        totals: Totals::made_up(
+            model,
+            Tokens {
                 input: tokens / 50,
                 output: tokens / 25,
                 cache_read: tokens - tokens / 50 - tokens / 25 - tokens / 20,
                 cache_write_5m: tokens / 20,
+                reasoning: tokens / 100,
                 ..Tokens::default()
             },
-            total_tokens: tokens,
             dollars,
-            priced_dollars: dollars.unwrap_or(0.0),
-            unpriced_models: if dollars.is_none() {
-                vec![model.to_string()]
-            } else {
-                Vec::new()
-            },
-        },
+        ),
     }
 }
 
@@ -781,6 +776,26 @@ fn analytics_the_selector_scrolls_and_keeps_the_pick_in_view() {
 }
 
 #[test]
+fn analytics_names_the_models_priced_by_models_dev() {
+    let (_sb, mut app) = demo(true);
+    let usage = app.analytics.data.as_mut().unwrap().usage.as_mut().unwrap();
+    for e in &mut usage.entries {
+        if e.model.starts_with("gpt-") {
+            e.totals.models_dev_models = vec!["gpt-6.3-astra".into()];
+        }
+    }
+    for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Usage) {
+        on(&mut app, tab);
+        let text = screen(&mut app, 160, 50);
+        show(&format!("analytics {tab:?} models.dev"), &text);
+        assert!(
+            text.contains("plus unpriced: grok-code-fast-2 · models.dev price: gpt-6.3-astra"),
+            "{tab:?}\n{text}"
+        );
+    }
+}
+
+#[test]
 fn analytics_never_guesses_a_dollar_figure() {
     let (_sb, mut app) = demo(true);
     for tab in Tab::ALL {
@@ -834,6 +849,75 @@ fn analytics_never_guesses_a_dollar_figure() {
 }
 
 #[test]
+fn analytics_the_cycle_table_has_the_cache_share_after_the_value() {
+    let (_sb, mut app) = demo(false);
+    pick(&mut app, "work");
+    on(&mut app, Tab::Summary);
+    let text = screen(&mut app, 160, 50);
+    assert!(text.contains("VALUE  CACHE  $ PER 1%"), "{text}");
+    // The fixture reads 89% of its tokens from the cache, of the 96% it sent.
+    let now = text.lines().find(|l| l.contains(" now  ")).unwrap();
+    assert!(now.contains(" 92.7% "), "{now}");
+    assert!(text.contains("from cache"), "{text}");
+    // A screen of 120 columns still has it, for one account and for all.
+    for row in [1, 0] {
+        app.sel[Page::Analytics.index()] = row;
+        let text = screen(&mut app, 120, 40);
+        show(&format!("analytics cache share, row {row} 120x40"), &text);
+        assert!(text.contains("VALUE  CACHE"), "{text}");
+        assert!(text.contains(" 92.7% "), "{text}");
+    }
+}
+
+/// The inside of the card that splits the span by kind of token.
+fn kinds_card(text: &str) -> Vec<&str> {
+    let mut lines = text
+        .lines()
+        .skip_while(|l| !l.contains("KIND") || !l.contains("SHARE"));
+    let mut out = vec![lines.next().unwrap_or_default()];
+    out.extend(lines.take(5));
+    out
+}
+
+#[test]
+fn analytics_the_tokens_tab_splits_the_span_by_kind() {
+    let (_sb, mut app) = demo(true);
+    on(&mut app, Tab::Tokens);
+    for (w, h) in [(120, 46), (160, 50), (100, 56)] {
+        for group in [GroupBy::Model, GroupBy::Kind] {
+            app.analytics.group = group;
+            let text = screen(&mut app, w, h);
+            show(&format!("analytics Tokens card {group:?} {w}x{h}"), &text);
+            let card = kinds_card(&text);
+            let names = ["cache read", "cache write", "new input", "output"];
+            for (line, name) in card[1..].iter().zip(names) {
+                assert!(line.contains(name) && line.contains('%'), "{w}x{h}\n{text}");
+                // A model with no price used some of every kind.
+                assert!(line.contains('+'), "{w}x{h} {name}\n{text}");
+            }
+            let reasoning = card[5].contains("of which 5.8M reasoning");
+            assert!(reasoning, "{w}x{h}\n{text}");
+            assert!(!text.contains("and 2 more"), "{w}x{h}\n{text}");
+            assert!(text.contains('▲'), "the chart keeps its room\n{text}");
+            assert_tidy(&text, "the card of the kinds");
+        }
+    }
+    // A shorter one leaves the reasoning out, and the card by kind too.
+    for (group, has_card) in [(GroupBy::Model, true), (GroupBy::Kind, false)] {
+        app.analytics.group = group;
+        let text = screen(&mut app, 120, 40);
+        assert_eq!(text.contains("SHARE"), has_card, "{text}");
+        assert!(!text.contains("reasoning"), "{text}");
+        assert!(!text.contains(" more "), "{text}");
+    }
+    // No room for the card: the group says it, on the chart and in the strip.
+    let text = screen(&mut app, 100, 30);
+    show("analytics Tokens by kind 100x30", &text);
+    assert!(!text.contains("KIND"), "{text}");
+    assert!(text.contains("● cache read"), "{text}");
+}
+
+#[test]
 fn analytics_unknown_accounts_say_whose_agent_and_come_last() {
     let (_sb, mut app) = demo(true);
     for (w, h) in [(120, 40), (160, 50)] {
@@ -881,7 +965,7 @@ fn analytics_a_cycle_says_dash_for_unknown_and_zero_for_none() {
         .find(|l| l.contains("planned") && l.contains('⁝'))
         .unwrap();
     assert!(
-        past.contains("     –       –         –") && !past.contains("$0.00"),
+        past.contains("     –       –      –         –") && !past.contains("$0.00"),
         "{past}"
     );
 }
@@ -967,12 +1051,14 @@ fn analytics_keys_pick_on_every_tab_and_tab_switches_tabs() {
     click(&mut app, x, y);
     assert_eq!(app.selected_key().as_deref(), Some("claude-2"));
     // On the Tokens tab, r is the range and g the grouping; one account
-    // is split by model or space only.
+    // is split by model, space or kind only.
     key(&mut app, KeyCode::Char('r'));
     assert!(app.busy.is_empty());
     assert_eq!(app.analytics.view, Choice::Quarter.view());
     key(&mut app, KeyCode::Char('g'));
     assert_eq!(app.analytics.group, GroupBy::Space);
+    key(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.analytics.group, GroupBy::Kind);
     key(&mut app, KeyCode::Char('g'));
     assert_eq!(app.analytics.group, GroupBy::Model);
     // Overview offers every grouping again.

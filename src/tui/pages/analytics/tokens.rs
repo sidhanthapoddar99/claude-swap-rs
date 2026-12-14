@@ -1,7 +1,8 @@
 //! Tokens: this computer's tokens as stacked bars, a day or a week each,
-//! split by model, account, agent or herdr space. The panel beside the chart
-//! (under it on a narrow screen) lists the picked bar's groups with their
-//! tokens and value. A long span has wider bars, so they stay readable.
+//! split by model, account, agent, herdr space or kind of token. The panel
+//! beside the chart (under it on a narrow screen) lists the picked bar's
+//! groups with their tokens and value, and a card under that splits the whole
+//! span by kind. A long span has wider bars, so they stay readable.
 
 use std::collections::BTreeMap;
 
@@ -13,10 +14,11 @@ use ratatui::Frame;
 
 use super::data::{self, Group, GroupBy, Sum, Usage};
 use super::filter::{self, Slots};
-use super::{fmt, Grid, Scope};
+use super::{fmt, kinds, Grid, Scope};
 use crate::tui::app::{Action, App};
 use crate::tui::pages::head;
 use crate::tui::widgets::{self, card, fit, fit_right, Hits};
+use crate::usage::tokens::TokenKind;
 
 /// How many groups get a colour of their own; the rest are "other".
 const TOP: usize = 5;
@@ -24,6 +26,13 @@ const TOP: usize = 5;
 /// its names may take, and the narrowest the page can be for it to sit there.
 const PANEL_W: (u16, u16) = (28, 42);
 const SIDE_MIN: u16 = 88;
+/// The least height the panel keeps when the card of the kinds is under it.
+/// By kind it has one row more: hiding two of four says too little.
+const PANEL_MIN: u16 = 6;
+/// The least the chart and its strip keep when the card is under both.
+const CHART_MIN: u16 = 16;
+/// What the chart keeps of the width before the card has longer bars.
+const CHART_W: u16 = 48;
 /// What the panel has beside a name: borders, the dot, the numbers.
 const PANEL_REST: u16 = 4 + 2 + 1 + 6 + 1 + 7;
 /// The most rows the legend takes.
@@ -50,6 +59,8 @@ impl Series {
             .map(|(i, k)| match (by, fmt::harness(k)) {
                 // An agent keeps its own colour everywhere.
                 (GroupBy::Agent, Some(h)) => t.harness(h),
+                // A kind of token has the one it has in its card.
+                (GroupBy::Kind, _) => kind_color(app, k),
                 _ => t.series(i),
             })
             .collect();
@@ -107,6 +118,12 @@ impl Series {
         }
         out
     }
+}
+
+/// The colour of the kind of token a group is.
+fn kind_color(app: &App, key: &str) -> Color {
+    let kind = TokenKind::ALL.into_iter().find(|k| k.name() == key);
+    kind.map_or(app.theme.faint(), |k| fmt::kind_color(&app.theme, k))
 }
 
 /// A round number at or above `v`, for the top of the axis.
@@ -206,6 +223,58 @@ fn rates(
     out
 }
 
+/// How many tokens of each kind, where there is no room for their card, and
+/// what could not be read.
+fn detail(usage: &Usage, total: &Sum, has_card: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    if !has_card {
+        let x = total.detail;
+        for (n, what) in [
+            (x.input, "input"),
+            (x.output, "output"),
+            (x.cache_read, "cache read"),
+            (x.cache_write(), "cache write"),
+        ] {
+            parts.push(format!("{} {what}", fmt::tokens(n)));
+        }
+    }
+    match usage.skipped {
+        0 => {}
+        1 => parts.push("1 log line unread".to_string()),
+        n => parts.push(format!("{n} log lines unread")),
+    }
+    (!parts.is_empty()).then(|| format!(" {}", parts.join(" · ")))
+}
+
+/// Where the card of the kinds goes, when there is room for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardAt {
+    /// In the column beside the chart, under the picked bar's panel.
+    Side,
+    /// Under the chart and the strip.
+    Under,
+}
+
+/// `rows` are those left for the chart and all that goes with it.
+/// `want` is how tall the card wants to be; with its place comes how tall it
+/// gets.
+fn card_at(by: GroupBy, width: u16, rows: u16, want: u16) -> Option<(CardAt, u16)> {
+    let (at, keep) = if width >= SIDE_MIN {
+        (CardAt::Side, PANEL_MIN + u16::from(by == GroupBy::Kind))
+    } else {
+        (CardAt::Under, CHART_MIN + 1)
+    };
+    let h = rows.saturating_sub(keep).min(want);
+    (h >= kinds::MIN_H).then_some((at, h))
+}
+
+/// How wide the column beside the chart is with the card in it: the bars of
+/// the card take what the chart can spare.
+fn side_w(panel_w: u16, width: u16) -> u16 {
+    let spare = width.saturating_sub(CHART_W + 1);
+    spare.clamp(kinds::MIN_W, kinds::MIN_W + 8).max(panel_w)
+}
+
 /// The chart and its panel, for the usage `scope` keeps.
 fn draw_loaded(
     f: &mut Frame,
@@ -250,31 +319,19 @@ fn draw_loaded(
         }
     }
     let mut lines = vec![Line::from(widgets::clip(first, area.width as usize))];
-    if roomy {
-        let x = total.detail;
-        let write = x.cache_write_5m
-            + x.cache_write_1h
-            + x.cache_write_30m
-            + x.cache_write_12h
-            + x.cache_write_unspecified;
-        let mut detail = format!(
-            " {} input · {} output · {} cache read · {} cache write",
-            fmt::tokens(x.input),
-            fmt::tokens(x.output),
-            fmt::tokens(x.cache_read),
-            fmt::tokens(write)
-        );
-        match usage.skipped {
-            0 => {}
-            1 => detail.push_str(" · 1 log line unread"),
-            n => detail.push_str(&format!(" · {n} log lines unread")),
-        }
+    let note = fmt::price_note(t, &total, (area.width as usize).saturating_sub(1));
+    // The total, its note, a line for what could not be read and the gap.
+    let over =
+        1 + u16::from(note.is_some()) + u16::from(roomy) + u16::from(roomy && usage.skipped > 0);
+    let left = area.height.saturating_sub(over);
+    let card = card_at(by, area.width, left, kinds::height(&total)).filter(|_| total.tokens > 0);
+    if let Some(text) = detail(usage, &total, card.is_some()).filter(|_| roomy) {
         lines.push(Line::from(Span::styled(
-            widgets::truncate(&detail, area.width as usize),
+            widgets::truncate(&text, area.width as usize),
             t.s_dim(),
         )));
     }
-    if let Some(line) = fmt::unpriced_line(t, &total, (area.width as usize).saturating_sub(1)) {
+    if let Some(line) = note {
         let mut spans = vec![Span::raw(" ")];
         spans.extend(line.spans);
         lines.push(Line::from(spans));
@@ -305,11 +362,29 @@ fn draw_loaded(
     let picked = n - 1 - state.pick.min(n - 1);
     let days = cut.get(picked);
 
+    let draw_card = |f: &mut Frame, rect| {
+        let keyed = by == GroupBy::Kind;
+        kinds::draw(f, rect, app, &total, &span.dates(), keyed);
+    };
+    if let Some((CardAt::Under, card_h)) = card {
+        rest.height -= card_h + 1;
+        let y = rest.y + rest.height + 1;
+        draw_card(f, Rect::new(rest.x, y, rest.width, card_h));
+    }
+
     // The picked bar's groups: beside the chart, or in a strip under it.
     if rest.width >= SIDE_MIN {
-        let w = series.panel_w();
-        let panel = Rect::new(rest.x + rest.width - w, rest.y, w, rest.height);
+        let mut w = series.panel_w();
+        if card.is_some() {
+            w = side_w(w, rest.width);
+        }
+        let mut panel = Rect::new(rest.x + rest.width - w, rest.y, w, rest.height);
         rest.width -= w + 1;
+        if let Some((_, card_h)) = card {
+            panel.height -= card_h;
+            let y = panel.y + panel.height;
+            draw_card(f, Rect::new(panel.x, y, w, card_h));
+        }
         side_panel(f, panel, app, &series, &slots[picked], days);
         chart(f, rest, app, hits, &series, &slots, picked, &cut, true);
     } else if rest.height < 8 {
@@ -405,11 +480,8 @@ fn chart(
         let h8 = ((total as f64 / top as f64) * bars_h as f64 * 8.0).round() as u64;
         // Where each group ends, in eighths of a cell from the floor.
         let ends = segment_ends(&parts, h8, total);
-        let color_at = |e: u64| {
-            let j = ends
-                .iter()
-                .position(|end| *end > e)
-                .unwrap_or(parts.len() - 1);
+        let color_of = |lo: u64, hi: u64| {
+            let j = main_part(&ends, lo, hi);
             if j < series.keys.len() {
                 series.colors[j]
             } else {
@@ -422,10 +494,10 @@ fn chart(
                 break;
             }
             let (glyph, color) = if h8 >= lo + 8 {
-                ("█", color_at(lo + 4))
+                ("█", color_of(lo, lo + 8))
             } else {
                 let k = (h8 - lo) as usize;
-                (["", "▁", "▂", "▃", "▄", "▅", "▆", "▇"][k], color_at(h8 - 1))
+                (["", "▁", "▂", "▃", "▄", "▅", "▆", "▇"][k], color_of(lo, h8))
             };
             for dx in 0..bw {
                 if let Some(cell) = buf.cell_mut((x + dx, floor - 1 - r as u16)) {
@@ -437,7 +509,7 @@ fn chart(
         if total > 0 && h8 == 0 {
             for dx in 0..bw {
                 if let Some(cell) = buf.cell_mut((x + dx, floor - 1)) {
-                    cell.set_symbol("▁").set_fg(color_at(0));
+                    cell.set_symbol("▁").set_fg(color_of(0, 1));
                 }
             }
         }
@@ -659,12 +731,18 @@ fn side_panel(
         sum.merge(s);
     }
     // The day's total is in the title: the date, then its tokens when
-    // they fit.
+    // they fit. A short card has the value there too, for another row.
     let date = pick_title(days);
     let n = fmt::tokens(sum.tokens);
-    let title = [format!("{date} · {n} tokens"), format!("{date} · {n}")]
+    let fits = |t: &String| sum.tokens > 0 && widgets::width(t) + 5 <= area.width as usize;
+    let short = (area.height as usize) < (4 + groups.len()).min(9);
+    let valued = Some(format!("{date} · {n} · {}", fmt::value(&sum, 12)))
+        .filter(|title| short && fits(title));
+    let in_title = valued.is_some();
+    let title = valued
         .into_iter()
-        .find(|t| sum.tokens > 0 && widgets::width(t) + 5 <= area.width as usize)
+        .chain([format!("{date} · {n} tokens"), format!("{date} · {n}")])
+        .find(fits)
         .unwrap_or_else(|| date.clone());
     let inner = card(f, area, &title, t, Some(t.accent()));
     if sum.tokens == 0 {
@@ -679,10 +757,10 @@ fn side_panel(
         .into_iter()
         .find(|n| widgets::width(&money.content) + widgets::width(n) <= w)
         .unwrap_or("");
-    let mut lines = vec![
-        Line::from(vec![money, Span::styled(note, t.s_dim())]),
-        Line::default(),
-    ];
+    let mut lines = Vec::new();
+    if !in_title {
+        lines.push(Line::from(vec![money, Span::styled(note, t.s_dim())]));
+    }
     // The token column as wide as its widest number, so names get the rest.
     let tok = groups
         .iter()
@@ -707,6 +785,15 @@ fn side_panel(
     } else {
         names
     };
+    // A short card gives its rows to the groups: the blank line goes first,
+    // then what has no price, which stands over the chart for every bar.
+    let per = if one_line { 1 } else { 2 };
+    let used = lines.len() + 1 + groups.len() * per;
+    let wants = |extra: usize| used + extra <= inner.height as usize;
+    let note = fmt::price_note(t, &sum, w).filter(|_| wants(1));
+    if wants(1 + usize::from(note.is_some())) {
+        lines.push(Line::default());
+    }
     let numbers = |s: &Sum| {
         vec![
             Span::raw(" "),
@@ -721,10 +808,7 @@ fn side_panel(
         head(t, "TOKENS", 7),
         head(t, &fit_right("VALUE", usd), usd),
     ]));
-    let per = if one_line { 1 } else { 2 };
-    let unpriced = fmt::unpriced_line(t, &sum, w);
-    let room =
-        (inner.height as usize).saturating_sub(lines.len() + usize::from(unpriced.is_some()));
+    let room = (inner.height as usize).saturating_sub(lines.len() + usize::from(note.is_some()));
     let fits = room / per;
     let shown = if groups.len() > fits {
         fits.saturating_sub(1)
@@ -753,7 +837,7 @@ fn side_panel(
             t.s_dim(),
         )));
     }
-    if let Some(line) = unpriced {
+    if let Some(line) = note {
         lines.push(line);
     }
     f.render_widget(Paragraph::new(lines), inner);
@@ -796,6 +880,22 @@ fn segment_ends(parts: &[u64], h8: u64, total: u64) -> Vec<u64> {
                 .map_or(0, |v| v.min(u128::from(h8)) as u64)
         })
         .collect()
+}
+
+/// The part that fills most of a cell from `lo` to `hi`, the lower one of two
+/// that fill it alike. A cell has one colour, so a thin part between two
+/// others never hides a thicker one. Past the last end it is the last part.
+fn main_part(ends: &[u64], lo: u64, hi: u64) -> usize {
+    let mut from = 0;
+    let mut best = (ends.len().saturating_sub(1), 0);
+    for (i, &end) in ends.iter().enumerate() {
+        let fills = end.min(hi).saturating_sub(from.max(lo));
+        if fills > best.1 {
+            best = (i, fills);
+        }
+        from = end;
+    }
+    best.0
 }
 
 /// The row of a bar's total: just above its top, which for a day too small
@@ -880,10 +980,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_card_of_the_kinds_goes_only_where_the_rest_keeps_its_room() {
+        for width in 40..220 {
+            for rows in 0..60 {
+                let want = kinds::MIN_H + 1;
+                match card_at(GroupBy::Model, width, rows, want) {
+                    Some((CardAt::Side, h)) => {
+                        assert!(width >= SIDE_MIN && rows - h >= PANEL_MIN && h <= want);
+                    }
+                    Some((CardAt::Under, h)) => {
+                        assert!(width < SIDE_MIN && rows - h > CHART_MIN && h <= want);
+                    }
+                    None => assert!(rows <= kinds::MIN_H + CHART_MIN),
+                }
+            }
+            if width >= SIDE_MIN {
+                let w = side_w(PANEL_W.0, width);
+                assert!(w >= kinds::MIN_W && width - w > 44, "{width}: {w}");
+            }
+        }
+    }
+
+    #[test]
     fn huge_counts_stack_without_overflow() {
         let big = 1_000_000_000_000_000_000u64;
         assert_eq!(segment_ends(&[big, big], 160, 2 * big), vec![80, 160]);
         assert_eq!(segment_ends(&[5], 10, 0), vec![0]);
+    }
+
+    #[test]
+    fn a_cell_has_the_colour_of_the_part_that_fills_most_of_it() {
+        // Three parts end in the first cell, the thin one at its middle.
+        let ends = [3, 5, 24, 24];
+        assert_eq!(main_part(&ends, 0, 8), 0);
+        assert_eq!(main_part(&ends, 8, 16), 2);
+        assert_eq!(main_part(&[4, 5, 8], 0, 8), 0);
+        assert_eq!(main_part(&[1, 2, 8], 0, 8), 2);
+        // A bar that paints nothing yet.
+        assert_eq!(main_part(&[0, 0, 0], 0, 1), 2);
     }
 
     #[test]

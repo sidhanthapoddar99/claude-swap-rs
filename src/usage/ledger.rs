@@ -18,9 +18,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::prices::{Book, PRICE_SCALE};
+use super::prices::{Book, Charge, Source, PRICE_SCALE};
 use super::spaces::Locations;
-use super::tokens::{Kind, Speed, Tokens, Turn};
+use super::tokens::{ByKind, Kind, Speed, Tokens, Turn};
 use crate::{fsx, store::Registry};
 use attribution::{claude, sightings::History, Evidence, Resolved};
 use scan::{Cache, FileState, Inputs};
@@ -41,41 +41,70 @@ struct DayKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Amount {
     tokens: Tokens,
+    /// The sum of `priced_by_kind`.
     priced: u64,
+    #[serde(default)]
+    priced_by_kind: ByKind<u64>,
+    /// The tokens with no price.
+    #[serde(default)]
+    unpriced_by_kind: ByKind<u64>,
     unpriced: BTreeSet<String>,
+    /// The models whose price is from models.dev.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    models_dev: BTreeSet<String>,
 }
 
 impl Amount {
-    fn request(turn: &Turn, charge: Option<u64>) -> Self {
+    fn request(turn: &Turn, charge: Option<Charge>) -> Self {
+        let model_if = |yes: bool| yes.then(|| turn.model.clone()).into_iter().collect();
         Self {
             tokens: turn.tokens,
-            priced: charge.unwrap_or_default(),
-            unpriced: charge
-                .is_none()
-                .then(|| turn.model.clone())
-                .into_iter()
-                .collect(),
+            priced: charge.map_or(0, |c| c.amount),
+            priced_by_kind: charge.map_or_else(ByKind::default, |c| c.by_kind),
+            unpriced_by_kind: match charge {
+                Some(_) => ByKind::default(),
+                None => turn.tokens.by_kind(),
+            },
+            unpriced: model_if(charge.is_none()),
+            models_dev: model_if(charge.is_some_and(|c| c.source == Source::ModelsDev)),
         }
     }
 
     fn add(&mut self, other: &Self) -> Result<()> {
         self.tokens += other.tokens;
-        self.priced = self
-            .priced
-            .checked_add(other.priced)
+        (self.priced, self.priced_by_kind) = self
+            .priced_by_kind
+            .checked_add(other.priced_by_kind)
+            .and_then(|kinds| Some((kinds.total()?, kinds)))
             .context("usage price exceeds ledger capacity")?;
+        let unpriced = &self.unpriced_by_kind;
+        let more = &other.unpriced_by_kind;
+        self.unpriced_by_kind =
+            ByKind::of(|kind| unpriced.get(kind).saturating_add(more.get(kind)));
         self.unpriced.extend(other.unpriced.iter().cloned());
+        self.models_dev.extend(other.models_dev.iter().cloned());
         Ok(())
     }
 
     fn totals(&self) -> Totals {
         let known = self.priced as f64 / PRICE_SCALE;
+        let tokens = self.tokens.by_kind();
         Totals {
             tokens: self.tokens,
             total_tokens: self.tokens.total(),
             dollars: self.unpriced.is_empty().then_some(known),
             priced_dollars: known,
+            by_kind: ByKind::of(|kind| {
+                let priced = self.priced_by_kind.get(kind) as f64 / PRICE_SCALE;
+                let whole = self.unpriced_by_kind.get(kind) == 0;
+                KindTotals {
+                    tokens: tokens.get(kind),
+                    dollars: whole.then_some(priced),
+                    priced_dollars: priced,
+                }
+            }),
             unpriced_models: self.unpriced.iter().cloned().collect(),
+            models_dev_models: self.models_dev.iter().cloned().collect(),
         }
     }
 }
@@ -109,7 +138,76 @@ pub struct Totals {
     /// Complete amount when every request could be priced.
     pub dollars: Option<f64>,
     pub priced_dollars: f64,
+    /// The same, split by kind of token.
+    pub by_kind: ByKind<KindTotals>,
     pub unpriced_models: Vec<String>,
+    /// The models valued at models.dev's price, as no price list has them.
+    pub models_dev_models: Vec<String>,
+}
+
+#[cfg(test)]
+impl Totals {
+    /// Made-up use of one model. The dollars are split by kind in about the
+    /// proportions of a real price list.
+    pub fn made_up(model: &str, tokens: Tokens, dollars: Option<f64>) -> Self {
+        let counts = tokens.by_kind();
+        let weights = ByKind {
+            cache_read: 0.1,
+            cache_write: 1.25,
+            input: 1.0,
+            output: 5.0,
+        };
+        let weigh = |kind| counts.get(kind) as f64 * weights.get(kind);
+        let all: f64 = super::tokens::TokenKind::ALL.into_iter().map(weigh).sum();
+        let model_if = |yes: bool| yes.then(|| model.to_owned()).into_iter().collect();
+        Self {
+            tokens,
+            total_tokens: tokens.total(),
+            dollars,
+            priced_dollars: dollars.unwrap_or(0.0),
+            by_kind: ByKind::of(|kind| match counts.get(kind) {
+                0 => KindTotals::default(),
+                n => {
+                    let part = dollars.map(|d| d * weigh(kind) / all);
+                    KindTotals {
+                        tokens: n,
+                        dollars: part,
+                        priced_dollars: part.unwrap_or(0.0),
+                    }
+                }
+            }),
+            unpriced_models: model_if(dollars.is_none()),
+            models_dev_models: Vec::new(),
+        }
+    }
+}
+
+/// One kind's part of [`Totals`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct KindTotals {
+    pub tokens: u64,
+    /// Complete amount when all of these tokens could be priced.
+    pub dollars: Option<f64>,
+    pub priced_dollars: f64,
+}
+
+/// No tokens, which cost nothing.
+impl Default for KindTotals {
+    fn default() -> Self {
+        Self {
+            tokens: 0,
+            dollars: Some(0.0),
+            priced_dollars: 0.0,
+        }
+    }
+}
+
+impl std::ops::AddAssign for KindTotals {
+    fn add_assign(&mut self, other: Self) {
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.dollars = self.dollars.zip(other.dollars).map(|(a, b)| a + b);
+        self.priced_dollars += other.priced_dollars;
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -223,7 +321,7 @@ fn daily(
     history: &History<'_>,
     rebuild: bool,
     claude_only: bool,
-    mut cycles: Option<&mut CycleTotals>,
+    cycles: &mut [CycleTotals],
 ) -> Result<Daily> {
     let book = Book::load(dir);
     let evidence = (!claude_only)
@@ -255,14 +353,16 @@ fn daily(
                 Some(evidence) => evidence.for_turn(file, &turn, history),
                 None => claude::resolve(history, file, &turn),
             };
-            let cycle = cycles
-                .as_deref_mut()
-                .and_then(|cycles| cycles.at(attributed.account.as_deref()?, turn.time));
-            if !rebuild && cycle.is_none() {
+            let account = attributed.account.as_deref();
+            let in_cycles: Vec<_> = cycles
+                .iter_mut()
+                .filter_map(|cycles| cycles.at(account?, turn.time))
+                .collect();
+            if !rebuild && in_cycles.is_empty() {
                 continue;
             }
             let amount = Amount::request(&turn, book.charge(&turn, attributed.requests.as_deref()));
-            if let Some(cycle) = cycle {
+            for cycle in in_cycles {
                 cycle.add(&turn.model, &amount)?;
             }
             if rebuild {
@@ -306,7 +406,7 @@ fn refresh(
     dir: &Path,
     registry: &Registry,
     force: bool,
-    mut cycles: Option<&mut CycleTotals>,
+    cycles: &mut [CycleTotals],
 ) -> Result<(Vec<DailyRow>, Scan)> {
     let registry = &current(registry);
     fsx::with_lock(&dir.join("ledger-lock"), || {
@@ -319,7 +419,7 @@ fn refresh(
             }
         };
         let (cache, rebuild) = read();
-        match refresh_cache(dir, &path, registry, cache, rebuild, cycles.as_deref_mut()) {
+        match refresh_cache(dir, &path, registry, cache, rebuild, cycles) {
             Err(error) if !rebuild && error.is::<blocks::ReadError>() => {
                 eprintln!("cswap: rebuilding usage ledger: {error}");
                 // Shards are read before the supplied cycle totals are touched.
@@ -337,7 +437,7 @@ fn refresh_cache(
     registry: &Registry,
     mut cache: Cache,
     force: bool,
-    mut cycles: Option<&mut CycleTotals>,
+    cycles: &mut [CycleTotals],
 ) -> Result<(Vec<DailyRow>, Scan)> {
     let inventory = scan::inventory(registry)?;
     let spaces = Locations::load(dir)?;
@@ -370,16 +470,11 @@ fn refresh_cache(
         }
         let (read, dirty) = cache.update(inventory, force)?;
         files_read = read;
-        cache.daily = daily(
-            registry,
-            &cache.files,
-            dir,
-            &history,
-            true,
-            false,
-            cycles.as_deref_mut(),
-        )?;
-        cache.cycle_totals = cycles.as_deref().cloned();
+        cache.daily = daily(registry, &cache.files, dir, &history, true, false, cycles)?;
+        cache.cycle_totals = match cycles {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
         inputs.spaces = history.other_fingerprint(&cache.daily.sessions)?;
         cache.inputs = inputs;
         store.write(&mut cache.blocks, &mut cache.files, &dirty)?;
@@ -404,7 +499,7 @@ fn refresh_cache(
             {
                 store.load(&cache.blocks, std::slice::from_mut(file))?;
             }
-            let mut claude = daily(registry, &cache.files, dir, &history, true, true, None)?;
+            let mut claude = daily(registry, &cache.files, dir, &history, true, true, &mut [])?;
             cache
                 .daily
                 .replace_claude(claude.claude.take().context("missing Claude usage index")?)?;
@@ -415,7 +510,7 @@ fn refresh_cache(
             cache.cycle_totals = None;
         }
         let mut save = changed || sightings_changed;
-        if let Some(cycles) = cycles.filter(|c| !c.is_empty()) {
+        if cycles.iter().any(|c| !c.is_empty()) {
             let last_request = cache
                 .daily
                 .sessions
@@ -423,26 +518,21 @@ fn refresh_cache(
                 .map(|(_, _, last)| *last)
                 .max()
                 .and_then(|last| DateTime::from_timestamp(last, 999_999_999));
-            if !cache
-                .cycle_totals
-                .as_ref()
-                .is_some_and(|cached| cycles.reuse(cached, last_request))
-            {
+            // Only the sums of a single set are kept, the dashboard's.
+            let reused = match (&mut *cycles, &cache.cycle_totals) {
+                ([one], Some(cached)) => one.reuse(cached, last_request),
+                _ => false,
+            };
+            if !reused {
                 for file in &mut cache.files {
                     file.packed.clear();
                 }
                 store.load(&cache.blocks, &mut cache.files)?;
-                daily(
-                    registry,
-                    &cache.files,
-                    dir,
-                    &history,
-                    false,
-                    false,
-                    Some(cycles),
-                )?;
-                cache.cycle_totals = Some(cycles.clone());
-                save = true;
+                daily(registry, &cache.files, dir, &history, false, false, cycles)?;
+                if let [one] = cycles {
+                    cache.cycle_totals = Some(one.clone());
+                    save = true;
+                }
             }
         }
         if save {
@@ -459,7 +549,13 @@ fn refresh_cache(
 }
 
 pub fn scan(dir: &Path, registry: &Registry, force: bool) -> Result<Scan> {
-    refresh(dir, registry, force, None).map(|(_, summary)| summary)
+    refresh(dir, registry, force, &mut []).map(|(_, summary)| summary)
+}
+
+/// Every model this computer's logs name, with the ledger brought up to date.
+pub fn models(dir: &Path, registry: &Registry) -> Result<BTreeSet<String>> {
+    let (rows, _) = refresh(dir, registry, false, &mut [])?;
+    Ok(rows.into_iter().map(|row| row.key.model).collect())
 }
 
 /// One local day of usage for one agent, account, model, folder and herdr
@@ -482,8 +578,14 @@ pub fn entries(
     registry: &Registry,
     cycles: &mut CycleTotals,
 ) -> Result<(Vec<Entry>, u64)> {
-    let (rows, scan) = refresh(dir, registry, false, Some(cycles))?;
+    let (rows, scan) = refresh(dir, registry, false, std::slice::from_mut(cycles))?;
     Ok((merge(rows)?, scan.skipped_records))
+}
+
+/// Add up every set of `cycles` in one read of the ledger. Each set holds the
+/// cycles of one limit an account, since those of two limits overlap.
+pub fn fill(dir: &Path, registry: &Registry, cycles: &mut [CycleTotals]) -> Result<()> {
+    refresh(dir, registry, false, cycles).map(|_| ())
 }
 
 /// The ledger's rows a row per local day and grouping.
@@ -519,4 +621,110 @@ fn merge(rows: Vec<DailyRow>) -> Result<Vec<Entry>> {
         )
         .collect();
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tokens::TokenKind;
+    use super::*;
+
+    fn turn(model: &str, tokens: Tokens) -> Turn {
+        Turn {
+            agent: "claude".into(),
+            account: None,
+            session_id: "s".into(),
+            turn_id: "t".into(),
+            time: Utc::now(),
+            cwd: None,
+            model: model.into(),
+            subagent: false,
+            speed: Speed::Standard,
+            tokens,
+            requests: Some(1),
+        }
+    }
+
+    fn amount(turns: &[Turn]) -> Amount {
+        let dir = tempfile::tempdir().unwrap();
+        let book = Book::load(dir.path());
+        let mut sum = Amount::default();
+        for turn in turns {
+            let one = Amount::request(turn, book.charge(turn, None));
+            sum.add(&one).unwrap();
+        }
+        sum
+    }
+
+    const PROMPT: Tokens = Tokens {
+        input: 1_003,
+        output: 777,
+        cache_read: 912_345,
+        cache_write_5m: 4_321,
+        cache_write_1h: 1_234,
+        cache_write_30m: 0,
+        cache_write_12h: 0,
+        cache_write_unspecified: 0,
+        reasoning: 333,
+    };
+
+    #[test]
+    fn the_kinds_add_up_to_the_total_to_the_last_part_of_a_dollar() {
+        let models = [
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "gemini-3.8-flash-high",
+        ];
+        for model in models {
+            let mut tokens = PROMPT;
+            if model.starts_with("gemini") {
+                (tokens.cache_write_5m, tokens.cache_write_1h) = (0, 0);
+            }
+            let sum = amount(&[turn(model, tokens), turn(model, tokens)]);
+            assert!(sum.priced > 0, "{model} has a price");
+            assert_eq!(sum.priced_by_kind.total(), Some(sum.priced), "{model}");
+            let totals = sum.totals();
+            let kinds = TokenKind::ALL.map(|kind| totals.by_kind.get(kind));
+            let tokens: u64 = kinds.iter().map(|k| k.tokens).sum();
+            assert_eq!(tokens, totals.total_tokens, "{model}");
+            let dollars: f64 = kinds.iter().map(|k| k.dollars.unwrap()).sum();
+            assert!((dollars - totals.dollars.unwrap()).abs() < 1e-9, "{model}");
+        }
+    }
+
+    #[test]
+    fn each_kind_has_its_own_price() {
+        // Opus 5.5, a million tokens of each.
+        let million = 1_000_000;
+        let totals = amount(&[turn(
+            "claude-opus-5-5",
+            Tokens {
+                input: million,
+                output: million,
+                cache_read: million,
+                cache_write_5m: million,
+                cache_write_1h: million,
+                ..Tokens::default()
+            },
+        )])
+        .totals();
+        let dollars = TokenKind::ALL.map(|kind| totals.by_kind.get(kind).dollars);
+        assert_eq!(dollars, [Some(0.2), Some(13.0), Some(4.0), Some(20.0)]);
+    }
+
+    #[test]
+    fn only_the_kinds_an_unpriced_model_used_lose_their_whole_value() {
+        let mystery = Tokens {
+            input: 10,
+            output: 5,
+            ..Tokens::default()
+        };
+        let sum = amount(&[turn("claude-opus-5-5", PROMPT), turn("mystery", mystery)]);
+        let totals = sum.totals();
+        assert_eq!(totals.dollars, None);
+        assert_eq!(sum.priced_by_kind.total(), Some(sum.priced));
+        assert_eq!(sum.unpriced_by_kind, mystery.by_kind());
+        let whole = TokenKind::ALL.map(|kind| totals.by_kind.get(kind).dollars.is_some());
+        assert_eq!(whole, [true, true, false, false]);
+        assert!(totals.by_kind.output.priced_dollars > 0.0);
+    }
 }

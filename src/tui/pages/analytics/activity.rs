@@ -299,7 +299,7 @@ pub fn draw(
     if below.height < 4 {
         let used = widgets::line_width(&Line::from(heading.clone())) + 3;
         let room = (below.width as usize).saturating_sub(used);
-        if let Some(line) = fmt::unpriced_line(t, &total, room).filter(|_| room > 0) {
+        if let Some(line) = fmt::price_note(t, &total, room).filter(|_| room > 0) {
             heading.push(Span::raw("   "));
             heading.extend(line.spans);
         }
@@ -338,7 +338,7 @@ pub fn draw(
     if rows == 0 {
         return;
     }
-    if let Some(line) = fmt::unpriced_line(t, &total, below.width as usize) {
+    if let Some(line) = fmt::price_note(t, &total, below.width as usize) {
         if y < below.y + below.height {
             f.render_widget(
                 Paragraph::new(Line::from(widgets::clip(line.spans, below.width as usize))),

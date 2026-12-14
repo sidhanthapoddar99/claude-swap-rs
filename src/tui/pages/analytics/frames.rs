@@ -8,7 +8,7 @@ use ratatui::crossterm::event::KeyCode;
 
 use super::data::ResetKind;
 use super::tests::{demo, on, pick, side_given_back};
-use super::{chart, shown, Choice, Tab};
+use super::{chart, shown, Choice, GroupBy, Tab};
 use crate::tui::app::{Action, App, Page};
 use crate::tui::tests::{html, key, screen};
 
@@ -152,6 +152,9 @@ fn other_frames(app: &mut App, size: (u16, u16)) {
     key(app, KeyCode::Char('w'));
     write(app, "tokens-30d-by-week", size, &["Nov*"]);
     key(app, KeyCode::Char('w'));
+    app.analytics.group = GroupBy::Kind;
+    write(app, "tokens-30d-by-kind", size, &["● cache read"]);
+    app.analytics.group = GroupBy::Model;
     on(app, Tab::Spaces);
     write(app, "spaces-30d", size, &["herdr spaces"]);
     on(app, Tab::Activity);

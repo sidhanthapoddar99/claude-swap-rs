@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::usage::prices;
 use crate::usage::tokens::{self, Kind, Parsed, Source, Turn};
 
 use super::{
@@ -82,6 +83,8 @@ impl Stamp {
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Inputs {
     prices: Option<Stamp>,
+    #[serde(default)]
+    models_dev: [u8; 32],
     pub spaces: [u8; 32],
     timezone: Timezone,
     identities: Vec<(String, String)>,
@@ -104,13 +107,14 @@ impl Inputs {
             .chain(logins.unknown.into_iter().map(|key| (key, String::new())))
             .collect();
         Ok(Self {
-            prices: Stamp::read(&dir.join("prices.json"))?,
+            prices: Stamp::read(&prices::path(dir))?,
+            models_dev: prices::models_dev::fingerprint(dir)?,
             spaces,
             timezone: Timezone::local()?,
             identities,
-            pricing_snapshot: crate::usage::prices::SNAPSHOT.to_owned(),
+            pricing_snapshot: prices::SNAPSHOT.to_owned(),
             attribution_version: 4,
-            price_rules: 1,
+            price_rules: 4,
         })
     }
 }

@@ -1,6 +1,8 @@
 //! How the Analytics tabs write numbers, dates and names, and the small
 //! pieces several of them draw: one copy each, so the tabs agree.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -10,6 +12,7 @@ use crate::harness::Harness;
 use crate::tui::app::App;
 use crate::tui::theme::{Theme, BAR_FULL, DOT};
 use crate::tui::widgets::{fit, fit_right, truncate, width};
+use crate::usage::tokens::TokenKind;
 
 /// `950`, `12.3k`, `4.2M`, `421M`, `1.3B`: at most five cells.
 pub fn tokens(n: u64) -> String {
@@ -136,20 +139,30 @@ pub fn tokens_cell(t: &Theme, n: u64, w: usize) -> Span<'static> {
     }
 }
 
-/// The dim line under a value that is partly unknown: which models have
-/// no list price, so a `+` is not read as a guess. Empty when every model
-/// has one.
-pub fn unpriced_line(t: &Theme, s: &Sum, w: usize) -> Option<Line<'static>> {
-    if s.unpriced.is_empty() {
-        return None;
-    }
-    let names: Vec<&str> = s.unpriced.iter().map(String::as_str).collect();
-    let text = if s.priced > 0.0 {
-        format!("plus unpriced: {}", names.join(", "))
-    } else {
-        format!("? no list price for {}", names.join(", "))
+/// The dim line under a value: which models have no price, so a `+` is not
+/// read as a guess, and which have models.dev's. Empty when every model has
+/// a list price.
+pub fn price_note(t: &Theme, s: &Sum, w: usize) -> Option<Line<'static>> {
+    let join = |names: &BTreeSet<String>| {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.join(", ")
     };
-    Some(Line::from(Span::styled(truncate(&text, w), t.s_faint())))
+    let mut parts = Vec::new();
+    if !s.unpriced.is_empty() {
+        let what = if s.priced > 0.0 {
+            "plus unpriced:"
+        } else {
+            "? no list price for"
+        };
+        parts.push(format!("{what} {}", join(&s.unpriced)));
+    }
+    if !s.models_dev.is_empty() {
+        parts.push(format!("models.dev price: {}", join(&s.models_dev)));
+    }
+    (!parts.is_empty()).then(|| {
+        let text = truncate(&parts.join(" · "), w);
+        Line::from(Span::styled(text, t.s_faint()))
+    })
 }
 
 /// `8 Dec`.
@@ -391,6 +404,21 @@ pub fn dot(c: ratatui::style::Color) -> Span<'static> {
     Span::styled(format!("{DOT} "), Style::default().fg(c))
 }
 
+/// The colour of a kind of token, on the chart and in the card.
+pub fn kind_color(t: &Theme, kind: TokenKind) -> ratatui::style::Color {
+    let at = TokenKind::ALL.iter().position(|k| *k == kind);
+    t.series(at.unwrap_or(usize::MAX))
+}
+
+/// How much of what was sent came from the cache, as `97.4%`. Never 100% when
+/// some of it did not.
+pub fn cache_pct(pct: f64) -> String {
+    match (pct * 10.0).floor() / 10.0 {
+        whole if whole >= 100.0 => "100%".to_string(),
+        part => format!("{part:.1}%"),
+    }
+}
+
 /// A share of a whole as a bar of `w` cells in `color` on the track, with
 /// the percent after it: `w + 5` cells in all.
 pub fn share(t: &Theme, frac: f64, w: usize, color: ratatui::style::Color) -> Vec<Span<'static>> {
@@ -439,6 +467,14 @@ pub fn tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cache_share_is_100_only_when_all_of_it_was() {
+        assert_eq!(cache_pct(0.0), "0.0%");
+        assert_eq!(cache_pct(97.46), "97.4%");
+        assert_eq!(cache_pct(99.99), "99.9%");
+        assert_eq!(cache_pct(100.0), "100%");
+    }
 
     #[test]
     fn numbers_stay_short() {
