@@ -126,32 +126,6 @@ impl CycleTotals {
 }
 
 #[cfg(test)]
-impl CycleTotals {
-    /// Track a cycle with its totals set directly, for screens drawn from
-    /// made-up data.
-    pub fn set(
-        &mut self,
-        account: &str,
-        start: DateTime<Utc>,
-        tokens: crate::usage::tokens::Tokens,
-        dollars: f64,
-    ) {
-        self.track(account, start, None);
-        if let Some(cycle) = self
-            .accounts
-            .get_mut(account)
-            .and_then(|c| c.get_mut(&start))
-        {
-            cycle.amount = Amount {
-                tokens,
-                priced: (dollars * super::PRICE_SCALE).round() as u64,
-                unpriced: Default::default(),
-            };
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{harness::Harness, store::Registry, testutil::Sandbox};

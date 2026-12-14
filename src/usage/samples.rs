@@ -8,7 +8,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::model::{Credits, Snapshot, WindowKind};
+use crate::model::{Credits, Snapshot, Window, WindowKind};
 use crate::{fsx, history, paths, store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +51,21 @@ pub struct Sample {
     pub credits: Option<Credits>,
 }
 
+impl WindowId {
+    /// The name of a window of a snapshot.
+    pub fn of(snap: &Snapshot, w: &Window) -> Self {
+        Self {
+            kind: w.kind,
+            label: w.label.clone(),
+            quota_group: snap
+                .quota_groups
+                .iter()
+                .find(|group| group.label == w.label)
+                .map(|group| group.label.clone()),
+        }
+    }
+}
+
 impl Sample {
     pub fn from_snapshot(snap: &Snapshot, source: SampleSource) -> Self {
         Self {
@@ -62,15 +77,7 @@ impl Sample {
                 .windows
                 .iter()
                 .map(|w| SampleWindow {
-                    id: WindowId {
-                        kind: w.kind,
-                        label: w.label.clone(),
-                        quota_group: snap
-                            .quota_groups
-                            .iter()
-                            .find(|group| group.label == w.label)
-                            .map(|group| group.label.clone()),
-                    },
+                    id: WindowId::of(snap, w),
                     used_pct: w.used_pct,
                     resets_at: w.resets_at,
                     window_secs: w.window_secs,
@@ -128,7 +135,7 @@ fn root() -> PathBuf {
     paths::usage_dir().join("samples")
 }
 
-fn account_dir(key: &str) -> Result<PathBuf> {
+pub(super) fn account_dir(key: &str) -> Result<PathBuf> {
     anyhow::ensure!(
         store::parse_key(key).is_some(),
         "invalid account key: {key}"

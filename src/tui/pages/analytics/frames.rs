@@ -6,9 +6,10 @@
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::KeyCode;
 
-use super::tests::{demo, on, pick};
+use super::data::ResetKind;
+use super::tests::{demo, on, pick, side_given_back};
 use super::{chart, shown, Choice, Tab};
-use crate::tui::app::{App, Page};
+use crate::tui::app::{Action, App, Page};
 use crate::tui::tests::{html, key, screen};
 
 const DIR: &str = "/tmp/analytics-frames";
@@ -74,7 +75,9 @@ fn usage_frames(app: &mut App, size: (u16, u16)) {
         .series
         .clone();
     let last = series.points.last().unwrap().t;
-    let (a, b) = series.gaps[0];
+    let (a, b) = *series.gaps.iter().max_by_key(|(a, b)| *b - *a).unwrap();
+    let mut resets = series.events.iter();
+    let unclear = resets.rfind(|e| e.kind == ResetKind::Unclear).unwrap().t;
     // A reading halfway along the cycle in progress.
     let reset = series.events.iter().rfind(|e| e.t < last).unwrap().t;
     let half = reset + (last - reset) / 2;
@@ -88,6 +91,7 @@ fn usage_frames(app: &mut App, size: (u16, u16)) {
         a + (b - a) / 2,
         "╌╌ estimate",
     );
+    read_at(app, "readout-reset", size, unclear, "58%");
     // The pace is a few hours long: a day shows it, a month hides it.
     app.analytics.set_view(Choice::Day.view());
     read_at(app, "readout-pace", size, pace, "⠶◇ projected pace");
@@ -128,7 +132,8 @@ fn cycle_frames(app: &mut App, size: (u16, u16), name: Option<&str>, row: usize)
 /// The filters and the table over every tab, and where there are no cycles.
 fn table_frames(app: &mut App, size: (u16, u16)) {
     cycle_frames(app, size, None, 2);
-    cycle_frames(app, size, Some("work"), 1);
+    // One that began at a restore and ended at a partial reset.
+    cycle_frames(app, size, Some("work"), 4);
     app.filter_to_cycle(1);
     pick(app, "team");
     on(app, Tab::Summary);
@@ -165,9 +170,32 @@ fn analytics_frames() {
         app.sel[Page::Analytics.index()] = 0;
         other_frames(&mut app, size);
         table_frames(&mut app, size);
+        // One test home is alive at a time.
+        drop((_sb, app));
+        given_back_frames(size);
     }
     smallest_frames();
     grey_frame();
+}
+
+/// Every page with a pace mark, after a restore within the week that leaves
+/// the side account running out early.
+fn given_back_frames(size: (u16, u16)) {
+    let (_sb, mut app, _) = side_given_back(40.0);
+    for page in [Page::Overview, Page::Usage, Page::Resets] {
+        app.dispatch(Action::Go(page));
+        let name = format!("given-back-{page:?}").to_lowercase();
+        write(&mut app, &name, size, &["side", "40%"]);
+    }
+    app.dispatch(Action::Go(Page::Analytics));
+    pick(&mut app, "side");
+    on(&mut app, Tab::Summary);
+    write(
+        &mut app,
+        "given-back-summary",
+        size,
+        &["runs out", " early"],
+    );
 }
 
 /// The smallest screen the app draws on, every tab.

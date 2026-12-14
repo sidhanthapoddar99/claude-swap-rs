@@ -117,25 +117,15 @@ impl Window {
         self.resets_at.is_some_and(|t| t <= now)
     }
 
-    /// Share of the window's time that has elapsed, 0–100. `None` when the
-    /// length or the reset time is unknown, or the window has rolled over.
-    pub fn elapsed_pct(&self, now: DateTime<Utc>) -> Option<f64> {
-        let (reset, secs) = (self.resets_at?, self.window_secs?);
-        if secs <= 0 || reset <= now {
-            return None;
-        }
-        let left = (reset - now).num_seconds() as f64;
-        Some(((1.0 - left / secs as f64) * 100.0).clamp(0.0, 100.0))
-    }
-
-    /// Projected usage at reset if the current pace holds. `None` when there
-    /// is too little of the window behind us to say.
-    pub fn projected_pct(&self, now: DateTime<Utc>) -> Option<f64> {
-        let elapsed = self.elapsed_pct(now)?;
-        if elapsed < 5.0 {
-            return None;
-        }
-        Some(self.used_now(now) / elapsed * 100.0)
+    /// When the window in progress began, by the vendor's reset time and the
+    /// window's length. `None` when either is unknown or it has rolled over.
+    /// One that would begin within the hour to come runs already: a vendor may
+    /// round its reset time up to the hour, or this clock may be behind. Then
+    /// all that is known is that it began by `now`.
+    pub fn began(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let len = Duration::try_seconds(self.window_secs?).filter(|len| *len > Duration::zero())?;
+        let start = self.resets_at?.checked_sub_signed(len)?;
+        (start - now <= Duration::hours(1) && !self.rolled_over(now)).then(|| start.min(now))
     }
 }
 
@@ -416,16 +406,7 @@ mod tests {
         let w = win(88.0, -1, 7 * 86400);
         assert_eq!(w.used_now(Utc::now()), 0.0);
         assert!(w.rolled_over(Utc::now()));
-        assert!(w.elapsed_pct(Utc::now()).is_none());
-    }
-
-    #[test]
-    fn pace_projects_from_time_elapsed() {
-        // Half the week gone, 25% used: on pace for 50%.
-        let w = win(25.0, 84, 7 * 86400);
-        let now = Utc::now();
-        assert!((w.elapsed_pct(now).unwrap() - 50.0).abs() < 0.1);
-        assert!((w.projected_pct(now).unwrap() - 50.0).abs() < 0.5);
+        assert!(w.began(Utc::now()).is_none());
     }
 
     #[test]

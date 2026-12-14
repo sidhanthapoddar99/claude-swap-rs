@@ -45,6 +45,7 @@ mod frames;
 mod input;
 mod percent;
 mod readout;
+mod rows;
 mod selector;
 mod spaces;
 #[cfg(test)]

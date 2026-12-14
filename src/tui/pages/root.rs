@@ -72,7 +72,7 @@ fn row(app: &App, acc: &Account, c: &Cols, selected: bool, now: DateTime<Utc>) -
         spans.push(Span::raw(" "));
     }
     match acc.snapshot().and_then(main_window).filter(|_| signed_in) {
-        Some(w) => spans.extend(window_cells(app, w, c.bar, now)),
+        Some(w) => spans.extend(window_cells(app, acc, w, c.bar, now)),
         None => {
             let (text, color) = no_data(app, acc);
             spans.push(Span::styled(

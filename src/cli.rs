@@ -16,6 +16,7 @@ use crate::sessions::{self, Live};
 use crate::store::{Account, HarnessSettings, Registry, Settings};
 use crate::sync::{self, State};
 use crate::text::{fit, fit_right, Paint};
+use crate::usage::pace::Starts;
 use crate::view::{self, Kind};
 use crate::{instructions, manage, model, paths, picker, refresh, shell, suggest, wrap};
 use std::fs;
@@ -445,6 +446,7 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
         println!("{NO_ACCOUNTS}");
         return Ok(());
     }
+    let starts = Starts::read(accounts.iter().copied(), c.now);
     for (i, acc) in accounts.iter().enumerate() {
         if i > 0 {
             println!();
@@ -490,7 +492,10 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
                 Some(_) => "has reset".to_string(),
                 None => String::new(),
             };
-            let warning = view::pace_warning(w, c.now).unwrap_or_default();
+            let warning = starts
+                .of(acc, w, c.now)
+                .and_then(|start| view::pace_warning(w, start, snap.fetched_at))
+                .unwrap_or_default();
             println!(
                 "  {} {} {}  {} {}",
                 fit(&view::limit_label(snap, w, label_w), label_w),

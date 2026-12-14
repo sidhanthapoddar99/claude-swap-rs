@@ -120,6 +120,7 @@ mod tests {
                 kind: ResetKind::Planned,
                 before: 40.0,
                 after: 0.0,
+                unread: Duration::hours(1),
             }],
             deadline: Some(at(42)),
             projection: Some(50.0),

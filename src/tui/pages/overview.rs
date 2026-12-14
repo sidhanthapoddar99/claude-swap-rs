@@ -339,7 +339,7 @@ fn account_row(
     }
     let signed_in = app.derived.logged_in.contains(&acc.key());
     match acc.snapshot().and_then(main_window).filter(|_| signed_in) {
-        Some(w) => spans.extend(window_cells(app, w, c.bar, now)),
+        Some(w) => spans.extend(window_cells(app, acc, w, c.bar, now)),
         None => {
             let (text, color) = no_data(app, acc);
             spans.push(Span::styled(
