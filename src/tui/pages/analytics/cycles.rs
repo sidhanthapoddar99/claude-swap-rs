@@ -34,6 +34,8 @@ const GAINED: usize = 6;
 const ENDED: usize = 8;
 const TOK: usize = 6;
 const USD: usize = 7;
+/// `97.4%`, and its heading.
+const CACHE: usize = 5;
 const PER: usize = 8;
 const MODEL_MIN: usize = 12;
 /// The dot before an account's name, and the widest the name is.
@@ -170,8 +172,8 @@ fn dates_short(c: &CycleRow, today: NaiveDate) -> String {
 }
 
 /// Column widths of the table. A narrow one gives up the peak, the dollars
-/// per point, the model and half the bar, then the times of day, then the
-/// bar, then the value and what it gained.
+/// per point, half the bar and the model, then the times of day, then the
+/// bar, then the cache share, the value and what it gained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cols {
     /// The account's name; zero leaves the column out.
@@ -184,6 +186,7 @@ pub struct Cols {
     /// The value goes before any of it is cut: half a number reads as
     /// another one.
     pub value: bool,
+    pub cache: bool,
     pub per: bool,
     /// The top model takes every spare cell; zero leaves it out.
     pub model: usize,
@@ -203,18 +206,20 @@ impl Cols {
             peak: true,
             gained: true,
             value: true,
+            cache: true,
             per: true,
             model: MODEL_MIN,
         };
         // Each gives up one thing more than the one before it.
         let mut c = full;
-        let give: [fn(&mut Cols); 9] = [
+        let give: [fn(&mut Cols); 10] = [
             |c| c.peak = false,
             |c| c.per = false,
             |c| c.bar = chart::BAR / 2,
             |c| c.model = 0,
             |c| c.times = false,
             |c| c.bar = 0,
+            |c| c.cache = false,
             |c| c.value = false,
             |c| c.gained = false,
             |_| (),
@@ -268,6 +273,7 @@ impl Cols {
 
     fn computer_w(&self) -> usize {
         TOK + if self.value { 1 + USD } else { 0 }
+            + if self.cache { GAP + CACHE } else { 0 }
             + if self.per { GAP + PER } else { 0 }
             + if self.model > 0 { GAP + self.model } else { 0 }
     }
@@ -308,6 +314,10 @@ fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
     if c.value {
         names.push(Span::raw(" "));
         names.push(head(t, &fit_right("VALUE", USD), USD));
+    }
+    if c.cache {
+        names.push(Span::raw(" ".repeat(GAP)));
+        names.push(head(t, &fit_right("CACHE", CACHE), CACHE));
     }
     if c.per {
         names.push(Span::raw(" ".repeat(GAP)));
@@ -469,15 +479,28 @@ fn gained(app: &App, row: &CycleRow) -> Span<'static> {
     Span::styled(fit_right(&text, GAINED), style)
 }
 
-/// This computer's tokens, value and dollars per point gained. A dash for
+/// How much of what was sent came from the cache.
+fn cache(app: &App, s: &Sum) -> Span<'static> {
+    let t = &app.theme;
+    match s.detail.cache_pct() {
+        Some(pct) => Span::styled(fit_right(&fmt::cache_pct(pct), CACHE), t.s_text()),
+        None => Span::styled(fit_right("–", CACHE), t.s_faint()),
+    }
+}
+
+/// This computer's tokens, value, cache share and dollars per point gained. A dash for
 /// unknown, `0` and `$0.00` for known to be nothing, `…` while loading.
 fn computer(app: &App, row: &CycleRow, c: &Cols) -> Vec<Span<'static>> {
     let t = &app.theme;
-    let cells = |tok: &str, usd: &str, per: &str| {
+    let cells = |tok: &str, usd: &str, cache: &str, per: &str| {
         let mut out = vec![Span::styled(fit_right(tok, TOK), t.s_faint())];
         if c.value {
             out.push(Span::raw(" "));
             out.push(Span::styled(fit_right(usd, USD), t.s_faint()));
+        }
+        if c.cache {
+            out.push(Span::raw(" ".repeat(GAP)));
+            out.push(Span::styled(fit_right(cache, CACHE), t.s_faint()));
         }
         if c.per {
             out.push(Span::raw(" ".repeat(GAP)));
@@ -492,6 +515,10 @@ fn computer(app: &App, row: &CycleRow, c: &Cols) -> Vec<Span<'static>> {
                 out.push(Span::raw(" "));
                 out.push(fmt::money(t, s, USD));
             }
+            if c.cache {
+                out.push(Span::raw(" ".repeat(GAP)));
+                out.push(cache(app, s));
+            }
             if c.per {
                 out.push(Span::raw(" ".repeat(GAP)));
                 let per = per_point(s, row.gained);
@@ -504,9 +531,9 @@ fn computer(app: &App, row: &CycleRow, c: &Cols) -> Vec<Span<'static>> {
             }
             out
         }
-        Some(_) => cells("0", "$0.00", "–"),
-        None if app.analytics.loading => cells("…", "…", "…"),
-        None => cells("–", "–", "–"),
+        Some(_) => cells("0", "$0.00", "–", "–"),
+        None if app.analytics.loading => cells("…", "…", "…", "…"),
+        None => cells("–", "–", "–", "–"),
     }
 }
 
@@ -756,6 +783,18 @@ mod tests {
             c.peak && c.per && c.bar == chart::BAR && c.model > 40,
             "{c:?}"
         );
+        // The cache share outlasts all but the value and what was gained: a
+        // screen of 120 columns, which leaves the table 91, has it with
+        // every length of name.
+        for longest in 0..=30 {
+            assert!(Cols::new(91, longest).cache, "{longest}");
+            for w in 53..220 {
+                let c = Cols::new(w, longest);
+                let more = c.peak || c.per || c.times || c.bar > 0 || c.model > 0;
+                assert!(c.cache || !more, "{w} {longest}: {c:?}");
+                assert!(c.value && c.gained || !c.cache, "{w} {longest}: {c:?}");
+            }
+        }
         // A narrow one with names still has the dates, the percent, the end
         // and the tokens.
         assert!(Cols::new(54, 6).name == 6);

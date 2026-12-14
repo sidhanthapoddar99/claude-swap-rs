@@ -369,7 +369,7 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | **Sync** | Per account: what is linked, what is private, what is shadowed, and when it was last synced. Enter syncs the selected account, `s` syncs all, and `R` repairs shadowed files: it moves them to `~/.cswap/parked/` and relinks. |
 | **Instructions** | The main instruction file in colour, with its size, when it changed and how much of Codex's budget is left; then each agent and its accounts, and whether each reads the main file. Enter on the file reads it all. Enter on an agent shares it, stops sharing, puts its link back or makes its copy the main file, each after you confirm; `R` puts a link back, and `s` links every agent at once, making the main file and missing folders. The **cswap section** row switches cswap's own short block in the main file on or off. Otherwise view only: edit the file in your own editor. |
 | **Sessions** | The agents running right now: which account each is on, since when, and in which folder. |
-| **Analytics** | Two blocks. On top, one table of accounts: the first row, **Overview**, is every account together, then each account with its agent, how much of its current limit is used, when it resets, where the pace since its latest reset of any kind lands at the next one (`~`, an estimate, shown once enough of that time has passed), and this computer's tokens and API list value since its latest reset. When the accounts' limits run over different periods, each row names its own (week, month). A stale or expired reading says so instead of a percentage. ↑↓ pick a row; the tabs under it show that pick. One time filter holds for every tab: `24hr` (one day, midnight to midnight), `7d`, `30d`, `3mo`, `all`, or `cycle`, the cycle of plan usage going on now. A cycle runs from one reset to the next, whatever the kind: when a week that resets on Friday is given back on Monday, Friday to Monday is one cycle and Monday to Friday the next. ←→, the wheel or a drag on a chart move its window back through time (on Activity, ←→ and the wheel), and `End` comes back to now. Under the filter, on every tab, is the **cycle table**: the account's cycles, newest first and five at a time, with when each began and ended, how full it got, what it gained, the reset that ended it (`planned`; `early`, before its time; `restored`, given back within the week; `partial`, given back in part, such as 80% to 40%; or `reset`, when a gap of over 30 minutes in the readings hides how much was given back), this computer's tokens, value per point gained, and top model. With Overview picked it has every account's cycles. A double click, or `c` and Enter, filters every tab to one cycle, and the `cycle` filter shows its dates; another filter, or Esc, leaves it. **Summary**: this computer's tokens and value over that time, their average a day or a week, the busiest day and the top model; for an account, also all its limits. **% usage**: one account's percent used over time as a filled area, coloured by level, with lines at 50% and 80% where the colour turns. Each reset is an upright under its mark: `P` planned, `E` early, `↺` given back in whole or in part, or a number where several fall together. A stretch with no readings is a bright dash with nothing under it, and dots run to a `◇` where the pace lands at the reset, so each reads without colour too. Point at it, or move a crosshair with `,` and `.`, to read the date, the time and the percent, and whether it was measured, is an estimate or is the projected pace. For Overview, a sparkline per account on one time axis, with the average at the end of a cycle and the resets of each kind. **Tokens**: stacked bars a day or a week, by model, account, agent or herdr space. **Spaces**: tokens and value by herdr space and project folder. **Activity**: a 12-month heatmap with the days of the filter marked, and streaks. On a small terminal the accounts and the cycle table fold into one line each, so the tab keeps the room. Percentages are the account's, from every computer on it; tokens and value are this computer's. A partly unpriced value shows its priced part as a floor, such as `$26,804+`, and a fully unpriced one `?`, never a guess. Keys: ↑↓ for the row, Tab for the tab, `r` for the filter, `c` for the cycle table, ←→ for earlier or later, `w` for day or week, `g` for the grouping, `R` to read the logs again. |
+| **Analytics** | Two blocks. On top, one table of accounts: the first row, **Overview**, is every account together, then each account with its agent, how much of its current limit is used, when it resets, where the pace since its latest reset of any kind lands at the next one (`~`, an estimate, shown once enough of that time has passed), and this computer's tokens and API list value since its latest reset. When the accounts' limits run over different periods, each row names its own (week, month). A stale or expired reading says so instead of a percentage. ↑↓ pick a row; the tabs under it show that pick. One time filter holds for every tab: `24hr` (one day, midnight to midnight), `7d`, `30d`, `3mo`, `all`, or `cycle`, the cycle of plan usage going on now. A cycle runs from one reset to the next, whatever the kind: when a week that resets on Friday is given back on Monday, Friday to Monday is one cycle and Monday to Friday the next. ←→, the wheel or a drag on a chart move its window back through time (on Activity, ←→ and the wheel), and `End` comes back to now. Under the filter, on every tab, is the **cycle table**: the account's cycles, newest first and five at a time, with when each began and ended, how full it got, what it gained, the reset that ended it (`planned`; `early`, before its time; `restored`, given back within the week; `partial`, given back in part, such as 80% to 40%; or `reset`, when a gap of over 30 minutes in the readings hides how much was given back), this computer's tokens and their value, the share of what it sent that came from the cache (`CACHE`), value per point gained, and top model. With Overview picked it has every account's cycles. A double click, or `c` and Enter, filters every tab to one cycle, and the `cycle` filter shows its dates; another filter, or Esc, leaves it. **Summary**: this computer's tokens and value over that time, their average a day or a week, the busiest day and the top model; for an account, also all its limits. **% usage**: one account's percent used over time as a filled area, coloured by level, with lines at 50% and 80% where the colour turns. Each reset is an upright under its mark: `P` planned, `E` early, `↺` given back in whole or in part, or a number where several fall together. A stretch with no readings is a bright dash with nothing under it, and dots run to a `◇` where the pace lands at the reset, so each reads without colour too. Point at it, or move a crosshair with `,` and `.`, to read the date, the time and the percent, and whether it was measured, is an estimate or is the projected pace. For Overview, a sparkline per account on one time axis, with the average at the end of a cycle and the resets of each kind. **Tokens**: stacked bars a day or a week, by model, account, agent, herdr space or kind of token, with a card that splits the whole range into cache read, cache write, new input and output, each with its value and its share. **Spaces**: tokens and value by herdr space and project folder. **Activity**: a 12-month heatmap with the days of the filter marked, and streaks. On a small terminal the accounts and the cycle table fold into one line each, so the tab keeps the room. Percentages are the account's, from every computer on it; tokens and value are this computer's. A partly unpriced value shows its priced part as a floor, such as `$26,804+`, and a fully unpriced one `?`, never a guess. Keys: ↑↓ for the row, Tab for the tab, `r` for the filter, `c` for the cycle table, ←→ for earlier or later, `w` for day or week, `g` for the grouping, `R` to read the logs again. |
 | **Health** | Anything that needs attention: signed-out accounts, two accounts on one login, shadowed files (press Enter on one to repair it), an agent whose instruction file is a copy instead of the link (Enter to choose), agents that do not read the shared instruction file or have no folder yet (Enter links them, all at once or one by one), a missing shell integration. The checks are grouped: cswap, the shells, the PATH shims, then each agent with its accounts, and a group's title says how many of its checks need a look. |
 | **Integrations** | cswap inside other programs. One so far: the [herdr](#herdr) layout, with what it adds, whether it is installed, and Enter to install or show it. The layout files ship with cswap. |
 | **Settings** | Use `t` and `T` to move between four tabs. General covers theme, refresh and updates. Harness lists account options by agent. Permissions holds folder trust, start mode and sandbox options. Shell shows which agents each shell wraps and lets you change them. |
@@ -400,7 +400,7 @@ cswap usage sample [--quiet] [--json]
 cswap usage service on
 cswap usage service off
 cswap usage service status
-cswap usage resets [account] [--json]
+cswap usage resets [account] [--json [--cache-pct]]
 ```
 
 `usage sample` checks which signed-in accounts are due and fetches those accounts in one round. The dashboard and manual refreshes also save a sample whenever a fetch succeeds. Each sample holds the vendor's account-wide usage percentage, reset deadlines and credits where reported. It keeps every reported window, including model or feature limits.
@@ -409,7 +409,7 @@ Settings → General → Usage sets the normal interval (15, 30 or 60 minutes, d
 
 `usage service on` starts a five-minute scheduler using a systemd user timer on Linux, a launchd agent on macOS, or a scheduled task on Windows. If the Linux user manager is unavailable, cswap prints a line for `crontab -e`. The Settings service row shows its state. Enter switches it on or off. `usage service status` also shows the last background sample.
 
-`usage resets` shows the time bounds for each detected reset, how it came (planned, early, restored, partial, or `reset` when a gap in the readings hides how much was given back) and how much quota was used beforehand. It also shows each cycle, from one reset to the next of any kind, as the Analytics page does: how it ended, its peak, last reading and sample count, and last the one going on now. In the JSON, `cycles` has closed cycles only, each with its `end` and, in `ended`, the `kind` of the reset that ended it: `scheduled` (planned), `early`, `restored`, `partial` or `reset`. `open_cycles` has the one going on now of each limit. A long gap makes a cycle incomplete. If a whole cycle passes between samples, its usage is unknown.
+`usage resets` shows the time bounds for each detected reset, how it came (planned, early, restored, partial, or `reset` when a gap in the readings hides how much was given back) and how much quota was used beforehand. It also shows each cycle, from one reset to the next of any kind, as the Analytics page does: how it ended, its peak, last reading and sample count, and last the one going on now. In the JSON, `cycles` has closed cycles only, each with its `end` and, in `ended`, the `kind` of the reset that ended it: `scheduled` (planned), `early`, `restored`, `partial` or `reset`. `open_cycles` has the one going on now of each limit. With `--cache-pct` each cycle also has `cache_pct`: how much of what this computer sent on the account in that time came from the cache, in percent, or `null` when its logs have nothing sent then. It reads the agents' logs, so it can take a few seconds. A long gap makes a cycle incomplete. If a whole cycle passes between samples, its usage is unknown.
 
 ### Which account to use next
 
@@ -561,7 +561,7 @@ ps                         which agents are running, on which account
 usage [account]            usage limits and when they reset   (--refresh)
 usage sample               fetch due quota samples            (--quiet, --json)
 usage service on|off|status  manage background usage sampling
-usage resets [account]     observed quota resets and cycles   (--json)
+usage resets [account]     observed quota resets and cycles   (--json, --cache-pct)
 resets                     spare resets and what resets when
 suggest [agent]            which account to use next, and why
 models [agent]             models each agent runs, read live  (--latest, --refresh, --json, --text)
@@ -632,13 +632,18 @@ cswap usage report
 cswap usage report --days 90 --by account
 cswap usage report --since 2026-12-01 --by space --json
 cswap usage scan
-cswap usage prices update
+cswap usage prices                 # each model's price, its source and its age
+cswap usage prices --refresh       # download the price lists now
 ```
 
 The report reads this computer's Claude Code, Codex, Antigravity and Grok
 Build logs. It shows token counts and the estimated value at API list prices.
 The estimate is separate from subscription limits and bills. The default
-range is 30 local calendar days, including today. Group by model, account, agent, space,
+range is 30 local calendar days, including today. It splits the total by kind of
+token: cache read, cache write, new input and output. An agent sends the whole
+conversation again with each request, and what the vendor still has is a cache
+read at about a tenth of the input price, so most tokens are cache reads. In the
+JSON each total has the split in `by_kind`. Group by model, account, agent, space,
 project or day. JSON includes the days with usage, 365 activity days, streaks
 and the busiest day. Today's streak can still continue from yesterday.
 
@@ -650,10 +655,39 @@ lists the models with unpriced usage and shows what it could price. The
 report shows a skipped-record count if it finds broken lines in the logs.
 
 The report updates its private ledger in `~/.cswap/usage/`. `cswap usage scan`
-rebuilds it from the available logs. The report starts a weekly price refresh
-in the background. `cswap usage prices update` fetches prices on demand. The
-request downloads LiteLLM's public catalog without sending session or account
-data. `CSWAP_NO_UPDATE_CHECK=1` disables automatic refresh. `CSWAP_OFFLINE=1`
+rebuilds it from the available logs.
+
+### Where the prices come from
+
+1. The list prices built into cswap, with LiteLLM's public list over them.
+2. [models.dev](https://models.dev), only for a model the first two do not have.
+   cswap reads the prices of Anthropic, OpenAI, Google and xAI there.
+
+`cswap usage prices` shows which one each model's price is from. The report and
+the Analytics tabs also name the models that have models.dev's price.
+
+- Both lists are downloaded again every 7 days, in the background, when you run
+  the report or open the dashboard. `cswap usage prices --refresh` does it now.
+- A model with no price starts a search of models.dev at once. While it is not
+  found, the next searches wait 3, 6, 12 and then 24 hours. Seven days after the
+  first one they stop. If the model appears later, the weekly download finds it.
+- A download that fails changes no price. One of models.dev does not count as a
+  search. It is tried again after 10 minutes, 30 minutes, 1 hour, then every 3
+  hours, and the report says so. LiteLLM's is tried again a week later.
+- A name is looked up as it is, then without an effort (`-low` to `-xhigh`), the
+  `[1m]` mark or Anthropic's date. models.dev is asked only when the first two
+  have none of these forms of the name. cswap never takes the price of another model:
+  with no match, the model has no price.
+- models.dev does not list two prices, so cswap works them out. A one-hour cache
+  write for a Claude model is twice the input price, as Anthropic publishes. Fast
+  mode on a long prompt costs the same multiple as on a short one, when all of
+  the model's fast prices share one.
+- All usage is valued at the current price, also the usage from before a price
+  changed. `~/.cswap/usage/prices-log.jsonl` has a line for each change, with
+  the time, the source, the old price and the new one.
+
+The downloads are public files. No model name, session or account data is sent.
+`CSWAP_NO_UPDATE_CHECK=1` disables the automatic downloads. `CSWAP_OFFLINE=1`
 disables network requests.
 
 ## What each agent reports
@@ -681,6 +715,7 @@ The plan is read again whenever usage is fetched and whenever the dashboard open
 - It writes **one `PATH` line into your login files** only when you turn PATH shims on, and takes it out again when you turn them off.
 - It calls **only the endpoints the vendor's own CLI calls** for account limits: `api.anthropic.com`, `chatgpt.com` and `cli-chat-proxy.grok.com`, each with that account's own login. For Antigravity it runs `agy` itself. Claude lists spare resets only to its CLI, so cswap identifies as the CLI for that one read. Turn that off per agent in Settings (`cli_identity`) and the reset details are skipped.
 - It contacts `api.github.com` once a day to look for a new release, unless you turn that off.
+- It downloads two public price lists, from `raw.githubusercontent.com` (LiteLLM) and `models.dev`, every 7 days, and models.dev sooner for a model with no price. `CSWAP_NO_UPDATE_CHECK=1` turns that off.
 - No telemetry.
 
 Logins are stored the way each agent stores them, in files only you can read (`0700` directories, `0600` files).
@@ -720,7 +755,7 @@ Each old profile becomes a Claude account. Its first alias becomes its name and 
 | `CSWAP_HOME` | where cswap keeps its data (default `~/.cswap`) |
 | `CSWAP_CLAUDE`, `CSWAP_CODEX`, `CSWAP_AGY`, `CSWAP_GROK` | the account a launch uses in this environment |
 | `CSWAP_CLAUDE_BIN`, … | the real binary, when it is not the first on `PATH` |
-| `CSWAP_NO_UPDATE_CHECK` | never look for a newer release |
+| `CSWAP_NO_UPDATE_CHECK` | never look for a newer release, or download prices on its own |
 | `CSWAP_INSTALL_CLAUDE`, … | the command `install-agent` runs in place of the vendor's installer |
 | `CSWAP_INTEGRATIONS` | a checkout’s `integrations/` folder to use for `cswap herdr install` |
 | `HERDR_APP_HOME` | herdr's folder, when it is not `~/.config/herdr-app` |

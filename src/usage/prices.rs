@@ -1,17 +1,23 @@
 //! API list prices. All rates here are USD per million tokens.
 
 mod bundled;
+mod log;
+pub mod models_dev;
+mod names;
+mod search;
+pub mod table;
 mod update;
 
+pub use search::{Next, State};
 pub use update::{maybe_update, update};
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::tokens::{Speed, Tokens, Turn};
+use super::tokens::{ByKind, Speed, Tokens, Turn};
 use crate::fsx;
 
 pub const PRICE_SCALE: f64 = 1_000_000_000_000.0;
@@ -20,15 +26,31 @@ pub(super) const SNAPSHOT: &str = "2026-12-08";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Rates {
+    #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cache_read: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     write_short: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     write_long: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<f64>,
 }
 
+/// A downloaded rate to a millionth of a dollar. Without this, 0.2 comes out
+/// of a per-token price as 0.19999999999999998 and looks like a change.
+fn rounded(rate: f64) -> Option<f64> {
+    (rate.is_finite() && rate >= 0.0).then(|| (rate * 1e6).round() / 1e6)
+}
+
 impl Rates {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
     fn overlay(self, other: Self) -> Self {
         Self {
             input: self.input.or(other.input),
@@ -40,62 +62,65 @@ impl Rates {
         }
     }
 
-    fn scaled(self, factor: f64) -> Self {
-        let scale = |rate: Option<f64>| rate.map(|r| r * factor);
+    fn map(self, change: impl Fn(f64) -> Option<f64>) -> Self {
         Self {
-            input: scale(self.input),
-            output: scale(self.output),
-            cache_read: scale(self.cache_read),
-            write_short: scale(self.write_short),
-            write_long: scale(self.write_long),
-            reasoning: scale(self.reasoning),
+            input: self.input.and_then(&change),
+            output: self.output.and_then(&change),
+            cache_read: self.cache_read.and_then(&change),
+            write_short: self.write_short.and_then(&change),
+            write_long: self.write_long.and_then(&change),
+            reasoning: self.reasoning.and_then(&change),
         }
     }
 
-    fn charge(self, tokens: Tokens) -> Option<u64> {
+    fn scaled(self, factor: f64) -> Self {
+        self.map(|rate| Some(rate * factor))
+    }
+
+    /// What each kind of token costs, in parts of a dollar (`PRICE_SCALE`).
+    fn charge(self, tokens: Tokens) -> Option<ByKind<u64>> {
         if tokens.cache_write_unspecified != 0 {
             return None;
         }
         let reasoning = self.reasoning.map_or(0, |_| tokens.reasoning);
-        let components = [
-            (tokens.input, self.input),
-            (tokens.output.checked_sub(reasoning)?, self.output),
-            (tokens.cache_read, self.cache_read),
-            (
-                tokens.cache_write_5m + tokens.cache_write_30m,
-                self.write_short,
-            ),
-            (
-                tokens.cache_write_1h + tokens.cache_write_12h,
-                self.write_long,
-            ),
-            (reasoning, self.reasoning),
-        ];
-        let mut bill = 0.0;
-        for (count, rate) in components {
-            if count != 0 {
-                bill += count as f64 * rate?;
-            }
-        }
-        let scaled = bill * (PRICE_SCALE / 1_000_000.0);
-        (scaled.is_finite() && scaled >= 0.0 && scaled < u64::MAX as f64)
-            .then(|| scaled.round() as u64)
+        let short = tokens.cache_write_5m + tokens.cache_write_30m;
+        let long = tokens.cache_write_1h + tokens.cache_write_12h;
+        let answer = tokens.output.checked_sub(reasoning)?;
+        Some(ByKind {
+            cache_read: cost(&[(tokens.cache_read, self.cache_read)])?,
+            cache_write: cost(&[(short, self.write_short), (long, self.write_long)])?,
+            input: cost(&[(tokens.input, self.input)])?,
+            output: cost(&[(answer, self.output), (reasoning, self.reasoning)])?,
+        })
     }
+}
+
+/// So many tokens, each at its rate. `None` when one that is used has none.
+fn cost(parts: &[(u64, Option<f64>)]) -> Option<u64> {
+    let mut bill = 0.0;
+    for &(count, rate) in parts.iter().filter(|(count, _)| *count != 0) {
+        bill += count as f64 * rate?;
+    }
+    let scaled = bill * (PRICE_SCALE / 1_000_000.0);
+    (scaled.is_finite() && scaled >= 0.0 && scaled < u64::MAX as f64).then(|| scaled.round() as u64)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Tier {
     rates: Rates,
+    #[serde(skip_serializing_if = "Rates::is_empty")]
     fast: Rates,
+    #[serde(skip_serializing_if = "Rates::is_empty")]
     ultrafast: Rates,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fast_multiplier: Option<f64>,
 }
 
 impl Tier {
     fn overlay(self, fallback: &Self) -> Self {
         let same_mode = |primary: Rates, bundled: Rates| {
-            if primary == Rates::default() {
+            if primary.is_empty() {
                 bundled
             } else {
                 primary
@@ -114,8 +139,8 @@ impl Tier {
     fn rates(&self, speed: Speed) -> Option<Rates> {
         match speed {
             Speed::Standard => Some(self.rates),
-            Speed::Ultrafast => (self.ultrafast != Rates::default()).then_some(self.ultrafast),
-            Speed::Fast if self.fast != Rates::default() => Some(self.fast),
+            Speed::Ultrafast => (!self.ultrafast.is_empty()).then_some(self.ultrafast),
+            Speed::Fast if !self.fast.is_empty() => Some(self.fast),
             Speed::Fast => self.fast_multiplier.map(|factor| self.rates.scaled(factor)),
             Speed::Unknown => None,
         }
@@ -124,9 +149,10 @@ impl Tier {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct Price {
+pub struct Price {
     base: Tier,
     // Key is the last prompt size that is still in the lower tier.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     long: BTreeMap<u64, Tier>,
 }
 
@@ -140,7 +166,7 @@ impl Price {
         self
     }
 
-    fn charge(&self, tokens: Tokens, speed: Speed, requests: Option<u64>) -> Option<u64> {
+    fn charge(&self, tokens: Tokens, speed: Speed, requests: Option<u64>) -> Option<ByKind<u64>> {
         let long = self
             .long
             .range(..tokens.prompt())
@@ -165,72 +191,157 @@ struct Download {
     models: BTreeMap<String, Price>,
 }
 
+impl Download {
+    /// The saved LiteLLM prices. Those saved by cswap 1.13.1 and older were
+    /// not rounded.
+    fn read(dir: &Path) -> Option<Self> {
+        let mut download = fsx::read_json::<Self>(&path(dir))
+            .ok()
+            .flatten()
+            .filter(|download| download.format == CATALOG_FORMAT)?;
+        for price in download.models.values_mut() {
+            for tier in std::iter::once(&mut price.base).chain(price.long.values_mut()) {
+                for rates in [&mut tier.rates, &mut tier.fast, &mut tier.ultrafast] {
+                    *rates = rates.map(rounded);
+                }
+            }
+        }
+        Some(download)
+    }
+
+    /// The same, unless the bundled prices are newer.
+    fn load(dir: &Path) -> Option<Self> {
+        Self::read(dir)
+            .filter(|download| download.fetched_at.date_naive().to_string().as_str() >= SNAPSHOT)
+    }
+}
+
+/// Where LiteLLM's prices are saved.
+pub(super) fn path(dir: &Path) -> PathBuf {
+    dir.join("prices.json")
+}
+
+/// Where a price comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Source {
+    #[serde(rename = "bundled")]
+    Bundled,
+    #[serde(rename = "litellm")]
+    LiteLlm,
+    #[serde(rename = "models.dev")]
+    ModelsDev,
+}
+
+/// A model's price, with the name it is listed under and by whom.
+pub(super) struct Found<'a> {
+    pub id: &'a str,
+    pub source: Source,
+    price: &'a Price,
+}
+
+/// What one turn costs, in parts of a dollar (`PRICE_SCALE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Charge {
+    /// The sum of `by_kind`.
+    pub amount: u64,
+    pub by_kind: ByKind<u64>,
+    pub source: Source,
+}
+
+/// Every price cswap knows. The bundled list with LiteLLM's over it comes
+/// first. models.dev fills in the models neither has.
 pub(super) struct Book {
-    models: BTreeMap<String, Price>,
+    list: BTreeMap<String, (Source, Price)>,
+    litellm: Option<DateTime<Utc>>,
+    models_dev: models_dev::Catalog,
 }
 
 impl Book {
     pub fn load(dir: &Path) -> Self {
-        let mut models = bundled::models();
-        if let Ok(Some(download)) = fsx::read_json::<Download>(&dir.join("prices.json")) {
-            if download.format == CATALOG_FORMAT
-                && download.fetched_at.date_naive().to_string().as_str() >= SNAPSHOT
-            {
-                for (name, price) in download.models {
-                    let price = match models.get(&name) {
-                        Some(old) => price.overlay(old),
-                        None => price,
-                    };
-                    models.insert(name, price);
-                }
-            }
+        let mut list: BTreeMap<_, _> = bundled::models()
+            .into_iter()
+            .map(|(name, price)| (name, (Source::Bundled, price)))
+            .collect();
+        let download = Download::load(dir);
+        let litellm = download.as_ref().map(|d| d.fetched_at);
+        for (name, price) in download.into_iter().flat_map(|d| d.models) {
+            let price = match list.get(&name) {
+                Some((_, old)) => price.overlay(old),
+                None => price,
+            };
+            list.insert(name, (Source::LiteLlm, price));
         }
-        Self { models }
+        Self {
+            list,
+            litellm,
+            models_dev: models_dev::Catalog::load(dir),
+        }
     }
 
-    pub fn charge(&self, turn: &Turn, calls: Option<&[Tokens]>) -> Option<u64> {
-        let price = self
-            .models
-            .get(&turn.model)
-            .or_else(|| self.models.get(alias(&turn.model)))?;
-        match calls {
-            Some(calls) => calls.iter().try_fold(0u64, |total, &tokens| {
-                total.checked_add(price.charge(tokens, turn.speed, Some(1))?)
+    /// The price of `model`, the one lookup for every caller. models.dev is
+    /// asked only when the list has no form of the name.
+    pub fn find<'a>(&'a self, model: &'a str) -> Option<Found<'a>> {
+        let listed = |id| {
+            let (source, price) = self.list.get(id)?;
+            Some(Found {
+                id,
+                source: *source,
+                price,
+            })
+        };
+        let on_models_dev = |id| {
+            Some(Found {
+                id,
+                source: Source::ModelsDev,
+                price: self.models_dev.price(id)?,
+            })
+        };
+        names::candidates(model)
+            .find_map(listed)
+            .or_else(|| names::candidates(model).find_map(on_models_dev))
+    }
+
+    /// The name of every model with a price.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.list
+            .keys()
+            .map(String::as_str)
+            .chain(self.models_dev.ids())
+    }
+
+    /// Those of `models` with no price. Turns that name no model are left
+    /// out: there is nothing to look for.
+    pub fn missing<'a>(&self, models: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+        models
+            .into_iter()
+            .filter(|m| !m.is_empty() && *m != names::NOT_RECORDED && self.find(m).is_none())
+            .cloned()
+            .collect()
+    }
+
+    pub fn charge(&self, turn: &Turn, calls: Option<&[Tokens]>) -> Option<Charge> {
+        let Found { source, price, .. } = self.find(&turn.model)?;
+        let by_kind = match calls {
+            Some(calls) => calls.iter().try_fold(ByKind::default(), |sum, &tokens| {
+                price.charge(tokens, turn.speed, Some(1))?.checked_add(sum)
             }),
             None => price.charge(turn.tokens, turn.speed, turn.requests),
-        }
-    }
-}
-
-/// These CLI names use the named API SKU. Effort does not change Gemini's
-/// unit rates. Grok's Build SKU keeps its own context threshold and price.
-fn alias(model: &str) -> &str {
-    if let Some((base, effort)) = model.rsplit_once('-') {
-        // Google documents each of these as a thinking setting on one SKU.
-        // https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
-        let supported = match base {
-            "gemini-4-neon" | "gemini-4-hydrogen" => {
-                matches!(effort, "low" | "medium" | "high" | "xhigh")
-            }
-            "gemini-3.8-flash" => matches!(effort, "low" | "medium" | "high"),
-            "gemini-3.6-flash" => matches!(effort, "minimal" | "low" | "medium" | "high"),
-            _ => false,
-        };
-        if supported {
-            return base;
-        }
-    }
-    match model {
-        "grok-4.7-latest" => "grok-4.7",
-        "grok-4.6-latest" => "grok-4.6",
-        "grok-4.5-latest" => "grok-4.5",
-        _ => model,
+        }?;
+        Some(Charge {
+            amount: by_kind.total()?,
+            by_kind,
+            source,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn amount(book: &Book, turn: &Turn) -> Option<u64> {
+        book.charge(turn, None).map(|charge| charge.amount)
+    }
 
     #[test]
     fn gemini_effort_uses_the_base_price_only_when_the_catalog_has_no_exact_price() {
@@ -253,10 +364,7 @@ mod tests {
             requests: Some(1),
             subagent: false,
         };
-        assert_eq!(
-            Book::load(dir.path()).charge(&turn, None),
-            Some(225_000_000)
-        );
+        assert_eq!(amount(&Book::load(dir.path()), &turn), Some(225_000_000));
         let exact = Price {
             base: Tier {
                 rates: Rates {
@@ -277,15 +385,12 @@ mod tests {
             models: BTreeMap::from([(turn.model.clone(), exact)]),
         };
         fsx::write_json(&dir.path().join("prices.json"), &catalog).unwrap();
-        assert_eq!(
-            Book::load(dir.path()).charge(&turn, None),
-            Some(400_000_000)
-        );
+        assert_eq!(amount(&Book::load(dir.path()), &turn), Some(400_000_000));
         let turn = Turn {
             model: "unknown".into(),
             ..turn
         };
-        assert_eq!(Book::load(dir.path()).charge(&turn, None), None);
+        assert_eq!(amount(&Book::load(dir.path()), &turn), None);
     }
 
     #[test]
@@ -300,28 +405,23 @@ mod tests {
             output: 50,
             ..Tokens::default()
         };
-        let short = haiku.charge(prompt, Speed::Standard, Some(1)).unwrap();
+        let total = |price: &Price, tokens, speed| price.charge(tokens, speed, Some(1))?.total();
+        let short = total(haiku, prompt, Speed::Standard).unwrap();
         let mut long_prompt = prompt;
         long_prompt.input += 1;
-        let long = haiku.charge(long_prompt, Speed::Standard, Some(1)).unwrap();
+        let long = total(haiku, long_prompt, Speed::Standard).unwrap();
         assert_eq!(short, 10_028_500_000);
         assert_eq!(long, 50_143_000_000);
         assert_eq!(haiku.charge(long_prompt, Speed::Standard, Some(2)), None);
         let opus = &prices["claude-opus-5-5"];
-        let standard = opus.charge(prompt, Speed::Standard, Some(1)).unwrap();
-        assert_eq!(
-            opus.charge(prompt, Speed::Fast, Some(1)),
-            Some(standard * 2)
-        );
+        let standard = total(opus, prompt, Speed::Standard).unwrap();
+        assert_eq!(total(opus, prompt, Speed::Fast), Some(standard * 2));
         let sol = &prices["gpt-6.2-sol"];
         let short = Tokens {
             input: 100,
             ..Tokens::default()
         };
-        assert_eq!(
-            sol.charge(short, Speed::Ultrafast, Some(1)),
-            Some(600_000_000)
-        );
+        assert_eq!(total(sol, short, Speed::Ultrafast), Some(600_000_000));
         assert_eq!(Speed::Ultrafast.reporting(), Speed::Fast);
     }
 
@@ -330,7 +430,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let book = Book::load(dir.path());
         let charge = |model: &str| {
-            book.charge(
+            amount(
+                &book,
                 &Turn {
                     agent: "agy".into(),
                     account: None,
@@ -349,32 +450,20 @@ mod tests {
                     requests: Some(1),
                     subagent: false,
                 },
-                None,
             )
         };
-        for (model, supported) in [
-            ("gemini-4-neon", &["low", "medium", "high", "xhigh"][..]),
-            ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"][..]),
-            ("gemini-3.8-flash", &["low", "medium", "high"][..]),
-            (
-                "gemini-3.6-flash",
-                &["minimal", "low", "medium", "high"][..],
-            ),
+        for model in [
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
         ] {
             let base = charge(model);
             assert!(base.is_some(), "{model}");
-            for effort in ["minimal", "low", "medium", "high", "xhigh", "turbo"] {
-                let name = format!("{model}-{effort}");
-                assert_eq!(
-                    charge(&name),
-                    if supported.contains(&effort) {
-                        base
-                    } else {
-                        None
-                    },
-                    "{name}"
-                );
+            for effort in ["minimal", "low", "medium", "high", "xhigh"] {
+                assert_eq!(charge(&format!("{model}-{effort}")), base, "{model}");
             }
+            assert_eq!(charge(&format!("{model}-turbo")), None, "{model}");
         }
         assert_eq!(charge("unlisted-gemini-model-low"), None);
     }
@@ -409,10 +498,93 @@ mod tests {
             },
             requests: Some(1),
         };
-        assert_eq!(book.charge(&turn, None), None);
+        assert_eq!(amount(&book, &turn), None);
         turn.model = "gpt-6.2-sol".into();
-        assert_eq!(book.charge(&turn, None), Some(200_000_000));
+        assert_eq!(amount(&book, &turn), Some(200_000_000));
         turn.tokens.cache_write_unspecified = 100;
-        assert_eq!(book.charge(&turn, None), None);
+        assert_eq!(amount(&book, &turn), None);
+    }
+
+    #[test]
+    fn a_dated_name_on_models_dev_does_not_go_before_the_listed_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut json = models_dev::tests::fixture();
+        let models = &mut json["anthropic"]["models"];
+        let dated = models["claude-opus-4-5-20251101"].clone();
+        models["claude-opus-5-5-20260922"] = dated.clone();
+        models["claude-opus-5-5-high"] = dated;
+        let find = |model: &str| {
+            let book = Book::load(dir.path());
+            let found = book.find(model).unwrap();
+            (found.id.to_owned(), found.source)
+        };
+        let names = ["claude-opus-5-5-20260922", "claude-opus-5-5-high"];
+        let before = names.map(find);
+        models_dev::tests::catalog(&json).save(dir.path()).unwrap();
+        assert_eq!(names.map(find), before);
+        assert_eq!(before[0], ("claude-opus-5-5".into(), Source::Bundled));
+        // Neither list has any form of this one.
+        assert_eq!(
+            find("claude-opus-4-5-20251101-high"),
+            ("claude-opus-4-5-20251101".into(), Source::ModelsDev)
+        );
+    }
+
+    #[test]
+    fn models_dev_prices_only_what_the_lists_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut json = models_dev::tests::fixture();
+        // Were models.dev read first, these would show it.
+        for (provider, id) in [
+            ("anthropic", "claude-opus-5-5"),
+            ("google", "gemini-4-neon"),
+        ] {
+            json[provider]["models"][id]["cost"]["input"] = 99.into();
+        }
+        models_dev::tests::catalog(&json).save(dir.path()).unwrap();
+        let litellm = Download {
+            format: CATALOG_FORMAT,
+            fetched_at: Utc::now(),
+            models: BTreeMap::from([("gpt-6.1-sol".to_owned(), Price::default())]),
+        };
+        fsx::write_json(&path(dir.path()), &litellm).unwrap();
+        let book = Book::load(dir.path());
+        for (model, id, source, input) in [
+            (
+                "claude-opus-5-5-high",
+                "claude-opus-5-5",
+                Source::Bundled,
+                4.0,
+            ),
+            ("gemini-4-neon-high", "gemini-4-neon", Source::Bundled, 3.0),
+            ("gpt-6.1-sol", "gpt-6.1-sol", Source::LiteLlm, 2.0),
+            ("gpt-6.3-astra", "gpt-6.3-astra", Source::ModelsDev, 8.0),
+            (
+                "gemini-4-carbon-low",
+                "gemini-4-carbon",
+                Source::ModelsDev,
+                4.0,
+            ),
+            (
+                "claude-opus-4-5-20251101",
+                "claude-opus-4-5-20251101",
+                Source::ModelsDev,
+                5.0,
+            ),
+        ] {
+            let found = book.find(model).unwrap_or_else(|| panic!("{model}"));
+            assert_eq!((found.id, found.source), (id, source), "{model}");
+            assert_eq!(found.price.base.rates.input, Some(input), "{model}");
+        }
+        let names = [
+            "gpt-6.3-astra",
+            "gemini-4-hydrogen-tiered-high",
+            "unknown",
+            "",
+        ];
+        assert_eq!(
+            book.missing(&names.map(str::to_owned)),
+            ["gemini-4-hydrogen-tiered-high"]
+        );
     }
 }

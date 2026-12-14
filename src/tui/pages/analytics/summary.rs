@@ -81,9 +81,12 @@ fn money(app: &App, s: &Sum) -> Span<'static> {
     fmt::value_span(t, s, Style::default().fg(t.accent()), 12)
 }
 
-/// The headline as tiles: the value, its average, the busiest day and the
-/// top model.
-fn tiles(app: &App, n: &Numbers, span: &filter::Span) -> Vec<[Line<'static>; 3]> {
+/// The narrowest a tile may get before the one of the cache is left out.
+const TILE_MIN: u16 = 16;
+
+/// The headline as tiles for `w` cells: the value, its average, the busiest
+/// day, the top model and, where there is room, the share from the cache.
+fn tiles(app: &App, n: &Numbers, span: &filter::Span, w: u16) -> Vec<[Line<'static>; 3]> {
     let t = &app.theme;
     let note = |text: String| Span::styled(text, t.s_dim());
     let toks = |s: &Sum| note(format!("{} tokens", fmt::tokens(s.tokens)));
@@ -126,11 +129,20 @@ fn tiles(app: &App, n: &Numbers, span: &filter::Span) -> Vec<[Line<'static>; 3]>
             note(format!("{share:.0}% of tokens")),
         ));
     }
+    let room = (w + 2) / (items.len() as u16 + 1) >= TILE_MIN + 2;
+    if let Some(pct) = n.total.detail.cache_pct().filter(|_| room) {
+        items.push(fmt::tile(
+            t,
+            Span::styled(fmt::cache_pct(pct), t.s_text()),
+            "from cache",
+            note("of tokens sent".to_string()),
+        ));
+    }
     items
 }
 
 /// The same numbers on one line, for a short screen.
-fn compact(app: &App, n: &Numbers, span: &filter::Span) -> Line<'static> {
+fn compact(app: &App, n: &Numbers, span: &filter::Span, w: usize) -> Line<'static> {
     let t = &app.theme;
     let bold = |s: Span<'static>| {
         let style = s.style.add_modifier(Modifier::BOLD);
@@ -152,6 +164,16 @@ fn compact(app: &App, n: &Numbers, span: &filter::Span) -> Line<'static> {
     if let Some((model, _)) = &n.top {
         spans.push(Span::styled("   top ", t.s_dim()));
         spans.push(Span::styled(model.clone(), t.s_text()));
+    }
+    if let Some(pct) = n.total.detail.cache_pct() {
+        let part = [
+            Span::styled(format!("   {}", fmt::cache_pct(pct)), t.s_text()),
+            Span::styled(" from cache", t.s_dim()),
+        ];
+        let used = widgets::line_width(&Line::from(spans.clone()));
+        if used + widgets::line_width(&Line::from(part.to_vec())) <= w {
+            spans.extend(part);
+        }
     }
     Line::from(spans)
 }
@@ -178,19 +200,19 @@ fn headline(f: &mut Frame, area: Rect, app: &App, n: &Headline, span: &filter::S
     };
     let w = area.width as usize;
     let rows = if short {
-        let line = Line::from(widgets::clip(compact(app, n, span).spans, w));
+        let line = Line::from(widgets::clip(compact(app, n, span, w).spans, w));
         f.render_widget(
             Paragraph::new(line),
             Rect::new(area.x, area.y, area.width, 1),
         );
         1
     } else {
-        let items = tiles(app, n, span);
+        let items = tiles(app, n, span, area.width);
         let min_w = (area.width / items.len() as u16).saturating_sub(2).max(14);
         // Four rows a row of tiles, less the gap under the last.
         (super::tiles(f, area, &items, min_w) * 4).saturating_sub(1)
     };
-    if let Some(line) = fmt::unpriced_line(t, &n.total, w) {
+    if let Some(line) = fmt::price_note(t, &n.total, w) {
         if rows < area.height {
             f.render_widget(
                 Paragraph::new(line),
@@ -208,11 +230,11 @@ fn headline_h(app: &App, n: &Headline, span: &filter::Span, w: u16, short: bool)
     let rows = if short {
         1
     } else {
-        let count = tiles(app, n, span).len();
+        let count = tiles(app, n, span, w).len();
         let min_w = (w / count as u16).saturating_sub(2).max(14);
         super::tiles_h(count, w, min_w)
     };
-    rows + u16::from(!n.total.unpriced.is_empty())
+    rows + u16::from(n.total.has_price_note())
 }
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App, scope: &Scope, span: &filter::Span) {

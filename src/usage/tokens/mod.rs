@@ -5,10 +5,12 @@ mod agy;
 mod claude;
 mod codex;
 mod grok;
+mod kinds;
 mod sources;
 
 pub(super) use agy::Workspace;
 pub(super) use grok::{GrokCall, GrokLog};
+pub use kinds::{ByKind, TokenKind};
 pub(super) use sources::{discover, Kind, Source};
 
 use std::ops::AddAssign;
@@ -61,14 +63,16 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    pub fn prompt(self) -> u64 {
-        self.input
-            + self.cache_read
-            + self.cache_write_5m
+    pub fn cache_write(self) -> u64 {
+        self.cache_write_5m
             + self.cache_write_1h
             + self.cache_write_30m
             + self.cache_write_12h
             + self.cache_write_unspecified
+    }
+
+    pub fn prompt(self) -> u64 {
+        self.input + self.cache_read + self.cache_write()
     }
 
     pub fn total(self) -> u64 {

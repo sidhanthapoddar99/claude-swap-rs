@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 
 use crate::model::{Snapshot, Window};
 use crate::store::{Account, Registry, Settings};
-use crate::usage::ledger::{CycleTotals, Entry, Totals};
+use crate::usage::ledger::{CycleTotals, Entry, KindTotals, Totals};
 use crate::usage::resets;
 use crate::usage::samples::{Sample, WindowId};
 use crate::usage::{cycles, cycles::Cycle};
@@ -18,7 +18,7 @@ use crate::usage::{cycles, cycles::Cycle};
 use super::rows;
 
 pub use crate::usage::resets::{Event, Point, ResetKind};
-use crate::usage::tokens::Tokens;
+use crate::usage::tokens::{ByKind, TokenKind, Tokens};
 
 /// Everything one load read.
 #[derive(Debug, Clone)]
@@ -272,7 +272,10 @@ pub fn load(now: DateTime<Utc>) -> Data {
         })
         .collect();
     // Prices go stale; the same quiet check `cswap usage report` makes.
-    crate::usage::prices::maybe_update(&dir);
+    // A model with no price starts a search of its own.
+    let entries = usage.iter().flat_map(|u| &u.entries);
+    let unpriced: BTreeSet<&String> = entries.flat_map(|e| &e.totals.unpriced_models).collect();
+    crate::usage::prices::maybe_update(&dir, unpriced);
     Data {
         loaded_at: now,
         today,
@@ -348,8 +351,11 @@ fn historical_window(samples: &[Sample]) -> Option<WindowId> {
 pub struct Sum {
     pub tokens: u64,
     pub detail: Tokens,
+    pub by_kind: ByKind<KindTotals>,
     pub priced: f64,
     pub unpriced: BTreeSet<String>,
+    /// The models valued at models.dev's price.
+    pub models_dev: BTreeSet<String>,
 }
 
 impl Sum {
@@ -366,6 +372,7 @@ impl Sum {
     fn add_totals(&mut self, totals: &Totals) {
         self.tokens = self.tokens.saturating_add(totals.total_tokens);
         self.detail += totals.tokens;
+        self.add_kinds(&totals.by_kind);
         self.priced += totals.priced_dollars;
         self.unpriced
             .extend(totals.unpriced_models.iter().map(|model| {
@@ -375,13 +382,48 @@ impl Sum {
                     model.clone()
                 }
             }));
+        self.models_dev
+            .extend(totals.models_dev_models.iter().cloned());
+    }
+
+    fn add_kinds(&mut self, more: &ByKind<KindTotals>) {
+        let so_far = self.by_kind;
+        self.by_kind = ByKind::of(|kind| {
+            let mut sum = so_far.get(kind);
+            sum += more.get(kind);
+            sum
+        });
+    }
+
+    /// One kind of token alone. It has no whole value when a model without a
+    /// price used some of it.
+    pub fn kind(&self, kind: TokenKind) -> Sum {
+        let part = self.by_kind.get(kind);
+        let models =
+            |of: &BTreeSet<String>, has: bool| if has { of.clone() } else { BTreeSet::new() };
+        Sum {
+            tokens: part.tokens,
+            detail: self.detail.only(kind),
+            by_kind: ByKind::of(|k| {
+                if k == kind {
+                    part
+                } else {
+                    KindTotals::default()
+                }
+            }),
+            priced: part.priced_dollars,
+            unpriced: models(&self.unpriced, part.dollars.is_none()),
+            models_dev: models(&self.models_dev, part.tokens > 0),
+        }
     }
 
     pub fn merge(&mut self, other: &Sum) {
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.detail += other.detail;
+        self.add_kinds(&other.by_kind);
         self.priced += other.priced;
         self.unpriced.extend(other.unpriced.iter().cloned());
+        self.models_dev.extend(other.models_dev.iter().cloned());
     }
 
     /// `k` times the sum, for an average. The split by kind of token is
@@ -390,14 +432,21 @@ impl Sum {
         Sum {
             tokens: (self.tokens as f64 * k).round() as u64,
             detail: Tokens::default(),
+            by_kind: ByKind::default(),
             priced: self.priced * k,
             unpriced: self.unpriced.clone(),
+            models_dev: self.models_dev.clone(),
         }
     }
 
     /// The whole value, or `None` when part of it has no price.
     pub fn dollars(&self) -> Option<f64> {
         self.unpriced.is_empty().then_some(self.priced)
+    }
+
+    /// Is there more to say of the value than the list prices?
+    pub fn has_price_note(&self) -> bool {
+        !self.unpriced.is_empty() || !self.models_dev.is_empty()
     }
 
     /// For sorting by value: the priced part, then tokens.
@@ -440,14 +489,17 @@ pub enum GroupBy {
     Account,
     Agent,
     Space,
+    /// The kind of token. A request has tokens of several.
+    Kind,
 }
 
 impl GroupBy {
-    pub const ALL: [GroupBy; 4] = [
+    pub const ALL: [GroupBy; 5] = [
         GroupBy::Model,
         GroupBy::Account,
         GroupBy::Agent,
         GroupBy::Space,
+        GroupBy::Kind,
     ];
 
     pub fn word(self) -> &'static str {
@@ -456,15 +508,19 @@ impl GroupBy {
             GroupBy::Account => "account",
             GroupBy::Agent => "agent",
             GroupBy::Space => "space",
+            GroupBy::Kind => "kind",
         }
     }
 
-    pub fn key(self, e: &Entry) -> &str {
+    /// What an entry is grouped by. `None` for the kind of token: an entry
+    /// is in every group of it.
+    fn key(self) -> Option<fn(&Entry) -> &str> {
         match self {
-            GroupBy::Model => &e.model,
-            GroupBy::Account => &e.account,
-            GroupBy::Agent => &e.agent,
-            GroupBy::Space => &e.space,
+            GroupBy::Model => Some(|e| &e.model),
+            GroupBy::Account => Some(|e| &e.account),
+            GroupBy::Agent => Some(|e| &e.agent),
+            GroupBy::Space => Some(|e| &e.space),
+            GroupBy::Kind => None,
         }
     }
 }
@@ -473,14 +529,27 @@ impl GroupBy {
 pub type Group = (String, Sum);
 
 /// Every group in the entries `keep` accepts, the largest by tokens first.
+/// The kinds of token keep their own order.
 pub fn groups(entries: &[Entry], by: GroupBy, keep: impl Fn(&Entry) -> bool) -> Vec<Group> {
+    let Some(key) = by.key() else {
+        return kinds(&sum(entries, keep));
+    };
     let mut map: BTreeMap<&str, Sum> = BTreeMap::new();
     for e in entries.iter().filter(|e| keep(e)) {
-        map.entry(by.key(e)).or_default().add(e);
+        map.entry(key(e)).or_default().add(e);
     }
     let mut out: Vec<Group> = map.into_iter().map(|(k, s)| (k.to_string(), s)).collect();
     out.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then(a.0.cmp(&b.0)));
     out
+}
+
+/// The kinds of token a sum has any of, by their names.
+fn kinds(sum: &Sum) -> Vec<Group> {
+    TokenKind::ALL
+        .into_iter()
+        .map(|kind| (kind.name().to_string(), sum.kind(kind)))
+        .filter(|(_, s)| s.tokens > 0)
+        .collect()
 }
 
 /// The same, the most valuable first: the Spaces tab's order.
@@ -598,20 +667,14 @@ mod tests {
             model: model.into(),
             project: "/home/me/app".into(),
             space: "Dev".into(),
-            totals: Totals {
-                tokens: Tokens {
+            totals: Totals::made_up(
+                model,
+                Tokens {
                     input: tokens,
                     ..Tokens::default()
                 },
-                total_tokens: tokens,
                 dollars,
-                priced_dollars: dollars.unwrap_or(0.0),
-                unpriced_models: if dollars.is_none() {
-                    vec![model.to_string()]
-                } else {
-                    Vec::new()
-                },
-            },
+            ),
         }
     }
 
@@ -649,6 +712,50 @@ mod tests {
         assert_eq!(total.tokens, 150);
         assert_eq!(total.dollars(), None);
         assert_eq!(total.priced, 1.5);
+    }
+
+    #[test]
+    fn by_kind_every_group_has_its_part_and_together_they_are_the_sum() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let mut opus = entry(d, "opus", 0, Some(0.0));
+        let tokens = Tokens {
+            input: 20,
+            output: 40,
+            cache_read: 900,
+            cache_write_5m: 30,
+            cache_write_1h: 10,
+            reasoning: 5,
+            ..Tokens::default()
+        };
+        opus.totals = Totals::made_up("opus", tokens, Some(3.45));
+        let entries = [opus, entry(d, "mystery", 50, None)];
+        let g = groups(&entries, GroupBy::Kind, |_| true);
+        let brief: Vec<_> = g.iter().map(|(k, s)| (k.as_str(), s.tokens)).collect();
+        assert_eq!(
+            brief,
+            [
+                ("cache read", 900),
+                ("cache write", 40),
+                ("new input", 70),
+                ("output", 40)
+            ]
+        );
+        // Only new input has tokens of the model with no price.
+        let whole: Vec<_> = g.iter().map(|(_, s)| s.dollars().is_some()).collect();
+        assert_eq!(whole, [true, true, false, true]);
+        assert_eq!(g[2].1.unpriced, BTreeSet::from(["mystery".to_owned()]));
+        let mut together = Sum::default();
+        g.iter().for_each(|(_, s)| together.merge(s));
+        let all = sum(&entries, |_| true);
+        assert_eq!(together.detail, all.detail);
+        assert_eq!(
+            (together.tokens, &together.unpriced),
+            (all.tokens, &all.unpriced)
+        );
+        assert!((together.priced - all.priced).abs() < 1e-9);
+        // A kind nothing used is no group.
+        let none = groups(&entries, GroupBy::Kind, |e| e.model == "mystery");
+        assert_eq!(none.len(), 1);
     }
 
     #[test]

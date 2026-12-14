@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -96,6 +96,10 @@ pub struct Report {
     pub streaks: Streaks,
     pub busiest_day: Option<Activity>,
     pub skipped_records: u64,
+    /// The models with no price on any day the ledger has, so one download
+    /// looks for them all, whatever the range.
+    #[serde(skip)]
+    pub ever_unpriced: BTreeSet<String>,
 }
 
 /// The current and the longest run of days with any usage. Today, still
@@ -135,12 +139,14 @@ pub fn report(
     let activity_start = today
         .checked_sub_days(Days::new(364))
         .context("activity window is out of range")?;
-    let (daily, scan) = refresh(dir, registry, false, None)?;
+    let (daily, scan) = refresh(dir, registry, false, &mut [])?;
     let mut totals = Amount::default();
     let mut groups = BTreeMap::<String, Amount>::new();
     let mut days = BTreeMap::<NaiveDate, Amount>::new();
     let mut recent = BTreeMap::<NaiveDate, u64>::new();
+    let mut ever_unpriced = BTreeSet::new();
     for row in daily {
+        ever_unpriced.extend(row.amount.unpriced.iter().cloned());
         let day = local_date(row.key.day);
         if day > today {
             continue;
@@ -199,5 +205,39 @@ pub fn report(
         streaks,
         busiest_day,
         skipped_records: scan.skipped_records,
+        ever_unpriced,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::Harness;
+    use crate::testutil::Sandbox;
+
+    #[test]
+    fn a_short_report_still_names_every_model_with_no_price() {
+        let sb = Sandbox::new();
+        let now = Utc::now();
+        let logs = sb.native(Harness::Claude).join("projects/p");
+        std::fs::create_dir_all(&logs).unwrap();
+        let line = |id: &str, model: &str, days: i64| {
+            let event = serde_json::json!({
+                "type": "assistant", "sessionId": "s", "requestId": id, "cwd": "/work",
+                "timestamp": now - chrono::TimeDelta::days(days),
+                "message": {"id": id, "model": model, "usage": {"input_tokens": 5, "output_tokens": 1}}
+            });
+            format!("{event}\n")
+        };
+        let text = line("a", "mystery-old", 20) + &line("b", "mystery-new", 0);
+        std::fs::write(logs.join("s.jsonl"), text).unwrap();
+        let registry = Registry::load().unwrap();
+        let dir = crate::paths::usage_dir();
+        let report = report(&dir, &registry, now, Range::Days(1), Group::Model).unwrap();
+        assert_eq!(report.totals.unpriced_models, ["mystery-new"]);
+        assert!(report
+            .ever_unpriced
+            .iter()
+            .eq(["mystery-new", "mystery-old"]));
+    }
 }

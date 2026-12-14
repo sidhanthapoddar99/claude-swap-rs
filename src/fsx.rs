@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 
 use crate::platform;
@@ -169,16 +169,33 @@ pub fn link_atomic(target: &Path, link: &Path) -> Result<()> {
 /// Hold an exclusive advisory lock on `<dir>/.lock` while `f` runs, so two
 /// cswap processes never interleave a read-modify-write of the same file.
 pub fn with_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let lock = lock_file(dir)?;
+    lock.lock()?;
+    let out = f();
+    let _ = lock.unlock();
+    out
+}
+
+/// The same, but `None` at once, without `f`, when the lock is already held.
+pub fn try_with_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    let lock = lock_file(dir)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let out = f();
+    let _ = lock.unlock();
+    out.map(Some)
+}
+
+fn lock_file(dir: &Path) -> Result<File> {
     if !dir.exists() {
         private_dir(dir)?;
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(false);
-    let lock: File = platform::private_open(&mut opts).open(dir.join(".lock"))?;
-    lock.lock()?;
-    let out = f();
-    let _ = lock.unlock();
-    out
+    Ok(platform::private_open(&mut opts).open(dir.join(".lock"))?)
 }
 
 /// Find `name` on `PATH`, skipping `skip` (cswap itself, when it is installed
@@ -254,6 +271,21 @@ mod tests {
         link_atomic(&a, &l).unwrap();
         link_atomic(&b, &l).unwrap();
         assert_eq!(fs::read_link(&l).unwrap(), b);
+    }
+
+    #[test]
+    fn a_held_lock_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let try_it = || try_with_lock(dir.path(), || Ok(1)).unwrap();
+        assert_eq!(try_it(), Some(1));
+        with_lock(dir.path(), || {
+            assert_eq!(try_it(), None);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(try_it(), Some(1));
+        assert!(try_with_lock(dir.path(), || anyhow::bail!("no") as Result<()>).is_err());
+        assert_eq!(try_it(), Some(1));
     }
 
     #[test]

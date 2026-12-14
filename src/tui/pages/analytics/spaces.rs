@@ -224,7 +224,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, scope: &Scope, span: &filter::
             .unwrap_or(shortest);
         notes.push(Line::from(Span::styled(text, t.s_dim())));
     }
-    if let Some(line) = fmt::unpriced_line(t, &total, (body.width as usize).saturating_sub(1)) {
+    if let Some(line) = fmt::price_note(t, &total, (body.width as usize).saturating_sub(1)) {
         let mut spans = vec![Span::raw(" ")];
         spans.extend(line.spans);
         notes.push(Line::from(spans));

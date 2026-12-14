@@ -3,6 +3,57 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.13.2
+
+### Where the tokens go: the split by kind, and the cache share
+
+- The Tokens tab has a card that splits the tokens of the filter by kind: cache
+  read, cache write, new input and output. Each has its tokens, its value at its
+  own price and its share of all the tokens, with the reasoning in the output
+  under it. A screen with no room for the card keeps the line of counts, or has
+  neither.
+- `g` on the Tokens tab has a new grouping, `kind`: the bars split by kind of
+  token, in the colours the card then has.
+- The cycle table has a new column, CACHE: how much of what this computer sent
+  in the cycle came from the cache. On a narrow screen it stays longer than
+  PEAK, $ PER 1%, TOP MODEL and the bar. The Summary tab has the same share of
+  the filter's tokens.
+- `cswap usage report` shows the split. In the JSON it is `by_kind` in each
+  total, and the kinds add up to the total.
+- `cswap usage resets --json --cache-pct` adds the same share to each cycle, as
+  `cache_pct`. Only with that flag does the command read the agents' logs, so
+  without it it is as quick as before.
+- A cell of a bar now has the colour of the part that fills most of it, so a
+  thin part no longer hides a thicker one beside it.
+
+### Prices for new models, from models.dev
+
+- A model that neither the prices in cswap nor LiteLLM's list has is now looked
+  up on [models.dev](https://models.dev), among the models of Anthropic, OpenAI,
+  Google and xAI. Before, its usage had no value until one of the two lists got
+  it.
+- The search starts in the background as soon as the report or the dashboard
+  meets such a model. While models.dev does not have it, the next searches wait
+  3, 6, 12 and then 24 hours. Seven days after the first one they stop, and the
+  download made every 7 days can still find it.
+- `cswap usage prices` is new. It shows the price of each model used on this
+  computer, where the price is from and how old it is, and for a model with no
+  price when the next search is. `--refresh` downloads both lists now, `--all`
+  shows every model with a price, `--json` is for programs.
+- `cswap usage report` and the Analytics tabs name the models that have
+  models.dev's price. In the JSON they are in `models_dev_models`, in each total.
+- Every price change that a download brings is a line in
+  `~/.cswap/usage/prices-log.jsonl`, with the old and the new price. As before,
+  all usage is valued at the current price, also the usage from before a change.
+- When models.dev cannot be read, the known prices stay. The report says so,
+  and when it is tried again: after 10 minutes, 30 minutes,
+  1 hour, then every 3 hours.
+
+### Fixed
+
+- The Claude models in Antigravity, such as `claude-opus-5-5-high`, now get the
+  price of the model without the effort in the name. They had none.
+
 ## 1.13.1
 
 ### Analytics: a cycle runs from one reset to the next, of any kind

@@ -121,7 +121,7 @@ fn keys() -> Vec<Section> {
                 ),
                 (
                     "g",
-                    "Tokens: split by model, account, agent or space (model or space for one account)",
+                    "Tokens: split by model, account, agent, space or kind of token (model, space or kind for one account)",
                 ),
                 (
                     "PgUp / PgDn",
@@ -156,10 +156,21 @@ fn keys() -> Vec<Section> {
                     "where the use lands at the reset if it goes on as it has in this cycle, so since the latest reset of any kind",
                 ),
                 (
+                    "CACHE",
+                    "how much of what this computer sent came from the cache: cache read ÷ (new input + cache read + cache write). A dash when nothing was sent",
+                ),
+                (
                     "$ PER 1%",
                     "this computer's value for each point gained",
                 ),
             ],
+        ),
+        section(
+            "Tokens · Analytics page",
+            &[(
+                "KIND",
+                "an agent sends the whole conversation again with each request. What the vendor still has is a cache read, billed at about a tenth of new input, so most tokens are cache reads and they cost little each. Cache write is what it stores for the next request, new input is what was sent without the cache, and output is what the model wrote, its reasoning included",
+            )],
         ),
         section(
             "Keys · Sync page",

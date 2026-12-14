@@ -1682,6 +1682,23 @@ fn usage_resets_has_the_cycles_of_the_analytics_page() {
     assert_eq!(each("open_cycles", "used_at_end"), [55.0]);
     let open = found[0]["open_cycles"][0].as_object().unwrap();
     assert!(!open.contains_key("end") && !open.contains_key("ended"));
+    // The share from the cache is only there when asked for: without it the
+    // command reads no log, so it makes no ledger.
+    let ledger = env.cswap_home().join("usage/ledger.json");
+    assert!(!open.contains_key("cache_pct") && !ledger.exists());
+    let asked = env.ok(&["usage", "resets", "agy-1", "--json", "--cache-pct"]);
+    let mut asked: Value = serde_json::from_str(&asked).unwrap();
+    assert!(ledger.exists());
+    // No log here says what was sent, so no share of it is known. The rest
+    // is the same.
+    for list in ["cycles", "open_cycles"] {
+        for cycle in asked[0][list].as_array_mut().unwrap() {
+            let share = cycle.as_object_mut().unwrap().remove("cache_pct");
+            assert_eq!(share, Some(Value::Null));
+        }
+    }
+    assert_eq!(asked, found);
+    env.fails(&["usage", "resets", "--cache-pct"]);
     // The resets keep the words they had, with the two new ones beside them.
     assert_eq!(each("resets", "kind"), ["scheduled", "restored", "partial"]);
     assert_eq!(each("resets", "used_before"), [90.0, 85.0, 80.0]);
@@ -5067,6 +5084,164 @@ fn setup_agents_without_yes_asks_and_install_sh_validates_flags() {
 fn usage_json(env: &Env, by: &str) -> Value {
     let report = env.ok(&["usage", "report", "--days", "365", "--by", by, "--json"]);
     serde_json::from_str(&report).unwrap()
+}
+
+#[test]
+fn usage_prices_a_model_from_models_dev_and_values_it_again_when_that_changes() {
+    let env = Env::new();
+    let claude = env.home().join(".claude/projects/proj-a");
+    fs::create_dir_all(&claude).unwrap();
+    let date = chrono::Utc::now().date_naive();
+    let event = |id: &str, model: &str| {
+        serde_json::json!({
+            "type":"assistant", "sessionId":"session", "requestId":id, "cwd":"/work",
+            "timestamp":format!("{date}T00:00:01Z"),
+            "message":{"id":id,"model":model,"usage":{"input_tokens":1_000_000,"output_tokens":0}}
+        })
+    };
+    let lines = [
+        event("a", "claude-next-9"),
+        event("b", "claude-mystery-1"),
+        event("c", "claude-opus-5-5"),
+    ];
+    fs::write(
+        claude.join("session.jsonl"),
+        lines.map(|line| format!("{line}\n")).concat(),
+    )
+    .unwrap();
+    let unpriced = usage_json(&env, "model")["totals"].clone();
+    assert_eq!(
+        unpriced["unpriced_models"],
+        serde_json::json!(["claude-mystery-1", "claude-next-9"])
+    );
+    assert_eq!(unpriced["priced_dollars"], 4.0);
+
+    // As a download saves it. The ledger values the same log again.
+    let usage = env.cswap_home().join("usage");
+    let save = |input: f64| {
+        let catalog = serde_json::json!({
+            "format":1, "fetched_at":format!("{date}T00:00:00Z"),
+            "providers":{"anthropic":{"claude-next-9":{
+                "name":"Claude Next 9",
+                "price":{"base":{"rates":{"input":input,"output":20.0}}}
+            }}}
+        });
+        fs::write(usage.join("models-dev.json"), catalog.to_string()).unwrap();
+    };
+    for input in [3.0, 2.0] {
+        save(input);
+        let totals = usage_json(&env, "model")["totals"].clone();
+        assert_eq!(totals["priced_dollars"], 4.0 + input);
+        assert_eq!(
+            totals["unpriced_models"],
+            serde_json::json!(["claude-mystery-1"])
+        );
+        assert_eq!(
+            totals["models_dev_models"],
+            serde_json::json!(["claude-next-9"])
+        );
+    }
+    // The JSON has the split in each total, and the kinds add up to it.
+    let totals = usage_json(&env, "model")["totals"].clone();
+    let kinds = &totals["by_kind"];
+    assert_eq!(kinds["input"]["tokens"], 3_000_000);
+    assert_eq!(kinds["input"]["priced_dollars"], totals["priced_dollars"]);
+    assert_eq!(kinds["input"]["dollars"], Value::Null);
+    assert_eq!(kinds["output"]["dollars"], 0.0);
+    let text = env.ok(&["usage", "report"]);
+    assert!(
+        text.contains("3000000 tokens     $6.00 priced   100.0%  new input"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Priced from models.dev: claude-next-9"),
+        "{text}"
+    );
+
+    let now = chrono::Utc::now();
+    let state = serde_json::json!({
+        "failure":{"times":1,"at":now,"error":"no network"},
+        "unknown":{"claude-mystery-1":{"first_miss":now,"misses":2,"last_try":now}}
+    });
+    fs::write(usage.join("models-dev-state.json"), state.to_string()).unwrap();
+    let prices: Value = serde_json::from_str(&env.ok(&["usage", "prices", "--json"])).unwrap();
+    let models = prices["models"].as_array().unwrap();
+    let shown: Vec<_> = models
+        .iter()
+        .map(|m| (m["model"].as_str().unwrap(), m["source"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("claude-next-9", "models.dev"),
+            ("claude-opus-5-5", "bundled")
+        ]
+    );
+    let unknown = &prices["unknown"][0];
+    assert_eq!(unknown["model"], "claude-mystery-1");
+    assert_eq!(unknown["misses"], 2);
+    assert_eq!(unknown["search"], "waiting");
+    let next: chrono::DateTime<chrono::Utc> =
+        unknown["next_search"].as_str().unwrap().parse().unwrap();
+    assert_eq!(next, now + chrono::TimeDelta::hours(6));
+    assert_eq!(prices["sources"]["failure"]["error"], "no network");
+
+    let text = env.ok(&["usage", "prices"]);
+    assert!(
+        text.contains("claude-mystery-1  not on models.dev in 2 searches"),
+        "{text}"
+    );
+    assert!(
+        text.contains("models.dev could not be read just now: no network."),
+        "{text}"
+    );
+    let all = env.ok(&["usage", "prices", "--all"]);
+    assert!(
+        all.contains("gemini-4-neon ") && !text.contains("gemini-4-neon "),
+        "{all}"
+    );
+    // Automatic downloads are off here, so no next try or search is named.
+    assert!(
+        text.contains("Automatic price downloads are off."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("ext try") && !text.contains("next search"),
+        "{text}"
+    );
+}
+
+#[test]
+fn usage_prices_downloads_by_flag_or_by_the_older_subcommand() {
+    let env = Env::new();
+    let saved = || {
+        fs::read_dir(env.cswap_home().join("usage"))
+            .into_iter()
+            .flatten()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains("price") || name.contains("models-dev"))
+            .collect::<Vec<_>>()
+    };
+    for args in [
+        &["usage", "prices", "--refresh"][..],
+        &["usage", "prices", "update"],
+    ] {
+        let refused = env.run(args);
+        assert_eq!(refused.status.code(), Some(1), "{args:?}");
+        let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(error.contains("CSWAP_OFFLINE"), "{args:?}\n{error}");
+        // Nothing was tried, so nothing is put off.
+        assert_eq!(saved(), Vec::<String>::new(), "{args:?}");
+    }
+    for args in [
+        &["usage", "prices", "--json", "update"][..],
+        &["usage", "prices", "--refresh", "update"],
+        &["usage", "prices", "update", "--unpriced=x"],
+        &["usage", "prices", "update", "--directory=/tmp"],
+    ] {
+        assert_eq!(env.run(args).status.code(), Some(2), "{args:?}");
+    }
+    env.ok(&["usage", "prices", "update", "--help"]);
 }
 
 #[test]

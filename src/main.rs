@@ -125,12 +125,14 @@ enum SectionCmd {
 
 #[derive(Subcommand)]
 enum UsagePricesCmd {
-    /// Download a fresh copy of the public price catalog
+    /// Download fresh copies of the public price lists
     Update {
         #[arg(long, hide = true)]
         background: bool,
         #[arg(long, hide = true, requires = "background")]
         directory: Option<std::path::PathBuf>,
+        #[arg(long, hide = true, requires = "background")]
+        unpriced: Vec<String>,
     },
 }
 
@@ -359,6 +361,10 @@ enum UsageCmd {
         /// Print JSON
         #[arg(long)]
         json: bool,
+        /// In the JSON, add how much of what this computer sent in each cycle
+        /// came from the cache (slower: it reads the agents' logs)
+        #[arg(long, requires = "json")]
+        cache_pct: bool,
     },
     /// Report token use and API list prices for this computer
     Report {
@@ -381,10 +387,23 @@ enum UsageCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Manage the public API price catalog
+    /// Show each model's API price, where it is from, and models with none
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "The prices built into cswap and LiteLLM's public list come first. A model\nneither has is looked up on models.dev (Anthropic, OpenAI, Google and xAI).\nBoth lists are downloaded again every 7 days. A model with no price starts a\nsearch of models.dev at once; while it is not found, the next ones wait 3, 6,\n12 and then 24 hours, for 7 days. After that only the weekly download can\nfind it.\n\nOnly the public files are downloaded. No model name leaves this computer.\nCSWAP_NO_UPDATE_CHECK=1 turns the automatic downloads off."
+    )]
     Prices {
+        /// Download both lists now
+        #[arg(long)]
+        refresh: bool,
+        /// Every model with a price, not only those used on this computer
+        #[arg(long)]
+        all: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
-        what: UsagePricesCmd,
+        what: Option<UsagePricesCmd>,
     },
 }
 
@@ -782,6 +801,10 @@ fn help(p: &Paint) -> String {
                     "usage report",
                     "tokens and API list prices for this computer",
                 ),
+                (
+                    "usage prices",
+                    "each model's API price and its source (--refresh, --all, --json)",
+                ),
                 ("resets", "spare resets and what resets when (view only)"),
                 (
                     "models [agent]",
@@ -1102,9 +1125,11 @@ fn run() -> Result<ExitCode> {
                 };
                 usage::service::command(action, json)?;
             }
-            Some(UsageCmd::Resets { account, json }) => {
-                usage::resets_cmd(account.as_deref(), json)?
-            }
+            Some(UsageCmd::Resets {
+                account,
+                json,
+                cache_pct,
+            }) => usage::resets_cmd(account.as_deref(), json, cache_pct)?,
             Some(UsageCmd::Report {
                 days,
                 since,
@@ -1119,16 +1144,32 @@ fn run() -> Result<ExitCode> {
             }
             Some(UsageCmd::Scan { .. }) => cli::usage_scan()?,
             Some(UsageCmd::Prices {
+                refresh,
+                all,
+                json,
+                what: None,
+            }) => ok = usage::prices::table::command(refresh, all, json)?,
+            Some(UsageCmd::Prices {
                 what:
-                    UsagePricesCmd::Update {
+                    Some(UsagePricesCmd::Update {
                         background,
                         directory,
-                    },
+                        unpriced,
+                    }),
+                ..
             }) => {
                 let directory = directory.unwrap_or_else(paths::usage_dir);
-                if let Some(count) = usage::prices::update(&directory, background)? {
-                    if !background {
-                        println!("Updated prices for {count} models.");
+                let updated = usage::prices::update(&directory, background, &unpriced)?;
+                for (source, result) in updated.sources() {
+                    match result {
+                        Ok(count) if !background => {
+                            println!("Updated {count} prices from {source}.")
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            eprintln!("cswap: {error:#}");
+                            ok = false;
+                        }
                     }
                 }
             }

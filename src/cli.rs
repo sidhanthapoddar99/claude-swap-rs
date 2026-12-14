@@ -308,19 +308,19 @@ pub fn usage_report(
     by: crate::usage::ledger::Group,
     json: bool,
 ) -> Result<()> {
-    use crate::usage::ledger::Totals;
+    use crate::usage::tokens::TokenKind;
     let dir = paths::usage_dir();
     let registry = Registry::load()?;
     let report = crate::usage::ledger::report(&dir, &registry, Utc::now(), range, by)?;
-    crate::usage::prices::maybe_update(&dir);
+    crate::usage::prices::maybe_update(&dir, &report.ever_unpriced);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
 
-    let cost = |totals: &Totals| match totals.dollars {
+    let cost = |whole: Option<f64>, priced: f64| match whole {
         Some(dollars) => format!("${dollars:.2}"),
-        None if totals.priced_dollars > 0.0 => format!("${:.2} priced", totals.priced_dollars),
+        None if priced > 0.0 => format!("${priced:.2} priced"),
         None => "—".to_owned(),
     };
     announce_usage_gaps(report.skipped_records);
@@ -330,12 +330,22 @@ pub fn usage_report(
     println!(
         "{} tokens · {} API list value",
         totals.total_tokens,
-        cost(totals)
+        cost(totals.dollars, totals.priced_dollars)
     );
-    println!(
-        "{} input · {} output ({} reasoning) · {} cache read",
-        t.input, t.output, t.reasoning, t.cache_read
-    );
+    for kind in TokenKind::ALL {
+        let part = totals.by_kind.get(kind);
+        let share = part.tokens as f64 / totals.total_tokens.max(1) as f64 * 100.0;
+        let reasoning = match kind {
+            TokenKind::Output => format!(" ({} reasoning)", t.reasoning),
+            _ => String::new(),
+        };
+        println!(
+            "{:>13} tokens   {:>14}   {share:>5.1}%  {}{reasoning}",
+            part.tokens,
+            cost(part.dollars, part.priced_dollars),
+            kind.name(),
+        );
+    }
     println!(
         "Cache writes  {} (5m) · {} (1h) · {} (30m) · {} (12h) · {} (TTL unknown)",
         t.cache_write_5m,
@@ -347,11 +357,20 @@ pub fn usage_report(
     if !totals.unpriced_models.is_empty() {
         println!("Unpriced usage for {}", totals.unpriced_models.join(", "));
     }
+    if !totals.models_dev_models.is_empty() {
+        println!(
+            "Priced from models.dev: {}",
+            totals.models_dev_models.join(", ")
+        );
+    }
+    if let Some(note) = crate::usage::prices::table::failure_note(&dir, Utc::now()) {
+        println!("{note}");
+    }
     for row in &report.rows {
         println!(
             "{:>13} tokens   {:>14}   {}",
             row.totals.total_tokens,
-            cost(&row.totals),
+            cost(row.totals.dollars, row.totals.priced_dollars),
             row.label
         );
     }

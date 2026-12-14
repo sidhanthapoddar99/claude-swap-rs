@@ -43,6 +43,7 @@ mod fmt;
 #[cfg(test)]
 mod frames;
 mod input;
+mod kinds;
 mod percent;
 mod readout;
 mod rows;
@@ -156,7 +157,7 @@ pub struct State {
 /// account or by agent would be one bar of one colour.
 pub fn groupings(scoped: bool) -> &'static [GroupBy] {
     if scoped {
-        &[GroupBy::Model, GroupBy::Space]
+        &[GroupBy::Model, GroupBy::Space, GroupBy::Kind]
     } else {
         &GroupBy::ALL
     }
