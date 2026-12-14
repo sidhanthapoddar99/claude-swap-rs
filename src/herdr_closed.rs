@@ -488,7 +488,7 @@ fn reopen(c: &Ctx, which: &str) -> Result<Reopened> {
     for (i, row) in tree.iter().enumerate() {
         // The one clicked comes back awake; its sub-agents wait asleep. Each
         // on the account that owns its conversation, so Claude does not ask.
-        let e = herdr_saved::on_owner(
+        let e = herdr_saved::as_resumed(
             c,
             &Entry {
                 asleep: i > 0,

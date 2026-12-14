@@ -1,4 +1,4 @@
-//! Analytics: how much of each account's period went, and what this
+//! Analytics: how much of each account's cycle went, and what this
 //! computer got out of it in tokens and list-price dollars.
 //!
 //! Two blocks. The top one picks what to look at: "Overview" for every
@@ -6,18 +6,22 @@
 //! show that pick, each in its own module:
 //!
 //! 1. Summary: this computer's headline numbers; an account's limits.
-//! 2. % usage: one account's percent over time as a chart, and its cycles;
-//!    or every account's as sparklines.
-//! 3. Tokens: daily stacked bars and the picked day's split.
+//! 2. % usage: one account's percent over time as a chart, or every
+//!    account's as sparklines.
+//! 3. Tokens: stacked bars a day or a week, and the picked bar's split.
 //! 4. Spaces: herdr spaces and project folders by value.
 //! 5. Activity: a year of days as a heatmap, with streaks.
+//!
+//! One time filter holds for all of them (see `filter`), set from the bar
+//! under the tabs (see `bar`) or from the cycle table under that (see
+//! `cycles`). Both are there on every tab.
 //!
 //! The percentages are the account's, from every computer that uses it. The
 //! tokens and dollars are this computer's, read from the agents' own logs.
 //! Reading the logs can take seconds, so `data::load` runs on a thread and
 //! the page shows the last load until the next one lands.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -30,20 +34,30 @@ use crate::tui::widgets::{width, Hits};
 use crate::usage::ledger::Entry;
 
 mod activity;
+mod bar;
 mod chart;
+mod cycles;
 pub mod data;
+mod filter;
 mod fmt;
+#[cfg(test)]
+mod frames;
+mod input;
 mod percent;
+mod readout;
 mod selector;
 mod spaces;
+#[cfg(test)]
+mod state_tests;
 mod summary;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod time_tests;
 mod tokens;
 
-pub use data::{GroupBy, Range};
-pub use percent::rows_len as cycles_len;
-pub use percent::Period;
+pub use data::GroupBy;
+pub use filter::{Choice, Filter, Per, View};
 pub use selector::account as picked_account;
 pub use spaces::folders_len;
 
@@ -85,10 +99,22 @@ impl Tab {
         let n = Tab::ALL.len() as i64;
         Tab::ALL[(self.index() as i64 + dir).rem_euclid(n) as usize]
     }
+}
 
-    /// Does `r` change the range here instead of refreshing usage?
-    pub fn has_range(self) -> bool {
-        matches!(self, Tab::Usage | Tab::Tokens | Tab::Spaces)
+/// Where the last chart drew its cells, so a key or the pointer finds the
+/// column it means.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Grid {
+    pub x: u16,
+    pub w: u16,
+    /// The column of the latest reading: where a crosshair starts.
+    pub latest: u16,
+}
+
+impl Grid {
+    /// The chart's column under a screen column, at its edge past it.
+    pub fn cell(self, column: u16) -> u16 {
+        column.saturating_sub(self.x).min(self.w.saturating_sub(1))
     }
 }
 
@@ -99,22 +125,30 @@ pub struct State {
     /// The last load, kept on screen while the next one runs.
     pub data: Option<data::Data>,
     pub loading: bool,
-    pub range: Range,
+    /// The one time filter, read by every tab through [`State::view_for`].
+    view: View,
+    /// The last filter by dates: what it goes back to when a cycle is left,
+    /// or the pick has none.
+    plain: View,
+    /// Whether averages and bars are a day's or a week's.
+    pub per: Per,
     pub group: GroupBy,
-    /// The picked bar of the Tokens chart, counted back from the newest.
+    /// The picked bar of the Tokens chart, counted back from the newest,
+    /// and how many the last frame drew.
     pub pick: usize,
+    pub bars: std::cell::Cell<usize>,
     /// The first folder shown on the Spaces tab.
     pub scroll: usize,
-    /// The first cycle, or account, shown on the % usage tab.
-    pub cycles: usize,
-    /// How far back the % usage chart looks.
-    pub period: Period,
-    /// The chart's crosshair, in cells back from now; `None` shows the
-    /// latest reading.
+    /// The first account shown on the % usage tab of Overview.
+    pub accounts: usize,
+    /// The cycle table.
+    pub cycles: cycles::List,
+    /// The column of the % chart its crosshair is pinned to, and the one the
+    /// pointer is over, which goes first.
     pub cursor: Option<u16>,
-    /// How many cells the last chart drew left of now, so the crosshair
-    /// stops at its left edge.
-    pub reach: std::cell::Cell<u16>,
+    pub hover: Option<u16>,
+    pub grid: std::cell::Cell<Grid>,
+    drag: Option<input::Drag>,
 }
 
 /// The groupings the Tokens tab offers: one account's tokens split by
@@ -128,10 +162,92 @@ pub fn groupings(scoped: bool) -> &'static [GroupBy] {
 }
 
 impl State {
+    /// The filter in use for the pick. A picked cycle is one account's: for
+    /// another one it is that account's latest cycle. An account with no
+    /// cycles has the dates chosen before.
+    pub fn view_for(&self, account: Option<&str>) -> &View {
+        match &self.view.filter {
+            Filter::LatestCycle | Filter::Cycle(_) if self.lacks_cycles(account) => &self.plain,
+            Filter::Cycle(c) if account.is_some_and(|a| a != c.account) => &filter::LATEST,
+            _ => &self.view,
+        }
+    }
+
+    /// Known to have no cycles, which is not so before the first load.
+    pub fn lacks_cycles(&self, account: Option<&str>) -> bool {
+        self.data.as_ref().is_some_and(|d| !d.has_cycles(account))
+    }
+
+    /// Is a cycle the filter in use?
+    pub fn on_cycle(&self, account: Option<&str>) -> bool {
+        self.view_for(account).is_cycle()
+    }
+
+    /// Filter every tab to `view`.
+    pub fn set_view(&mut self, view: View) {
+        self.pan_to(view);
+        self.cursor = None;
+        self.drag = None;
+    }
+
+    /// Move the window: the pointer and a drag in progress stay.
+    fn pan_to(&mut self, view: View) {
+        if view == self.view {
+            return;
+        }
+        if !view.is_cycle() {
+            self.plain = view.clone();
+        }
+        self.view = view;
+        self.cursor = None;
+        self.pick = 0;
+        self.scroll = 0;
+    }
+
+    /// Leave the cycle: back to the filter before it.
+    pub fn leave_cycle(&mut self) {
+        self.set_view(self.plain.clone());
+    }
+
+    /// The filter after the one in use. An account with no cycles has none
+    /// to go to.
+    pub fn next_view(&self, account: Option<&str>) -> View {
+        let next = Choice::of(self.view_for(account)).next();
+        if next == Choice::Cycle && self.lacks_cycles(account) {
+            return next.next().view();
+        }
+        next.view()
+    }
+
+    /// Show another tab; the cycle table gives the arrows back.
+    pub fn show(&mut self, tab: Tab) {
+        if tab != self.tab {
+            self.tab = tab;
+            self.cycles.leave();
+            self.let_go();
+        }
+    }
+
+    /// Forget where the pointer is and what it holds: what was under it is
+    /// about to be drawn somewhere else, or not at all.
+    pub fn let_go(&mut self) {
+        self.hover = None;
+        self.drag = None;
+    }
+
+    pub fn set_per(&mut self, per: Per) {
+        if per != self.per {
+            self.per = per;
+            self.pick = 0;
+        }
+    }
+
     /// Move the picked bar: positive is newer.
     pub fn move_pick(&mut self, dir: i64) {
-        let last = self.range.slots() as i64 - 1;
-        self.pick = (self.pick as i64 - dir).clamp(0, last) as usize;
+        // From a bar there is: a narrower window can have fewer.
+        let last = self.bars.get().saturating_sub(1) as i64;
+        let from = (self.pick as i64).min(last);
+        self.pick = (from - dir).clamp(0, last) as usize;
     }
 
     /// The grouping in use: the one chosen, or by model when the chosen
@@ -154,30 +270,23 @@ impl State {
     /// The scrolled lists start again from the top, for a new pick.
     pub fn picked(&mut self) {
         self.scroll = 0;
-        self.cycles = 0;
+        self.accounts = 0;
+        self.cycles = cycles::List::default();
         self.cursor = None;
+        self.let_go();
     }
 
-    /// Move the crosshair: positive is newer. It appears at now.
+    /// Move the crosshair: positive is newer. It starts where the pointer
+    /// is, or at the latest reading.
     pub fn move_cursor(&mut self, dir: i64) {
-        let back = self.cursor.map_or(0, i64::from) - dir;
-        self.cursor = Some(back.clamp(0, i64::from(self.reach.get())) as u16);
-    }
-
-    /// Another range for the % usage chart; the crosshair starts again.
-    pub fn set_period(&mut self, period: Period) {
-        if period != self.period {
-            self.period = period;
-            self.cursor = None;
-            self.cycles = 0;
-        }
-    }
-
-    /// The next range; the pick goes back to the newest bar.
-    pub fn next_range(&mut self) {
-        self.range = self.range.next();
-        self.pick = 0;
-        self.scroll = 0;
+        let grid = self.grid.get();
+        let from = match (self.hover.take(), self.cursor) {
+            (Some(x), _) | (None, Some(x)) => i64::from(x),
+            (None, None) => i64::from(grid.latest),
+        };
+        let last = i64::from(grid.w.saturating_sub(1));
+        // From a column there is: the screen can have become narrower.
+        self.cursor = Some((from.min(last) + dir).clamp(0, last) as u16);
     }
 }
 
@@ -201,9 +310,66 @@ impl<'a> Scope<'a> {
         self.key.as_deref().is_none_or(|k| e.account == k)
     }
 
+    /// Is it the pick's, and of a day the filter covers?
+    pub fn in_span(&self, e: &Entry, span: &filter::Span) -> bool {
+        self.keeps(e) && data::days(e, span.first, span.last)
+    }
+
     pub fn is_account(&self) -> bool {
         self.acc.is_some()
     }
+
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+}
+
+/// The rows of the cycle table: the picked account's, or every account's, the
+/// newest first.
+fn cycle_rows(app: &App) -> Vec<data::Listed<'_>> {
+    let Some(d) = &app.analytics.data else {
+        return Vec::new();
+    };
+    match selector::account(app, app.row()) {
+        Some(acc) => d.listed(std::iter::once(acc.key())),
+        None => d.listed(app.reg.accounts.iter().map(Account::key)),
+    }
+}
+
+/// The row of the cycle table the arrows are on.
+pub fn cycle_row(app: &App) -> usize {
+    app.analytics.cycles.row_in(cycle_rows(app).len())
+}
+
+/// What the filter is resolved against on the tab shown: the % chart goes
+/// back to the first reading, the other tabs to the first day in the logs.
+fn context(app: &App, now: DateTime<Utc>) -> filter::Ctx<'_> {
+    let scope = Scope::of(app);
+    let data = app.analytics.data.as_ref();
+    let history = data.zip(scope.key()).and_then(|(d, k)| d.history.get(k));
+    filter::Ctx {
+        now,
+        today: data.map_or_else(|| fmt::local_day(now), |d| d.today),
+        oldest: data.and_then(|d| match app.analytics.tab {
+            Tab::Usage => d.first_reading(scope.key()).map(fmt::local_day),
+            _ => d.first_day(|e| scope.keeps(e)),
+        }),
+        cycles: cycle_rows(app),
+        deadline: history.and_then(|h| h.series.deadline),
+        account: scope.key,
+    }
+}
+
+/// The time the filter in use covers on the tab shown, or why that is not
+/// known.
+fn shown(app: &App) -> Result<filter::Span, String> {
+    let ctx = context(app, Utc::now());
+    filter::resolve(app.analytics.view_for(ctx.account.as_deref()), &ctx)
+}
+
+/// Say why the filter has no time to show, and how to pick another.
+pub(super) fn no_span(f: &mut Frame, area: Rect, app: &App, why: &str) {
+    super::empty(f, area, app, why, &["Press r for another filter."]);
 }
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
@@ -214,26 +380,104 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     if area.height < 8 {
         return;
     }
+    let scope = Scope::of(app);
+    let rows = cycle_rows(app);
     let top_h = selector::height(app, area.height);
     selector::draw(f, Rect::new(area.x, area.y, area.width, top_h), app, hits);
     let strip_y = area.y + top_h;
     strip(f, Rect::new(area.x, strip_y, area.width, 1), app, hits);
-    // A blank row under the strip, when the page can spare it.
-    let gap = u16::from(area.height - top_h >= 16);
-    let body_y = strip_y + 1 + gap;
+    // The bar, then the cycle table, then the tab, with a blank row under the
+    // strip when the page can spare it.
+    let room = area.height - top_h - 2;
+    let table_h = cycles::height(rows.len(), room);
+    let blank = u16::from(room - table_h > ROOMY);
+    let bar_y = strip_y + 1 + blank;
+    let table = Rect::new(area.x, bar_y + 1, area.width, table_h);
     let body = Rect::new(
         area.x,
-        body_y,
+        table.y + table_h,
         area.width,
-        (area.y + area.height).saturating_sub(body_y),
+        room - table_h - blank,
     );
-    let scope = Scope::of(app);
+    let span = shown(app);
+    let chosen = filter::cycle_index(app.analytics.view_for(scope.key()), &rows);
+    let owner = chosen
+        .filter(|_| !scope.is_account())
+        .map(|i| cycles::owner(app, &rows[i]));
+    let bar = Rect::new(area.x, bar_y, area.width, 1);
+    bar::draw(f, bar, app, hits, &scope, &span, owner.as_deref());
+    // The tab first: the table marks the cycle its crosshair is in.
+    let at = tab(f, body, app, hits, &scope, span);
+    let marks = cycles::Marks {
+        chosen,
+        under: at.and_then(|at| rows.iter().position(|l| l.row.holds(at))),
+    };
+    cycles::draw(f, table, app, hits, &scope, &rows, marks);
+}
+
+/// With this much left to the tab, a blank row goes over the filter bar.
+const ROOMY: u16 = 18;
+
+/// The tab shown, under the filter bar and the cycle table. Returns the time
+/// its crosshair stands at, when it has one.
+fn tab(
+    f: &mut Frame,
+    body: Rect,
+    app: &App,
+    hits: &mut Hits,
+    scope: &Scope,
+    span: Result<filter::Span, String>,
+) -> Option<DateTime<Utc>> {
+    let span = match (app.analytics.tab, span) {
+        // It says by itself why it has nothing to show.
+        (Tab::Usage, span) => return percent::draw(f, body, app, hits, scope, &span),
+        (_, Ok(span)) => span,
+        (_, Err(why)) => {
+            // Nothing read yet comes first, and says so itself.
+            if usage_or_say(f, body, app, scope).is_some() {
+                no_span(f, body, app, &why);
+            }
+            return None;
+        }
+    };
     match app.analytics.tab {
-        Tab::Summary => summary::draw(f, body, app, &scope),
-        Tab::Usage => percent::draw(f, body, app, hits, &scope),
-        Tab::Tokens => tokens::draw(f, body, app, hits, &scope),
-        Tab::Spaces => spaces::draw(f, body, app, hits, &scope),
-        Tab::Activity => activity::draw(f, body, app, &scope),
+        Tab::Summary => summary::draw(f, body, app, scope, &span),
+        Tab::Tokens => tokens::draw(f, body, app, hits, scope, &span),
+        Tab::Spaces => spaces::draw(f, body, app, scope, &span),
+        Tab::Usage | Tab::Activity => activity::draw(f, body, app, hits, scope, &span),
+    }
+    None
+}
+
+/// The average a day or a week over `span`, from the first day the logs
+/// have: the days before it were not read, so they are not zeros.
+pub(super) fn average(
+    app: &App,
+    scope: &Scope,
+    span: &filter::Span,
+    sum: &data::Sum,
+) -> Option<data::Sum> {
+    let first = app.analytics.data.as_ref()?.first_day(|e| scope.keeps(e))?;
+    let days = (span.last - span.first.max(first)).num_days() + 1;
+    app.analytics.per.average(sum, days)
+}
+
+/// `avg 4.2M a day`, with `write` for the number. Nothing for one day by
+/// the day, which would say its total again.
+pub(super) fn average_words(
+    app: &App,
+    scope: &Scope,
+    span: &filter::Span,
+    sum: &data::Sum,
+    write: impl Fn(&data::Sum) -> String,
+) -> String {
+    let per = app.analytics.per;
+    if span.days() == 1 && per == Per::Day {
+        return String::new();
+    }
+    match average(app, scope, span, sum) {
+        Some(avg) => format!("avg {} a {}", write(&avg), per.word()),
+        None => format!("no {} to average", per.word()),
     }
 }
 
@@ -269,7 +513,7 @@ fn strip(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     } else if let Some(d) = &state.data {
         Span::styled(
             format!("read {}", crate::model::ago(d.loaded_at, now)),
-            t.s_faint(),
+            t.s_dim(),
         )
     } else {
         Span::raw("")
@@ -284,7 +528,7 @@ fn strip(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
     if x + 2 + kw + 3 <= right {
         f.render_widget(
-            Paragraph::new(Span::styled(keys, t.s_faint())),
+            Paragraph::new(Span::styled(keys, t.s_dim())),
             Rect::new(x + 2, area.y, kw, 1),
         );
     }
@@ -394,7 +638,7 @@ pub(super) fn choices(
     hits: &mut Hits,
     key: &str,
     items: &[&str],
-    current: usize,
+    current: Option<usize>,
     action: impl Fn(usize) -> Action,
 ) -> u16 {
     let t = &app.theme;
@@ -408,13 +652,13 @@ pub(super) fn choices(
     x += kw + 1;
     for (i, item) in items.iter().enumerate() {
         let w = width(item) as u16 + 2;
-        let style = if i == current {
+        let style = if Some(i) == current {
             Style::default()
                 .fg(t.text())
                 .bg(t.raised())
                 .add_modifier(Modifier::BOLD)
         } else {
-            t.s_faint()
+            t.s_dim()
         };
         let rect = Rect::new(x, y, w, 1);
         f.render_widget(

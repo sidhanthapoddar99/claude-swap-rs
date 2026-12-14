@@ -3,6 +3,83 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.13.0
+
+### Analytics: one time filter, and back through time
+
+- One filter holds for every Analytics tab: `24hr`, `7d`, `30d`, `3mo`,
+  `all` or `cycle`. `24hr` is one day, midnight to midnight, and `←` goes to
+  yesterday. `cycle` is the cycle of plan usage going on now. `r` goes
+  through them, and a click picks one. Before, the % chart had its own range,
+  and Summary and Activity had none.
+- The cycle table stands under the filter on every tab: the cycles of plan
+  usage, newest first, with when each began and ended, how full it got and
+  what this computer used in it. It shows five at a time, and the wheel
+  scrolls it. With Overview picked it has every account's cycles.
+- A double click on a cycle, or `c` and Enter, filters every tab to it, and
+  the `cycle` filter says which one, such as `cycle · 3–10 Dec`. `←` and `→`
+  go to the cycle before or after. Another filter, or Esc, leaves it. An
+  account with no cycles on record says so and keeps the dates chosen before.
+- The window moves back through time on every tab: ←→, the mouse wheel over a
+  chart, or a drag. It stops at the oldest data, the bar says when you are
+  not at now, and `End` comes back. The crosshair and the picked bar moved to
+  `,` and `.`, or Shift with ←→.
+- The % chart has a one-day view with the hours under it.
+- The % chart tells what was read from what was not, without colour too: a
+  filled area for readings, a bright dash with nothing under it across a
+  stretch without any, and dots to a `◇` for the pace to the reset. Each
+  reset is an upright under `P` planned, `E` early or `↺` restored, or a
+  number where several fall together. Lines mark 50% and 80%, where the
+  colour turns.
+- Pointing at the % chart, clicking it or moving the crosshair shows the
+  date, the time and the percent there, and says whether it was measured, is
+  an estimate, or is the projected pace.
+- `w` counts by the day or by the week: the averages on Summary, Tokens,
+  Spaces and Activity, and the bars on Tokens. The oldest bar says when it
+  holds less than a week.
+- Two keys changed: `←` no longer goes to the menu on this page, and `Home`
+  and `End` no longer jump to the first and last account. Use `h` or `Esc`
+  for the menu, and `g` and `G` for the accounts (on Tokens, `g` is the
+  grouping).
+- Models have short names, such as `Opus 4.5` and `GPT-5.1 Codex`. Two that
+  would read alike keep their full ones.
+- On a small terminal (84×22) the accounts fold into one line and the cycle
+  table into another, so the tab keeps the room. Amounts are no longer cut at
+  the edge, and the Tokens legend names every model.
+- Activity brackets the weeks it counts and puts their dates over the
+  numbers. Names in the tables stay beside their numbers on a wide screen.
+### Conversations come back on the model they last used
+
+- A conversation that cswap resumes (wake, restore, reopen, account switch)
+  comes back on the model it last used, not the one it was started with. A
+  `/model` switch inside the conversation no longer gets undone when the
+  terminal sleeps and wakes. Only a launch that named a model changes: its
+  `--model` (or Codex's `-c model=`) takes the model from the agent's own
+  files, which are Claude's transcript, Codex's rollout and Grok's session
+  summary. A launch without one already follows the agent's settings. A
+  Claude alias such as `opus[1m]` stays as written while the model is still
+  an Opus, and a `/model` to "Default" drops the recorded `--model`. When
+  the files name no model, the recorded options stay as they were.
+  Antigravity keeps its options as recorded. Saves keep the launch options.
+  `CSWAP_DEBUG=1` says when no model was found.
+### `cswap models`: the newest model of each agent, read live
+
+- New `cswap models [agent]`: the models each agent can run, read live from the agent itself on the account `cswap <agent>` would start on. `--latest` gives the newest model of each family (astra, sol, neon, hydrogen, …) with the exact start command, such as `codex --no-daemon -m gpt-6.3-astra` or `agy --model gemini-4-neon-high`. `--json` gives documented fields for agents, and `--refresh` skips the ten-minute cache. A list that cannot be read is reported as an error for that agent, never replaced by an old one. This replaces reading `~/.codex/models_cache.json`, which can lag behind the live catalog.
+- `cswap models` answers at once from lists kept up to 12 hours. A list older than 10 minutes starts one silent background refresh for the next call. It prints JSON for a program or an agent and text for a person; `--json` and `--text` decide instead. The cswap skill and `cswap agent-info` now tell agents to take model names from `cswap models --latest --json`.
+
+### Start a signed-out account, and `--native`
+
+- An account that is not signed in now starts when a person runs it from a
+  terminal: cswap prints one line, and the agent's own sign-in runs on that
+  account and saves the login there, as `cswap login` does. Run by a program,
+  a script or a herdr wake, the launch still stops, and now also names the
+  agent's own login: `cswap --native <agent>`.
+- `cswap --native <agent> [args…]` runs an agent on its own login, the same as
+  `cswap <agent> --cswap=root [args…]`. `--cswap=native` is a plain word for
+  `--cswap=root`.
+- `cswap list`, the dashboard and the launch read sign-in through one shared
+  check, `Account::signed_in`.
+
 ## 1.12.8
 
 ### One account per login: person plus workspace or organization

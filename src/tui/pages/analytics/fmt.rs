@@ -1,7 +1,7 @@
 //! How the Analytics tabs write numbers, dates and names, and the small
 //! pieces several of them draw: one copy each, so the tabs agree.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -162,22 +162,132 @@ pub fn weekday(d: NaiveDate) -> String {
     d.format("%a %-d %b").to_string()
 }
 
-/// A day or a run of days: `8 Dec`, or `1 Dec – 7 Dec`.
+/// A day or a run of days: `8 Dec`, `1–7 Dec`, `28 Nov – 4 Dec`, with the
+/// years when it runs over one's end.
 pub fn days(from: NaiveDate, to: NaiveDate) -> String {
     if from == to {
         day(from)
+    } else if from.year() != to.year() {
+        let full = |d: NaiveDate| d.format("%-d %b %Y").to_string();
+        format!("{} – {}", full(from), full(to))
+    } else if from.month() == to.month() {
+        format!("{}–{}", from.day(), day(to))
     } else {
         format!("{} – {}", day(from), day(to))
     }
 }
 
+/// The clock: `14:00`, or `2:00 pm`.
+pub fn clock(t: DateTime<Utc>, clock_24h: bool) -> String {
+    let local = t.with_timezone(&Local);
+    if clock_24h {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%-I:%M %p").to_string().to_lowercase()
+    }
+}
+
+/// `Mon 14 Dec 10:09`.
+pub fn moment(t: DateTime<Utc>, clock_24h: bool) -> String {
+    format!("{} {}", weekday(local_day(t)), clock(t, clock_24h))
+}
+
+/// `08:00–17:00` within a day, else `3 Dec 14:10–4 Dec 02:10`.
+pub fn stretch(a: DateTime<Utc>, b: DateTime<Utc>, clock_24h: bool) -> String {
+    let (from, to) = (local_day(a), local_day(b));
+    let at = |t| clock(t, clock_24h);
+    if from == to {
+        format!("{}–{}", at(a), at(b))
+    } else {
+        format!("{} {}–{} {}", day(from), at(a), day(to), at(b))
+    }
+}
+
+/// `hour` o'clock of a local day. `None` when the clocks skip it.
+pub fn at_hour(d: NaiveDate, hour: u32) -> Option<DateTime<Utc>> {
+    Local
+        .from_local_datetime(&d.and_hms_opt(hour, 0, 0)?)
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// When a local day starts: midnight, or the first hour there is where the
+/// clocks change at midnight.
+pub fn midnight(d: NaiveDate) -> DateTime<Utc> {
+    (0..4)
+        .find_map(|h| at_hour(d, h))
+        .unwrap_or_else(|| d.and_time(chrono::NaiveTime::MIN).and_utc())
+}
+
 pub fn local_day(t: DateTime<Utc>) -> NaiveDate {
-    t.with_timezone(&chrono::Local).date_naive()
+    t.with_timezone(&Local).date_naive()
 }
 
 /// The agent a ledger row names, if cswap knows it.
 pub fn harness(id: &str) -> Option<Harness> {
     Harness::from_id(id)
+}
+
+/// A model as people say it, from the name its maker gives it: `Opus 4.5`
+/// from `claude-opus-4-5-20251101`, `GPT-5.1 Codex` from `gpt-5.1-codex`. It
+/// goes by the shape of the name alone, so a model nobody has heard of yet
+/// reads as well as the rest.
+pub fn model(id: &str) -> String {
+    let number = |p: &str| p.starts_with(|c: char| c.is_ascii_digit());
+    // `4` and `5` are one version; `0709` and `70b` are words of their own.
+    let part = |p: &str| p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit());
+    let minor = |p: &str| part(p.split('[').next().unwrap_or(p));
+    let dated = |p: &str| p.len() == 8 && p.chars().all(|c| c.is_ascii_digit());
+    // Every Claude model starts with the family's name; the rest tells them
+    // apart.
+    let name = id.strip_prefix("claude-").unwrap_or(id);
+    let mut out = String::new();
+    let mut before: Option<&str> = None;
+    for p in name.split('-').filter(|p| !p.is_empty() && !dated(p)) {
+        let acronym = |p: &str| {
+            p.len() <= 3
+                && p.chars()
+                    .all(|c| c.is_ascii_alphabetic() && !"aeiouy".contains(c))
+        };
+        match before {
+            None => {}
+            Some(b) if part(b) && minor(p) => out.push('.'),
+            Some(b) if acronym(b) && number(p) => out.push('-'),
+            Some(_) => out.push(' '),
+        }
+        if acronym(p) {
+            out.push_str(&p.to_uppercase());
+        } else {
+            let mut letters = p.chars();
+            out.extend(letters.next().map(|c| c.to_ascii_uppercase()));
+            out.push_str(letters.as_str());
+        }
+        before = Some(p);
+    }
+    if out.is_empty() {
+        id.to_string()
+    } else {
+        out
+    }
+}
+
+/// How the groups of one list read, in order. Two models that would read
+/// alike keep the names their makers gave them, so no two rows look the same.
+pub fn labels(app: &App, by: super::data::GroupBy, keys: &[&str]) -> Vec<String> {
+    let names: Vec<String> = keys.iter().map(|k| label(app, by, k)).collect();
+    let alike = |n: &String| names.iter().filter(|o| *o == n).count() > 1;
+    let model = by == super::data::GroupBy::Model;
+    names
+        .iter()
+        .zip(keys)
+        .map(|(n, k)| {
+            if model && alike(n) {
+                k.to_string()
+            } else {
+                n.clone()
+            }
+        })
+        .collect()
 }
 
 /// How a ledger label reads in a list, with its dot's colour. Accounts get
@@ -189,6 +299,7 @@ pub fn label(app: &App, by: super::data::GroupBy, key: &str) -> String {
         GroupBy::Account => account_name(app, key),
         GroupBy::Agent => harness(key).map_or(key.to_string(), |h| h.name().to_string()),
         GroupBy::Space if key == NONE => "— no space".to_string(),
+        GroupBy::Model => model(key),
         _ => key.to_string(),
     }
 }
@@ -256,6 +367,12 @@ pub fn group_head(t: &Theme, names: &[&str], w: usize) -> Vec<Span<'static>> {
 /// Whose numbers a group of columns holds, longest first.
 pub const ACCOUNT_HEAD: [&str; 3] = ["account, all computers", "all computers", "account"];
 pub const COMPUTER_HEAD: [&str; 2] = ["this computer", "here"];
+/// The same over numbers of each account's cycle in progress.
+pub const CYCLE_HEAD: [&str; 3] = [
+    "this computer, this cycle",
+    "here, this cycle",
+    "this cycle",
+];
 
 /// A dot in a colour, for a legend or a list.
 pub fn dot(c: ratatui::style::Color) -> Span<'static> {
@@ -342,6 +459,40 @@ mod tests {
             }
             v *= 1.37;
         }
+    }
+
+    #[test]
+    fn a_model_reads_as_people_say_it_whatever_its_name() {
+        for (id, name) in [
+            ("claude-opus-4-5-20251101", "Opus 4.5"),
+            ("claude-sonnet-4-5", "Sonnet 4.5"),
+            ("claude-sonnet-4-5[1m]", "Sonnet 4.5[1m]"),
+            ("claude-3-5-haiku-20241022", "3.5 Haiku"),
+            ("claude-opus-4-20250514", "Opus 4"),
+            ("gpt-5.1-codex", "GPT-5.1 Codex"),
+            ("gpt-5", "GPT-5"),
+            ("gemini-3-pro", "Gemini 3 Pro"),
+            ("grok-4-0709", "Grok 4 0709"),
+            ("grok-code-fast-2", "Grok Code Fast 2"),
+            ("llama-3-70b", "Llama 3 70b"),
+            ("unheard-of", "Unheard Of"),
+            ("claude-", "claude-"),
+            ("", ""),
+        ] {
+            assert_eq!(model(id), name, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_days_says_each_month_and_year_once() {
+        let d = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(days(d(2026, 12, 1), d(2026, 12, 1)), "1 Dec");
+        assert_eq!(days(d(2026, 12, 1), d(2026, 12, 7)), "1–7 Dec");
+        assert_eq!(days(d(2026, 11, 28), d(2026, 12, 4)), "28 Nov – 4 Dec");
+        assert_eq!(
+            days(d(2025, 12, 28), d(2026, 1, 4)),
+            "28 Dec 2025 – 4 Jan 2026"
+        );
     }
 
     #[test]

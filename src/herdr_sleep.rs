@@ -564,16 +564,22 @@ fn draw(p: &Paint, e: &Entry, input: &Input, note: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The accounts, and `e` as a wake resumes it. As `wake` decides it, from
+/// the same identities as its `Ctx`: on the account that owns the
+/// conversation, and on the model the conversation last ran on.
+fn resumed(e: &Entry) -> Result<(Registry, Entry)> {
+    let mut reg = Registry::load()?;
+    crate::view::native_claude_ids(&mut reg);
+    let e = herdr_saved::as_resumed_in(&reg, e, |a| a.harness.logged_in(&a.config_dir()));
+    Ok((reg, e))
+}
+
 /// Become the agent in-process up to the final `exec` of the real agent binary.
 /// Returns only when waking failed, leaving the sleeper alive with its message.
 fn become_agent(e: &Entry, prompt: Option<&str>) -> anyhow::Error {
     let prev_cwd = std::env::current_dir().ok();
     let attempt = || -> Result<std::convert::Infallible> {
-        let mut reg = Registry::load()?;
-        // As `wake` decides it, from the same identities as its `Ctx`: the
-        // account that owns the conversation.
-        crate::view::native_claude_ids(&mut reg);
-        let e = &herdr_saved::on_owner_in(&reg, e, |a| a.harness.logged_in(&a.config_dir()));
+        let (reg, e) = &resumed(e)?;
         let acc = reg
             .get(&e.account)
             .with_context(|| format!("the account {} is gone", e.account_name))?
@@ -647,10 +653,15 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
             Ask::Wake(prompt) => prompt,
             Ask::Terminated => return Ok(()),
             _ => {
-                let selector = Registry::load()
-                    .ok()
-                    .and_then(|reg| reg.get(&held.account).map(herdr::selector))
-                    .unwrap_or_else(|| held.account.clone());
+                // The line starts it as a wake would.
+                let (selector, held) = match resumed(&held) {
+                    Ok((reg, e)) => (
+                        reg.get(&e.account)
+                            .map_or_else(|| e.account.clone(), herdr::selector),
+                        e,
+                    ),
+                    Err(_) => (held.account.clone(), held.clone()),
+                };
                 println!(
                     "{} stays stopped. Start it again with:\n  {}",
                     called(&held),

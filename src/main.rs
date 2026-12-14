@@ -3,7 +3,8 @@
 //! - `cswap` opens the dashboard.
 //! - `cswap <agent> [args…]` runs an agent on the right account. Everything
 //!   after the agent's name is the agent's, so it never goes through the
-//!   argument parser below.
+//!   argument parser below. `cswap --native <agent> [args…]` is the same on
+//!   the agent's own login.
 //! - `cswap <command>` is one of the plain commands.
 
 use anyhow::{Context, Result};
@@ -29,9 +30,11 @@ mod history;
 mod http;
 mod instructions;
 mod integration;
+mod last_model;
 mod manage;
 mod migrate;
 mod model;
+mod models;
 mod paths;
 mod picker;
 mod platform;
@@ -467,6 +470,30 @@ enum Cmd {
     /// Spare resets and what resets when (view only)
     Resets,
 
+    /// Which models each agent can run, read live, and the newest of each family
+    #[command(
+        after_help = "Examples:\n  cswap models                  every model of every agent\n  cswap models codex            only Codex's\n  cswap models --latest         the newest of each family, with its start command\n  cswap models --latest --json  the same, for a program\n  cswap models --refresh        read every list again now\n\nSources: Codex `codex debug models`, Antigravity `agy models`, Grok `grok\nmodels`, all read at once. Each runs on the account `cswap <agent>` would\nstart on, with no terminal and a 20 s limit. Claude Code lists no models: its\naliases opus, fable, sonnet and haiku always mean the newest, and Claude Code\nresolves them.\n\nThe family comes from the name (gpt-6.3-astra is astra, gemini-4-neon-high is\nneon) and the newest is the highest version, compared number by number. A\nname with no version (codex-auto-review) is skipped, and models the agent\nhides are not counted as newest.\n\nLists that worked are kept up to 12 hours and shown with their age. One\nolder than 10 minutes is still shown at once, and a silent background\nrefresh reads every list again for the next call. Older than 12 hours, or\nwith --refresh, the lists are read now. A list that cannot be read is an\nerror for that agent, never an old list; the exit code is 1 only when every\nagent failed.\n\nOutput: JSON when stdout is not a terminal or an agent runs it (CLAUDECODE,\nAI_AGENT, CODEX_CI, CODEX_THREAD_ID or ANTIGRAVITY_AGENT is set), else text.\n--json or --text decides instead.\n\nJSON: --json gives {\"harnesses\": [{harness, name, account, source, note,\nread_at, cached, refreshing, age_seconds, error, models: [{model, family,\nversion, variant, hidden, flag, start}], skipped: [{model, reason}]}]}.\n--latest --json gives {\"latest\": [{harness, family, model, version,\nvariants, flag, start, account, source, read_at, cached, refreshing,\nage_seconds, note, error}]}, with one row whose error is set for each agent\nthat failed."
+    )]
+    Models {
+        /// claude, codex, agy or grok; every agent when left out
+        agent: Option<String>,
+        /// Only the newest model of each family, with its start command
+        #[arg(long)]
+        latest: bool,
+        /// Read every list again now instead of using a kept one
+        #[arg(long)]
+        refresh: bool,
+        /// Print JSON, even at a terminal
+        #[arg(long, conflicts_with = "text")]
+        json: bool,
+        /// Print text, even for a program or an agent
+        #[arg(long)]
+        text: bool,
+        /// The silent refresh a stale list starts
+        #[arg(long, hide = true, requires = "refresh")]
+        background: bool,
+    },
+
     /// Which account to use next, and why
     Suggest {
         /// One agent; all of them when left out
@@ -715,6 +742,10 @@ fn help(p: &Paint) -> String {
         "run an agent on the account it starts on",
     ));
     out.push_str(&row(
+        "cswap --native <agent>",
+        "run an agent on its own login, as --cswap=root",
+    ));
+    out.push_str(&row(
         "cswap start [--default]",
         "pick an agent and an account, then run it",
     ));
@@ -729,7 +760,7 @@ fn help(p: &Paint) -> String {
         out.push_str(&row(a.spec().bins[0], a.name()));
     }
     out.push_str("\n  Everything after the agent's name goes to the agent untouched, except:\n");
-    for (flag, what) in wrap::FLAGS {
+    for (flag, what) in wrap::FLAGS.iter().chain(&wrap::NATIVE_FLAGS) {
         out.push_str(&row(&format!("  {flag}"), what));
     }
 
@@ -752,6 +783,10 @@ fn help(p: &Paint) -> String {
                     "tokens and API list prices for this computer",
                 ),
                 ("resets", "spare resets and what resets when (view only)"),
+                (
+                    "models [agent]",
+                    "models each agent runs, read live (--latest: newest per family)",
+                ),
                 ("suggest [agent]", "which account to use next, and why"),
             ],
         ),
@@ -934,6 +969,12 @@ fn run() -> Result<ExitCode> {
         wrap::run(h, args[1..].to_vec())?;
         return Ok(ExitCode::SUCCESS);
     }
+    // `--native` and an agent's name: the agent on its own login.
+    if let Some(native) = wrap::native_form(&args) {
+        let (h, args) = native?;
+        wrap::run(h, args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if args.is_empty() {
         dashboard(None)?;
         return Ok(ExitCode::SUCCESS);
@@ -959,6 +1000,7 @@ fn run() -> Result<ExitCode> {
             | Cmd::Ps { json: true }
             | Cmd::List { json: true }
             | Cmd::Root { json: true }
+            | Cmd::Models { .. }
             | Cmd::Usage { what: Some(_), .. }
             | Cmd::Herdr { .. }
     );
@@ -1092,6 +1134,23 @@ fn run() -> Result<ExitCode> {
             }
         },
         Cmd::Resets => cli::resets()?,
+        Cmd::Models {
+            agent,
+            latest,
+            refresh,
+            json,
+            text,
+            background,
+        } => {
+            ok = models::command(models::Ask {
+                agent: agent.as_deref(),
+                latest,
+                refresh,
+                json,
+                text,
+                background,
+            })?
+        }
         Cmd::Suggest { agent } => cli::suggest_cmd(agent.as_deref())?,
         Cmd::Add { agent, name } => cli::add(&agent, name.as_deref())?,
         Cmd::Login { account } => cli::login(&account)?,

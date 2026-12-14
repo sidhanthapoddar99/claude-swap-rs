@@ -59,10 +59,22 @@ pub struct CycleRow {
 }
 
 impl CycleRow {
+    /// Does it hold this moment?
+    pub fn holds(&self, time: DateTime<Utc>) -> bool {
+        self.start <= time && self.end.is_none_or(|end| time < end)
+    }
+
     pub fn restores_so_far(&self, time: DateTime<Utc>) -> usize {
         self.restore_times
             .partition_point(|&restored| restored <= time)
     }
+}
+
+/// A row of the cycle table: a cycle, and the key of the account it is of.
+#[derive(Debug, Clone, Copy)]
+pub struct Listed<'a> {
+    pub account: &'a str,
+    pub row: &'a CycleRow,
 }
 
 /// Use the existing value formatting and priced floor for a model share.
@@ -82,54 +94,53 @@ pub struct QuotaHistory {
     pub cycles: Vec<CycleRow>,
 }
 
-#[allow(dead_code)] // Used by the v3 renderer.
 impl Data {
-    pub fn series(&self, account: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Series> {
-        let history = self
-            .history
-            .get(account)
-            .context("no quota history for this account")?;
-        history.series.in_range(from, to)
-    }
-
     pub fn cycle_rows(&self, account: &str) -> &[CycleRow] {
         self.history
             .get(account)
             .map_or(&[], |h| h.cycles.as_slice())
     }
-}
 
-impl Series {
-    fn in_range(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Self> {
-        anyhow::ensure!(from <= to, "quota range start must be at or before its end");
-        let includes = |time| (from..=to).contains(&time);
-        Ok(Self {
-            window: self.window.clone(),
-            points: self
-                .points
-                .iter()
-                .filter(|p| includes(p.t))
-                .cloned()
-                .collect(),
-            gaps: self
-                .gaps
-                .iter()
-                .filter_map(|&(a, b)| (a < to && b > from).then_some((a.max(from), b.min(to))))
-                .collect(),
-            events: self
-                .events
-                .iter()
-                .filter(|e| includes(e.t))
-                .cloned()
-                .collect(),
-            deadline: self.deadline,
-            projection: self.projection,
-        })
+    /// The cycles of these accounts in one list, the newest start first.
+    pub fn listed(&self, accounts: impl Iterator<Item = String>) -> Vec<Listed<'_>> {
+        let mut out: Vec<Listed> = accounts
+            .filter_map(|key| self.history.get_key_value(&key))
+            .flat_map(|(account, h)| h.cycles.iter().map(move |row| Listed { account, row }))
+            .collect();
+        out.sort_by_key(|l| std::cmp::Reverse(l.row.start));
+        out
+    }
+
+    /// Does an account have any cycle on record, or, for none, any account?
+    pub fn has_cycles(&self, account: Option<&str>) -> bool {
+        match account {
+            Some(key) => !self.cycle_rows(key).is_empty(),
+            None => self.history.values().any(|h| !h.cycles.is_empty()),
+        }
+    }
+
+    /// The first reading of an account's limit, or of any account's.
+    pub fn first_reading(&self, account: Option<&str>) -> Option<DateTime<Utc>> {
+        self.history
+            .iter()
+            .filter(|(key, _)| account.is_none_or(|a| a == key.as_str()))
+            .filter_map(|(_, h)| h.series.points.first().map(|p| p.t))
+            .min()
+    }
+
+    /// The first day this computer used anything `keep` accepts.
+    pub fn first_day(&self, keep: impl Fn(&Entry) -> bool) -> Option<NaiveDate> {
+        let usage = self.usage.as_ref().ok()?;
+        usage
+            .entries
+            .iter()
+            .filter(|e| keep(e))
+            .map(|e| e.day)
+            .min()
     }
 }
 
 /// Min, max and last reading by time bucket, including the right endpoint.
-#[allow(dead_code)] // Used by the v3 renderer.
 pub fn bucket(
     points: &[Point],
     from: DateTime<Utc>,
@@ -637,6 +648,17 @@ impl Sum {
         self.unpriced.extend(other.unpriced.iter().cloned());
     }
 
+    /// `k` times the sum, for an average. The split by kind of token is
+    /// left out: no average shows it.
+    pub fn scaled(&self, k: f64) -> Sum {
+        Sum {
+            tokens: (self.tokens as f64 * k).round() as u64,
+            detail: Tokens::default(),
+            priced: self.priced * k,
+            unpriced: self.unpriced.clone(),
+        }
+    }
+
     /// The whole value, or `None` when part of it has no price.
     pub fn dollars(&self) -> Option<f64> {
         self.unpriced.is_empty().then_some(self.priced)
@@ -655,6 +677,18 @@ pub fn sum<'a>(entries: impl IntoIterator<Item = &'a Entry>, keep: impl Fn(&Entr
         out.add(e);
     }
     out
+}
+
+/// The day with the most tokens among the entries `keep` accepts.
+pub fn busiest_day(entries: &[Entry], keep: impl Fn(&Entry) -> bool) -> Option<(NaiveDate, u64)> {
+    let mut days: BTreeMap<NaiveDate, u64> = BTreeMap::new();
+    for e in entries.iter().filter(|e| keep(e)) {
+        let day = days.entry(e.day).or_default();
+        *day = day.saturating_add(e.totals.total_tokens);
+    }
+    days.into_iter()
+        .filter(|(_, tokens)| *tokens > 0)
+        .max_by_key(|(_, tokens)| *tokens)
 }
 
 /// The entries of the days `from` to `to`, both included.
@@ -696,65 +730,6 @@ impl GroupBy {
             GroupBy::Agent => &e.agent,
             GroupBy::Space => &e.space,
         }
-    }
-}
-
-/// How far back the Tokens and Spaces tabs look.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Range {
-    Week,
-    #[default]
-    Month,
-    Quarter,
-}
-
-impl Range {
-    pub const ALL: [Range; 3] = [Range::Week, Range::Month, Range::Quarter];
-
-    pub fn days(self) -> i64 {
-        match self {
-            Range::Week => 7,
-            Range::Month => 30,
-            Range::Quarter => 90,
-        }
-    }
-
-    pub fn word(self) -> &'static str {
-        match self {
-            Range::Week => "7d",
-            Range::Month => "30d",
-            Range::Quarter => "90d",
-        }
-    }
-
-    /// Days a bar of the chart stands for: one, or a week over 90 days.
-    pub fn slot_days(self) -> i64 {
-        match self {
-            Range::Quarter => 7,
-            _ => 1,
-        }
-    }
-
-    /// How many bars the chart has.
-    pub fn slots(self) -> usize {
-        ((self.days() + self.slot_days() - 1) / self.slot_days()) as usize
-    }
-
-    pub fn next(self) -> Range {
-        let i = Range::ALL.iter().position(|r| *r == self).unwrap_or(0);
-        Range::ALL[(i + 1) % Range::ALL.len()]
-    }
-
-    /// The first and last day of the range, ending today.
-    pub fn bounds(self, today: NaiveDate) -> (NaiveDate, NaiveDate) {
-        (today - Duration::days(self.days() - 1), today)
-    }
-
-    /// The days of bar `i`, counted from the oldest.
-    pub fn slot(self, today: NaiveDate, i: usize) -> (NaiveDate, NaiveDate) {
-        let (from, _) = self.bounds(today);
-        let end = today - Duration::days((self.slots() as i64 - 1 - i as i64) * self.slot_days());
-        ((end - Duration::days(self.slot_days() - 1)).max(from), end)
     }
 }
 
@@ -997,10 +972,8 @@ mod tests {
                 (1, 28.0, 0)
             );
 
-            let clipped = series
-                .in_range(restore + Duration::seconds(1), now)
-                .unwrap();
-            assert!(!clipped.events.iter().any(|e| e.kind == ResetKind::Restored));
+            let restored = |e: &&Event| e.kind == ResetKind::Restored;
+            assert_eq!(series.events.iter().filter(restored).count(), 1);
             assert_eq!(closed.restores_so_far(restore - Duration::seconds(1)), 0);
             assert_eq!(closed.restores_so_far(deadline - Duration::seconds(40)), 1);
             let mut totals = CycleTotals::new(now);
@@ -1264,24 +1237,6 @@ mod tests {
         assert_eq!(total.tokens, 150);
         assert_eq!(total.dollars(), None);
         assert_eq!(total.priced, 1.5);
-    }
-
-    #[test]
-    fn the_ninety_day_range_has_no_extra_day_or_gap() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
-        assert_eq!(Range::Quarter.slots(), 13);
-        assert_eq!(Range::Quarter.slot(today, 12).1, today);
-        let (first, last) = Range::Quarter.bounds(today);
-        assert_eq!((last - first).num_days() + 1, 90);
-        assert_eq!(
-            Range::Quarter.slot(today, 0),
-            (first, first + Duration::days(5))
-        );
-        assert_eq!(Range::Quarter.slot(today, 1).0, first + Duration::days(6));
-        let (from, to) = Range::Week.bounds(today);
-        assert_eq!((to - from).num_days(), 6);
-        assert_eq!(Range::Week.slot(today, 6), (today, today));
-        assert_eq!(Range::Month.slots(), 30);
     }
 
     #[test]

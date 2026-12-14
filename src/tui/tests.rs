@@ -2399,7 +2399,7 @@ fn css(c: ratatui::style::Color) -> Option<String> {
 }
 
 /// The screen as HTML, cell by cell, with the colours the terminal would show.
-fn html(app: &mut App, w: u16, h: u16) -> String {
+pub(crate) fn html(app: &mut App, w: u16, h: u16) -> String {
     use ratatui::style::Modifier;
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| ui::draw(f, app)).unwrap();
@@ -2983,4 +2983,28 @@ fn the_cswap_section_switch_and_an_agents_install_row_ask_first() {
             crate::agent_install::Plan::Update
         ))
     ));
+}
+
+/// The dashboard reads sign-in with the launch's own check: an account with
+/// stored usage but no login says so, and is never counted as signed in.
+#[test]
+fn a_signed_out_account_says_so_on_the_dashboard_whatever_usage_it_kept() {
+    let sb = Sandbox::new();
+    sb.native(Harness::Grok);
+    let mut acc = crate::manage::create(Harness::Grok, "sid").unwrap();
+    acc.update(|m| {
+        m.refresh.data = Some(crate::model::Snapshot::new(Vec::new()));
+    })
+    .unwrap();
+    let (app, _rx) = app();
+    assert!(!acc.signed_in());
+    assert!(!app.derived.logged_in.contains(&acc.key()));
+    let shown = app.all.get(&acc.key()).unwrap();
+    assert_eq!(
+        crate::tui::pages::no_data(&app, shown).0,
+        "not signed in · press l"
+    );
+    sb.login(&acc);
+    let (app, _rx) = self::app();
+    assert!(app.derived.logged_in.contains(&acc.key()));
 }

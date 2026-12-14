@@ -1,36 +1,38 @@
-//! Summary: this computer's headline numbers for the pick above, and for
-//! an account, every limit it has.
+//! Summary: this computer's headline numbers for the pick above over the
+//! time the filter covers, and for an account, every limit it has.
 //!
-//! The headline is this computer's: dollars and tokens over 7 and 30 days,
-//! today's tokens and the model that took the most. An account adds its
-//! limits as the vendor counts them, from every computer on it: the
-//! selector above shows only the one it follows.
+//! The headline is this computer's: dollars and tokens, what they come to a
+//! day or a week, the busiest day and the model that took the most. An
+//! account adds its limits as the vendor counts them, from every computer
+//! on it: the selector above shows only the one it follows.
 
-use chrono::{Duration, Utc};
+use chrono::{NaiveDate, Utc};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::data::{self, Sum};
-use super::{fmt, Scope};
+use super::data::{self, GroupBy, Sum};
+use super::{filter, fmt, Scope};
 use crate::store::Account;
 use crate::tui::app::App;
 use crate::tui::pages::{limit_lines, LimitCols};
 use crate::tui::widgets::{self, card, card_note};
 
-/// This computer's headline numbers.
+/// This computer's headline numbers over the span.
 struct Numbers {
-    week: Sum,
-    month: Sum,
-    day: Sum,
-    /// The model with the most tokens over 30 days, and its share.
+    total: Sum,
+    /// What it comes to a day or a week, when there is one to average.
+    average: Option<Sum>,
+    /// The day with the most tokens.
+    busiest: Option<(NaiveDate, u64)>,
+    /// The model with the most tokens, and its share.
     top: Option<(String, f64)>,
 }
 
 /// The headline numbers, or what to say instead and whether it is a warning.
-fn numbers(app: &App, scope: &Scope) -> Result<Numbers, (String, bool)> {
+fn numbers(app: &App, scope: &Scope, span: &filter::Span) -> Result<Numbers, (String, bool)> {
     let Some(d) = &app.analytics.data else {
         return Err((
             "Reading the agents' logs for this computer's tokens…".to_string(),
@@ -54,24 +56,20 @@ fn numbers(app: &App, scope: &Scope) -> Result<Numbers, (String, bool)> {
         }
         Err(e) => return Err((format!("Could not read the agents' logs: {e}"), true)),
     };
-    let today = d.today;
-    let last = |n: i64| {
-        let from = today - Duration::days(n - 1);
-        data::sum(&usage.entries, |e| {
-            scope.keeps(e) && data::days(e, from, today)
-        })
-    };
-    let month = last(30);
-    let top = data::groups(&usage.entries, data::GroupBy::Model, |e| {
-        scope.keeps(e) && data::days(e, today - Duration::days(29), today)
-    })
-    .into_iter()
-    .next()
-    .map(|(model, s)| (model, s.tokens as f64 / month.tokens.max(1) as f64 * 100.0));
+    let keep = |e: &crate::usage::ledger::Entry| scope.in_span(e, span);
+    let total = data::sum(&usage.entries, keep);
+    let models = data::groups(&usage.entries, GroupBy::Model, keep);
+    let ids: Vec<&str> = models.iter().map(|(id, _)| id.as_str()).collect();
+    let names = fmt::labels(app, GroupBy::Model, &ids);
+    let top = names
+        .into_iter()
+        .zip(&models)
+        .next()
+        .map(|(name, (_, s))| (name, s.tokens as f64 / total.tokens.max(1) as f64 * 100.0));
     Ok(Numbers {
-        week: last(7),
-        day: last(1),
-        month,
+        average: super::average(app, scope, span, &total),
+        busiest: data::busiest_day(&usage.entries, keep),
+        total,
         top,
     })
 }
@@ -83,54 +81,74 @@ fn money(app: &App, s: &Sum) -> Span<'static> {
     fmt::value_span(t, s, Style::default().fg(t.accent()), 12)
 }
 
-/// The headline as four tiles: value over 7 and 30 days, today's tokens and
-/// the top model.
-fn tiles(app: &App, n: &Numbers) -> Vec<[Line<'static>; 3]> {
+/// The headline as tiles: the value, its average, the busiest day and the
+/// top model.
+fn tiles(app: &App, n: &Numbers, span: &filter::Span) -> Vec<[Line<'static>; 3]> {
     let t = &app.theme;
-    let toks = |s: &Sum| Span::styled(format!("{} tokens", fmt::tokens(s.tokens)), t.s_faint());
-    let mut items = vec![
-        fmt::tile(t, money(app, &n.week), "last 7 days", toks(&n.week)),
-        fmt::tile(t, money(app, &n.month), "last 30 days", toks(&n.month)),
-        fmt::tile(
-            t,
-            Span::styled(fmt::tokens(n.day.tokens), t.s_text()),
-            "tokens today",
-            Span::styled(
-                if n.day.tokens == 0 {
-                    "nothing yet".to_string()
-                } else {
-                    fmt::value(&n.day, 12)
-                },
-                t.s_faint(),
-            ),
+    let note = |text: String| Span::styled(text, t.s_dim());
+    let toks = |s: &Sum| note(format!("{} tokens", fmt::tokens(s.tokens)));
+    let per = app.analytics.per.word();
+    let average = match &n.average {
+        Some(avg) => (money(app, avg), toks(avg)),
+        None => (
+            Span::styled("–", t.s_dim()),
+            note(format!("needs a whole {per}")),
         ),
-    ];
+    };
+    let mut items = vec![fmt::tile(
+        t,
+        money(app, &n.total),
+        &span.short(),
+        toks(&n.total),
+    )];
+    // One day by the day would say its total again.
+    if span.days() > 1 || app.analytics.per == filter::Per::Week {
+        items.push(fmt::tile(
+            t,
+            average.0,
+            &format!("average a {per}"),
+            average.1,
+        ));
+    }
+    if let Some((day, tokens)) = n.busiest.filter(|_| span.days() > 1) {
+        items.push(fmt::tile(
+            t,
+            Span::styled(fmt::tokens(tokens), t.s_text()),
+            "busiest day",
+            note(fmt::weekday(day)),
+        ));
+    }
     if let Some((model, share)) = &n.top {
         items.push(fmt::tile(
             t,
             Span::styled(model.clone(), t.s_text()),
-            "top model, 30d",
-            Span::styled(format!("{share:.0}% of tokens"), t.s_faint()),
+            "top model",
+            note(format!("{share:.0}% of tokens")),
         ));
     }
     items
 }
 
 /// The same numbers on one line, for a short screen.
-fn compact(app: &App, n: &Numbers) -> Line<'static> {
+fn compact(app: &App, n: &Numbers, span: &filter::Span) -> Line<'static> {
     let t = &app.theme;
     let bold = |s: Span<'static>| {
         let style = s.style.add_modifier(Modifier::BOLD);
         Span::styled(s.content, style)
     };
     let mut spans = vec![
-        bold(money(app, &n.week)),
-        Span::styled(" 7 days   ", t.s_dim()),
-        bold(money(app, &n.month)),
-        Span::styled(" 30 days   ", t.s_dim()),
-        bold(Span::styled(fmt::tokens(n.day.tokens), t.s_text())),
-        Span::styled(" tokens today", t.s_dim()),
+        bold(money(app, &n.total)),
+        Span::styled(format!(" {}", span.short()), t.s_dim()),
     ];
+    let whole = span.days() > 1 || app.analytics.per == filter::Per::Week;
+    if let Some(avg) = n.average.as_ref().filter(|_| whole) {
+        spans.push(Span::raw("   "));
+        spans.push(bold(money(app, avg)));
+        spans.push(Span::styled(
+            format!(" a {}", app.analytics.per.word()),
+            t.s_dim(),
+        ));
+    }
     if let Some((model, _)) = &n.top {
         spans.push(Span::styled("   top ", t.s_dim()));
         spans.push(Span::styled(model.clone(), t.s_text()));
@@ -138,16 +156,19 @@ fn compact(app: &App, n: &Numbers) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The headline numbers, or what to say instead.
+type Headline = Result<Numbers, (String, bool)>;
+
 /// Draw the headline into the card's inside.
-fn headline(f: &mut Frame, area: Rect, app: &App, scope: &Scope, short: bool) {
+fn headline(f: &mut Frame, area: Rect, app: &App, n: &Headline, span: &filter::Span, short: bool) {
     let t = &app.theme;
-    let n = match numbers(app, scope) {
+    let n = match n {
         Ok(n) => n,
         Err((text, warn)) => {
-            let style = if warn { t.s(t.warn()) } else { t.s_dim() };
+            let style = if *warn { t.s(t.warn()) } else { t.s_dim() };
             f.render_widget(
                 Paragraph::new(Span::styled(
-                    widgets::truncate(&text, area.width as usize),
+                    widgets::truncate(text, area.width as usize),
                     style,
                 )),
                 area,
@@ -157,19 +178,19 @@ fn headline(f: &mut Frame, area: Rect, app: &App, scope: &Scope, short: bool) {
     };
     let w = area.width as usize;
     let rows = if short {
-        let line = Line::from(widgets::clip(compact(app, &n).spans, w));
+        let line = Line::from(widgets::clip(compact(app, n, span).spans, w));
         f.render_widget(
             Paragraph::new(line),
             Rect::new(area.x, area.y, area.width, 1),
         );
         1
     } else {
-        let items = tiles(app, &n);
+        let items = tiles(app, n, span);
         let min_w = (area.width / items.len() as u16).saturating_sub(2).max(14);
         // Four rows a row of tiles, less the gap under the last.
         (super::tiles(f, area, &items, min_w) * 4).saturating_sub(1)
     };
-    if let Some(line) = fmt::unpriced_line(t, &n.month, w) {
+    if let Some(line) = fmt::unpriced_line(t, &n.total, w) {
         if rows < area.height {
             f.render_widget(
                 Paragraph::new(line),
@@ -180,39 +201,42 @@ fn headline(f: &mut Frame, area: Rect, app: &App, scope: &Scope, short: bool) {
 }
 
 /// How tall the headline's inside is: tiles, or one line when `short`.
-fn headline_h(app: &App, scope: &Scope, w: u16, short: bool) -> u16 {
-    let Ok(n) = numbers(app, scope) else {
+fn headline_h(app: &App, n: &Headline, span: &filter::Span, w: u16, short: bool) -> u16 {
+    let Ok(n) = n else {
         return 1;
     };
     let rows = if short {
         1
     } else {
-        let count = tiles(app, &n).len();
+        let count = tiles(app, n, span).len();
         let min_w = (w / count as u16).saturating_sub(2).max(14);
         super::tiles_h(count, w, min_w)
     };
-    rows + u16::from(!n.month.unpriced.is_empty())
+    rows + u16::from(!n.total.unpriced.is_empty())
 }
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App, scope: &Scope) {
+pub fn draw(f: &mut Frame, area: Rect, app: &App, scope: &Scope, span: &filter::Span) {
     let t = &app.theme;
     let inner_w = area.width.saturating_sub(4);
+    // Read once: every pass goes over the whole ledger.
+    let n = numbers(app, scope, span);
     // Tiles when they fit on one row; one line on a short screen.
-    let short = area.height < 12 || headline_h(app, scope, inner_w, false) > 4;
-    let head_h = (headline_h(app, scope, inner_w, short) + 2).min(area.height);
+    let short = area.height < 12 || headline_h(app, &n, span, inner_w, false) > 4;
+    let head_h = (headline_h(app, &n, span, inner_w, short) + 2).min(area.height);
     let top = Rect::new(area.x, area.y, area.width, head_h);
     let title = match scope.acc {
         Some(acc) => format!("This computer · {}", acc.title()),
         None => "This computer · every account".to_string(),
     };
     card(f, top, &title, t, None);
-    if area.width > 60 {
-        card_note(
-            f,
-            top,
-            Line::from(Span::styled("API list prices", t.s_faint())),
-            t,
-        );
+    let note = [
+        format!("{} · API list prices", span.whole_days()),
+        span.whole_days(),
+    ]
+    .into_iter()
+    .find(|n| widgets::width(n) + widgets::width(&title) + 8 <= area.width as usize);
+    if let Some(note) = note {
+        card_note(f, top, Line::from(Span::styled(note, t.s_dim())), t);
     }
     let inner = Rect::new(
         top.x + 2,
@@ -220,7 +244,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, scope: &Scope) {
         top.width.saturating_sub(4),
         top.height.saturating_sub(2),
     );
-    headline(f, inner, app, scope, short);
+    headline(f, inner, app, &n, span, short);
 
     let mut rest = Rect::new(
         area.x,
@@ -233,16 +257,15 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, scope: &Scope) {
         rest.y += h;
         rest.height -= h;
     }
-    split(f, rest, app, scope);
+    split(f, rest, app, scope, span);
 }
 
-/// The last 30 days split the other way from the pick: every account's
-/// share for Overview, every model's for one account.
-fn split(f: &mut Frame, area: Rect, app: &App, scope: &Scope) {
+/// The span split the other way from the pick: every account's share for
+/// Overview, every model's for one account.
+fn split(f: &mut Frame, area: Rect, app: &App, scope: &Scope, span: &filter::Span) {
     let Some(d) = &app.analytics.data else { return };
     let Ok(usage) = &d.usage else { return };
-    let from = d.today - Duration::days(29);
-    let keep = |e: &crate::usage::ledger::Entry| scope.keeps(e) && data::days(e, from, d.today);
+    let keep = |e: &crate::usage::ledger::Entry| scope.in_span(e, span);
     let total = data::sum(&usage.entries, keep);
     if total.tokens == 0 || area.height < 4 {
         return;
@@ -251,16 +274,23 @@ fn split(f: &mut Frame, area: Rect, app: &App, scope: &Scope) {
         let rows = data::groups_by_value(&usage.entries, keep, |e| &e.model);
         let h = (rows.len() as u16 + 3).min(area.height);
         let rect = Rect::new(area.x, area.y, area.width, h);
+        let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+        let names = fmt::labels(app, GroupBy::Model, &ids);
+        let name = |k: &str, w: usize| {
+            let at = ids.iter().position(|id| *id == k);
+            widgets::fit(at.map_or(k, |i| names[i].as_str()), w)
+        };
         super::spaces::table(
             f,
             rect,
             app,
-            "By model · last 30 days",
+            &format!("By model · {}", span.short()),
             "MODEL",
             &rows,
             &total,
             0,
-            widgets::fit,
+            super::spaces::longest(&rows, name),
+            name,
         );
     } else {
         // The table orders the rows by its share, the unknown last.
@@ -272,20 +302,22 @@ fn split(f: &mut Frame, area: Rect, app: &App, scope: &Scope) {
         if note_h > 0 {
             let note = widgets::truncate(fmt::UNKNOWN_NOTE, area.width as usize);
             f.render_widget(
-                Paragraph::new(Span::styled(note, app.theme.s_faint())),
+                Paragraph::new(Span::styled(note, app.theme.s_dim())),
                 Rect::new(area.x, area.y + h, area.width, 1),
             );
         }
+        let name = |k: &str, w: usize| widgets::fit(&fmt::account_name(app, k), w);
         super::spaces::table(
             f,
             rect,
             app,
-            "By account · last 30 days",
+            &format!("By account · {}", span.short()),
             "ACCOUNT",
             &rows,
             &total,
             0,
-            |k, w| widgets::fit(&fmt::account_name(app, k), w),
+            super::spaces::longest(&rows, name),
+            name,
         );
     }
 }

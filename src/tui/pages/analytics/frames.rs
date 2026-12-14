@@ -1,0 +1,192 @@
+//! The page in colour, to look at by eye: made-up accounts, one HTML file a
+//! frame. `COLORTERM=truecolor cargo test analytics_frames -- --ignored`
+//! writes them into `/tmp/analytics-frames/`; a headless browser turns each
+//! into a picture.
+
+use chrono::{DateTime, Utc};
+use ratatui::crossterm::event::KeyCode;
+
+use super::tests::{demo, on, pick};
+use super::{chart, shown, Choice, Tab};
+use crate::tui::app::{App, Page};
+use crate::tui::tests::{html, key, screen};
+
+const DIR: &str = "/tmp/analytics-frames";
+
+/// A cell of the picture, in pixels: no taller than the font, so blocks and
+/// borders join up as in a terminal. Then the space around the screen.
+const CELL: (u16, u16) = (9, 17);
+const PAD: u16 = 12;
+
+/// Draw the app and write the frame as `<name>-<w>x<h>.html`. The screen
+/// must hold every word of `says`, so a frame shows what its name claims.
+fn write(app: &mut App, name: &str, (w, h): (u16, u16), says: &[&str]) {
+    let text = screen(app, w, h);
+    for word in says {
+        assert!(text.contains(word), "{name} {w}x{h} lacks {word}\n{text}");
+    }
+    let body = html(app, w, h);
+    assert!(body.contains("color:rgb("), "run with COLORTERM=truecolor");
+    // Every cell is a box of one size, so a glyph from another font cannot
+    // push its row out of line.
+    let (cw, ch) = CELL;
+    let page = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{name} {w}x{h}</title><style>\
+         body{{margin:0;background:#13161e}}\
+         pre{{margin:0;padding:{PAD}px;width:{}px;color:#d6d8e0;\
+         font:15px/{ch}px 'DejaVu Sans Mono',monospace}}\
+         span{{display:inline-block;width:{cw}px;height:{ch}px;vertical-align:top}}\
+         </style>{body}",
+        w * cw
+    );
+    std::fs::write(format!("{DIR}/{name}-{w}x{h}.html"), page).unwrap();
+}
+
+/// Draw % usage with the crosshair on the cell `t` falls in.
+fn read_at(app: &mut App, name: &str, size: (u16, u16), t: DateTime<Utc>, says: &str) {
+    screen(app, size.0, size.1);
+    let span = shown(app).unwrap();
+    let w = app.analytics.grid.get().w;
+    app.analytics.cursor = Some(chart::column(span.from, span.to, w, t));
+    write(app, name, size, &[says]);
+    app.analytics.cursor = None;
+}
+
+fn usage_frames(app: &mut App, size: (u16, u16)) {
+    on(app, Tab::Usage);
+    for (choice, name) in [
+        (Choice::Day, "usage-24hr"),
+        (Choice::Week, "usage-7d"),
+        (Choice::Month, "usage-30d"),
+        (Choice::All, "usage-all"),
+    ] {
+        app.analytics.set_view(choice.view());
+        write(app, name, size, &["% used"]);
+    }
+
+    app.analytics.set_view(Choice::Month.view());
+    key(app, KeyCode::Left);
+    key(app, KeyCode::Left);
+    write(app, "usage-30d-back-2-steps", size, &["back to now"]);
+    key(app, KeyCode::End);
+
+    let series = app.analytics.data.as_ref().unwrap().history["claude-1"]
+        .series
+        .clone();
+    let last = series.points.last().unwrap().t;
+    let (a, b) = series.gaps[0];
+    // A reading halfway along the cycle in progress.
+    let reset = series.events.iter().rfind(|e| e.t < last).unwrap().t;
+    let half = reset + (last - reset) / 2;
+    let measured = series.points.iter().find(|p| p.t >= half).unwrap().t;
+    let pace = last + (series.deadline.unwrap() - last) / 2;
+    read_at(app, "readout-measured", size, measured, "▅ measured ");
+    read_at(
+        app,
+        "readout-estimate",
+        size,
+        a + (b - a) / 2,
+        "╌╌ estimate",
+    );
+    // The pace is a few hours long: a day shows it, a month hides it.
+    app.analytics.set_view(Choice::Day.view());
+    read_at(app, "readout-pace", size, pace, "⠶◇ projected pace");
+
+    // Pick the third cycle, then give the table the arrows again.
+    app.analytics.set_view(Choice::Month.view());
+    for code in [
+        KeyCode::Char('c'),
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Char('c'),
+    ] {
+        key(app, code);
+    }
+    write(app, "cycles-focused-picked", size, &["cycle · ", "↑↓"]);
+    key(app, KeyCode::Char('c'));
+    app.analytics.set_view(Choice::Month.view());
+}
+
+/// Every tab with the filter on the cycle in row `row` of the table, for the
+/// account `name` or for Overview.
+fn cycle_frames(app: &mut App, size: (u16, u16), name: Option<&str>, row: usize) {
+    match name {
+        Some(name) => pick(app, name),
+        None => app.sel[Page::Analytics.index()] = 0,
+    }
+    app.filter_to_cycle(row);
+    let who = name.unwrap_or("overview");
+    for tab in Tab::ALL {
+        on(app, tab);
+        let tab = format!("{tab:?}").to_lowercase();
+        write(app, &format!("cycle-{who}-{tab}"), size, &["cycle · "]);
+    }
+    app.analytics.set_view(Choice::Month.view());
+}
+
+/// The filters and the table over every tab, and where there are no cycles.
+fn table_frames(app: &mut App, size: (u16, u16)) {
+    cycle_frames(app, size, None, 2);
+    cycle_frames(app, size, Some("work"), 1);
+    app.filter_to_cycle(1);
+    pick(app, "team");
+    on(app, Tab::Summary);
+    write(app, "no-cycles", size, &["no cycles recorded for team"]);
+    app.analytics.set_view(Choice::Month.view());
+}
+
+fn other_frames(app: &mut App, size: (u16, u16)) {
+    app.analytics.set_view(Choice::Month.view());
+    on(app, Tab::Usage);
+    write(app, "usage-overview", size, &["no readings"]);
+    on(app, Tab::Summary);
+    write(app, "summary-30d", size, &[" a day"]);
+    on(app, Tab::Tokens);
+    write(app, "tokens-30d-by-day", size, &[" a day"]);
+    key(app, KeyCode::Char('w'));
+    write(app, "tokens-30d-by-week", size, &["Nov*"]);
+    key(app, KeyCode::Char('w'));
+    on(app, Tab::Spaces);
+    write(app, "spaces-30d", size, &["herdr spaces"]);
+    on(app, Tab::Activity);
+    write(app, "activity-30d", size, &["Last 12 months"]);
+}
+
+#[test]
+#[ignore = "writes pictures of the Analytics page to look at by hand"]
+fn analytics_frames() {
+    std::fs::create_dir_all(DIR).unwrap();
+    for size in [(200, 50), (120, 40)] {
+        let (_sb, mut app) = demo(false);
+        pick(&mut app, "work");
+        usage_frames(&mut app, size);
+        // Every account together: more than one model and space to tell apart.
+        app.sel[Page::Analytics.index()] = 0;
+        other_frames(&mut app, size);
+        table_frames(&mut app, size);
+    }
+    smallest_frames();
+    grey_frame();
+}
+
+/// The smallest screen the app draws on, every tab.
+fn smallest_frames() {
+    let size = (84, 22);
+    let (_sb, mut app) = demo(false);
+    pick(&mut app, "work");
+    usage_frames(&mut app, size);
+    app.sel[Page::Analytics.index()] = 0;
+    other_frames(&mut app, size);
+    table_frames(&mut app, size);
+}
+
+/// Without colour, where the shapes alone tell things apart.
+fn grey_frame() {
+    let (_sb, mut app) = demo(false);
+    crate::store::Settings::update(|s| s.theme = "grey".into()).unwrap();
+    app.reload();
+    pick(&mut app, "work");
+    on(&mut app, Tab::Usage);
+    write(&mut app, "usage-30d-grey", (120, 40), &["% used"]);
+}

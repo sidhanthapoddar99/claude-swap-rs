@@ -16,7 +16,10 @@ use crate::store::{Account, HarnessSettings};
 mod native_defaults;
 mod replay;
 pub use native_defaults::{agent_defaults, NativeDefaults, NativeValue};
-pub use replay::{is_replay, legacy as legacy_options, recorded_options, restore_defaults};
+pub use replay::{
+    is_replay, legacy as legacy_options, recorded_options, restore_defaults, with_model,
+    CLAUDE_ALIASES,
+};
 
 pub const DEFAULT_LABEL: &str = "Agent default";
 pub const REPLAY_ENV: &str = "CSWAP_LAUNCH_REPLAY";
@@ -640,6 +643,131 @@ mod tests {
         cmd.get_args()
             .map(|a| a.to_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn the_model_option_is_replaced_in_the_form_it_was_written() {
+        let to = |h, parts: &[&str], model| with_model(h, &words(parts), Some(model));
+        let set = |h, parts: &[&str]| to(h, parts, "new");
+        let claude = Harness::Claude;
+        let codex = Harness::Codex;
+        let replay = "--cswap-replay";
+        assert_eq!(
+            set(claude, &[replay, "--model", "old", "--effort", "high"]),
+            [replay, "--model", "new", "--effort", "high"]
+        );
+        assert_eq!(
+            set(claude, &[replay, "--model=old"]),
+            [replay, "--model=new"]
+        );
+        assert_eq!(set(claude, &["--model="]), ["--model=new"]);
+        assert_eq!(set(codex, &["-m", "old"]), ["-m", "new"]);
+        assert_eq!(set(codex, &["-mold"]), ["-mnew"]);
+        assert_eq!(set(codex, &["-m=old"]), ["-m=new"]);
+        assert_eq!(set(Harness::Grok, &["--model", "old"]), ["--model", "new"]);
+        // Every model option, however many.
+        assert_eq!(
+            set(claude, &["--model", "a", "--model=b"]),
+            ["--model", "new", "--model=new"]
+        );
+        // A model option with no value gets one; a value after `--` is not one.
+        assert_eq!(set(claude, &["--model"]), ["--model", "new"]);
+        assert_eq!(
+            set(claude, &["--model", "--", "--model", "x"]),
+            ["--model", "new", "--", "--model", "x"]
+        );
+    }
+
+    #[test]
+    fn a_launch_without_a_model_option_keeps_following_the_settings() {
+        let set = |h, parts: &[&str]| with_model(h, &words(parts), Some("new"));
+        let claude = Harness::Claude;
+        for parts in [
+            &["--cswap-replay"][..],
+            &["--", "--model", "x"],
+            // Claude has no `-m`, and `--fallback-model` is another option.
+            &["-m", "old"],
+            &["--fallback-model", "old"],
+        ] {
+            assert_eq!(set(claude, parts), parts, "{parts:?}");
+        }
+        // A Codex config override of something else is not a model option.
+        let other = ["-c", "model_reasoning_effort=high"];
+        assert_eq!(set(Harness::Codex, &other), other);
+    }
+
+    #[test]
+    fn claude_keeps_an_alias_or_suffix_that_names_the_same_model() {
+        let to = |parts: &[&str], model| with_model(Harness::Claude, &words(parts), Some(model));
+        assert_eq!(
+            to(&["--model", "opus[1m]"], "claude-opus-5-5"),
+            ["--model", "opus[1m]"]
+        );
+        assert_eq!(
+            to(&["--model", "opus"], "claude-opus-5-5"),
+            ["--model", "opus"]
+        );
+        assert_eq!(
+            to(&["--model", "claude-opus-5-5[1m]"], "claude-opus-5-5"),
+            ["--model", "claude-opus-5-5[1m]"]
+        );
+        // A switch said 1M: the alias gets it.
+        assert_eq!(
+            to(&["--model", "opus"], "claude-opus-5-5[1m]"),
+            ["--model", "opus[1m]"]
+        );
+        // Another family is another model; `[1m]` only when the switch said so.
+        assert_eq!(
+            to(&["--model", "opus[1m]"], "claude-fable-5-2"),
+            ["--model", "claude-fable-5-2"]
+        );
+        assert_eq!(
+            to(&["--model", "opus[1m]"], "claude-fable-5-2[1m]"),
+            ["--model", "claude-fable-5-2[1m]"]
+        );
+        // Each family has its own alias.
+        assert_eq!(
+            to(&["--model", "fable"], "claude-fable-5-2"),
+            ["--model", "fable"]
+        );
+    }
+
+    #[test]
+    fn codex_config_overrides_of_the_model_follow_too() {
+        let set = |parts: &[&str]| with_model(Harness::Codex, &words(parts), Some("gpt-b"));
+        assert_eq!(set(&["-c", "model=\"gpt-a\""]), ["-c", "model=\"gpt-b\""]);
+        assert_eq!(
+            set(&["--config", "model=gpt-a"]),
+            ["--config", "model=\"gpt-b\""]
+        );
+        assert_eq!(set(&["--config=model=gpt-a"]), ["--config=model=\"gpt-b\""]);
+        assert_eq!(set(&["-cmodel=gpt-a"]), ["-cmodel=\"gpt-b\""]);
+        assert_eq!(
+            set(&["-m", "gpt-a", "-c", "model=gpt-a", "-c", "x=1"]),
+            ["-m", "gpt-b", "-c", "model=\"gpt-b\"", "-c", "x=1"]
+        );
+        // The same model stays as written.
+        assert_eq!(set(&["-c", "model=gpt-b"]), ["-c", "model=gpt-b"]);
+    }
+
+    #[test]
+    fn the_default_takes_the_model_options_away() {
+        let clear = |h, parts: &[&str]| with_model(h, &words(parts), None);
+        assert_eq!(
+            clear(
+                Harness::Claude,
+                &["--cswap-replay", "--model", "x", "--effort", "high"]
+            ),
+            ["--cswap-replay", "--effort", "high"]
+        );
+        assert_eq!(
+            clear(Harness::Claude, &["--model=x", "--model"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            clear(Harness::Codex, &["-m", "a", "-c", "model=a", "-c", "x=1"]),
+            ["-c", "x=1"]
+        );
     }
 
     #[cfg(target_os = "linux")]

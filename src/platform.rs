@@ -23,6 +23,73 @@ pub fn become_program(mut cmd: Command) -> Result<std::convert::Infallible> {
     }
 }
 
+/// What a bounded run printed, and whether it exited with success.
+#[derive(Debug, Clone, Default)]
+pub struct Ran {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Why a bounded run gave no output.
+#[derive(Debug)]
+pub enum RunError {
+    /// The program could not be started.
+    Start(std::io::Error),
+    /// It was still running at the limit and was killed.
+    TimedOut,
+    /// Waiting for it failed.
+    Wait(std::io::Error),
+}
+
+/// Run `cmd` with no input, collect both outputs, and kill it if it is still
+/// running after `limit`. For asking an agent something without a terminal.
+pub fn run_bounded(
+    mut cmd: Command,
+    limit: std::time::Duration,
+) -> std::result::Result<Ran, RunError> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(RunError::Start)?;
+    // Drain both pipes on threads, so a chatty child cannot block on a full
+    // pipe while this thread waits for it to exit.
+    let mut out = child.stdout.take().expect("piped");
+    let mut err = child.stderr.take().expect("piped");
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunError::TimedOut);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            Err(e) => return Err(RunError::Wait(e)),
+        }
+    };
+    Ok(Ran {
+        ok: status.success(),
+        stdout: out_t.join().unwrap_or_default(),
+        stderr: err_t.join().unwrap_or_default(),
+    })
+}
+
 /// Run `cmd` in the foreground and wait. Ctrl-C goes to the child only, so
 /// cancelling it brings control back here instead of ending cswap too.
 pub fn run_foreground(cmd: &mut Command) -> std::io::Result<ExitStatus> {

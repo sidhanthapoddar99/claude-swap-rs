@@ -94,24 +94,67 @@ fn keys() -> Vec<Section> {
                 ),
                 ("t T  [ ]", "next / previous tab, as in Settings"),
                 (
-                    "PgUp / PgDn",
-                    "% usage: older cycles, or more accounts · Spaces: eight folders at a time",
+                    "r",
+                    "the time filter of every tab: 24hr (one day, midnight to midnight), 7d, 30d, 3mo, all, or cycle, the one going on now",
                 ),
                 (
                     "← →",
-                    "% usage: move the chart's crosshair · Tokens: pick a day (a week over 90 days)",
+                    "earlier / later: a day at a time, a week on 30 days, two on 3 months, or the cycle before or after",
                 ),
-                ("Home / End", "% usage: the crosshair to the chart's left end, or to now"),
+                ("Home / End", "to the oldest data, and back to now"),
                 (
-                    "r",
-                    "% usage: 1, 4 or 12 weeks, or every reading · Tokens and Spaces: 7, 30 or 90 days",
+                    "c",
+                    "move through the cycle table; Enter shows only that cycle, on every tab. With Overview picked it has every account's cycles",
+                ),
+                (
+                    "Esc",
+                    "leave the cycle table, then drop the crosshair, then leave the cycle, then back to the menu",
+                ),
+                ("h", "back to the menu at once"),
+                (
+                    ",  .",
+                    "% usage: move the crosshair · Tokens: pick a bar; Shift with ← → does the same",
+                ),
+                (
+                    "w",
+                    "count by the day or by the week: the averages, and the bars on Tokens",
                 ),
                 (
                     "g",
                     "Tokens: split by model, account, agent or space (model or space for one account)",
                 ),
+                (
+                    "PgUp / PgDn",
+                    "scroll the cycle table · Spaces: eight folders at a time · % usage of Overview: the accounts",
+                ),
+                (
+                    "mouse",
+                    "% usage: point at the chart to read it, click to pin, wheel or drag on a chart: earlier / later (Activity: the wheel) · wheel on a list: scroll it · double-click a cycle: show only that one",
+                ),
                 ("Enter  o d l …", "the account keys, on the account picked"),
                 ("R", "read the agents' logs and the samples again"),
+            ],
+        ),
+        section(
+            "Cycle table · Analytics page",
+            &[
+                (
+                    "a cycle",
+                    "one period of an account's followed limit, from one reset to the next",
+                ),
+                ("USED  PEAK", "how full it was at its end, and at its fullest"),
+                (
+                    "GAINED",
+                    "every rise in the cycle added up, so restores can take it past 100%; with readings missing it is the least it was",
+                ),
+                (
+                    "ENDED",
+                    "planned: at the time the vendor gave · early: before it · ↺: how many restores it had",
+                ),
+                (
+                    "$ PER 1%",
+                    "this computer's value for each point gained",
+                ),
             ],
         ),
         section(
