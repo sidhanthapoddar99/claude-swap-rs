@@ -24,10 +24,8 @@
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::Command;
 
 use super::{rfc3339, unix, Fetched, Harness, Local, Spec};
 use crate::http::{Fetch, FetchError, Why};
@@ -127,48 +125,20 @@ pub fn local(config_dir: &Path, _native: bool) -> Local {
 
 /// Run a command to completion or kill it after `secs`. Returns the exit
 /// success flag, stdout and stderr.
-fn run_bounded(mut cmd: Command, secs: u64) -> Fetch<(bool, String, String)> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| FetchError::new(Why::Unsupported, format!("cannot run agy ({e})")))?;
-    // Drain both pipes on threads, so a chatty child cannot block on a full
-    // pipe while this thread waits for it to exit.
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed().as_secs() >= secs => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(FetchError::new(
-                    Why::Network,
-                    format!("agy did not answer within {secs}s"),
-                ));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(60)),
-            Err(e) => return Err(FetchError::new(Why::Shape, format!("agy failed ({e})"))),
-        }
-    };
-    Ok((
-        status.success(),
-        out_t.join().unwrap_or_default(),
-        err_t.join().unwrap_or_default(),
-    ))
+fn run_bounded(cmd: Command, secs: u64) -> Fetch<(bool, String, String)> {
+    use crate::platform::RunError;
+    match crate::platform::run_bounded(cmd, std::time::Duration::from_secs(secs)) {
+        Ok(ran) => Ok((ran.ok, ran.stdout, ran.stderr)),
+        Err(RunError::Start(e)) => Err(FetchError::new(
+            Why::Unsupported,
+            format!("cannot run agy ({e})"),
+        )),
+        Err(RunError::TimedOut) => Err(FetchError::new(
+            Why::Network,
+            format!("agy did not answer within {secs}s"),
+        )),
+        Err(RunError::Wait(e)) => Err(FetchError::new(Why::Shape, format!("agy failed ({e})"))),
+    }
 }
 
 pub fn fetch(config_dir: &Path, native: bool) -> Fetch<Fetched> {

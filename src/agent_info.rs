@@ -57,6 +57,16 @@ Everything else on the command line goes to the agent untouched.
 These read what cswap has stored and ask no vendor. `cswap usage -r` and
 `cswap refresh` do ask; do not run them in a loop.
 
+## Choosing a model
+
+  cswap models --latest --json   the newest model of each family, read from
+                                 each agent's live list, with its start command
+
+Pick the row by `harness` and `family` (astra, neon, hydrogen, opus, ...) and
+use its `start` or `model`. Never take a model name from memory or from a
+cache file such as ~/.codex/models_cache.json. A row with `error` set means
+that list could not be read: tell the user rather than guess a name.
+
 ## Moving or restarting a running agent (herdr)
 
   cswap herdr info <terminal> --json     its account, and whether it can move

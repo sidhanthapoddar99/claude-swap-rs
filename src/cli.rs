@@ -1750,6 +1750,46 @@ mod tests {
         assert!(harness("vim").is_err());
     }
 
+    /// A grok account with a plan and a stored 0% week, as a list shows it.
+    fn grok_with_usage(sb: &crate::testutil::Sandbox) -> Account {
+        use crate::model::{Snapshot, Window, WindowKind};
+        sb.native(Harness::Grok);
+        let mut acc = manage::create(Harness::Grok, "sid").unwrap();
+        acc.update(|m| {
+            m.plan = Some("SuperGrok".into());
+            m.refresh.data = Some(Snapshot::new(vec![Window {
+                kind: WindowKind::Weekly,
+                label: "week".into(),
+                used_pct: 0.0,
+                resets_at: Some(Utc::now() + chrono::Duration::days(3)),
+                window_secs: Some(604_800),
+            }]));
+        })
+        .unwrap();
+        acc
+    }
+
+    #[test]
+    fn the_list_calls_an_account_signed_out_exactly_when_a_launch_does() {
+        let sb = crate::testutil::Sandbox::new();
+        let acc = grok_with_usage(&sb);
+        // No login on disk: the launch check and the list agree, and the
+        // stored usage and plan do not make it look ready.
+        let c = Ctx::load().unwrap();
+        let listed = c.reg.get(&acc.key()).unwrap();
+        assert!(!listed.signed_in());
+        assert_eq!(c.state(listed), view::State::SignedOut);
+        assert_eq!(c.state_text(listed), "signed out");
+        assert!(usage_cell(&c, listed).contains("not signed in"));
+        // Signed in: ready, with its usage.
+        sb.login(&acc);
+        let c = Ctx::load().unwrap();
+        let listed = c.reg.get(&acc.key()).unwrap();
+        assert!(listed.signed_in());
+        assert_eq!(c.state(listed), view::State::Ready);
+        assert!(usage_cell(&c, listed).contains('%'));
+    }
+
     #[test]
     fn plural_adds_an_s_only_when_needed() {
         assert_eq!(plural(1, "session"), "1 session");

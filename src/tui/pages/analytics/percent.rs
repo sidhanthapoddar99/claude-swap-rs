@@ -1,189 +1,105 @@
 //! % usage: how much of each limit went, over time.
 //!
-//! With an account picked, a chart of its percent used, drawn in braille
-//! like a trading chart: the line coloured by level, each reset a straight
-//! drop with a mark saying how it came, gaps in the readings left empty,
-//! and a dotted line from now to where the pace lands at the reset. A
-//! crosshair walks it with ←→. Under it, the account's cycles, newest
-//! first: how full each got, what it gained, how it ended, what this
-//! computer used in it and on which model.
+//! With an account picked, a chart of its percent used, drawn like a trading
+//! chart: the line coloured by level, each reset an upright with a mark saying how it
+//! came, gaps in the readings dashed, and dots from now to where the pace
+//! lands at the reset. The pointer or a crosshair reads off any place on it,
+//! and the cycle table over it marks the cycle that place is in.
 //!
 //! With Overview picked, every account on one time axis: a sparkline of
 //! its percent, where it stands now, what a cycle averages, and how many
 //! resets of each kind the range holds.
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::chart::{self, Plot};
-use super::data::{CycleRow, Data, Point, ResetKind, Series, Sum};
-use super::{fmt, selector, Scope};
+use super::chart::{self, Cursor, Plot};
+use super::data::{CycleRow, Data, Event, Point, QuotaHistory, ResetKind, Series};
+use super::readout::{reading_in, Reading};
+use super::{cycles, filter, fmt, selector, Grid, Scope};
 use crate::store::Account;
 use crate::tui::app::{Action, App};
-use crate::tui::pages::{dot, head, name_cell, paint_row, range_note, row_style};
+use crate::tui::pages::{dot, head, name_cell, range_note};
 use crate::tui::widgets::{self, card, card_note, fit, fit_right, width, Hits};
 
 const GAP: usize = 2;
-/// `28 Nov–30 Dec`.
-const DATES: usize = 13;
-const PCT: usize = 4;
-const PEAK: usize = 4;
-/// `312%`, `1250%`.
-const GAINED: usize = 6;
-/// `planned ↺12`.
-const END: usize = 11;
-const TOK: usize = 6;
-const USD: usize = 7;
-const PER: usize = 8;
-const MODEL_MIN: usize = 12;
 /// The narrowest a sparkline is worth drawing.
 const SPARK_MIN: usize = 12;
 
-/// How far back the chart looks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Period {
-    Week,
-    #[default]
-    Month,
-    Quarter,
-    All,
-}
-
-impl Period {
-    pub const ALL: [Period; 4] = [Period::Week, Period::Month, Period::Quarter, Period::All];
-
-    pub fn word(self) -> &'static str {
-        match self {
-            Period::Week => "1w",
-            Period::Month => "4w",
-            Period::Quarter => "12w",
-            Period::All => "all",
-        }
-    }
-
-    fn long(self) -> &'static str {
-        match self {
-            Period::Week => "last week",
-            Period::Month => "last 4 weeks",
-            Period::Quarter => "last 12 weeks",
-            Period::All => "every reading",
-        }
-    }
-
-    fn span(self) -> Option<Duration> {
-        match self {
-            Period::Week => Some(Duration::weeks(1)),
-            Period::Month => Some(Duration::weeks(4)),
-            Period::Quarter => Some(Duration::weeks(12)),
-            Period::All => None,
-        }
-    }
-
-    pub fn next(self) -> Period {
-        let i = Period::ALL.iter().position(|p| *p == self).unwrap_or(0);
-        Period::ALL[(i + 1) % Period::ALL.len()]
-    }
-
-    pub fn index(self) -> usize {
-        Period::ALL.iter().position(|p| *p == self).unwrap_or(0)
-    }
-}
-
-/// The left edge of the chart: the period back from now, or the first
-/// reading of any of `keys` for all of them.
-fn start(d: &Data, keys: &[String], period: Period, now: DateTime<Utc>) -> DateTime<Utc> {
-    match period.span() {
-        Some(span) => now - span,
-        None => keys
-            .iter()
-            .filter_map(|k| d.history.get(k)?.series.points.first().map(|p| p.t))
-            .min()
-            .filter(|t| *t < now - Duration::hours(1))
-            .unwrap_or(now - Duration::weeks(1)),
-    }
-}
-
-pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, scope: &Scope) {
-    let t = &app.theme;
-    let state = &app.analytics;
-    let words: Vec<&str> = Period::ALL.iter().map(|p| p.word()).collect();
-    let cw = super::choices(
-        f,
-        (area.x + 1, area.y),
-        app,
-        hits,
-        "r",
-        &words,
-        state.period.index(),
-        Action::AnalyticsPeriod,
-    );
-    if scope.is_account() && area.width > cw + 30 {
-        let keys = "←→ crosshair · Home End";
-        let kw = width(keys) as u16;
-        f.render_widget(
-            Paragraph::new(Span::styled(keys, t.s_faint())),
-            Rect::new(area.x + area.width - kw - 1, area.y, kw, 1),
-        );
-    }
-    // A blank row under the chips, unless an account's chart and cycles
-    // need it on a short screen.
-    let gap = if scope.is_account() && area.height < 2 + CHART_MIN + TABLE_MIN {
-        1
-    } else {
-        2
-    };
-    let body = Rect::new(
-        area.x,
-        area.y + gap,
-        area.width,
-        area.height.saturating_sub(gap),
-    );
-    let Some(d) = &state.data else {
+/// Draw the tab. Returns the time the crosshair stands at, when there is one.
+pub fn draw(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut Hits,
+    scope: &Scope,
+    span: &Result<filter::Span, String>,
+) -> Option<DateTime<Utc>> {
+    let Some(d) = &app.analytics.data else {
         super::super::empty(
             f,
-            body,
+            area,
             app,
             "Reading the limits' history…",
             &["cswap keeps every reading of every account's limits."],
         );
-        return;
+        return None;
     };
-    match scope.acc {
-        Some(acc) => account(f, body, app, hits, d, acc),
-        None => every_account(f, body, app, hits, d),
+    match (scope.acc, span) {
+        (Some(acc), _) => account(f, area, app, hits, d, acc, span),
+        (None, Ok(span)) => {
+            every_account(f, area, app, hits, d, span);
+            None
+        }
+        (None, Err(why)) => {
+            super::no_span(f, area, app, why);
+            None
+        }
     }
 }
 
 // ------------------------------------------------------------- one account
 
-/// The chart's card at its smallest beside the cycles: ten rows inside.
-const CHART_MIN: u16 = 12;
-/// The cycles' card at its smallest: the column titles and three cycles.
-const TABLE_MIN: u16 = 6;
-
-fn account(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, acc: &Account) {
-    let t = &app.theme;
-    let state = &app.analytics;
-    let key = acc.key();
-    let now = Utc::now();
-    let Some(history) = d.history.get(&key).filter(|h| !h.series.points.is_empty()) else {
-        if let Some(e) = d.quotas.get(&key).and_then(|q| q.error.as_deref()) {
-            if !e.contains("no recorded quota window") {
-                super::super::empty(
-                    f,
-                    area,
-                    app,
-                    &format!("Could not read the readings of {}", acc.title()),
-                    &[e, "Press R to try again."],
-                );
-                return;
-            }
+fn account(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut Hits,
+    d: &Data,
+    acc: &Account,
+    span: &Result<filter::Span, String>,
+) -> Option<DateTime<Utc>> {
+    let history = d.history.get(&acc.key());
+    match history.filter(|h| !h.series.points.is_empty()) {
+        Some(history) => main_chart(f, area, app, hits, acc, history, span),
+        None => {
+            no_history(f, area, app, d, acc);
+            None
         }
-        super::super::empty(
+    }
+}
+
+/// Why an account has no chart.
+fn no_history(f: &mut Frame, area: Rect, app: &App, d: &Data, acc: &Account) {
+    let error = d
+        .quotas
+        .get(&acc.key())
+        .and_then(|q| q.error.as_deref())
+        .filter(|e| !e.contains("no recorded quota window"));
+    match error {
+        Some(e) => super::super::empty(
+            f,
+            area,
+            app,
+            &format!("Could not read the readings of {}", acc.title()),
+            &[e, "Press R to try again."],
+        ),
+        None => super::super::empty(
             f,
             area,
             app,
@@ -192,39 +108,36 @@ fn account(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, acc:
                 "cswap reads each account's limits every few minutes and keeps them.",
                 "Turn on sampling in Settings › General, under Usage, then come back.",
             ],
-        );
-        return;
-    };
-    let from = start(d, std::slice::from_ref(&key), state.period, now);
-    // The chart runs on to the reset, when it is ahead, so the projection
-    // shows; never more than half as far ahead as it looks back.
-    let to = match history.series.deadline {
-        Some(at) if at > now => at.min(now + (now - from) / 2),
-        _ => now,
-    };
-    let series = d.series(&key, from, now).unwrap_or_else(|_| Series {
-        points: Vec::new(),
-        gaps: Vec::new(),
-        events: Vec::new(),
-        ..history.series.clone()
-    });
-    let cycles = in_range(d, &key, state.period, from);
-
-    // The chart takes three fifths, the cycles the rest, never fewer than
-    // three of them; a screen too short for both keeps only the chart.
-    let table_want = cycles.len() as u16 + 6;
-    let chart_h = if area.height < CHART_MIN + TABLE_MIN {
-        area.height
-    } else {
-        (area.height * 3 / 5)
-            .max(area.height.saturating_sub(table_want))
-            .clamp(CHART_MIN, area.height - TABLE_MIN)
-    };
-    let top = Rect::new(area.x, area.y, area.width, chart_h);
-    let inner = card(f, top, &chart_title(acc, now), t, None);
-    if inner.height < 2 || inner.width < 20 {
-        return;
+        ),
     }
+}
+
+/// The chart of one account in its card, with the readout and the legend
+/// under it. Returns the time the crosshair stands at.
+fn main_chart(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut Hits,
+    acc: &Account,
+    history: &QuotaHistory,
+    span: &Result<filter::Span, String>,
+) -> Option<DateTime<Utc>> {
+    let t = &app.theme;
+    let state = &app.analytics;
+    let now = Utc::now();
+    let inner = card(f, area, &chart_title(acc), t, None);
+    if inner.height < 2 || inner.width < 20 {
+        return None;
+    }
+    let span = match span {
+        Ok(span) => span,
+        Err(why) => {
+            super::no_span(f, inner, app, why);
+            return None;
+        }
+    };
+    span_note(f, area, app, &chart_title(acc), span);
     // Axes, grid and marks need four rows of values; a shorter card draws
     // the line alone, every row of it, over what it reads.
     let full = inner.height >= 7;
@@ -236,72 +149,119 @@ fn account(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data, acc:
         inner.width.saturating_sub(1),
         inner.height - lines_under,
     );
-    let plot_w = chart::plot_area(chart_rect, look).width;
-    let now_x = chart::column(from, to, plot_w, now);
-    state.reach.set(now_x);
-    let cursor = state.cursor.map(|back| {
-        let x = now_x.saturating_sub(back);
-        chart::column_mid(from, to, plot_w, x)
+    let p = chart::plot_area(chart_rect, look);
+    let (from, to) = (span.from, span.to);
+    let series = &history.series;
+    let latest = last_in(series, span);
+    state.grid.set(Grid {
+        x: p.x,
+        w: p.width,
+        // Where the latest reading in view is, for the crosshair to start at.
+        latest: latest.map_or(0, |r| chart::column(from, to, p.width, r.t)),
     });
-    let plot = Plot {
-        series: &series,
+    hits.add(p, Action::AnalyticsChart);
+    let x = state
+        .hover
+        .or(state.cursor)
+        .map(|x| x.min(p.width.saturating_sub(1)));
+    let mut plot = Plot {
+        series,
         from,
         to,
         now,
-        cursor,
+        cursor: None,
+        clock_24h: app.settings.clock_24h,
     };
-    chart::draw(f.buffer_mut(), chart_rect, t, &plot, look);
-    // The pace line's colour, for the legend.
-    let pace = series
-        .projection
-        .map_or(t.dim(), |goal| chart::level(t, goal.min(100.0)));
-    card_note(
-        f,
-        top,
-        Line::from(Span::styled(state.period.long(), t.s_faint())),
-        t,
-    );
-    // What the crosshair stands on, then what the marks mean.
-    // The crosshair's cell, from its start to its end.
-    let at = cursor.map(|c| {
-        let x = chart::column(from, to, plot_w, c);
-        (
-            chart::column_start(from, to, plot_w, x),
-            chart::column_end(from, to, plot_w, x),
-        )
+    // What the crosshair stands on, which the chart marks and the line under
+    // it says.
+    let reading = x.map(|x| (x, reading_in(&plot, p.width, x)));
+    plot.cursor = reading.as_ref().map(|(x, r)| Cursor {
+        x: *x,
+        used: r.used(),
     });
-    let readout = readout(app, acc, &series, &cycles, at, now);
+    chart::draw(f.buffer_mut(), chart_rect, t, &plot, look);
+    if latest.is_none() && chart::pace_in(&plot, now).is_none() {
+        nothing_read(f.buffer_mut(), p, app, series, span);
+    }
+    let at = x.map(|x| {
+        let start = chart::column_start(from, to, p.width, x);
+        start + (chart::column_end(from, to, p.width, x) - start) / 2
+    });
+    let readout = match (at, &reading) {
+        (Some(at), Some((_, r))) => at_cell(app, history, r, at),
+        _ => at_rest(app, acc, history, span, now),
+    };
     let w = inner.width.saturating_sub(1) as usize;
     let y = chart_rect.y + chart_rect.height;
+    let readout = whole_parts(readout, w);
+    let said = widgets::line_width(&Line::from(readout.clone()));
     f.render_widget(
         Paragraph::new(Line::from(widgets::clip(readout, w))),
         Rect::new(inner.x + 1, y, w as u16, 1),
     );
+    // Until it is used, how to read any other place on it.
+    let hint = [
+        "hover or click to inspect, or , and .",
+        "hover/click to inspect",
+        "hover to inspect",
+    ]
+    .into_iter()
+    .find(|h| at.is_none() && said + 3 + width(h) <= w);
+    if let Some(hint) = hint {
+        let hw = width(hint) as u16;
+        f.render_widget(
+            Paragraph::new(Span::styled(hint, t.s_dim())),
+            Rect::new(inner.x + 1 + w as u16 - hw, y, hw, 1),
+        );
+    }
     if lines_under > 1 {
         f.render_widget(
-            Paragraph::new(legend(app, w, Some(pace))),
+            Paragraph::new(legend(app, w, true)),
             Rect::new(inner.x + 1, y + 1, w as u16, 1),
         );
     }
+    at
+}
 
-    let rest = Rect::new(area.x, area.y + chart_h, area.width, area.height - chart_h);
-    if rest.height >= TABLE_MIN {
-        let picked = at.and_then(|(_, end)| cycle_at(&cycles, end));
-        table(f, rest, app, hits, &cycles, picked);
+/// The last reading in the span.
+fn last_in<'a>(series: &'a Series, span: &filter::Span) -> Option<&'a Point> {
+    let now = if span.live { span.to } else { Utc::now() };
+    series.points[chart::shown(series, span.from, span.to, now)].last()
+}
+
+/// The time shown, at the right of a card's title: its name and its dates,
+/// or one of them beside a long title.
+fn span_note(f: &mut Frame, area: Rect, app: &App, title: &str, span: &filter::Span) {
+    let t = &app.theme;
+    let room = (area.width as usize).saturating_sub(width(title) + 8);
+    let note = [span.title(), span.short()]
+        .into_iter()
+        .find(|n| width(n) <= room);
+    if let Some(note) = note {
+        card_note(f, area, Line::from(Span::styled(note, t.s_dim())), t);
     }
 }
 
-/// The cycles the table lists: those reaching into the range, or every
-/// one for all of them.
-fn in_range<'a>(d: &'a Data, key: &str, period: Period, from: DateTime<Utc>) -> Vec<&'a CycleRow> {
-    d.cycle_rows(key)
-        .iter()
-        .filter(|c| period == Period::All || c.end.is_none_or(|e| e > from))
-        .collect()
+/// Say over an empty window that nothing was read in it, and where the
+/// readings start when it lies before them.
+fn nothing_read(buf: &mut Buffer, p: Rect, app: &App, series: &Series, span: &filter::Span) {
+    let first = series
+        .points
+        .first()
+        .filter(|r| r.t > span.to)
+        .map(|r| {
+            let day = fmt::local_day(r.t).format("%-d %b %Y");
+            format!(" The first is from {day}.")
+        })
+        .unwrap_or_default();
+    let text = format!(" No readings in this range.{first} ");
+    let text = widgets::truncate(&text, p.width as usize);
+    let x = p.x + (p.width - width(&text) as u16) / 2;
+    buf.set_string(x, p.y + p.height / 2, text, app.theme.s_dim());
 }
 
 /// `% used · weekly limit, all computers`.
-fn chart_title(acc: &Account, now: DateTime<Utc>) -> String {
+fn chart_title(acc: &Account) -> String {
     let word = acc
         .snapshot()
         .and_then(super::data::followed)
@@ -313,586 +273,319 @@ fn chart_title(acc: &Account, now: DateTime<Utc>) -> String {
         Some(w) if w != "–" => format!("{w} limit"),
         _ => "limit".to_string(),
     };
-    let _ = now;
     format!("% used · {limit}, all computers")
 }
 
 /// The cycle a time falls in.
-fn cycle_at<'a>(cycles: &[&'a CycleRow], at: DateTime<Utc>) -> Option<&'a CycleRow> {
-    cycles
-        .iter()
-        .find(|c| c.start <= at && c.end.is_none_or(|e| at < e))
-        .copied()
+fn cycle_at(cycles: &[CycleRow], at: DateTime<Utc>) -> Option<usize> {
+    cycles.iter().position(|c| c.holds(at))
 }
 
-/// What the chart knows at a time.
-enum Reading<'a> {
-    /// The last reading at or before it.
-    At(&'a Point),
-    /// It falls in a stretch with no readings, from one to the other.
-    Gap(DateTime<Utc>, DateTime<Utc>),
-    /// It is before the first reading.
-    Before,
+/// How sure a value on the chart is, in the glyph and the colour the chart
+/// and its legend give it.
+enum Sure {
+    Measured,
+    Inferred,
+    /// Worked out between two readings close together, which the chart joins.
+    Joined,
+    Pace,
 }
 
-/// What the chart shows in the cell from `start` to `end`, by the rule it
-/// draws by: the cell's last reading when it has one; else a gap, when one
-/// lies across the cell and the line breaks over it; else the reading the
-/// line runs on from.
-fn reading_in(series: &Series, start: DateTime<Utc>, end: DateTime<Utc>) -> Reading<'_> {
-    let Some(p) = series.points.iter().rev().find(|p| p.t <= end) else {
-        return Reading::Before;
-    };
-    if p.t >= start {
-        return Reading::At(p);
+impl Sure {
+    fn glyph(&self) -> String {
+        match self {
+            Sure::Measured | Sure::Joined => chart::READ.to_string(),
+            Sure::Inferred => chart::NO_READINGS.repeat(2),
+            Sure::Pace => format!("{}{}", chart::PACE, chart::LANDING),
+        }
     }
-    match series.gaps.iter().find(|&&(g0, g1)| g0 < end && g1 > start) {
-        Some(&(g0, g1)) => Reading::Gap(g0, g1),
-        None => Reading::At(p),
+
+    fn style(&self, app: &App) -> Style {
+        let t = &app.theme;
+        match self {
+            Sure::Measured | Sure::Inferred => t.s_text(),
+            Sure::Joined => t.s_dim(),
+            Sure::Pace => t.s(t.accent()),
+        }
+    }
+
+    fn word(&self) -> &'static str {
+        match self {
+            Sure::Measured => "measured",
+            Sure::Inferred => "estimate, no readings",
+            Sure::Joined => "estimate, between readings",
+            Sure::Pace => "projected pace",
+        }
     }
 }
 
-/// `Tue 1 Dec · 14:00 · 63% · cycle 26 Nov–3 Dec · 2 restores so far`, for
-/// the crosshair's cell, from its start to its end, or, without one, the
-/// latest reading.
-fn readout(
-    app: &App,
-    acc: &Account,
-    series: &Series,
-    cycles: &[&CycleRow],
-    at: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    now: DateTime<Utc>,
-) -> Vec<Span<'static>> {
+/// How sure it is, then the percent in bold, with `~` before one that was not
+/// read.
+fn value(app: &App, used: f64, sure: Sure) -> Vec<Span<'static>> {
     let t = &app.theme;
-    let clock = app.settings.clock_24h;
-    let sep = || Span::styled(" · ", t.s_faint());
-    let mut out = Vec::new();
-    let (time, reading) = match at {
-        None => {
-            out.push(Span::styled("latest ", t.s_dim()));
-            let Some(p) = series.points.last() else {
-                out.push(Span::styled("no readings in this range", t.s_dim()));
-                return out;
-            };
-            (p.t, Reading::At(p))
-        }
-        Some((start, end)) => {
-            let end = end.min(now);
-            (end, reading_in(series, start, end))
-        }
+    let about = match sure {
+        Sure::Measured => "",
+        _ => "~",
     };
-    match reading {
-        Reading::At(p) => {
-            out.push(Span::styled(crate::model::landing(p.t, clock), t.s_text()));
-            out.push(sep());
-            out.push(Span::styled(
-                format!("{:.0}%", p.used),
-                Style::default()
-                    .fg(chart::level(t, p.used))
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        gap => {
-            out.push(Span::styled(crate::model::landing(time, clock), t.s_text()));
-            out.push(sep());
-            let text = match gap {
-                Reading::Gap(a, b) => format!(
-                    "no readings from {} to {}",
-                    crate::model::landing(a, clock),
-                    crate::model::landing(b, clock)
-                ),
-                _ => "no reading yet".to_string(),
-            };
-            out.push(Span::styled(text, t.s_faint()));
-            return out;
-        }
-    }
-    if let Some(c) = cycle_at(cycles, time) {
-        out.push(sep());
-        out.push(Span::styled(format!("cycle {}", dates(c)), t.s_dim()));
-        let restores = c.restores_so_far(time);
-        if restores > 0 {
-            out.push(sep());
-            let s = if restores == 1 { "" } else { "s" };
-            out.push(Span::styled(
-                format!("{restores} restore{s} so far"),
-                t.s(t.info()),
-            ));
+    vec![
+        Span::styled(
+            format!("{} {} ", sure.glyph(), sure.word()),
+            sure.style(app),
+        ),
+        Span::styled(
+            format!("{about}{used:.0}%"),
+            t.s(chart::level(t, used)).add_modifier(Modifier::BOLD),
+        ),
+    ]
+}
+
+const SEP: &str = " · ";
+
+fn sep(app: &App) -> Span<'static> {
+    Span::styled(SEP, app.theme.s_dim())
+}
+
+/// As many parts of a readout as fit whole in `w`, the first ones first: half
+/// a date or half a percent reads as another one.
+fn whole_parts(mut line: Vec<Span<'static>>, w: usize) -> Vec<Span<'static>> {
+    while widgets::line_width(&Line::from(line.clone())) > w {
+        match line.iter().rposition(|s| s.content == SEP) {
+            Some(i) => line.truncate(i),
+            None => break,
         }
     }
-    if at.is_none() && selector::stale(app, acc, now) {
-        out.push(sep());
-        out.push(Span::styled("stale · press u", t.s(t.warn())));
+    line
+}
+
+/// ` · Tue 1 Dec 14:00`.
+fn time(app: &App, at: DateTime<Utc>) -> Vec<Span<'static>> {
+    let text = fmt::moment(at, app.settings.clock_24h);
+    vec![sep(app), Span::styled(text, app.theme.s_bold())]
+}
+
+/// The cycle a time is in, and the restores in it until then.
+fn cycle_note(app: &App, cycles: &[CycleRow], at: DateTime<Utc>) -> Vec<Span<'static>> {
+    let t = &app.theme;
+    let Some(c) = cycle_at(cycles, at).map(|i| &cycles[i]) else {
+        return Vec::new();
+    };
+    let dates = cycles::dates(c, fmt::local_day(Utc::now()));
+    let mut out = vec![sep(app), Span::styled(format!("cycle {dates}"), t.s_dim())];
+    let restores = c.restores_so_far(at);
+    if restores > 0 {
+        let s = if restores == 1 { "" } else { "s" };
+        out.push(sep(app));
+        out.push(Span::styled(
+            format!("{restores} restore{s} so far"),
+            t.s(t.info()),
+        ));
     }
     out
 }
 
-/// What the colours, and with `marks` the marks, mean: as much as fits.
-/// `pace` is the colour of the dotted line to the reset; without one, the
-/// chart has no marks either: the Overview's sparklines.
-fn legend(app: &App, w: usize, pace: Option<Color>) -> Line<'static> {
+/// One reset alone: what it was, when, and from where to where. Several in
+/// one cell: how many, then each with its time and what it gave back, so
+/// none of them is lost where the chart has room for a count only.
+fn resets(app: &App, events: &[Event]) -> Vec<Span<'static>> {
+    let t = &app.theme;
+    let clock = app.settings.clock_24h;
+    let bold = |color| t.s(color).add_modifier(Modifier::BOLD);
+    if let [e] = events {
+        let (glyph, color) = chart::kind_mark(t, e.kind);
+        let word = match e.kind {
+            ResetKind::Planned => "planned reset",
+            ResetKind::Early => "early reset",
+            ResetKind::Restored => "restored",
+        };
+        let mut out = vec![
+            Span::styled(format!("{glyph} {word} "), bold(color)),
+            Span::styled(format!("{:.0}% → {:.0}%", e.before, e.after), t.s_text()),
+        ];
+        out.extend(time(app, e.t));
+        return out;
+    }
+    let mut out = vec![Span::styled(format!("{} resets", events.len()), t.s_bold())];
+    let mut day = None;
+    for e in events {
+        let (glyph, color) = chart::kind_mark(t, e.kind);
+        let on = fmt::local_day(e.t);
+        let mut at = fmt::clock(e.t, clock);
+        if day.replace(on) != Some(on) {
+            at = format!("{} {at}", fmt::day(on));
+        }
+        out.push(sep(app));
+        out.push(Span::styled(format!("{glyph} "), bold(color)));
+        out.push(Span::styled(
+            format!("{at} {:.0}%→{:.0}%", e.before, e.after),
+            t.s_text(),
+        ));
+    }
+    out
+}
+
+/// What the crosshair's cell holds: whether it was read, worked out between
+/// readings, or is the pace, then the percent, the date and the time.
+fn at_cell(
+    app: &App,
+    history: &QuotaHistory,
+    reading: &Reading,
+    middle: DateTime<Utc>,
+) -> Vec<Span<'static>> {
+    let t = &app.theme;
+    let clock = app.settings.clock_24h;
+    let plain = |text: String| vec![Span::styled(text, t.s_dim())];
+    let (at, mut out) = match reading {
+        Reading::Resets(events) => {
+            let mut out = resets(app, events);
+            if let [e] = events.as_slice() {
+                out.extend(cycle_note(app, &history.cycles, e.t));
+            }
+            return out;
+        }
+        Reading::Measured(p) => (p.t, value(app, p.used, Sure::Measured)),
+        Reading::Between {
+            used,
+            before,
+            after,
+            gap,
+        } => {
+            let (sure, word) = if *gap {
+                (Sure::Inferred, "gap ")
+            } else {
+                (Sure::Joined, "")
+            };
+            let mut out = value(app, *used, sure);
+            out.extend(time(app, middle));
+            out.push(sep(app));
+            let between = fmt::stretch(*before, *after, clock);
+            out.push(Span::styled(format!("{word}{between}"), t.s_text()));
+            out.extend(cycle_note(app, &history.cycles, middle));
+            return out;
+        }
+        Reading::Pace(used) => (middle, value(app, *used, Sure::Pace)),
+        Reading::NotYet(last) => {
+            let text = format!("no reading since {}", fmt::moment(*last, clock));
+            (middle, plain(text))
+        }
+        Reading::Before(Some(first)) => {
+            let text = format!("no reading until {}", fmt::moment(*first, clock));
+            (middle, plain(text))
+        }
+        Reading::Before(None) => (middle, plain("no readings".to_string())),
+    };
+    out.extend(time(app, at));
+    out.extend(cycle_note(app, &history.cycles, at));
+    out
+}
+
+/// With no crosshair: the latest reading in view.
+fn at_rest(
+    app: &App,
+    acc: &Account,
+    history: &QuotaHistory,
+    span: &filter::Span,
+    now: DateTime<Utc>,
+) -> Vec<Span<'static>> {
+    let t = &app.theme;
+    let lead = if span.live {
+        "latest "
+    } else {
+        "last in view "
+    };
+    let mut out = vec![Span::styled(lead, t.s_dim())];
+    let Some(p) = last_in(&history.series, span) else {
+        out.push(Span::styled("no readings in this range", t.s_dim()));
+        return out;
+    };
+    out.extend(value(app, p.used, Sure::Measured));
+    out.extend(time(app, p.t));
+    if span.live && selector::stale(app, acc, now) {
+        out.push(sep(app));
+        out.push(Span::styled("stale · press u", t.s(t.warn())));
+    }
+    out.extend(cycle_note(app, &history.cycles, p.t));
+    out
+}
+
+/// What the shapes, the marks and the colours mean, in the longest words
+/// that fit: the shapes first, since they say what was read. The sparklines
+/// of Overview have no marks and no pace, and dot their gaps.
+fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
     let t = &app.theme;
     let item = |glyph: &str, style: Style, text: &str| {
         vec![
-            Span::styled(glyph.to_string(), style),
-            Span::styled(format!(" {text}"), t.s_faint()),
+            Span::styled(glyph.to_string(), style.add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {text}"), t.s_dim()),
         ]
     };
-    // The three colours of the scale come and go together.
+    let sure = |s: Sure, text| item(&s.glyph(), s.style(app), text);
+    let brief = |glyph: &str, s: Sure, text| item(glyph, s.style(app), text);
+    let reset = |kind, text| {
+        let (glyph, color) = chart::kind_mark(t, kind);
+        item(glyph, t.s(color), text)
+    };
+    let shapes = |of_readings: [Vec<Span<'static>>; 3]| {
+        let mut out = Vec::from(of_readings);
+        out.push(reset(ResetKind::Planned, "planned"));
+        out.push(reset(ResetKind::Early, "early"));
+        out.push(reset(ResetKind::Restored, "restored"));
+        out
+    };
+    // The colours of the scale, which the percents beside the chart name
+    // too, come and go together.
     let mut levels = item("━", t.s(t.ok()), "under 50%");
     levels.push(Span::raw("  "));
     levels.extend(item("━", t.s(t.warn()), "50–80%"));
     levels.push(Span::raw("  "));
     levels.extend(item("━", t.s(t.bad()), "80%+"));
-    let shown_marks = [
-        item("▼", t.s_dim(), "planned reset"),
-        item("▼", t.s(t.warn()), "early reset"),
-        item("▽", t.s(t.info()), "restored"),
-    ];
-    // The pace and a gap are both dotted: the colour tells them apart.
-    let gaps = item("⠒⠒", t.s(t.faint()), "no readings");
-    let join = |groups: Vec<Vec<Span<'static>>>| {
-        let mut out = Vec::new();
-        for (i, g) in groups.into_iter().enumerate() {
+    let mut full = if big {
+        shapes([
+            sure(Sure::Measured, "measured"),
+            sure(Sure::Inferred, "no readings"),
+            sure(Sure::Pace, "projected pace"),
+        ])
+    } else {
+        vec![item("⠒⠒", t.s_faint(), "no readings")]
+    };
+    let marks = full.clone();
+    full.push(levels);
+    let short = big.then(|| {
+        shapes([
+            brief(chart::READ, Sure::Measured, "read"),
+            brief(chart::NO_READINGS, Sure::Inferred, "gap"),
+            brief(chart::LANDING, Sure::Pace, "pace"),
+        ])
+    });
+    let join = |items: &[Vec<Span<'static>>], gap: &str| {
+        let mut line = Vec::new();
+        for (i, group) in items.iter().enumerate() {
             if i > 0 {
-                out.push(Span::raw("   "));
+                line.push(Span::raw(gap.to_string()));
             }
-            out.extend(g);
+            line.extend(group.iter().cloned());
         }
-        out
+        Line::from(line)
     };
-    let mut all: Vec<Vec<Span<'static>>> = Vec::new();
-    if let Some(pace) = pace {
-        all.extend(shown_marks.iter().cloned());
-        all.push(item("⠒⠒", t.s(pace), "pace to the reset"));
-    }
-    all.push(gaps);
-    all.push(levels);
-    // The marks matter most: then the pace, the gaps, then the colours.
-    while all.len() > 1 {
-        let line = join(all.clone());
-        if widgets::line_width(&Line::from(line.clone())) <= w {
-            return Line::from(line);
-        }
-        all.pop();
-    }
-    Line::from(join(all))
-}
-
-fn dates(c: &CycleRow) -> String {
-    let day = |t: DateTime<Utc>| fmt::day(fmt::local_day(t));
-    match c.end {
-        Some(e) => format!("{}–{}", day(c.start), day(e)),
-        None => format!("{}–now", day(c.start)),
-    }
-}
-
-/// Column widths of the cycles table. A narrow table gives up the peak,
-/// then the dollars per point, then half the bar, then the model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cols {
-    pub bar: usize,
-    pub peak: bool,
-    pub per: bool,
-    /// The top model takes every spare cell; zero leaves it out.
-    pub model: usize,
-}
-
-impl Cols {
-    pub fn new(w: usize) -> Cols {
-        let fixed = |bar: usize, peak: bool, per: bool| {
-            1 + DATES
-                + GAP
-                + if bar > 0 { bar + 1 } else { 0 }
-                + PCT
-                + if peak { GAP + PEAK } else { 0 }
-                + GAP
-                + GAINED
-                + GAP
-                + END
-                + GAP
-                + TOK
-                + 1
-                + USD
-                + if per { GAP + PER } else { 0 }
-        };
-        let tries = [
-            (chart::BAR, true, true),
-            (chart::BAR, false, true),
-            (chart::BAR, false, false),
-            (chart::BAR / 2, false, false),
-            (0, false, false),
-        ];
-        for (bar, peak, per) in tries {
-            let used = fixed(bar, peak, per);
-            if used + GAP + MODEL_MIN <= w {
-                let model = w - used - GAP;
-                return Cols {
-                    bar,
-                    peak,
-                    per,
-                    model,
-                };
-            }
-        }
-        let fits = |bar| fixed(bar, false, false) <= w;
-        Cols {
-            bar: if fits(chart::BAR / 2) {
-                chart::BAR / 2
-            } else {
-                0
-            },
-            peak: false,
-            per: false,
-            model: 0,
+    let mut forms = vec![join(&full, "   "), join(&marks, "   "), join(&marks, "  ")];
+    if let Some(mut short) = short {
+        forms.push(join(&short, "  "));
+        // Closer together before any of them goes.
+        forms.push(join(&short, " "));
+        while !short.is_empty() {
+            forms.push(join(&short, "  "));
+            short.pop();
         }
     }
-
-    fn used_w(&self) -> usize {
-        if self.bar > 0 {
-            self.bar + 1 + PCT
-        } else {
-            PCT
-        }
-    }
-
-    fn account_w(&self) -> usize {
-        self.used_w() + if self.peak { GAP + PEAK } else { 0 } + GAP + GAINED + GAP + END
-    }
-
-    fn computer_w(&self) -> usize {
-        TOK + 1
-            + USD
-            + if self.per { GAP + PER } else { 0 }
-            + if self.model > 0 { GAP + self.model } else { 0 }
-    }
-
-    #[cfg(test)]
-    pub fn width(&self) -> usize {
-        1 + DATES + GAP + self.account_w() + GAP + self.computer_w()
-    }
-}
-
-fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
-    let t = &app.theme;
-    let mut top = vec![Span::raw(" ".repeat(1 + DATES + GAP))];
-    top.extend(fmt::group_head(t, &fmt::ACCOUNT_HEAD, c.account_w()));
-    top.push(Span::raw(" ".repeat(GAP)));
-    top.extend(fmt::group_head(t, &fmt::COMPUTER_HEAD, c.computer_w()));
-    let mut names = vec![Span::raw(" "), head(t, "CYCLE", DATES + GAP)];
-    names.push(head(t, "USED", c.used_w()));
-    if c.peak {
-        names.push(Span::raw(" ".repeat(GAP)));
-        names.push(head(t, &fit_right("PEAK", PEAK), PEAK));
-    }
-    names.push(Span::raw(" ".repeat(GAP)));
-    names.push(head(t, &fit_right("GAINED", GAINED), GAINED + GAP));
-    names.push(head(t, "END", END + GAP));
-    names.push(head(t, &fit_right("TOKENS", TOK), TOK + 1));
-    names.push(head(t, &fit_right("VALUE", USD), USD));
-    if c.per {
-        names.push(Span::raw(" ".repeat(GAP)));
-        names.push(head(t, &fit_right("$ PER 1%", PER), PER));
-    }
-    if c.model > 0 {
-        names.push(Span::raw(" ".repeat(GAP)));
-        names.push(head(t, "TOP MODEL", c.model));
-    }
-    [Line::from(top), Line::from(names)]
-}
-
-/// A model's name without what every name of its maker says.
-fn short_model(model: &str) -> String {
-    let name = model.strip_prefix("claude-").unwrap_or(model);
-    // A date stamp at the end: `-20250929`.
-    match name.rsplit_once('-') {
-        Some((head, tail)) if tail.len() == 8 && tail.chars().all(|c| c.is_ascii_digit()) => {
-            head.to_string()
-        }
-        _ => name.to_string(),
-    }
-}
-
-/// The models that took most of the cycle's tokens, as many as fit.
-fn models(app: &App, c: &CycleRow, w: usize) -> Vec<Span<'static>> {
-    let t = &app.theme;
-    let total = c.tokens.as_ref().map_or(0, |s| s.tokens);
-    if c.models.is_empty() || total == 0 {
-        let text = match &c.tokens {
-            Some(_) => "–",
-            None if app.analytics.loading => "…",
-            None => "–",
-        };
-        return vec![Span::styled(fit(text, w), t.s_faint())];
-    }
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut used = 0;
-    for (i, m) in c.models.iter().enumerate() {
-        let share = m.tokens as f64 / total as f64 * 100.0;
-        let pct = if share < 1.0 {
-            "<1%".to_string()
-        } else {
-            format!("{share:.0}%")
-        };
-        let name = short_model(&m.model);
-        let sep = if i == 0 { "" } else { " · " };
-        let need = width(sep) + width(&name) + 1 + width(&pct);
-        if i > 0 && used + need > w {
-            break;
-        }
-        if i == 0 && need > w {
-            // One name, cut to leave its share showing.
-            let room = w.saturating_sub(width(&pct) + 1);
-            out.push(Span::styled(fit(&name, room), t.s_text()));
-            out.push(Span::styled(format!(" {pct}"), t.s_dim()));
-            used = w;
-            break;
-        }
-        out.push(Span::styled(sep.to_string(), t.s_faint()));
-        let style = if i == 0 { t.s_text() } else { t.s_dim() };
-        out.push(Span::styled(name, style));
-        out.push(Span::styled(format!(" {pct}"), t.s_dim()));
-        used += need;
-    }
-    out.push(Span::raw(" ".repeat(w.saturating_sub(used))));
-    out
-}
-
-fn line(app: &App, row: &CycleRow, c: &Cols, picked: bool) -> Line<'static> {
-    let t = &app.theme;
-    let (mark, _) = row_style(app, picked);
-    let open = row.end.is_none();
-    let mut spans = vec![
-        mark,
-        Span::styled(
-            fit(&dates(row), DATES),
-            if open { t.s_bold() } else { t.s_text() },
-        ),
-        Span::raw(" ".repeat(GAP)),
-    ];
-    match row.used_at_end {
-        Some(used) => {
-            if c.bar > 0 {
-                spans.extend(chart::dots(t, used, c.bar, None));
-                spans.push(Span::raw(" "));
-            }
-            spans.push(Span::styled(
-                format!("{:>3.0}%", used.clamp(0.0, 999.0)),
-                Style::default()
-                    .fg(chart::level(t, used))
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        None => spans.push(Span::styled(fit_right("?", c.used_w()), t.s_faint())),
-    }
-    if c.peak {
-        spans.push(Span::raw(" ".repeat(GAP)));
-        let peak = row.peak.map_or("–".to_string(), |p| format!("{p:.0}%"));
-        spans.push(Span::styled(fit_right(&peak, PEAK), t.s_dim()));
-    }
-    spans.push(Span::raw(" ".repeat(GAP)));
-    // More than a whole cycle's worth: what the restores gave.
-    let gained = if row.readings == 0 {
-        Span::styled(fit_right("–", GAINED), t.s_faint())
-    } else if row.gained > 100.5 {
-        Span::styled(
-            fit_right(&format!("{:.0}%", row.gained), GAINED),
-            t.s(t.info()).add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            fit_right(&format!("{:.0}%", row.gained), GAINED),
-            t.s_text(),
-        )
-    };
-    spans.push(gained);
-    spans.push(Span::raw(" ".repeat(GAP)));
-    let (word, style) = match row.end_kind {
-        _ if open => ("now", t.s(t.info())),
-        Some(ResetKind::Planned) => ("planned", t.s_dim()),
-        Some(ResetKind::Early) => ("early", t.s(t.warn()).add_modifier(Modifier::BOLD)),
-        Some(ResetKind::Restored) | None => ("–", t.s_faint()),
-    };
-    let restores = if row.restores > 0 {
-        format!(" ↺{}", row.restores)
-    } else {
-        String::new()
-    };
-    spans.push(Span::styled(word.to_string(), style));
-    spans.push(Span::styled(restores.clone(), t.s(t.info())));
-    spans.push(Span::raw(
-        " ".repeat(END.saturating_sub(width(word) + width(&restores))),
-    ));
-    spans.push(Span::raw(" ".repeat(GAP)));
-    spans.extend(computer(app, row, c));
-    if c.model > 0 {
-        spans.push(Span::raw(" ".repeat(GAP)));
-        spans.extend(models(app, row, c.model));
-    }
-    Line::from(spans)
-}
-
-/// This computer's tokens, value and dollars per point gained. A dash for
-/// unknown, `0` and `$0.00` for known to be nothing, `…` while loading.
-fn computer(app: &App, row: &CycleRow, c: &Cols) -> Vec<Span<'static>> {
-    let t = &app.theme;
-    let cells = |tok: &str, usd: &str, per: &str| {
-        let mut out = vec![
-            Span::styled(fit_right(tok, TOK), t.s_faint()),
-            Span::raw(" "),
-            Span::styled(fit_right(usd, USD), t.s_faint()),
-        ];
-        if c.per {
-            out.push(Span::raw(" ".repeat(GAP)));
-            out.push(Span::styled(fit_right(per, PER), t.s_faint()));
-        }
-        out
-    };
-    match &row.tokens {
-        Some(s) if s.tokens > 0 => {
-            let mut out = vec![
-                fmt::tokens_cell(t, s.tokens, TOK),
-                Span::raw(" "),
-                fmt::money(t, s, USD),
-            ];
-            if c.per {
-                out.push(Span::raw(" ".repeat(GAP)));
-                let per = per_point(s, row.gained);
-                let style = if per == "?" {
-                    t.s(t.warn())
-                } else {
-                    t.s_text()
-                };
-                out.push(Span::styled(fit_right(&per, PER), style));
-            }
-            out
-        }
-        Some(_) => cells("0", "$0.00", "–"),
-        None if app.analytics.loading => cells("…", "…", "…"),
-        None => cells("–", "–", "–"),
-    }
-}
-
-/// What one point gained bought: the value over the points gained. Part
-/// of it unpriced: the floor, with `+`.
-fn per_point(s: &Sum, gained: f64) -> String {
-    if gained < 1.0 {
-        return "–".to_string();
-    }
-    match s.dollars() {
-        Some(v) => fmt::dollars(Some(v / gained)),
-        None if s.priced > 0.0 => fmt::floor(s.priced / gained, PER),
-        None => "?".to_string(),
-    }
-}
-
-fn table(
-    f: &mut Frame,
-    area: Rect,
-    app: &App,
-    hits: &mut Hits,
-    cycles: &[&CycleRow],
-    picked: Option<&CycleRow>,
-) {
-    let t = &app.theme;
-    // Three cycles come first: then the group titles over the columns,
-    // then one line of notes under the card, then two.
-    let notes_h = match area.height {
-        h if h >= 10 => 2,
-        h if h >= 8 => 1,
-        _ => 0,
-    };
-    let card_area = Rect::new(area.x, area.y, area.width, area.height - notes_h);
-    let inner = card(f, card_area, "Cycles, newest first", t, None);
-    if inner.height < 2 {
-        return;
-    }
-    let c = Cols::new(inner.width as usize);
-    let head = header(app, &c);
-    let head: Vec<Line> = if inner.height >= 5 {
-        head.to_vec()
-    } else {
-        head[1..].to_vec()
-    };
-    let head_h = head.len() as u16;
-    f.render_widget(
-        Paragraph::new(head),
-        Rect::new(inner.x, inner.y, inner.width, head_h),
-    );
-    let room = (inner.height - head_h) as usize;
-    let first = app.analytics.cycles.min(cycles.len().saturating_sub(room));
-    for (k, row) in cycles.iter().skip(first).take(room).enumerate() {
-        let is_picked = picked.is_some_and(|p| std::ptr::eq(p, *row));
-        let rect = Rect::new(inner.x, inner.y + head_h + k as u16, inner.width, 1);
-        let (_, style) = row_style(app, is_picked);
-        paint_row(f, rect, style);
-        f.render_widget(Paragraph::new(line(app, row, &c, is_picked)), rect);
-        let _ = &hits;
-    }
-    if cycles.len() > room {
-        range_note(
-            f,
-            card_area,
-            app,
-            first + 1,
-            (first + room).min(cycles.len()),
-            cycles.len(),
-        );
-    }
-    let w = area.width.saturating_sub(1) as usize;
-    // What GAINED and $ PER 1% mean, the second only when it is shown.
-    let gained = [
-        " GAINED adds up every rise in a cycle, so restores can take it past 100%; with readings missing it is the least it was.",
-        " GAINED adds up every rise, past 100% with restores; at least that, if readings are missing.",
-    ];
-    let per = " $ PER 1% is this computer's value for each point gained.";
-    let notes: Vec<&str> = if notes_h == 2 {
-        let first = gained
-            .into_iter()
-            .find(|l| width(l) <= w)
-            .unwrap_or(gained[1]);
-        if c.per {
-            vec![first, per]
-        } else {
-            vec![first]
-        }
-    } else if c.per {
-        vec![" GAINED: every rise added up, at least · $ PER 1%: value per point gained."]
-    } else {
-        vec![" GAINED: every rise in the cycle added up; at least that, with readings missing."]
-    };
-    let lines: Vec<Line> = notes
+    forms
         .into_iter()
-        .take(notes_h as usize)
-        .map(|n| Line::from(Span::styled(widgets::truncate(n, w), t.s_faint())))
-        .collect();
-    f.render_widget(
-        Paragraph::new(lines),
-        Rect::new(area.x, card_area.y + card_area.height, area.width, notes_h),
-    );
-}
-
-/// How many cycles the picked account lists, for scrolling.
-pub fn rows_len(app: &App) -> usize {
-    let Some(d) = &app.analytics.data else {
-        return 0;
-    };
-    match selector::account(app, app.row()) {
-        Some(acc) => {
-            let key = acc.key();
-            let now = Utc::now();
-            let period = app.analytics.period;
-            let from = start(d, std::slice::from_ref(&key), period, now);
-            in_range(d, &key, period, from).len()
-        }
-        None => app.reg.accounts.len(),
-    }
+        .find(|l| widgets::line_width(l) <= w)
+        .unwrap_or_default()
 }
 
 // ------------------------------------------------------------ every account
 
 /// The Overview columns: the name, the sparkline taking the rest, then
-/// the numbers. A narrow table writes the resets as `2▼ 1▼ 3▽`.
+/// the numbers. A narrow table writes the resets as `2P 1E 3↺`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Wide {
     name: usize,
@@ -960,23 +653,23 @@ impl Wide {
 }
 
 /// One account's numbers over the range.
-struct Brief {
-    series: Option<Series>,
+struct Brief<'a> {
+    series: Option<&'a Series>,
     at_end: Option<f64>,
     gained: Option<f64>,
     resets: [usize; 3],
 }
 
-fn brief(d: &Data, key: &str, from: DateTime<Utc>, now: DateTime<Utc>) -> Brief {
+fn brief<'a>(d: &'a Data, key: &str, span: &filter::Span) -> Brief<'a> {
     let series = d
         .history
         .get(key)
-        .filter(|h| !h.series.points.is_empty())
-        .and_then(|_| d.series(key, from, now).ok());
+        .map(|h| &h.series)
+        .filter(|s| !s.points.is_empty());
     let closed: Vec<&CycleRow> = d
         .cycle_rows(key)
         .iter()
-        .filter(|c| c.end.is_some_and(|e| e > from))
+        .filter(|c| c.end.is_some_and(|e| e > span.from && e <= span.to))
         .collect();
     let mean = |v: Vec<f64>| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
     let at_end = mean(closed.iter().filter_map(|c| c.used_at_end).collect());
@@ -988,7 +681,10 @@ fn brief(d: &Data, key: &str, from: DateTime<Utc>, now: DateTime<Utc>) -> Brief 
             .collect(),
     );
     let mut resets = [0; 3];
-    for e in series.iter().flat_map(|s| &s.events) {
+    for e in series
+        .iter()
+        .flat_map(|s| chart::events_in(s, span.from, span.to))
+    {
         resets[match e.kind {
             ResetKind::Planned => 0,
             ResetKind::Early => 1,
@@ -1003,14 +699,20 @@ fn brief(d: &Data, key: &str, from: DateTime<Utc>, now: DateTime<Utc>) -> Brief 
     }
 }
 
-fn every_account(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data) {
+fn every_account(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    hits: &mut Hits,
+    d: &Data,
+    span: &filter::Span,
+) {
     let t = &app.theme;
     let state = &app.analytics;
     let now = Utc::now();
     let accounts = &app.reg.accounts;
     let keys: Vec<String> = accounts.iter().map(Account::key).collect();
-    let from = start(d, &keys, state.period, now);
-    let briefs: Vec<Brief> = keys.iter().map(|k| brief(d, k, from, now)).collect();
+    let briefs: Vec<Brief> = keys.iter().map(|k| brief(d, k, span)).collect();
     let unsampled = briefs.iter().filter(|b| b.series.is_none()).count();
 
     let notes_h: u16 = if area.height >= 12 { 2 } else { 0 };
@@ -1021,13 +723,9 @@ fn every_account(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data
         .min(area.height - notes_h)
         .max((2 + 2 + n).min(area.height - notes_h));
     let card_area = Rect::new(area.x, area.y, area.width, card_h);
-    let inner = card(f, card_area, "% used · every account", t, None);
-    card_note(
-        f,
-        card_area,
-        Line::from(Span::styled(state.period.long(), t.s_faint())),
-        t,
-    );
+    let title = "% used · every account";
+    let inner = card(f, card_area, title, t, None);
+    span_note(f, card_area, app, title, span);
     if inner.height < 3 || inner.width < 30 {
         return;
     }
@@ -1047,7 +745,7 @@ fn every_account(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data
     let tall = 2 * accounts.len() <= room;
     let each = if tall { 2 } else { 1 };
     let shown = (room / each).min(accounts.len());
-    let first = state.cycles.min(accounts.len().saturating_sub(shown));
+    let first = state.accounts.min(accounts.len().saturating_sub(shown));
     for (k, (i, acc)) in accounts
         .iter()
         .enumerate()
@@ -1058,7 +756,7 @@ fn every_account(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data
         let y = inner.y + 2 + (k * each) as u16;
         let rect = Rect::new(inner.x, y, inner.width, each as u16);
         hits.add(rect, Action::AnalyticsAccount(i + 1));
-        overview_row(f, rect, app, acc, &briefs[i], &c, from, now);
+        overview_row(f, rect, app, acc, &briefs[i], &c, span, now);
     }
     if accounts.len() > shown {
         range_note(f, card_area, app, first + 1, first + shown, accounts.len());
@@ -1067,9 +765,9 @@ fn every_account(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, d: &Data
         let w = area.width.saturating_sub(1) as usize;
         let mut lines = vec![Line::from(widgets::clip(
             {
-                let lead = " Pick an account above for its chart and cycles.   ";
-                let mut s = vec![Span::styled(lead, t.s_faint())];
-                s.extend(legend(app, w.saturating_sub(width(lead)), None).spans);
+                let lead = " Pick an account above for its chart and crosshair.   ";
+                let mut s = vec![Span::styled(lead, t.s_dim())];
+                s.extend(legend(app, w.saturating_sub(width(lead)), false).spans);
                 s
             },
             w,
@@ -1136,7 +834,7 @@ fn overview_row(
     acc: &Account,
     b: &Brief,
     c: &Wide,
-    from: DateTime<Utc>,
+    span: &filter::Span,
     now: DateTime<Utc>,
 ) {
     let t = &app.theme;
@@ -1205,10 +903,14 @@ fn overview_row(
         spans.push(count(restored, RESTORED, t.s(t.info())));
     } else if b.series.is_some() {
         let parts = [
-            (planned, "▼", t.s_dim()),
-            (early, "▼", t.s(t.warn())),
-            (restored, "▽", t.s(t.info())),
-        ];
+            (planned, ResetKind::Planned),
+            (early, ResetKind::Early),
+            (restored, ResetKind::Restored),
+        ]
+        .map(|(n, kind)| {
+            let (glyph, color) = chart::kind_mark(t, kind);
+            (n, glyph, t.s(color))
+        });
         let text: String = parts
             .iter()
             .map(|(n, g, _)| format!("{n}{g}"))
@@ -1247,10 +949,11 @@ fn overview_row(
         Some(series) => {
             let plot = Plot {
                 series,
-                from,
-                to: now,
+                from: span.from,
+                to: span.to,
                 now,
                 cursor: None,
+                clock_24h: app.settings.clock_24h,
             };
             chart::draw(f.buffer_mut(), spark, t, &plot, chart::SPARK);
         }
@@ -1266,98 +969,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_readout_reads_a_cell_as_the_chart_draws_it() {
-        use crate::model::WindowKind;
-        let base = Utc::now() - Duration::days(2);
-        let at = |h: i64| base + Duration::hours(h);
-        let series = Series {
-            window: crate::usage::samples::WindowId {
-                kind: WindowKind::Weekly,
-                label: "weekly".into(),
-                quota_group: None,
-            },
-            points: [0, 4, 8, 10, 14, 18]
-                .iter()
-                .map(|&h| Point {
-                    t: at(h),
-                    used: h as f64,
-                })
-                .collect(),
-            // A night with no readings, from 10:00 to 14:00.
-            gaps: vec![(at(10), at(14))],
-            events: Vec::new(),
-            deadline: None,
-            projection: None,
-        };
-        let used = |r: Reading| match r {
-            Reading::At(p) => Ok(p.used),
-            Reading::Gap(a, b) => Err(Some((a, b))),
-            Reading::Before => Err(None),
-        };
-        // A cell with readings shows its last, though it ends inside a gap.
-        assert_eq!(used(reading_in(&series, at(9), at(11))), Ok(10.0));
-        // An empty cell inside the gap: the line breaks there.
-        assert_eq!(
-            used(reading_in(&series, at(11), at(13))),
-            Err(Some((at(10), at(14))))
-        );
-        // An empty cell with no gap: the line runs on from the reading before.
-        assert_eq!(used(reading_in(&series, at(5), at(7))), Ok(4.0));
-        // Before the first reading.
-        assert_eq!(used(reading_in(&series, at(-3), at(-1))), Err(None));
-    }
-
-    #[test]
-    fn the_cycle_columns_fit_and_spare_width_goes_to_the_model() {
-        for w in 40..220 {
-            let c = Cols::new(w);
-            if w >= 60 {
-                assert!(c.width() <= w, "{w}: {} {c:?}", c.width());
-            }
-            if c.model > 0 {
-                assert_eq!(c.width(), w, "{w}: {c:?}");
-                assert!(c.model >= MODEL_MIN);
-            }
-            assert!(c.bar <= chart::BAR);
-        }
-        // Wide: everything, and a long model column.
-        let c = Cols::new(156);
-        assert!(
-            c.peak && c.per && c.bar == chart::BAR && c.model > 40,
-            "{c:?}"
-        );
-    }
-
-    #[test]
     fn the_overview_columns_keep_a_sparkline() {
         for w in 50..220 {
             let c = Wide::new(w, 14);
             assert!(c.spark >= SPARK_MIN || w < 60, "{w}: {c:?}");
         }
         assert!(Wide::new(129, 14).resets);
-    }
-
-    #[test]
-    fn model_names_lose_their_maker_and_date() {
-        assert_eq!(short_model("claude-opus-4-5-20251101"), "opus-4-5");
-        assert_eq!(short_model("claude-sonnet-4-5"), "sonnet-4-5");
-        assert_eq!(short_model("gpt-5-codex"), "gpt-5-codex");
-        assert_eq!(
-            short_model("gemini-3.8-flash-high"),
-            "gemini-3.8-flash-high"
-        );
-    }
-
-    #[test]
-    fn periods_cycle_and_name_themselves() {
-        let mut p = Period::default();
-        assert_eq!(p, Period::Month);
-        let words: Vec<_> = (0..4)
-            .map(|_| {
-                p = p.next();
-                p.word()
-            })
-            .collect();
-        assert_eq!(words, ["12w", "all", "1w", "4w"]);
     }
 }

@@ -30,7 +30,10 @@ const WORD: usize = 5;
 const IN: usize = 7;
 const PACE: usize = 8;
 const TOK: usize = 6;
-const USD: usize = 7;
+/// The longest an amount is written out: `$26,804+`.
+const VALUE_MAX: usize = 8;
+/// The narrowest the value column is: its name.
+const USD_MIN: usize = 5;
 const BAR_MIN: usize = 6;
 const NAME_MIN: usize = 10;
 const NAME_MAX: usize = 22;
@@ -41,7 +44,8 @@ const MIN_ACCOUNTS: u16 = 4;
 
 /// Column widths for a table `w` cells wide. A narrow table gives up the
 /// agent's name first, since the dot's colour still says it, then the bar,
-/// since the percent beside it stays.
+/// since the percent beside it stays, then the tokens. The value is never
+/// cut: half an amount reads as another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cols {
     pub name: usize,
@@ -54,14 +58,19 @@ pub struct Cols {
     pub pad: usize,
     /// Each row names its period, because they are not all weeks.
     pub word: bool,
+    /// Zero leaves the tokens out.
+    pub tok: usize,
+    /// As wide as the widest amount.
+    pub usd: usize,
 }
 
 impl Cols {
     /// `longest` is the longest name in the list, `agent` the longest
     /// agent's name.
-    pub fn new(w: usize, longest: usize, agent: usize, word: bool) -> Cols {
+    pub fn new(w: usize, longest: usize, agent: usize, word: bool, usd: usize) -> Cols {
         let name_want = longest.clamp(NAME_MIN, NAME_MAX);
-        let fixed = |agent: usize| {
+        let usd = usd.max(USD_MIN);
+        let fixed = |agent: usize, tok: usize| {
             LEAD + if agent > 0 { GAP + agent } else { 0 }
                 + GAP
                 + PCT
@@ -71,12 +80,16 @@ impl Cols {
                 + GAP
                 + PACE
                 + GAP
-                + TOK
-                + 1
-                + USD
+                + if tok > 0 { tok + 1 } else { 0 }
+                + usd
         };
-        for (agent, bar) in [(agent, true), (0, true), (0, false)] {
-            let Some(room) = w.checked_sub(fixed(agent) + NAME_MIN) else {
+        for (agent, bar, tok) in [
+            (agent, true, TOK),
+            (0, true, TOK),
+            (0, false, TOK),
+            (0, false, 0),
+        ] {
+            let Some(room) = w.checked_sub(fixed(agent, tok) + NAME_MIN) else {
                 continue;
             };
             // The name takes what it needs first; the bar gets the rest.
@@ -95,14 +108,18 @@ impl Cols {
                 bar,
                 pad,
                 word,
+                tok,
+                usd,
             };
         }
         Cols {
-            name: w.saturating_sub(fixed(0)).max(6),
+            name: w.saturating_sub(fixed(0, 0)).max(6),
             agent: 0,
             bar: 0,
             pad: 0,
             word,
+            tok: 0,
+            usd,
         }
     }
 
@@ -118,7 +135,7 @@ impl Cols {
     }
 
     fn computer_w(&self) -> usize {
-        TOK + 1 + USD
+        self.usd + if self.tok > 0 { self.tok + 1 } else { 0 }
     }
 
     /// Everything left of the account's half.
@@ -217,28 +234,25 @@ fn pace(acc: &Account, w: &Window, now: DateTime<Utc>) -> Pace {
 }
 
 /// This computer's tokens and value, or a dash, or `…` while loading.
-fn computer_cells(app: &App, sum: Option<&Sum>) -> Vec<Span<'static>> {
+fn computer_cells(app: &App, sum: Option<&Sum>, c: &Cols) -> Vec<Span<'static>> {
     let t = &app.theme;
-    match sum {
-        Some(s) if s.tokens > 0 => vec![
-            fmt::tokens_cell(t, s.tokens, TOK),
-            Span::raw(" "),
-            fmt::money(t, s, USD),
-        ],
+    let faint = |text: &str, w| Span::styled(fit_right(text, w), t.s_faint());
+    let (tokens, value) = match sum {
+        Some(s) if s.tokens > 0 => (
+            fmt::tokens_cell(t, s.tokens, c.tok),
+            fmt::money(t, s, c.usd),
+        ),
         // Known to be nothing, which is not the same as unknown.
-        Some(_) => vec![
-            Span::styled(fit_right("0", TOK), t.s_faint()),
-            Span::raw(" "),
-            Span::styled(fit_right("$0.00", USD), t.s_faint()),
-        ],
+        Some(_) => (faint("0", c.tok), faint("$0.00", c.usd)),
         None => {
             let mark = if app.analytics.loading { "…" } else { "–" };
-            vec![
-                Span::styled(fit_right(mark, TOK), t.s_faint()),
-                Span::raw(" "),
-                Span::styled(fit_right(mark, USD), t.s_faint()),
-            ]
+            (faint(mark, c.tok), faint(mark, c.usd))
         }
+    };
+    if c.tok > 0 {
+        vec![tokens, Span::raw(" "), value]
+    } else {
+        vec![value]
     }
 }
 
@@ -291,8 +305,37 @@ fn row(app: &App, acc: &Account, c: &Cols, selected: bool, now: DateTime<Utc>) -
         }
     }
     spans.push(Span::raw(" ".repeat(GAP + c.pad)));
-    spans.extend(computer_cells(app, this_period(app, acc).as_ref()));
+    spans.extend(computer_cells(app, this_period(app, acc).as_ref(), c));
     Line::from(spans)
+}
+
+/// How many accounts are out of their limit or run out before its reset, or
+/// how many there are when none does.
+fn standing(app: &App, now: DateTime<Utc>) -> (String, Style) {
+    let t = &app.theme;
+    let accounts = &app.reg.accounts;
+    let (mut out, mut short) = (0, 0);
+    for acc in accounts {
+        match window(app, acc, now).map(|w| pace(acc, w, now)) {
+            Some(Pace::UsedUp) => out += 1,
+            Some(Pace::RunsOut) => short += 1,
+            _ => {}
+        }
+    }
+    let mut words = Vec::new();
+    if out > 0 {
+        words.push(format!("{out} used up"));
+    }
+    if short > 0 {
+        words.push(format!("{short} runs out"));
+    }
+    if words.is_empty() {
+        let n = accounts.len();
+        let s = if n == 1 { "" } else { "s" };
+        (format!("{n} account{s}"), t.s_dim())
+    } else {
+        (words.join(" · "), t.s(t.bad()))
+    }
 }
 
 /// The Overview row: how many accounts are short of their limit, and this
@@ -314,53 +357,43 @@ fn overview_row(app: &App, c: &Cols, selected: bool, now: DateTime<Utc>) -> Line
         spans.push(Span::raw(" ".repeat(GAP + c.agent)));
     }
     spans.push(Span::raw(" ".repeat(GAP)));
-    let accounts = &app.reg.accounts;
-    let (mut out, mut short) = (0, 0);
-    for acc in accounts {
-        match window(app, acc, now).map(|w| pace(acc, w, now)) {
-            Some(Pace::UsedUp) => out += 1,
-            Some(Pace::RunsOut) => short += 1,
-            _ => {}
-        }
-    }
-    let mut words = Vec::new();
-    if out > 0 {
-        words.push(format!("{out} used up"));
-    }
-    if short > 0 {
-        words.push(format!("{short} runs out"));
-    }
-    let (text, style) = if words.is_empty() {
-        let n = accounts.len();
-        let s = if n == 1 { "" } else { "s" };
-        (format!("{n} account{s}"), t.s_dim())
-    } else {
-        (words.join(" · "), t.s(t.bad()))
-    };
+    let (text, style) = standing(app, now);
     spans.push(Span::styled(fit(&text, c.account_w()), style));
     spans.push(Span::raw(" ".repeat(GAP + c.pad)));
-    // The column's total: what this computer used of each account's period.
-    let sums: Vec<Sum> = accounts
-        .iter()
+    spans.extend(computer_cells(app, every_period(app).as_ref(), c));
+    Line::from(spans)
+}
+
+/// What this computer used of every account's period in progress.
+fn every_period(app: &App) -> Option<Sum> {
+    let accounts = app.reg.accounts.iter();
+    accounts
         .filter_map(|a| this_period(app, a))
-        .collect();
-    let total = (!sums.is_empty()).then(|| {
-        sums.iter().fold(Sum::default(), |mut a, s| {
-            a.merge(s);
+        .reduce(|mut a, s| {
+            a.merge(&s);
             a
         })
-    });
-    spans.extend(computer_cells(app, total.as_ref()));
-    Line::from(spans)
 }
 
 /// The two lines over the columns: which half is whose, then the names.
 fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
     let t = &app.theme;
+    // The label says what time its columns are over, which the filter below
+    // does not change. It may start in the spare cells before them, and the
+    // shortest takes what it lacks from the rule beside it.
+    let room = c.pad + c.computer_w();
+    let fits = |n: &&&str| widgets::width(n) <= room;
+    let label = fmt::CYCLE_HEAD.iter().find(fits);
+    let label = label
+        .or(fmt::CYCLE_HEAD.last())
+        .copied()
+        .unwrap_or_default();
+    let label_w = widgets::width(label).max(c.computer_w());
+    let over = label_w.saturating_sub(room);
     let mut top = vec![Span::raw(" ".repeat(c.lead_w()))];
-    top.extend(fmt::group_head(t, &fmt::ACCOUNT_HEAD, c.account_w()));
-    top.push(Span::raw(" ".repeat(GAP + c.pad)));
-    top.extend(fmt::group_head(t, &fmt::COMPUTER_HEAD, c.computer_w()));
+    top.extend(fmt::group_head(t, &fmt::ACCOUNT_HEAD, c.account_w() - over));
+    top.push(Span::raw(" ".repeat(GAP + room + over - label_w)));
+    top.extend(fmt::group_head(t, &[label], label_w));
 
     let mut names = vec![Span::raw(" ".repeat(LEAD)), head(t, "ACCOUNT", c.name)];
     if c.agent > 0 {
@@ -373,8 +406,10 @@ fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
     names.push(head(t, "RESETS", IN + GAP));
     names.push(head(t, &fit_right("AT RESET", PACE), PACE));
     names.push(Span::raw(" ".repeat(GAP + c.pad)));
-    names.push(head(t, &fit_right("TOKENS", TOK), TOK + 1));
-    names.push(head(t, &fit_right("VALUE", USD), USD));
+    if c.tok > 0 {
+        names.push(head(t, &fit_right("TOKENS", c.tok), c.tok + 1));
+    }
+    names.push(head(t, &fit_right("VALUE", c.usd), c.usd));
     [Line::from(top), Line::from(names)]
 }
 
@@ -408,17 +443,32 @@ fn cols(app: &App, w: usize) -> Cols {
         .filter_map(|a| window(app, a, now))
         .collect();
     let weeks = !windows.is_empty() && windows.iter().all(|w| period_word(w) == "week");
-    let c = Cols::new(w, longest, agent, !weeks);
+    let usd = accounts
+        .iter()
+        .filter_map(|a| this_period(app, a))
+        .chain(every_period(app))
+        .map(|s| widgets::width(&fmt::value(&s, VALUE_MAX)))
+        .max()
+        .unwrap_or(USD_MIN);
+    let c = Cols::new(w, longest, agent, !weeks, usd);
     // Too narrow to say "weekly" over the column: each row says it.
     if !c.word && c.period_w() + GAP < widgets::width("WEEKLY CYCLE") + 1 {
-        return Cols::new(w, longest, agent, true);
+        return Cols::new(w, longest, agent, true, usd);
     }
     c
 }
 
+/// A page shorter than this gives the rows to the tabs: the picked row alone
+/// stands over them.
+const SHORT: u16 = 22;
+
 /// How tall the block is in a page `page_h` rows tall: every row when they
-/// fit in about 40% of the page, never fewer than four accounts' worth.
+/// fit in about 40% of the page, never fewer than four accounts' worth; on a
+/// short page, one.
 pub fn height(app: &App, page_h: u16) -> u16 {
+    if page_h < SHORT {
+        return 1;
+    }
     block_h(app.reg.accounts.len() as u16, page_h)
 }
 
@@ -434,7 +484,89 @@ fn block_h(n: u16, page_h: u16) -> u16 {
         .max(frame.min(page_h))
 }
 
+/// The picked row on a line of its own: the name, where it stands, what this
+/// computer used of its cycle, and its place among the rows. What does not
+/// fit is left out whole, the least needed first.
+fn one_line(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
+    let t = &app.theme;
+    let now = Utc::now();
+    let sel = app.row();
+    let (mark, style) = row_style(app, true);
+    paint_row(f, area, style);
+    hits.add(area, Action::Row(sel));
+    let acc = account(app, sel);
+    let mut left = vec![mark];
+    let mut facts: Vec<Vec<Span<'static>>> = Vec::new();
+    let sum = match acc {
+        Some(acc) => {
+            left.push(dot(app, acc));
+            let name_w = widgets::width(&acc.title()).min(NAME_MAX);
+            left.extend(name_cell(app, acc, name_w, true, false));
+            match window(app, acc, now) {
+                Some(w) => {
+                    let used = w.used_now(now);
+                    let style = t.s(chart::level(t, used)).add_modifier(Modifier::BOLD);
+                    facts.push(vec![
+                        Span::styled(format!("{used:.0}%"), style),
+                        Span::styled(format!(" of the {}", period_word(w)), t.s_dim()),
+                    ]);
+                    let left = crate::tui::pages::resets_in(w, now);
+                    facts.push(vec![Span::styled(format!("resets {left}"), t.s_dim())]);
+                }
+                None if stale(app, acc, now) => {
+                    facts.push(vec![Span::styled(stale_text(acc, now), t.s(t.warn()))]);
+                }
+                None => {
+                    let (text, color) = no_data(app, acc);
+                    facts.push(vec![Span::styled(text, t.s(color))]);
+                }
+            }
+            this_period(app, acc)
+        }
+        None => {
+            left.push(Span::styled(" Overview", t.s_bold()));
+            let (text, style) = standing(app, now);
+            facts.push(vec![Span::styled(text, style)]);
+            every_period(app)
+        }
+    };
+    if let Some(s) = sum.filter(|s| s.tokens > 0) {
+        facts.push(vec![
+            Span::styled(fmt::value(&s, VALUE_MAX), t.s_text()),
+            Span::styled(" this cycle", t.s_dim()),
+        ]);
+    }
+    let rows = app.reg.accounts.len() + 1;
+    let place = Line::from(vec![
+        Span::styled("↑↓", t.s_accent()),
+        Span::styled(format!(" {} of {rows} ", sel + 1), t.s_dim()),
+    ]);
+    let place_w = widgets::line_width(&place);
+    let w = (area.width as usize).saturating_sub(place_w + 1);
+    loop {
+        let mut line = left.clone();
+        for fact in &facts {
+            line.push(Span::raw("  "));
+            line.extend(fact.iter().cloned());
+        }
+        if facts.is_empty() || widgets::line_width(&Line::from(line.clone())) <= w {
+            let line = Line::from(widgets::clip(line, w));
+            f.render_widget(Paragraph::new(line), area);
+            break;
+        }
+        facts.pop();
+    }
+    let x = area.x + area.width.saturating_sub(place_w as u16);
+    f.render_widget(
+        Paragraph::new(place),
+        Rect::new(x, area.y, area.width.min(place_w as u16), 1),
+    );
+}
+
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
+    if area.height == 1 {
+        return one_line(f, area, app, hits);
+    }
     let t = &app.theme;
     let now = Utc::now();
     let focused = app.focus == Focus::Main;
@@ -483,8 +615,8 @@ mod tests {
     fn the_columns_fit_every_width_and_give_up_the_agent_first() {
         for word in [false, true] {
             for w in 50..200 {
-                let c = Cols::new(w, 18, 11, word);
-                if w >= 60 {
+                let c = Cols::new(w, 18, 11, word, 7);
+                if w >= 54 {
                     assert!(c.width() <= w, "{w}: {} {c:?}", c.width());
                 }
                 assert!(c.bar == 0 || c.bar >= BAR_MIN, "{w}: {c:?}");
@@ -497,14 +629,14 @@ mod tests {
             }
         }
         // 120 columns leave 89 inside the card: everything.
-        let c = Cols::new(89, 12, 11, false);
+        let c = Cols::new(89, 12, 11, false, 7);
         assert!(c.agent == 11 && c.bar >= BAR_MIN, "{c:?}");
         // 100 leave 69: the agent's name goes, the bar stays.
-        let c = Cols::new(69, 12, 11, false);
+        let c = Cols::new(69, 12, 11, false, 7);
         assert!(c.agent == 0 && c.bar >= BAR_MIN, "{c:?}");
         // Short names leave the bar the room, never the name more than it
         // needs.
-        let c = Cols::new(129, 8, 11, true);
+        let c = Cols::new(129, 8, 11, true, 7);
         assert_eq!(c.name, NAME_MIN, "{c:?}");
         assert_eq!(c.width(), 129, "{c:?}");
     }

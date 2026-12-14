@@ -11,10 +11,9 @@
 //! way it was made.
 
 use anyhow::{Context, Result};
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::harness::Harness;
 use crate::manage;
@@ -127,7 +126,7 @@ fn powershell_command() -> Command {
 
 /// Build a command to run an agent binary, wrapping `.ps1` scripts on Windows
 /// with PowerShell so `CreateProcess` can launch them.
-fn bin_command(bin: &Path) -> Command {
+pub fn bin_command(bin: &Path) -> Command {
     if cfg!(windows)
         && bin
             .extension()
@@ -219,37 +218,13 @@ pub fn run(h: Harness, plan: &Plan) -> Result<ExitStatus> {
 pub fn version(h: Harness) -> Option<String> {
     let hs = HarnessSettings::load(h).ok()?;
     let bin = manage::find_bin(h, &hs).ok()?;
-    let mut child = bin_command(&bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > Duration::from_secs(8) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
-            Err(_) => return None,
-        }
-    };
-    if !status.success() {
+    let mut cmd = bin_command(&bin);
+    cmd.arg("--version");
+    let ran = crate::platform::run_bounded(cmd, Duration::from_secs(8)).ok()?;
+    if !ran.ok {
         return None;
     }
-    let text = reader.join().ok()?;
-    first_line(&text)
+    first_line(&ran.stdout)
 }
 
 fn first_line(text: &str) -> Option<String> {

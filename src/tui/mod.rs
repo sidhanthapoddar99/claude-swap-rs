@@ -90,6 +90,11 @@ fn main_loop(
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
                     Event::Mouse(m) => app.on_mouse(m),
+                    Event::Resize(..) => {
+                        // Draw at the new size before the next event.
+                        app.on_resize();
+                        break;
+                    }
                     _ => {}
                 }
                 if app.quit || app.suspend.is_some() || !event::poll(Duration::ZERO)? {

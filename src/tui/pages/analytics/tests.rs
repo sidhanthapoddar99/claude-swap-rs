@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use super::data::{
     CycleRow, Data, Event, ModelShare, Point, Quota, QuotaHistory, ResetKind, Series, Usage,
 };
-use super::{GroupBy, Period, Range, Tab};
+use super::{Choice, GroupBy, Tab};
 use crate::tui::app::{Action, App, Focus, Modal, Page};
 use crate::tui::tests::{app, key, screen, show};
 use crate::usage::ledger::{Entry, Totals};
@@ -58,7 +58,7 @@ fn entry(
 
 /// A year of made-up use: Opus most days on the work account, Sonnet on
 /// the side account, Codex now and then; some of it outside herdr.
-fn usage(today: NaiveDate, unpriced: bool) -> Vec<Entry> {
+pub(super) fn usage(today: NaiveDate, unpriced: bool) -> Vec<Entry> {
     let mut out = Vec::new();
     for back in 0..400i64 {
         let day = today - Duration::days(back);
@@ -383,7 +383,7 @@ fn with_history(app: &App, d: &mut Data) {
 }
 
 /// The demo accounts with made-up analytics, on the Analytics page.
-fn demo(unpriced: bool) -> (crate::testutil::Sandbox, App) {
+pub(super) fn demo(unpriced: bool) -> (crate::testutil::Sandbox, App) {
     let sb = crate::testutil::Sandbox::new();
     sb.demo();
     let (mut app, _rx) = app();
@@ -406,12 +406,12 @@ fn demo(unpriced: bool) -> (crate::testutil::Sandbox, App) {
     (sb, app)
 }
 
-fn on(app: &mut App, tab: Tab) {
+pub(super) fn on(app: &mut App, tab: Tab) {
     app.dispatch(Action::AnalyticsTab(tab.index()));
 }
 
 /// Pick an account in the selector, by name.
-fn pick(app: &mut App, name: &str) {
+pub(super) fn pick(app: &mut App, name: &str) {
     let row = row_of(app, name);
     app.sel[Page::Analytics.index()] = row;
 }
@@ -458,7 +458,7 @@ fn analytics_the_selector_is_one_table_with_overview_first() {
             "VALUE",
             "Summary",
             "Tokens",
-            "last 7 days",
+            "last 30 days",
         ] {
             assert!(text.contains(word), "{w}x{h} lacks {word}\n{text}");
         }
@@ -548,10 +548,10 @@ fn analytics_every_tab_shows_every_account_with_overview_picked() {
                 "% used · every account",
                 "NOW",
                 "no readings",
-                "last 4 weeks",
+                "last 30 days",
             ],
         ),
-        (Tab::Tokens, &["7d", "30d", "90d", "account", "agent", "▲"]),
+        (Tab::Tokens, &["7d", "30d", "3mo", "account", "agent", "▲"]),
         (Tab::Spaces, &["herdr spaces", "Project folders", "cswap"]),
         (Tab::Activity, &["Last 12 months", "less", "more", "■"]),
     ];
@@ -610,7 +610,7 @@ fn analytics_every_tab_shows_only_the_picked_account() {
     let text = screen(&mut app, 160, 50);
     assert!(!text.contains("notes"), "{text}");
     // Overview again: the side account's use is back.
-    key(&mut app, KeyCode::Home);
+    key(&mut app, KeyCode::Char('g'));
     assert_eq!(app.row(), 0);
     let text = screen(&mut app, 160, 50);
     assert!(text.contains("notes"), "{text}");
@@ -730,11 +730,12 @@ fn analytics_a_stale_row_keeps_the_columns_of_the_overview() {
         assert!(side.contains("stale"), "{w}: {side}");
         // The resets start in the same column on both rows: the marks of
         // the short form, or the columns' last digit.
-        let at = |l: &str| match l.chars().position(|c| c == '▼') {
+        // The pace lands on the marks' column when there is no AT END.
+        let at = |l: &str| match l.chars().position(|c| c == 'P') {
             Some(x) => x,
             None => l.trim_end_matches(['│', ' ']).chars().count(),
         };
-        narrow |= !text.contains("AT END") && work.contains('▼');
+        narrow |= !text.contains("AT END") && work.contains('P');
         assert_eq!(at(&work), at(&side), "{w}\n{work}\n{side}");
     }
     assert!(narrow, "a width without the averages");
@@ -744,11 +745,18 @@ fn analytics_a_stale_row_keeps_the_columns_of_the_overview() {
 fn analytics_summary_draws_in_a_sliver() {
     let (_sb, mut app) = demo(false);
     let scope = super::Scope::of(&app);
+    let span = super::shown(&app).unwrap();
     for (w, h) in [(4, 20), (1, 30), (20, 3), (0, 0)] {
         let mut term =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(w.max(1), h.max(1))).unwrap();
         term.draw(|f| {
-            super::summary::draw(f, ratatui::layout::Rect::new(0, 0, w, h), &app, &scope)
+            super::summary::draw(
+                f,
+                ratatui::layout::Rect::new(0, 0, w, h),
+                &app,
+                &scope,
+                &span,
+            )
         })
         .unwrap();
     }
@@ -814,7 +822,7 @@ fn analytics_never_guesses_a_dollar_figure() {
     on(&mut app, Tab::Summary);
     let text = screen(&mut app, 120, 40);
     assert!(
-        text.contains("$162.29+") && text.contains("$716.03+"),
+        text.contains("$716.03+") && text.contains("$23.86+"),
         "{text}"
     );
     on(&mut app, Tab::Tokens);
@@ -887,7 +895,7 @@ fn analytics_a_cycle_says_dash_for_unknown_and_zero_for_none() {
     show("analytics cycles, zero and unknown", &text);
     let now = text
         .lines()
-        .find(|l| l.contains("–now") && l.contains('⁝'))
+        .find(|l| l.contains(" now ") && l.contains('⁝') && l.contains("│ │"))
         .unwrap();
     assert!(now.contains("    0   $0.00") && now.contains('–'), "{now}");
     // Unknown: a dash under each column, never $0.00.
@@ -985,20 +993,19 @@ fn analytics_keys_pick_on_every_tab_and_tab_switches_tabs() {
     // is split by model or space only.
     key(&mut app, KeyCode::Char('r'));
     assert!(app.busy.is_empty());
-    assert_eq!(app.analytics.range, Range::Quarter);
+    assert_eq!(app.analytics.view, Choice::Quarter.view());
     key(&mut app, KeyCode::Char('g'));
     assert_eq!(app.analytics.group, GroupBy::Space);
     key(&mut app, KeyCode::Char('g'));
     assert_eq!(app.analytics.group, GroupBy::Model);
-    // Overview offers every grouping again. (Home picks the oldest day
-    // here, so go up.)
+    // Overview offers every grouping again.
     key(&mut app, KeyCode::Up);
     key(&mut app, KeyCode::Up);
     assert_eq!(app.row(), 0);
     key(&mut app, KeyCode::Char('g'));
     assert_eq!(app.analytics.group, GroupBy::Account);
     let text = screen(&mut app, 120, 40);
-    show("analytics tokens 90d by account", &text);
+    show("analytics tokens 3mo by account", &text);
     assert!(text.contains("ACCOUNT") && text.contains("work"), "{text}");
     // The number keys still go to pages.
     key(&mut app, KeyCode::Char('1'));
@@ -1015,7 +1022,7 @@ fn analytics_the_tokens_tab_picks_a_day_with_the_arrows() {
     let today = app.analytics.data.as_ref().unwrap().today;
     let text = screen(&mut app, 120, 40);
     assert!(text.contains(&super::fmt::weekday(today)), "{text}");
-    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Char(','));
     assert_eq!(app.analytics.pick, 1);
     let text = screen(&mut app, 120, 40);
     assert!(
@@ -1025,8 +1032,8 @@ fn analytics_the_tokens_tab_picks_a_day_with_the_arrows() {
     // A new range goes back to today.
     key(&mut app, KeyCode::Char('r'));
     assert_eq!(
-        (app.analytics.range, app.analytics.pick),
-        (Range::Quarter, 0)
+        (&app.analytics.view, app.analytics.pick),
+        (&Choice::Quarter.view(), 0)
     );
 }
 
@@ -1043,15 +1050,17 @@ fn analytics_the_usage_chart_shows_drops_marks_and_the_pace() {
             "100%",
             "50%",
             "0%",
-            "▼",
-            "▽",
+            "P",
+            "E",
+            "↺",
+            "80%",
             "~40% at reset",
             "latest",
             "38%",
         ] {
             assert!(text.contains(word), "{w}x{h} lacks {word}\n{text}");
         }
-        assert!(text.contains('\u{28c0}') || text.contains('⣀'), "{text}");
+        assert!(text.contains('▅') && text.contains('╌'), "{text}");
         assert_tidy(&text, "% usage");
     }
     let text = screen(&mut app, 160, 50);
@@ -1064,18 +1073,17 @@ fn analytics_the_usage_chart_shows_drops_marks_and_the_pace() {
         .lines()
         .find(|l| {
             l.contains('⁝')
-                && (l.contains("–now") || l.contains("planned"))
+                && (l.contains(" now ") || l.contains("planned"))
                 && !l.contains(" work ")
         })
         .unwrap();
-    assert!(first.contains("–now") && first.contains(" now"), "{first}");
+    assert_eq!(first.matches(" now ").count(), 2, "{first}");
     // The top model and its share; the dollars are per point gained.
-    assert!(text.contains("opus-4-5 100%"), "{text}");
+    assert!(text.contains("Opus 4.5 100%"), "{text}");
     assert!(
-        text.contains("$ PER 1%") && text.contains("each point gained"),
+        text.contains("$ PER 1%") && text.contains("GAINED"),
         "{text}"
     );
-    assert!(text.contains("past 100%"), "{text}");
 }
 
 #[test]
@@ -1085,10 +1093,11 @@ fn analytics_the_crosshair_walks_the_chart() {
     pick(&mut app, "work");
     let text = screen(&mut app, 160, 50);
     assert!(text.contains("latest"), "{text}");
+    let start = app.analytics.grid.get().latest;
     for _ in 0..30 {
-        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Char(','));
     }
-    assert_eq!(app.analytics.cursor, Some(30));
+    assert_eq!(app.analytics.cursor, Some(start - 30));
     let text = screen(&mut app, 160, 50);
     show("analytics % usage, crosshair moved 160x50", &text);
     let readout = text.lines().find(|l| l.contains("· cycle ")).unwrap();
@@ -1101,23 +1110,25 @@ fn analytics_the_crosshair_walks_the_chart() {
     assert_eq!(picked, 1, "{text}");
     let text = screen(&mut app, 120, 40);
     show("analytics % usage, crosshair moved 120x40", &text);
-    // Home goes to the left edge and stops there; End comes back to now.
-    key(&mut app, KeyCode::Home);
-    let reach = app.analytics.reach.get();
-    assert_eq!(app.analytics.cursor, Some(reach));
-    key(&mut app, KeyCode::Left);
-    assert_eq!(app.analytics.cursor, Some(reach));
-    key(&mut app, KeyCode::End);
+    // It stops at both edges of the chart.
+    for _ in 0..300 {
+        key(&mut app, KeyCode::Char(','));
+    }
     assert_eq!(app.analytics.cursor, Some(0));
-    // A new range or a new pick starts without one.
+    for _ in 0..300 {
+        key(&mut app, KeyCode::Char('.'));
+    }
+    let last = app.analytics.grid.get().w - 1;
+    assert_eq!(app.analytics.cursor, Some(last));
+    // A new filter or a new pick starts without one.
     key(&mut app, KeyCode::Char('r'));
     assert_eq!(app.analytics.cursor, None);
-    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Char(','));
     key(&mut app, KeyCode::Down);
     assert_eq!(app.analytics.cursor, None);
-    // On an account Home is the chart's; Overview has no crosshair.
+    // Overview has no crosshair.
     app.sel[Page::Analytics.index()] = 0;
-    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Char(','));
     assert_eq!(app.analytics.cursor, None);
 }
 
@@ -1142,48 +1153,6 @@ fn analytics_l_signs_in_and_h_goes_back_on_the_chart_and_the_days() {
         assert_eq!(app.focus, Focus::Nav, "{tab:?}");
         assert_eq!((app.analytics.cursor, app.analytics.pick), (None, 0));
     }
-}
-
-#[test]
-fn analytics_the_usage_range_is_a_week_to_every_reading() {
-    let (_sb, mut app) = demo(false);
-    on(&mut app, Tab::Usage);
-    pick(&mut app, "work");
-    let rows = |text: &str| {
-        text.lines()
-            .filter(|l| l.contains('⁝'))
-            .filter(|l| l.contains("–now") || l.contains("planned") || l.contains("early"))
-            .count()
-    };
-    // 4w, then 12w, all, 1w.
-    assert_eq!(app.analytics.period, Period::Month);
-    key(&mut app, KeyCode::Char('r'));
-    key(&mut app, KeyCode::Char('r'));
-    assert_eq!(app.analytics.period, Period::All);
-    let text = screen(&mut app, 160, 50);
-    show("analytics % usage, all readings", &text);
-    // Every cycle, the oldest from before the first reading too.
-    assert_eq!(rows(&text), 7, "{text}");
-    assert!(text.contains("every reading"), "{text}");
-    key(&mut app, KeyCode::Char('r'));
-    assert_eq!(app.analytics.period, Period::Week);
-    let text = screen(&mut app, 160, 50);
-    show("analytics % usage, one week", &text);
-    assert!(rows(&text) <= 2 && text.contains("last week"), "{text}");
-    // A click on a range picks it.
-    let (x, y) = (0..50)
-        .flat_map(|y| (0..160).map(move |x| (x, y)))
-        .find(|(x, y)| matches!(app.hits.at(*x, *y), Some(Action::AnalyticsPeriod(1))))
-        .unwrap();
-    app.on_mouse(ratatui::crossterm::event::MouseEvent {
-        kind: ratatui::crossterm::event::MouseEventKind::Down(
-            ratatui::crossterm::event::MouseButton::Left,
-        ),
-        column: x,
-        row: y,
-        modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
-    });
-    assert_eq!(app.analytics.period, Period::Month);
 }
 
 #[test]
@@ -1264,7 +1233,7 @@ fn analytics_the_usage_overview_puts_every_account_on_one_axis() {
     // Narrow: the resets fold into one column of marks.
     app.sel[Page::Analytics.index()] = 0;
     let text = screen(&mut app, 100, 30);
-    assert!(text.contains("RESETS") && text.contains("5▽"), "{text}");
+    assert!(text.contains("RESETS") && text.contains("5↺"), "{text}");
 }
 
 // ------------------------------------------------------- review findings
@@ -1332,8 +1301,9 @@ fn analytics_shows_a_cycle_within_one_day() {
         rows.push(row);
     }
     on(&mut app, Tab::Usage);
-    app.analytics.period = Period::All;
+    app.analytics.set_view(Choice::All.view());
     pick(&mut app, "work");
+    screen(&mut app, 120, 40);
     key(&mut app, KeyCode::PageDown);
     let text = screen(&mut app, 120, 40);
     assert!(
@@ -1360,23 +1330,28 @@ fn analytics_the_cycles_scroll_with_page_keys() {
         }
     }
     on(&mut app, Tab::Usage);
-    app.analytics.period = Period::All;
+    app.analytics.set_view(Choice::All.view());
     pick(&mut app, "work");
     let text = screen(&mut app, 120, 40);
-    let table = |text: &str| text[text.find("Cycles, newest first").unwrap()..].to_string();
-    assert!(table(&text).contains("–now"), "{text}");
+    let table = |text: &str| text[text.find("Cycles · newest first").unwrap()..].to_string();
+    let rows = |text: &str| table(text).lines().take(8).collect::<String>();
+    assert!(rows(&text).contains(" now "), "{text}");
     key(&mut app, KeyCode::PageDown);
-    assert_eq!(app.analytics.cycles, 8);
+    // It scrolls, and the arrows still move the account.
+    assert_eq!(
+        (app.analytics.cycles.row, app.analytics.cycles.focused),
+        (0, false)
+    );
     let text = screen(&mut app, 120, 40);
     show("analytics % usage, cycles scrolled", &text);
     assert!(
-        !table(&text).contains("–now") && text.contains("9–"),
+        !rows(&text).contains(" now ") && text.contains("6–10 of 27"),
         "{text}"
     );
     // Picking another account starts its list from the top.
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Up);
-    assert_eq!(app.analytics.cycles, 0);
+    assert_eq!(app.analytics.cycles.row, 0);
 }
 
 #[test]
@@ -1429,7 +1404,7 @@ fn analytics_the_wheel_moves_the_pick_only_over_the_selector() {
         row: y,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!((app.row(), app.analytics.cycles), (0, 1));
+    assert_eq!((app.row(), app.analytics.accounts), (0, 1));
 }
 
 #[test]
@@ -1464,36 +1439,4 @@ fn analytics_a_usage_refresh_reads_the_page_again() {
     assert_eq!(app.poll_ms(), 1000);
     app.analytics.loading = true;
     assert_eq!(app.poll_ms(), 100);
-}
-
-#[test]
-fn analytics_a_short_screen_keeps_three_cycles_under_the_chart() {
-    let (_sb, mut app) = demo(true);
-    on(&mut app, Tab::Usage);
-    pick(&mut app, "work");
-    let (mut both, mut tight) = (false, false);
-    for h in 28..=46 {
-        let text = screen(&mut app, 120, h);
-        let lines: Vec<&str> = text.lines().collect();
-        let chart = lines.iter().position(|l| l.contains("╭ % used")).unwrap();
-        let Some(cycles) = lines.iter().position(|l| l.contains("╭ Cycles")) else {
-            // Once both fit, a taller screen never drops the cycles.
-            assert!(!both, "{h}: the cycles went\n{text}");
-            continue;
-        };
-        both = true;
-        let inside = cycles - chart - 2;
-        assert!(inside >= 10, "{h}: the chart has {inside} rows\n{text}");
-        tight |= inside == 10;
-        let rows = lines[cycles..]
-            .iter()
-            .take_while(|l| !l.contains('╰'))
-            .filter(|l| l.contains('⁝'))
-            .count();
-        assert!(rows >= 3, "{h}: {rows} cycles\n{text}");
-    }
-    assert!(
-        both && tight,
-        "a screen short enough for the smallest chart"
-    );
 }

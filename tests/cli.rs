@@ -350,6 +350,48 @@ fn an_agents_arguments_reach_it_untouched() {
 }
 
 #[test]
+fn cswap_native_runs_the_agent_on_its_own_login() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    env.ok(&["use", "claude", "work"]);
+    env.log();
+    // `cswap --native <agent>` is `cswap <agent> --cswap=root`.
+    env.ok(&["--native", "claude", "-p", "hi"]);
+    let log = env.log();
+    assert_eq!(args_of(&log), ["-p", "hi"]);
+    assert!(log.contains("CSWAP_ACCOUNT=claude-0\n"), "{log}");
+    assert!(log.contains("CLAUDE_CONFIG_DIR=\n"), "{log}");
+    // `native` is a plain word for root.
+    env.ok(&["claude", "--cswap=native"]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-0\n"));
+    let err = env.fails(&["--native"]);
+    assert!(err.contains("cswap --native <agent>"), "{err}");
+}
+
+#[test]
+fn a_signed_out_account_without_a_terminal_is_refused_with_both_ways_out() {
+    let env = Env::new();
+    env.ok(&["add", "claude", "work"]);
+    env.log();
+    // The login goes away, as when the vendor ends it.
+    fs::remove_file(
+        env.account_dir("claude-1")
+            .join("config_dir/.credentials.json"),
+    )
+    .unwrap();
+    // Run by a program: nobody is there to sign in, so the agent never starts.
+    let err = env.fails(&["claude", "--cswap=work"]);
+    assert!(
+        err.contains(
+            "claude-1 (work) is not signed in. Run: cswap login claude-1, \
+             or use claude's own login: cswap --native claude"
+        ),
+        "{err}"
+    );
+    assert_eq!(env.log(), "");
+}
+
+#[test]
 fn launch_defaults_reach_direct_and_shim_launches_once() {
     let env = Env::new();
     env.harness_settings(
@@ -1209,11 +1251,18 @@ fn the_agents_own_logins_are_roots_and_not_accounts() {
     // One row: the account. The agent's own login is not listed with it.
     assert!(list.contains("mine"), "{list}");
     assert_eq!(list.matches("own@example.com").count(), 1, "{list}");
-    // Nowhere is the old word for it.
+    // Nowhere is the old word for it, except as the spelling of a flag:
+    // `cswap --native <agent>` and `--cswap=native` are plain words for root.
     for cmd in [&["list"][..], &["root"], &["usage"], &["resets"], &["-h"]] {
         let out = env.ok(cmd).to_lowercase();
-        assert!(!out.contains("native"), "cswap {cmd:?}\n{out}");
+        let prose = out.replace("--cswap=native", "").replace("--native", "");
+        assert!(!prose.contains("native"), "cswap {cmd:?}\n{out}");
     }
+    let help = env.ok(&["-h"]);
+    assert!(
+        help.contains("cswap --native <agent>") && help.contains("--cswap=native"),
+        "{help}"
+    );
     // The same Claude person in another organization is a separate login.
     fs::write(env.home().join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"own@example.com","accountUuid":"person-a","organizationUuid":"org-b"}}"#).unwrap();
     assert_eq!(env.account("claude-0")["same_login_as"], Value::Null);

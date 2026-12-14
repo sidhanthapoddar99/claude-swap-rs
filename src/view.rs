@@ -18,11 +18,10 @@ pub fn facts(reg: &mut Registry) -> (HashSet<String>, HashMap<String, Local>) {
     let mut logged_in = HashSet::new();
     let mut local = HashMap::new();
     for acc in &mut reg.accounts {
-        let dir = acc.config_dir();
-        if acc.harness.logged_in(&dir) {
+        if acc.signed_in() {
             logged_in.insert(acc.key());
         }
-        let l = acc.harness.local(&dir, acc.is_native());
+        let l = acc.harness.local(&acc.config_dir(), acc.is_native());
         crate::refresh::observe_now(acc, &l);
         local.insert(acc.key(), l);
     }

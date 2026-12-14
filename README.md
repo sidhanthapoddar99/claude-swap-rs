@@ -299,6 +299,8 @@ cswap claude --cswap            # pick from a list
 cswap claude --cswap=work       # by name or alias
 cswap claude --cswap=2          # by number
 cswap claude --cswap=root       # the agent's root login
+cswap claude --cswap=native     # the same, in a plain word
+cswap --native claude [args…]   # the same as cswap claude --cswap=root [args…]
 cswap claude --cswap=auto       # the best account right now
 cswap claude --cswap=work,side  # the first of these that is free
 cswap start                     # pick the agent, then the account
@@ -323,7 +325,9 @@ All of this needs the launch to reach cswap. `cswap claude …` always does. A b
 
 `cswap agent-info` prints a short guide written for the agents themselves: how to see the account they are on, how to start another agent on it or on another one, and what to leave to you. Point an agent at it, or put the line in its instructions.
 
-An account answers to its name (`work`), its aliases, its key (`claude-2`), its number within the agent (`2`) and its email. `root` is the agent's own login; `default`, its name in earlier versions, still works.
+An account answers to its name (`work`), its aliases, its key (`claude-2`), its number within the agent (`2`) and its email. `root` is the agent's own login; `native` means the same, and `default`, its name in earlier versions, still works.
+
+An account that is not signed in, for example because the vendor ended its login, still starts when you run it from a terminal. cswap prints one line saying so, and the agent's own sign-in runs on that account and saves the login there, as `cswap login <account>` does. Run by a program or a script, with no terminal to sign in at, the launch stops instead and names both ways out: `cswap login <account>`, or `<agent> --cswap=root` for the agent's own login. `cswap list` and the dashboard read sign-in with the same check as the launch.
 
 `cswap ps` lists the agents that are running and which account each is on.
 
@@ -365,7 +369,7 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | **Sync** | Per account: what is linked, what is private, what is shadowed, and when it was last synced. Enter syncs the selected account, `s` syncs all, and `R` repairs shadowed files: it moves them to `~/.cswap/parked/` and relinks. |
 | **Instructions** | The main instruction file in colour, with its size, when it changed and how much of Codex's budget is left; then each agent and its accounts, and whether each reads the main file. Enter on the file reads it all. Enter on an agent shares it, stops sharing, puts its link back or makes its copy the main file, each after you confirm; `R` puts a link back, and `s` links every agent at once, making the main file and missing folders. The **cswap section** row switches cswap's own short block in the main file on or off. Otherwise view only: edit the file in your own editor. |
 | **Sessions** | The agents running right now: which account each is on, since when, and in which folder. |
-| **Analytics** | Two blocks. On top, one table of accounts: the first row, **Overview**, is every account together, then each account with its agent, how much of its current cycle is used, when it resets, where the pace lands at the reset (`~`, an estimate, shown once enough of the cycle has passed), and this computer's tokens and API list value in that cycle. When the accounts' cycles differ, each row names its own (week, month). A stale or expired reading says so instead of a percentage. ↑↓ pick a row; the tabs under it show that pick. **Summary**: this computer's tokens and value for 7 and 30 days, today and the top model; for an account, also all its limits. **% usage**: one account's percent used over time as a braille line chart, coloured by level, each reset a straight drop marked planned, early or restored, a gap wide enough to see bridged by faint grey dots, and a dotted line to where the pace lands at the reset; ←→ move a crosshair. Under it, its cycles: how full each got, what it gained (restores can take it past 100%), how it ended, this computer's tokens, value per point gained, and top model. For Overview, a sparkline per account on one time axis, with the average at the end of a cycle and the resets of each kind. **Tokens**: daily stacked bars over 7, 30 or 90 days, by model, account, agent or herdr space. **Spaces**: tokens and value by herdr space and project folder. **Activity**: a 12-month heatmap with streaks. Cycle percentages are the account's, from every computer on it; tokens and value are this computer's. A partly unpriced value shows its priced part as a floor, such as `$26,804+`, and a fully unpriced one `?`, never a guess. Keys: ↑↓ for the row, Tab for the tab, `r` for the range, ←→ for the crosshair or the day, `g` for the grouping, `R` to read the logs again. |
+| **Analytics** | Two blocks. On top, one table of accounts: the first row, **Overview**, is every account together, then each account with its agent, how much of its current cycle is used, when it resets, where the pace lands at the reset (`~`, an estimate, shown once enough of the cycle has passed), and this computer's tokens and API list value in that cycle. When the accounts' cycles differ, each row names its own (week, month). A stale or expired reading says so instead of a percentage. ↑↓ pick a row; the tabs under it show that pick. One time filter holds for every tab: `24hr` (one day, midnight to midnight), `7d`, `30d`, `3mo`, `all`, or `cycle`, the cycle of plan usage going on now. ←→, the wheel or a drag on a chart move its window back through time (on Activity, ←→ and the wheel), and `End` comes back to now. Under the filter, on every tab, is the **cycle table**: the account's cycles, newest first and five at a time, with when each began and ended, how full it got, what it gained (restores can take it past 100%), how it ended, this computer's tokens, value per point gained, and top model. With Overview picked it has every account's cycles. A double click, or `c` and Enter, filters every tab to one cycle, and the `cycle` filter shows its dates; another filter, or Esc, leaves it. **Summary**: this computer's tokens and value over that time, their average a day or a week, the busiest day and the top model; for an account, also all its limits. **% usage**: one account's percent used over time as a filled area, coloured by level, with lines at 50% and 80% where the colour turns. Each reset is an upright under its mark: `P` planned, `E` early, `↺` restored, or a number where several fall together. A stretch with no readings is a bright dash with nothing under it, and dots run to a `◇` where the pace lands at the reset, so each reads without colour too. Point at it, or move a crosshair with `,` and `.`, to read the date, the time and the percent, and whether it was measured, is an estimate or is the projected pace. For Overview, a sparkline per account on one time axis, with the average at the end of a cycle and the resets of each kind. **Tokens**: stacked bars a day or a week, by model, account, agent or herdr space. **Spaces**: tokens and value by herdr space and project folder. **Activity**: a 12-month heatmap with the days of the filter marked, and streaks. On a small terminal the accounts and the cycle table fold into one line each, so the tab keeps the room. Cycle percentages are the account's, from every computer on it; tokens and value are this computer's. A partly unpriced value shows its priced part as a floor, such as `$26,804+`, and a fully unpriced one `?`, never a guess. Keys: ↑↓ for the row, Tab for the tab, `r` for the filter, `c` for the cycle table, ←→ for earlier or later, `w` for day or week, `g` for the grouping, `R` to read the logs again. |
 | **Health** | Anything that needs attention: signed-out accounts, two accounts on one login, shadowed files (press Enter on one to repair it), an agent whose instruction file is a copy instead of the link (Enter to choose), agents that do not read the shared instruction file or have no folder yet (Enter links them, all at once or one by one), a missing shell integration. The checks are grouped: cswap, the shells, the PATH shims, then each agent with its accounts, and a group's title says how many of its checks need a look. |
 | **Integrations** | cswap inside other programs. One so far: the [herdr](#herdr) layout, with what it adds, whether it is installed, and Enter to install or show it. The layout files ship with cswap. |
 | **Settings** | Use `t` and `T` to move between four tabs. General covers theme, refresh and updates. Harness lists account options by agent. Permissions holds folder trust, start mode and sandbox options. Shell shows which agents each shell wraps and lets you change them. |
@@ -560,6 +564,7 @@ usage service on|off|status  manage background usage sampling
 usage resets [account]     observed quota resets and cycles   (--json)
 resets                     spare resets and what resets when
 suggest [agent]            which account to use next, and why
+models [agent]             models each agent runs, read live  (--latest, --refresh, --json, --text)
 
 add <agent> <name>         add an account and sign in
 login <account>            sign in again
@@ -593,6 +598,32 @@ update                     install the latest release and refresh extensions   (
 ```
 
 `cswap -h` prints this with examples. `cswap <command> -h` explains one command.
+
+### Which models each agent can run
+
+`cswap models` asks each agent for its model list, live, and `cswap models --latest` gives the newest model of each family with the command that starts it:
+
+```bash
+cswap models --latest              # codex --no-daemon -m gpt-6.3-astra, agy --model gemini-4-neon-high, …
+cswap models codex                 # every Codex model: newest, hidden and skipped marked
+cswap models --latest --json       # the same for a program: one row per family
+```
+
+| Agent | Where the list comes from |
+| --- | --- |
+| Codex | `codex debug models`, its live catalog. Codex prints its bundled list when it cannot fetch, so cswap checks that the catalog was fetched during the run, and says so when it was not. |
+| Antigravity | `agy models` |
+| Grok Build | `grok models`. Signed out, grok prints a built-in list; cswap reports that as an error. |
+| Claude Code | No command lists models. The aliases `opus`, `fable`, `sonnet` and `haiku` always mean the newest, and Claude Code resolves them itself, so those are the answer. |
+
+- Each list is read on the account a plain `cswap <agent>` would start on, with no terminal and a 20-second limit. The agents are read at the same time, so a live read takes as long as the slowest one. Which account is active does not change. Accounts can see different models, so the account is shown.
+- The family comes from the name: `gpt-6.3-astra` is astra, `gemini-4-neon-high` is neon. The newest is the highest version, compared number by number, so 6.10 is newer than 6.9. Where one version comes at several reasoning efforts, the `high` one is shown and the rest are listed as its variants.
+- A name with no version in it, such as `codex-auto-review` or `gpt-reserve`, is not a family model. It is listed as skipped. A model the agent hides from its own picker is listed, but never counts as the newest.
+- Lists that worked are kept up to 12 hours in `~/.cswap/cache/models/` and shown with their age, so a call answers at once. A list older than 10 minutes is still shown, and one silent background `cswap models --refresh` (one at a time, behind a lock) reads every list again for the next call. Older than 12 hours, or with `--refresh`, the lists are read now.
+- The output is JSON when stdout is not a terminal, or when an agent runs the command: `CLAUDECODE` or `AI_AGENT` (Claude Code), `CODEX_CI` or `CODEX_THREAD_ID` (Codex), `ANTIGRAVITY_AGENT` (Antigravity). Otherwise it is text. `--json` or `--text` decides instead.
+- A list that cannot be read is an error for that agent, in the text and as `error` in the JSON. An old list is never shown in its place. The exit code is 1 only when every agent failed.
+
+JSON fields. `--json` prints `{"harnesses": [...]}`, one object per agent: `harness`, `name`, `account`, `source`, `note`, `read_at`, `cached`, `refreshing`, `age_seconds`, `error`, `models` (each `model`, `family`, `version`, `variant`, `hidden`, `flag`, `start`) and `skipped` (each `model`, `reason`). `--latest --json` prints `{"latest": [...]}`, one row per family: `harness`, `family`, `model`, `version`, `variants`, `flag`, `start`, `account`, `source`, `read_at`, `cached`, `refreshing`, `age_seconds`, `note` and `error`. `refreshing` is true for a kept list a background refresh is reading again. An agent that failed gets one row with `error` set and no `model`.
 
 ## Local tokens and API list value
 

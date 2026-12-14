@@ -330,99 +330,51 @@ fn page(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
 }
 
-/// The Analytics page's keys: the tabs, the pick, the tab's own keys, a
-/// fresh read.
+/// The Analytics page's keys: the tabs, the pick, the time filter and its
+/// window, the tab's own keys, a fresh read. While the cycle table has
+/// the arrows, its keys alone.
 fn analytics_chips(app: &App, tab: pages::analytics::Tab, chips: &mut Vec<Chip<'static>>) {
-    use pages::analytics::{GroupBy, Range, Tab};
+    use pages::analytics::{GroupBy, Tab};
     let state = &app.analytics;
-    let next_range = || {
-        let i = Range::ALL
-            .iter()
-            .position(|r| *r == state.range)
-            .unwrap_or(0);
-        Action::AnalyticsRange((i + 1) % Range::ALL.len())
-    };
-    chips.push(Chip {
-        key: "⇥",
-        label: "tab",
-        action: Action::AnalyticsTab(tab.step(1).index()),
-    });
-    chips.push(Chip {
-        key: "↑↓",
-        label: "account",
-        action: Action::AnalyticsTab(tab.index()),
-    });
-    let key = app.selected_key();
-    if let Some(k) = &key {
-        chips.push(Chip {
-            key: "⏎",
-            label: "actions",
-            action: Action::AccountMenu(k.clone()),
-        });
+    // A hint for a key with no single click to stand for it.
+    let stay = Action::AnalyticsTab(tab.index());
+    let mut add = |key, label, action| chips.push(Chip { key, label, action });
+    let account = app.selected_key();
+    if state.cycles.focused {
+        add("↑↓", "cycle", stay);
+        let row = pages::analytics::cycle_row(app);
+        add("⏎", "show only this one", Action::AnalyticsCyclePick(row));
+        return;
     }
+    add("⇥", "tab", Action::AnalyticsTab(tab.step(1).index()));
+    add("↑↓", "account", stay.clone());
+    add("r", "filter", Action::AnalyticsNextFilter);
+    add("←→", "earlier/later", stay.clone());
+    add("c", "cycles", Action::AnalyticsCycles);
     match tab {
-        Tab::Summary | Tab::Activity => {}
-        Tab::Usage => {
-            if key.is_some() {
-                chips.push(Chip {
-                    key: "←→",
-                    label: "crosshair",
-                    action: Action::AnalyticsTab(tab.index()),
-                });
-            }
-            chips.push(Chip {
-                key: "r",
-                label: "range",
-                action: Action::AnalyticsPeriod(state.period.next().index()),
-            });
-            chips.push(Chip {
-                key: "PgDn",
-                label: if key.is_some() { "older" } else { "more" },
-                action: Action::AnalyticsTab(tab.index()),
-            });
-        }
+        Tab::Usage if account.is_some() => add(", .", "crosshair", stay),
+        Tab::Usage => add("PgDn", "more", stay),
         Tab::Tokens => {
-            chips.push(Chip {
-                key: "←→",
-                label: "day",
-                action: Action::AnalyticsTab(tab.index()),
-            });
-            chips.push(Chip {
-                key: "r",
-                label: "range",
-                action: next_range(),
-            });
+            add(", .", "bar", stay);
             // The next of the groupings offered for this pick.
-            let offered = pages::analytics::groupings(key.is_some());
-            let now = state.group_for(key.is_some());
+            let offered = pages::analytics::groupings(account.is_some());
+            let now = state.group_for(account.is_some());
             let at = offered.iter().position(|g| *g == now).unwrap_or(0);
             let next = offered[(at + 1) % offered.len()];
-            chips.push(Chip {
-                key: "g",
-                label: "group",
-                action: Action::AnalyticsGroup(
-                    GroupBy::ALL.iter().position(|g| *g == next).unwrap_or(0),
-                ),
-            });
+            let next = GroupBy::ALL.iter().position(|g| *g == next).unwrap_or(0);
+            add("g", "group", Action::AnalyticsGroup(next));
         }
-        Tab::Spaces => {
-            chips.push(Chip {
-                key: "r",
-                label: "range",
-                action: next_range(),
-            });
-            chips.push(Chip {
-                key: "PgDn",
-                label: "folders",
-                action: Action::AnalyticsTab(tab.index()),
-            });
-        }
+        Tab::Spaces => add("PgDn", "folders", stay),
+        Tab::Summary | Tab::Activity => {}
     }
-    chips.push(Chip {
-        key: "R",
-        label: "read logs",
-        action: Action::AnalyticsReload,
-    });
+    if tab != Tab::Usage {
+        let next = Action::AnalyticsPer(state.per.next().index());
+        add("w", "day/week", next);
+    }
+    if let Some(k) = account {
+        add("⏎", "actions", Action::AccountMenu(k));
+    }
+    add("R", "read logs", Action::AnalyticsReload);
 }
 
 fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
@@ -655,13 +607,17 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             action: Action::Activate,
         });
     }
-    chips.push(Chip {
-        key: "a",
-        label: "add account",
-        action: Action::AddAccount,
-    });
-    // On the tabs with a range, `r` changes the range.
-    if !analytics.is_some_and(|t| t.has_range() && app.focus == Focus::Main) {
+    // The cycle table keeps its arrows and lets no such key by.
+    let on_cycles = analytics.is_some() && app.focus == Focus::Main && app.analytics.cycles.focused;
+    if !on_cycles {
+        chips.push(Chip {
+            key: "a",
+            label: "add account",
+            action: Action::AddAccount,
+        });
+    }
+    // On the Analytics page `r` is the time filter.
+    if !(analytics.is_some() && app.focus == Focus::Main) {
         chips.push(Chip {
             key: "r",
             label: "refresh",
@@ -686,6 +642,8 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                 "quit"
             } else if app.spot.is_some() {
                 "show all"
+            } else if let Some(word) = app.analytics_esc() {
+                word
             } else {
                 "menu"
             },

@@ -896,7 +896,14 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
              `--fresh` goes ahead anyway and starts a new one."
         ),
     };
-    let line = launch_line(target, &recorded_options(h, r.pid)?, &resume);
+    // The conversation resumes on the model it last ran on, not the launch's.
+    let options = crate::last_model::follow(
+        &c.reg,
+        r.acc,
+        session.as_deref(),
+        &recorded_options(h, r.pid)?,
+    );
+    let line = launch_line(target, &options, &resume);
     crate::timing::mark("check");
     stop_to_shell(&r, &line)?;
     // Claude's account question: only one that shows after the launch counts.

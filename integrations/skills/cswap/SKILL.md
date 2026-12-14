@@ -1,6 +1,6 @@
 ---
 name: cswap
-description: Use cswap, the account manager for coding agents (Claude Code, Codex, Antigravity `agy`, Grok). Use it when you start another coding agent, pick or check which account or login an agent runs on, look at usage limits or resets, start agents in herdr terminals, or install and set up cswap on a machine. Trigger on cswap, "which account", "start claude on work", `--cswap=`, `CSWAP_ACCOUNT`, usage limits, or "install cswap".
+description: Use cswap, the account manager for coding agents (Claude Code, Codex, Antigravity `agy`, Grok). Use it when you start another coding agent, pick or check which account or login an agent runs on, find the newest model name to start an agent with, look at usage limits or resets, start agents in herdr terminals, or install and set up cswap on a machine. Trigger on cswap, "which account", "newest model", "which model", "start claude on work", `--cswap=`, `CSWAP_ACCOUNT`, usage limits, or "install cswap".
 ---
 
 # cswap
@@ -61,6 +61,25 @@ cswap extensions                      # which extensions are installed and curre
 
 Start other agents as `cswap <agent>`, not by their bare name. A bare
 `claude` reaches cswap only when PATH shims are on (`cswap shims` says).
+
+## Which model to start
+
+Take model names from `cswap models`, never from memory or from a cache file
+such as `~/.codex/models_cache.json`: those fall behind the live list.
+
+```sh
+cswap models --latest --json          # the newest model of each family, with its start command
+cswap models codex --json             # every model one agent can run
+```
+
+Each row of `--latest --json` has `harness`, `family` (astra, sol, neon,
+hydrogen, opus, …), `model`, `start` (the whole start command, such as
+`codex --no-daemon -m gpt-6.3-astra`) and `error`. Pick the row by `harness`
+and `family`. A row with `error` set means that agent's list could not be
+read: say so and ask the user, do not guess a name. Claude Code lists no
+models; its rows are the aliases `opus`, `fable`, `sonnet` and `haiku`,
+which always mean the newest. The answer comes at once from a kept list, with
+`age_seconds`; `--refresh` reads every list live.
 
 ## Leave these to the user
 

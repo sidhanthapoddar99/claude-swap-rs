@@ -72,6 +72,76 @@ pub fn read_value(path: &Path) -> Option<Value> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
+/// How much of a file [`rfind_line`] reads at a time.
+pub(crate) const LINE_CHUNK: u64 = 256 * 1024;
+
+/// The value `f` gives for the last line of `file` it gives one for, read
+/// back from the end in chunks, so a log of tens of megabytes costs only
+/// its tail. Past `tail` bytes from the end nothing more is read, and the
+/// answer is none. `f` sees only whole lines: a line a chunk cuts waits for
+/// the chunk before it. Each byte is read and copied a fixed number of
+/// times, however long its line.
+pub fn rfind_line<T>(
+    file: &mut File,
+    tail: u64,
+    mut f: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<T> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = file.metadata().ok()?.len();
+    let mut end = len;
+    // The pieces of a line cut by the chunks after this one, latest first.
+    let mut cut: Vec<Vec<u8>> = Vec::new();
+    while end > 0 && len - end < tail {
+        let start = end.saturating_sub(LINE_CHUNK);
+        let mut chunk = vec![0; usize::try_from(end - start).ok()?];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut chunk).ok()?;
+        end = start;
+        // Unless this chunk starts the file, its first line may be cut: it
+        // waits for the chunk before, and what follows it is read now.
+        let first = match (start, memchr::memchr(b'\n', &chunk)) {
+            (0, _) => 0,
+            (_, Some(at)) => at,
+            (_, None) => {
+                cut.push(chunk);
+                continue;
+            }
+        };
+        let from = if start == 0 { 0 } else { first + 1 };
+        let whole;
+        let body: &[u8] = if cut.is_empty() {
+            &chunk[from..]
+        } else {
+            let mut joined = chunk[from..].to_vec();
+            for piece in cut.drain(..).rev() {
+                joined.extend_from_slice(&piece);
+            }
+            whole = joined;
+            &whole
+        };
+        if let Some(found) = body.split(|b| *b == b'\n').rev().find_map(&mut f) {
+            return Some(found);
+        }
+        chunk.truncate(first);
+        cut.push(chunk);
+    }
+    None
+}
+
+/// The one of `paths` changed last; of two changed at once, the first.
+pub fn newest(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for path in paths {
+        let Ok(changed) = fs::metadata(&path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(at, _)| changed > *at) {
+            best = Some((changed, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 /// Point `link` at `target` without ever leaving the path absent.
 ///
 /// Removing then linking opens a window in which a running agent finds nothing
@@ -193,5 +263,49 @@ mod tests {
         assert!(read_json::<Value>(&p).unwrap().is_none());
         fs::write(&p, "{nope").unwrap();
         assert!(read_json::<Value>(&p).is_err());
+    }
+
+    #[test]
+    fn a_line_back_from_the_end_is_found_only_within_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("log.jsonl");
+        let filler = "x".repeat(1000);
+        let mut text = String::from("wanted\n");
+        for _ in 0..1000 {
+            text.push_str(&filler);
+            text.push('\n');
+        }
+        // A line longer than a chunk, cut by several chunks, comes whole.
+        let long = "y".repeat(3 * LINE_CHUNK as usize);
+        text.push_str(&format!("long{long}\nlast\n"));
+        fs::write(&p, &text).unwrap();
+        let find = |tail: u64, what: &'static str| {
+            let mut file = File::open(&p).unwrap();
+            rfind_line(&mut file, tail, |line| {
+                line.starts_with(what.as_bytes()).then_some(line.len())
+            })
+        };
+        assert_eq!(find(LINE_CHUNK, "last"), Some(4));
+        assert_eq!(find(LINE_CHUNK, "wanted"), None);
+        assert_eq!(find(64 * LINE_CHUNK, "wanted"), Some(6));
+        assert_eq!(find(64 * LINE_CHUNK, "long"), Some(4 + long.len()));
+    }
+
+    #[test]
+    fn the_newest_of_several_files_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&a, "").unwrap();
+        fs::write(&b, "").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(newest([a.clone(), b.clone()]), Some(b.clone()));
+        assert_eq!(newest([dir.path().join("missing"), a.clone()]), Some(a));
+        assert_eq!(newest(Vec::new()), None);
     }
 }

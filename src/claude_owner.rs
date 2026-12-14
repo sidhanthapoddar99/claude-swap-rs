@@ -29,7 +29,7 @@
 //! transcript lies says nothing about its owner.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use crate::harness::Harness;
@@ -51,36 +51,26 @@ pub(crate) struct Owner {
 /// record. Claude writes one every few turns; past this the owner is not
 /// known, which leaves the launch as it is.
 const TAIL: u64 = 16 * 1024 * 1024;
-const CHUNK: u64 = 256 * 1024;
 /// The longest first line read for an owner record.
 const FIRST: u64 = 64 * 1024;
 
 /// The transcript of conversation `id`, in the projects folder of any of
-/// cswap's Claude accounts. None when the id is not one Claude writes.
-fn transcript(reg: &Registry, id: &str) -> Option<PathBuf> {
+/// cswap's Claude accounts, `own`'s first. A folder an account does not
+/// share, or a conversation resumed in another project, can hold a copy:
+/// the one written last is the conversation as it is now. None when the id
+/// is not one Claude writes.
+pub(crate) fn transcript(reg: &Registry, own: Option<&Account>, id: &str) -> Option<PathBuf> {
     if !crate::sessions::is_id(id) {
         return None;
     }
     let file = format!("{id}.jsonl");
-    let mut seen: Vec<PathBuf> = Vec::new();
-    for acc in reg.of(Harness::Claude) {
-        let Ok(projects) = acc.config_dir().join("projects").canonicalize() else {
-            continue;
-        };
-        if seen.contains(&projects) {
-            continue;
-        }
-        let found = std::fs::read_dir(&projects).ok().and_then(|dirs| {
-            dirs.flatten()
-                .map(|p| p.path().join(&file))
-                .find(|p| p.is_file())
-        });
-        if found.is_some() {
-            return found;
-        }
-        seen.push(projects);
-    }
-    None
+    let found = reg
+        .shared_dirs(Harness::Claude, "projects", own)
+        .into_iter()
+        .filter_map(|projects| std::fs::read_dir(projects).ok())
+        .flat_map(|dirs| dirs.flatten().map(|p| p.path().join(&file)))
+        .filter(|p| p.is_file());
+    crate::fsx::newest(found)
 }
 
 /// The owner record on one line of a transcript, for conversation `id`.
@@ -108,34 +98,7 @@ fn owner_line(line: &[u8], id: &str) -> Option<Owner> {
 
 /// The last owner record of the transcript, read back from its end.
 fn last_owner(file: &mut File, id: &str) -> Option<Owner> {
-    let len = file.metadata().ok()?.len();
-    let mut end = len;
-    // The start of a line cut by the chunk after this one.
-    let mut carry: Vec<u8> = Vec::new();
-    while end > 0 && len - end < TAIL {
-        let start = end.saturating_sub(CHUNK);
-        let mut buf = vec![0; usize::try_from(end - start).ok()?];
-        file.seek(SeekFrom::Start(start)).ok()?;
-        file.read_exact(&mut buf).ok()?;
-        buf.extend_from_slice(&carry);
-        // Unless this chunk starts the file, its first line may be cut.
-        let cut = if start > 0 {
-            buf.iter().position(|b| *b == b'\n')
-        } else {
-            None
-        };
-        let body = cut.map_or(&buf[..], |at| &buf[at + 1..]);
-        if let Some(found) = body
-            .split(|b| *b == b'\n')
-            .rev()
-            .find_map(|l| owner_line(l, id))
-        {
-            return Some(found);
-        }
-        carry = cut.map_or_else(Vec::new, |at| buf[..at].to_vec());
-        end = start;
-    }
-    None
+    crate::fsx::rfind_line(file, TAIL, |line| owner_line(line, id))
 }
 
 /// What the transcript at `path` says about the owner of conversation `id`.
@@ -157,7 +120,7 @@ fn owner_in(path: &Path, id: &str) -> Option<Owner> {
 /// Who owns Claude conversation `id`, as its transcript says. None when
 /// there is no transcript or it names no owner.
 pub(crate) fn owner(reg: &Registry, id: &str) -> Option<Owner> {
-    owner_in(&transcript(reg, id)?, id)
+    owner_in(&transcript(reg, None, id)?, id)
 }
 
 /// cswap's Claude accounts that `owner` names: the accounts in the
@@ -307,7 +270,7 @@ mod tests {
         // Lines after the last record span several chunks, and quote it.
         lines.extend((3000..5000).map(message));
         write(&path, &lines);
-        assert!(fs::metadata(&path).unwrap().len() > 2 * CHUNK);
+        assert!(fs::metadata(&path).unwrap().len() > 2 * crate::fsx::LINE_CHUNK);
         assert_eq!(
             owner_in(&path, ID),
             Some(Owner {

@@ -5,8 +5,10 @@
 //!
 //! - `--cswap` alone opens a picker.
 //! - `--cswap=<account>` picks the account: a name, a number, an email,
-//!   `root`, or `auto`. A comma-separated list is an order of preference:
-//!   the first one that can start a session now is used.
+//!   `root` (also `native`), or `auto`. A comma-separated list is an order of
+//!   preference: the first one that can start a session now is used.
+//!
+//! `cswap --native <agent> [args…]` is `cswap <agent> --cswap=root [args…]`.
 //!
 //! Without a flag the account is, in order: `$CSWAP_<HARNESS>` (set for
 //! everything started inside a wrapped session, or by hand for one terminal),
@@ -43,6 +45,36 @@ pub const FLAGS: [(&str, &str); 3] = [
     ),
     ("--cswap=a,b,c", "the first of these that is free right now"),
 ];
+
+/// The plain-word spellings of the root login, for the command-line help
+/// only: the dashboard calls it root and nothing else.
+pub const NATIVE_FLAGS: [(&str, &str); 1] = [("--cswap=native", "the same as --cswap=root")];
+
+/// `cswap --native <agent> [args…]`: the agent on its own login. None when
+/// the words do not start with `--native`; an error when no agent follows.
+pub fn native_form(args: &[String]) -> Option<Result<(Harness, Vec<String>)>> {
+    let (first, rest) = args.split_first()?;
+    if first != "--native" {
+        return None;
+    }
+    let found = rest
+        .split_first()
+        .and_then(|(agent, rest)| Some((Harness::from_id(agent)?, rest)));
+    Some(match found {
+        // The flag goes first, so a `--cswap=` typed after it still wins, as
+        // the last flag always does.
+        Some((h, rest)) => Ok((
+            h,
+            std::iter::once("--cswap=root".to_string())
+                .chain(rest.iter().cloned())
+                .collect(),
+        )),
+        None => Err(anyhow::anyhow!(
+            "`--native` needs an agent: cswap --native <agent> [args…], where <agent> is one of {}",
+            Harness::ALL.map(|h| h.spec().bins[0]).join(", ")
+        )),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
@@ -212,6 +244,27 @@ fn announce(acc: &Account, via: Via, note: Option<&str>, settings: &Settings) {
     }
 }
 
+/// What a launch does on a cswap account that is not signed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedOut {
+    /// Start the agent anyway: its own sign-in runs and writes the login into
+    /// the account's config dir, as `cswap login` does.
+    SignIn,
+    /// Stop and say what to run.
+    Refuse,
+}
+
+/// Start a signed-out account only when a person is there to answer its
+/// sign-in: stdin and stderr are both terminals. An agent, a script or a
+/// resume path gets the refusal.
+pub fn on_signed_out(stdin_tty: bool, stderr_tty: bool) -> SignedOut {
+    if stdin_tty && stderr_tty {
+        SignedOut::SignIn
+    } else {
+        SignedOut::Refuse
+    }
+}
+
 /// `cswap <harness> [args…]`: decide the account and become the agent.
 pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
     let (flag, mut rest) = split_args(args);
@@ -240,37 +293,25 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
         .filter(|first| h.spec().own_args.contains(&first.as_str()))
         .and_then(|_| reg.of(h).find(|a| a.is_native()))
     {
-        return launch(native.clone(), &hs, &rest, Via::Default, None, &settings)
-            .map(|never| match never {});
+        return launch(
+            native.clone(),
+            &hs,
+            &rest,
+            Via::Default,
+            None,
+            &settings,
+            SignedOut::Refuse,
+        )
+        .map(|never| match never {});
     }
     // Nothing named an account: not a flag, not the picker, not a pin.
     let unnamed = via == Via::Default;
     // Nothing was named: the agent's default.
     let (sel, via) = match (sel, via) {
-        (_, Via::Default) => match hs.start.as_str() {
-            "auto" => (Selector::Auto, Via::Auto),
-            other => (Selector::Named(vec![other.to_string()]), Via::Default),
-        },
+        (_, Via::Default) => default_selector(&hs),
         named => named,
     };
-    let (acc, note) = match resolve(&reg, h, &sel, &settings) {
-        Ok(found) => found,
-        // A stored default that no longer resolves (the account was removed by
-        // hand) must not lock the user out of the agent: fall back to its
-        // default login.
-        Err(e)
-            if matches!(via, Via::Default | Via::Env)
-                && !e.is::<crate::store::UnreadableAccount>() =>
-        {
-            let native = reg
-                .of(h)
-                .find(|a| a.is_native())
-                .with_context(|| format!("{e:#}"))?;
-            eprintln!("cswap: {e:#}; using {}'s root login", h.spec().bins[0]);
-            (native, None)
-        }
-        Err(e) => return Err(e),
-    };
+    let (acc, note) = resolve_or_root(&reg, h, &sel, via, &settings)?;
     // A conversation Claude binds to another account resumes there, unless
     // something named the account (`--cswap=`, the picker, `CSWAP_CLAUDE`):
     // only the default or an automatic start gives way. The native login is
@@ -281,9 +322,7 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
             crate::view::native_claude_ids(&mut owners);
             // The account chosen, as it is signed in now too.
             let wanted = owners.get(&acc.key()).unwrap_or(acc);
-            match crate::claude_owner::owner_instead(&owners, id, wanted, |a| {
-                a.harness.logged_in(&a.config_dir())
-            }) {
+            match crate::claude_owner::owner_instead(&owners, id, wanted, Account::signed_in) {
                 Some(owner) => (
                     owner,
                     Via::Owner,
@@ -297,7 +336,72 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
         }
         None => (acc, via, note),
     };
-    launch(acc.clone(), &hs, &rest, via, note.as_deref(), &settings).map(|never| match never {})
+    let signed_out = on_signed_out(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    );
+    launch(
+        acc.clone(),
+        &hs,
+        &rest,
+        via,
+        note.as_deref(),
+        &settings,
+        signed_out,
+    )
+    .map(|never| match never {})
+}
+
+/// The agent's default from its settings: `auto`, or the account it names.
+fn default_selector(hs: &HarnessSettings) -> (Selector, Via) {
+    match hs.start.as_str() {
+        "auto" => (Selector::Auto, Via::Auto),
+        other => (Selector::Named(vec![other.to_string()]), Via::Default),
+    }
+}
+
+/// Resolve `sel`. A stored default or pin that no longer resolves (the
+/// account was removed by hand) must not lock the user out of the agent, so
+/// it falls back to the agent's root login, with a line on stderr.
+fn resolve_or_root<'a>(
+    reg: &'a Registry,
+    h: Harness,
+    sel: &Selector,
+    via: Via,
+    settings: &Settings,
+) -> Result<(&'a Account, Option<String>)> {
+    match resolve(reg, h, sel, settings) {
+        Ok(found) => Ok(found),
+        Err(e)
+            if matches!(via, Via::Default | Via::Env)
+                && !e.is::<crate::store::UnreadableAccount>() =>
+        {
+            let native = reg
+                .of(h)
+                .find(|a| a.is_native())
+                .with_context(|| format!("{e:#}"))?;
+            eprintln!("cswap: {e:#}; using {}'s root login", h.spec().bins[0]);
+            Ok((native, None))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The account a plain `cswap <agent>` would start on, decided without asking
+/// anyone and without changing anything: this terminal's pin
+/// (`$CSWAP_<AGENT>`), else the agent's default, else its root login. A pin
+/// that asks for the picker counts as no pin, since nobody is asked here.
+pub fn unasked_account(reg: &Registry, h: Harness, settings: &Settings) -> Result<Account> {
+    let hs = HarnessSettings::load(h)?;
+    let pin = std::env::var(format!("CSWAP_{}", h.id().to_uppercase()))
+        .ok()
+        .map(|v| selector(&v))
+        .filter(|s| *s != Selector::Select);
+    let (sel, via) = match pin {
+        Some(sel) => (sel, Via::Env),
+        None => default_selector(&hs),
+    };
+    resolve_or_root(reg, h, &sel, via, settings).map(|(acc, _)| acc.clone())
 }
 
 /// The conversation a Claude launch resumes by id: `--resume <id>`,
@@ -321,11 +425,37 @@ fn resumed(h: Harness, args: &[String]) -> Option<&str> {
 /// Launch `acc` directly with `args` in-process, without re-parsing `--cswap`
 /// flags. Used by `herdr_sleep` so every pre-exec check (binary, login, sync,
 /// settings) fails inside the sleeper and preserves any queued wake message.
+/// A signed-out account is refused: nobody waits at a sleeper's sign-in.
 pub fn launch_account(acc: Account, mut args: Vec<String>) -> Result<std::convert::Infallible> {
     let mut hs = HarnessSettings::load(acc.harness)?;
     crate::harness::launch::restore_defaults(&mut hs, &mut args);
     let settings = Settings::load()?;
-    launch(acc, &hs, &args, Via::Flag, None, &settings)
+    launch(
+        acc,
+        &hs,
+        &args,
+        Via::Flag,
+        None,
+        &settings,
+        SignedOut::Refuse,
+    )
+}
+
+/// The one line said about a signed-out account: the warning when it starts,
+/// the refusal when it does not. Both name `cswap login` and the agent's own
+/// login.
+fn signed_out_text(acc: &Account, signed_out: SignedOut) -> String {
+    let (key, title, bin) = (acc.key(), acc.title(), acc.harness.spec().bins[0]);
+    match signed_out {
+        SignedOut::SignIn => format!(
+            "{key} ({title}) is not signed in; starting it so you can sign in. \
+             (cswap login {key} does the same; cswap --native {bin} uses {bin}'s own login.)"
+        ),
+        SignedOut::Refuse => format!(
+            "{key} ({title}) is not signed in. Run: cswap login {key}, \
+             or use {bin}'s own login: cswap --native {bin}"
+        ),
+    }
 }
 
 fn launch(
@@ -335,6 +465,7 @@ fn launch(
     via: Via,
     note: Option<&str>,
     settings: &Settings,
+    signed_out: SignedOut,
 ) -> Result<std::convert::Infallible> {
     let h = acc.harness;
     let bin = manage::find_bin(h, hs)?;
@@ -354,13 +485,13 @@ fn launch(
                 "cswap: what the agent writes there is not shared. See `cswap sync`, fix with `cswap sync --repair`."
             );
         }
-        if !h.logged_in(&acc.config_dir()) {
-            bail!(
-                "{} ({}) is not signed in. Run: cswap login {}",
-                acc.key(),
-                acc.title(),
-                acc.key()
-            );
+        if !acc.signed_in() {
+            // The agent's own sign-in writes into the account's config dir,
+            // the same dir and environment `cswap login` gives it.
+            match signed_out {
+                SignedOut::SignIn => eprintln!("cswap: {}", signed_out_text(&acc, signed_out)),
+                SignedOut::Refuse => bail!("{}", signed_out_text(&acc, signed_out)),
+            }
         }
         h.harden(&acc.config_dir());
         // Best effort: a launch must not fail because a timestamp did not save.
@@ -463,6 +594,83 @@ mod tests {
         let (sel, rest) = split_args(s(&["-p", "--", "--cswap=2"]));
         assert_eq!(sel, None);
         assert_eq!(rest, s(&["-p", "--", "--cswap=2"]));
+    }
+
+    #[test]
+    fn a_signed_out_account_starts_only_when_a_person_is_at_the_terminal() {
+        assert_eq!(on_signed_out(true, true), SignedOut::SignIn);
+        // Piped input, or stderr captured by a program: nobody to sign in.
+        assert_eq!(on_signed_out(false, true), SignedOut::Refuse);
+        assert_eq!(on_signed_out(true, false), SignedOut::Refuse);
+        assert_eq!(on_signed_out(false, false), SignedOut::Refuse);
+    }
+
+    #[test]
+    fn a_refused_launch_names_the_sign_in_and_the_agents_own_login() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Grok);
+        let bin = sb.root().join("grok");
+        std::fs::write(&bin, "").unwrap();
+        std::env::set_var("CSWAP_GROK_BIN", &bin);
+        let acc = crate::manage::create(Harness::Grok, "sid").unwrap();
+        // The sleeper's path refuses whatever the terminal is.
+        let err = launch_account(acc.clone(), Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "grok-1 (sid) is not signed in. Run: cswap login grok-1, \
+             or use grok's own login: cswap --native grok"
+        );
+        assert_eq!(
+            signed_out_text(&acc, SignedOut::SignIn),
+            "grok-1 (sid) is not signed in; starting it so you can sign in. \
+             (cswap login grok-1 does the same; cswap --native grok uses grok's own login.)"
+        );
+        std::env::remove_var("CSWAP_GROK_BIN");
+    }
+
+    #[test]
+    fn native_is_a_plain_word_for_the_agents_own_login() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Grok);
+        crate::manage::create(Harness::Grok, "sid").unwrap();
+        let reg = Registry::load().unwrap();
+        let settings = Settings::load().unwrap();
+        for word in ["--cswap=native", "--cswap=NATIVE", "--cswap=root"] {
+            let sel = split_args(s(&[word])).0.unwrap();
+            let (acc, _) = resolve(&reg, Harness::Grok, &sel, &settings).unwrap();
+            assert!(acc.is_native(), "{word}");
+        }
+    }
+
+    #[test]
+    fn cswap_native_agent_is_the_agent_with_the_root_flag() {
+        let (h, args) = native_form(&s(&["--native", "grok", "-p", "hi"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(h, Harness::Grok);
+        assert_eq!(args, s(&["--cswap=root", "-p", "hi"]));
+        assert_eq!(split_args(args).0, Some(Selector::Named(s(&["root"]))));
+        // Any of the agent's names works.
+        assert_eq!(
+            native_form(&s(&["--native", "antigravity"]))
+                .unwrap()
+                .unwrap(),
+            (Harness::Agy, s(&["--cswap=root"]))
+        );
+        // A flag typed after it still wins, as the last flag always does.
+        let (_, args) = native_form(&s(&["--native", "claude", "--cswap=2"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(split_args(args).0, Some(Selector::Named(s(&["2"]))));
+        // No agent, or not an agent: an error that says the form.
+        for words in [&["--native"][..], &["--native", "vim"]] {
+            let err = native_form(&s(words)).unwrap().unwrap_err().to_string();
+            assert!(err.contains("cswap --native <agent>"), "{err}");
+        }
+        // Not this form: left to the other parsers.
+        assert!(native_form(&s(&["grok", "--native"])).is_none());
+        assert!(native_form(&s(&["list"])).is_none());
+        assert!(native_form(&[]).is_none());
     }
 
     #[test]

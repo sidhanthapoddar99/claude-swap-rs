@@ -7,16 +7,20 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::data::{self, Group, Range, Sum, NONE};
-use super::{fmt, Scope};
-use crate::tui::app::{Action, App};
+use super::data::{self, Group, Sum, NONE};
+use super::{filter, fmt, Scope};
+use crate::tui::app::App;
 use crate::tui::pages::{head, range_note};
-use crate::tui::widgets::{self, card, fit, fit_right, Hits};
+use crate::tui::widgets::{self, card, fit, fit_right};
 
 const GAP: usize = 2;
 const TOK: usize = 6;
 const USD: usize = 8;
 const BAR_MAX: usize = 24;
+/// The narrowest the name column is: its heading. And more than any screen
+/// gives it.
+const NAME_MIN: usize = 8;
+const NAME_MAX: usize = 400;
 
 /// What a share is of: the value when all of it has a price, else tokens,
 /// since a share of a partly unknown value would be a guess.
@@ -69,18 +73,27 @@ fn in_share_order<'a>(rows: &'a [Group], basis: &Basis) -> Vec<&'a Group> {
     out
 }
 
-/// Column widths: the name, and the bar of the share.
-fn cols(w: usize) -> (usize, usize) {
+/// Column widths: the name, no wider than the `longest` there is, and the bar
+/// of the share. What is left over stays empty after the bar, so a number
+/// is never far from its name.
+fn cols(w: usize, longest: usize) -> (usize, usize) {
     // Name, tokens, value, the bar and its percent.
     let fixed = 1 + GAP + TOK + 1 + USD + GAP + 1 + 4;
     let room = w.saturating_sub(fixed);
     // A folder's name matters more than the length of its bar.
     let bar = (room / 3).clamp(8, BAR_MAX).min(room.saturating_sub(12));
-    (room - bar, bar)
+    ((room - bar).min(longest.max(NAME_MIN)), bar)
+}
+
+/// The longest name in `rows`, as `name` writes it.
+pub(super) fn longest(rows: &[Group], name: impl Fn(&str, usize) -> String) -> usize {
+    let w = |k: &str| widgets::width(name(k, NAME_MAX).trim_end());
+    rows.iter().map(|(k, _)| w(k)).max().unwrap_or(0)
 }
 
 /// One table of groups, scrolled so row `first` is at the top: the name,
-/// tokens, value and a share bar. Returns the first row it showed.
+/// tokens, value and a share bar. `longest` is the width its names want.
+/// Returns the first row it showed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn table(
     f: &mut Frame,
@@ -91,6 +104,7 @@ pub(super) fn table(
     rows: &[Group],
     total: &Sum,
     first: usize,
+    longest: usize,
     name: impl Fn(&str, usize) -> String,
 ) -> usize {
     let t = &app.theme;
@@ -99,7 +113,7 @@ pub(super) fn table(
         return 0;
     }
     let w = inner.width as usize;
-    let (name_w, bar) = cols(w);
+    let (name_w, bar) = cols(w, longest);
     let basis = Basis::of(total);
     // The whole title when it fits over the bar; a narrow one says less.
     let share_head = if widgets::width(basis.head()) <= bar + 5 {
@@ -152,53 +166,48 @@ pub(super) fn table(
     first
 }
 
-pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, scope: &Scope) {
+pub fn draw(f: &mut Frame, area: Rect, app: &App, scope: &Scope, span: &filter::Span) {
     let t = &app.theme;
     let state = &app.analytics;
-    let ranges: Vec<&str> = Range::ALL.iter().map(|r| r.word()).collect();
-    super::choices(
-        f,
-        (area.x + 1, area.y),
-        app,
-        hits,
-        "r",
-        &ranges,
-        Range::ALL
-            .iter()
-            .position(|r| *r == state.range)
-            .unwrap_or(0),
-        Action::AnalyticsRange,
-    );
-    let body = Rect::new(
-        area.x,
-        area.y + 2,
-        area.width,
-        area.height.saturating_sub(2),
-    );
-    let Some(usage) = super::usage_or_say(f, body, app, scope) else {
+    let Some(usage) = super::usage_or_say(f, area, app, scope) else {
         return;
     };
-    let Some(d) = &state.data else { return };
-    let (from, to) = state.range.bounds(d.today);
-    let keep = |e: &crate::usage::ledger::Entry| scope.keeps(e) && data::days(e, from, to);
+    let keep = |e: &crate::usage::ledger::Entry| scope.in_span(e, span);
     let total = data::sum(&usage.entries, keep);
     let spaces = data::groups_by_value(&usage.entries, keep, |e| &e.space);
     let folders = data::groups_by_value(&usage.entries, keep, |e| &e.project);
 
-    // The whole, beside the range.
-    let summary = Line::from(vec![
+    // The whole, then what it comes to a day or a week.
+    let average = super::average_words(app, scope, span, &total, |avg| {
+        format!("{} · {}", fmt::tokens(avg.tokens), fmt::value(avg, 12))
+    });
+    let mut summary = vec![
+        Span::raw(" "),
         Span::styled(format!("{} tokens", fmt::tokens(total.tokens)), t.s_bold()),
-        Span::styled("  ·  ", t.s_faint()),
+        Span::styled("  ·  ", t.s_dim()),
         fmt::value_span(t, &total, t.s_accent().add_modifier(Modifier::BOLD), 12),
-        Span::styled(format!("   {}", fmt::days(from, to)), t.s_dim()),
-    ]);
-    let sw = widgets::line_width(&summary) as u16;
-    if sw + 30 < area.width {
-        f.render_widget(
-            Paragraph::new(summary),
-            Rect::new(area.x + area.width - sw - 1, area.y, sw, 1),
-        );
+        Span::styled(format!("   {}", span.whole_days()), t.s_dim()),
+    ];
+    let used = widgets::line_width(&Line::from(summary.clone()));
+    // Whole or not at all: half an amount reads as another one.
+    let brief = average.trim_start_matches("avg ");
+    if let Some(text) = [average.as_str(), brief]
+        .into_iter()
+        .find(|s| used + 3 + widgets::width(s) <= area.width as usize)
+    {
+        summary.push(Span::styled(format!("   {text}"), t.s_dim()));
     }
+    f.render_widget(
+        Paragraph::new(Line::from(widgets::clip(summary, area.width as usize))),
+        Rect::new(area.x, area.y, area.width, area.height.min(1)),
+    );
+    let gap = 1 + u16::from(area.height >= 18);
+    let body = Rect::new(
+        area.x,
+        area.y + gap,
+        area.width,
+        area.height.saturating_sub(gap),
+    );
 
     if body.height < 4 {
         return;
@@ -213,7 +222,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, scope: &Scope
             .into_iter()
             .find(|t| widgets::width(t) <= body.width as usize)
             .unwrap_or(shortest);
-        notes.push(Line::from(Span::styled(text, t.s_faint())));
+        notes.push(Line::from(Span::styled(text, t.s_dim())));
     }
     if let Some(line) = fmt::unpriced_line(t, &total, (body.width as usize).saturating_sub(1)) {
         let mut spans = vec![Span::raw(" ")];
@@ -235,6 +244,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, scope: &Scope
     };
     let folders_h = (folders.len() as u16 + 3).min(room.saturating_sub(spaces_h));
     let top = Rect::new(body.x, body.y, body.width, spaces_h);
+    let space = |k: &str, w: usize| fit(if k == NONE { "— no space" } else { k }, w);
+    // One width for both, so the numbers line up from table to table.
+    let name_w = longest(&spaces, space).max(longest(&folders, fmt::folder));
     table(
         f,
         top,
@@ -244,13 +256,8 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, scope: &Scope
         &spaces,
         &total,
         0,
-        |k, w| {
-            if k == NONE {
-                fit("— no space", w)
-            } else {
-                fit(k, w)
-            }
-        },
+        name_w,
+        space,
     );
     let low = Rect::new(body.x, body.y + spaces_h, body.width, folders_h);
     if low.height >= 3 {
@@ -263,6 +270,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, scope: &Scope
             &folders,
             &total,
             state.scroll,
+            name_w,
             fmt::folder,
         );
     }
@@ -280,10 +288,11 @@ pub fn folders_len(app: &App) -> usize {
     let Some(d) = &app.analytics.data else {
         return 0;
     };
-    let Ok(u) = &d.usage else { return 0 };
-    let (from, to) = app.analytics.range.bounds(d.today);
+    let (Ok(u), Ok(span)) = (&d.usage, super::shown(app)) else {
+        return 0;
+    };
     let scope = Scope::of(app);
-    let keep = |e: &crate::usage::ledger::Entry| scope.keeps(e) && data::days(e, from, to);
+    let keep = |e: &crate::usage::ledger::Entry| scope.in_span(e, &span);
     data::groups_by_value(&u.entries, keep, |e| &e.project).len()
 }
 
@@ -332,10 +341,12 @@ mod tests {
     #[test]
     fn the_columns_fit() {
         for w in 40..200 {
-            let (name, bar) = cols(w);
+            let (name, bar) = cols(w, NAME_MAX);
             let used = 1 + name + GAP + TOK + 1 + USD + GAP + if bar > 0 { bar + 1 } else { 0 } + 4;
             assert!(used <= w || w < 50, "{w}: {used}");
             assert!(bar <= BAR_MAX);
+            // Short names keep their numbers beside them, at any width.
+            assert_eq!(cols(w, 12), (name.min(12), bar));
         }
     }
 }

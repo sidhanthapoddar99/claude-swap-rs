@@ -421,6 +421,13 @@ impl Account {
         }
     }
 
+    /// Is there a login in the directory the agent reads? Disk only. The one
+    /// check a launch, the lists and the dashboard all use, so a list never
+    /// calls an account ready that a launch calls signed out.
+    pub fn signed_in(&self) -> bool {
+        self.harness.logged_in(&self.config_dir())
+    }
+
     /// What to call this account in a list: its name. The agent's own login
     /// is `root`.
     pub fn title(&self) -> String {
@@ -627,6 +634,22 @@ impl Registry {
 
     pub fn of(&self, h: Harness) -> impl Iterator<Item = &Account> {
         self.accounts.iter().filter(move |a| a.harness == h)
+    }
+
+    /// The folder `sub` of every account of `h` that has one, each folder
+    /// once: the accounts of an agent usually share one through a link.
+    /// `own`'s comes first, when it is an account of `h`.
+    pub fn shared_dirs(&self, h: Harness, sub: &str, own: Option<&Account>) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let first = own.filter(|a| a.harness == h);
+        for acc in first.into_iter().chain(self.of(h)) {
+            if let Ok(dir) = acc.config_dir().join(sub).canonicalize() {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs
     }
 
     /// The accounts cswap holds: every one but the agents' own logins.

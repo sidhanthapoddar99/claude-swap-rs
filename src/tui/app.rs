@@ -180,10 +180,23 @@ pub enum Action {
     SettingsTab(usize),
     /// Show one of the Analytics page's tabs.
     AnalyticsTab(usize),
-    /// Pick the Tokens and Spaces tabs' range, by its place in the list.
-    AnalyticsRange(usize),
-    /// Pick how far back the % usage chart looks, by its place in the list.
-    AnalyticsPeriod(usize),
+    /// Pick the time filter every Analytics tab shows, by its place on the
+    /// bar.
+    AnalyticsFilter(usize),
+    /// Count by the day or by the week.
+    AnalyticsPer(usize),
+    /// Move the window through time back to now.
+    AnalyticsNow,
+    /// The plot of a chart over time. The mouse handling reads the place in
+    /// it; as a key hint it does nothing.
+    AnalyticsChart,
+    /// The cycle table, and one of its rows.
+    AnalyticsCycles,
+    AnalyticsCycle(usize),
+    /// Filter to a cycle at once, as Enter on its row does.
+    AnalyticsCyclePick(usize),
+    /// The next of the time filters.
+    AnalyticsNextFilter,
     /// Pick the Analytics selector's row from a list on a tab: a click picks
     /// as on the selector, while the wheel over it scrolls the tab's list.
     AnalyticsAccount(usize),
@@ -1403,6 +1416,7 @@ impl App {
     fn go(&mut self, page: Page) {
         self.page = page;
         self.spot = None;
+        self.analytics.let_go();
         match page {
             Page::Sync => self.check_sync(),
             Page::Instructions => self.load_instructions(),
@@ -1434,7 +1448,7 @@ impl App {
         }
     }
 
-    fn move_row(&mut self, delta: i64) {
+    pub(super) fn move_row(&mut self, delta: i64) {
         let len = self.rows_len() as i64;
         if len == 0 {
             return;
@@ -1458,7 +1472,7 @@ impl App {
             self.modal_key(key);
             return;
         }
-        if self.analytics_key(key.code) {
+        if self.analytics_key(key) {
             return;
         }
         let on_settings = self.page == Page::Settings;
@@ -1506,80 +1520,6 @@ impl App {
         }
     }
 
-    /// The Analytics page's own keys, while its content has the focus: Tab
-    /// steps through its tabs, ↑↓ pick what they show, and each tab has a
-    /// few keys of its own. The number keys still jump to pages. Says
-    /// whether the key was used.
-    fn analytics_key(&mut self, code: KeyCode) -> bool {
-        use pages::analytics::Tab;
-        if self.page != Page::Analytics || self.focus != Focus::Main {
-            return false;
-        }
-        let tab = self.analytics.tab;
-        let scoped = self.selected_key().is_some();
-        match code {
-            KeyCode::Tab | KeyCode::Char(']') | KeyCode::Char('t') => {
-                self.dispatch(Action::AnalyticsTab(tab.step(1).index()))
-            }
-            KeyCode::BackTab | KeyCode::Char('[') | KeyCode::Char('T') => {
-                self.dispatch(Action::AnalyticsTab(tab.step(-1).index()))
-            }
-            KeyCode::Char('R') => self.dispatch(Action::AnalyticsReload),
-            KeyCode::Char('r') if tab == Tab::Usage => {
-                let next = self.analytics.period.next();
-                self.analytics.set_period(next);
-            }
-            KeyCode::Char('r') if tab.has_range() => {
-                self.analytics.next_range();
-            }
-            KeyCode::Char('g') if tab == Tab::Tokens => self.analytics.next_group(scoped),
-            // ←→ only: `h` is back to the sidebar and `l` signs in, on
-            // every page.
-            KeyCode::Left if tab == Tab::Tokens => self.analytics.move_pick(-1),
-            KeyCode::Right if tab == Tab::Tokens => self.analytics.move_pick(1),
-            KeyCode::Home if tab == Tab::Tokens => self.analytics.move_pick(-1000),
-            KeyCode::End if tab == Tab::Tokens => self.analytics.pick = 0,
-            // With an account picked, ←→ walk the chart's crosshair.
-            KeyCode::Left if tab == Tab::Usage && scoped => self.analytics.move_cursor(-1),
-            KeyCode::Right if tab == Tab::Usage && scoped => self.analytics.move_cursor(1),
-            KeyCode::Home if tab == Tab::Usage && scoped => self.analytics.move_cursor(-10_000),
-            KeyCode::End if tab == Tab::Usage && scoped => self.analytics.move_cursor(10_000),
-            // The page keys scroll the tab's long list.
-            KeyCode::PageUp if tab == Tab::Spaces => self.scroll_folders(-8),
-            KeyCode::PageDown if tab == Tab::Spaces => self.scroll_folders(8),
-            KeyCode::PageUp if tab == Tab::Usage => self.scroll_cycles(-8),
-            KeyCode::PageDown if tab == Tab::Usage => self.scroll_cycles(8),
-            // ↑↓ pick the row above on every tab; its lists start again.
-            KeyCode::Up | KeyCode::Char('k') => self.pick_analytics(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.pick_analytics(1),
-            KeyCode::Home | KeyCode::Char('g') => self.pick_analytics(-10_000),
-            KeyCode::End | KeyCode::Char('G') => self.pick_analytics(10_000),
-            _ => return false,
-        }
-        true
-    }
-
-    /// Move the Analytics pick; the lists of the new pick start at the top.
-    fn pick_analytics(&mut self, delta: i64) {
-        let before = self.row();
-        self.move_row(delta);
-        if self.row() != before {
-            self.analytics.picked();
-        }
-    }
-
-    fn scroll_folders(&mut self, delta: i64) {
-        let len = pages::analytics::folders_len(self) as i64;
-        let s = &mut self.analytics.scroll;
-        *s = (*s as i64 + delta).clamp(0, (len - 1).max(0)) as usize;
-    }
-
-    fn scroll_cycles(&mut self, delta: i64) {
-        let len = pages::analytics::cycles_len(self) as i64;
-        let s = &mut self.analytics.cycles;
-        *s = (*s as i64 + delta).clamp(0, (len - 1).max(0)) as usize;
-    }
-
     /// Keys that mean something only on some pages.
     fn page_key(&mut self, c: char) {
         let key = self.selected_key();
@@ -1621,7 +1561,17 @@ impl App {
         }
     }
 
+    /// The terminal has another size: nothing is where the last frame drew
+    /// it, so the mouse finds nothing until the next one.
+    pub fn on_resize(&mut self) {
+        self.hits = Hits::default();
+        self.analytics.let_go();
+    }
+
     pub fn on_mouse(&mut self, ev: MouseEvent) {
+        if self.analytics_mouse(&ev) {
+            return;
+        }
         match ev.kind {
             MouseEventKind::Moved => {
                 if let (Some(Modal::Permissions { sel, .. }), Some(Action::ModalPick(i))) =
@@ -1648,23 +1598,13 @@ impl App {
                     None => {}
                 }
             }
-            MouseEventKind::ScrollDown => self.scroll_at(1, ev.column, ev.row),
-            MouseEventKind::ScrollUp => self.scroll_at(-1, ev.column, ev.row),
+            MouseEventKind::ScrollDown => self.scroll(1),
+            MouseEventKind::ScrollUp => self.scroll(-1),
             _ => {}
         }
     }
 
     fn scroll(&mut self, delta: i64) {
-        self.scroll_with(delta, None);
-    }
-
-    /// The wheel at a cell: what is under it can decide what scrolls.
-    fn scroll_at(&mut self, delta: i64, x: u16, y: u16) {
-        let at = self.hits.at(x, y);
-        self.scroll_with(delta, at);
-    }
-
-    fn scroll_with(&mut self, delta: i64, at: Option<Action>) {
         let list = match &mut self.modal {
             Some(Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. }) => {
                 Some((items.len(), sel))
@@ -1680,17 +1620,6 @@ impl App {
         };
         if let Some((n, sel)) = list {
             *sel = (*sel as i64 + delta).clamp(0, (n as i64 - 1).max(0)) as usize;
-        } else if self.modal.is_none() && self.page == Page::Analytics {
-            // Over the selector the wheel moves the pick; over a tab it
-            // scrolls the tab's list, and moves nothing on a tab with none.
-            use pages::analytics::Tab;
-            let over_rows = matches!(at, Some(Action::Row(_)));
-            match self.analytics.tab {
-                _ if over_rows => self.pick_analytics(delta),
-                Tab::Spaces => self.scroll_folders(delta),
-                Tab::Usage => self.scroll_cycles(delta),
-                _ => {}
-            }
         } else if self.modal.is_none() {
             self.move_row(delta);
         }
@@ -2329,29 +2258,26 @@ impl App {
             // ---- analytics
             Action::AnalyticsTab(i) => {
                 use pages::analytics::Tab;
-                self.analytics.tab = Tab::ALL[i.min(Tab::ALL.len() - 1)];
+                self.analytics.show(Tab::ALL[i.min(Tab::ALL.len() - 1)]);
                 self.focus = Focus::Main;
             }
-            Action::AnalyticsRange(i) => {
-                use pages::analytics::Range;
-                let range = Range::ALL[i.min(Range::ALL.len() - 1)];
-                if range != self.analytics.range {
-                    self.analytics.range = range;
-                    self.analytics.pick = 0;
-                    self.analytics.scroll = 0;
-                }
+            Action::AnalyticsFilter(i) => self.choose_filter(i),
+            Action::AnalyticsPer(i) => {
+                use pages::analytics::Per;
+                self.analytics.set_per(Per::ALL[i.min(Per::ALL.len() - 1)]);
             }
-            Action::AnalyticsPeriod(i) => {
-                use pages::analytics::Period;
-                self.analytics
-                    .set_period(Period::ALL[i.min(Period::ALL.len() - 1)]);
-            }
+            Action::AnalyticsNow => self.analytics_now(),
+            Action::AnalyticsChart => {}
+            Action::AnalyticsCycles => self.focus_cycles(),
+            Action::AnalyticsCycle(i) => self.click_cycle(i),
+            Action::AnalyticsCyclePick(i) => self.filter_to_cycle(i),
+            Action::AnalyticsNextFilter => self.next_filter(),
             Action::AnalyticsGroup(i) => {
                 use pages::analytics::GroupBy;
                 self.analytics.group = GroupBy::ALL[i.min(GroupBy::ALL.len() - 1)];
             }
             Action::AnalyticsPick(back) => {
-                self.analytics.pick = back.min(self.analytics.range.slots() - 1);
+                self.analytics.pick = back;
             }
             Action::AnalyticsReload => self.load_analytics(),
 

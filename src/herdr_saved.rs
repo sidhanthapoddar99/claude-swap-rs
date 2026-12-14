@@ -30,7 +30,7 @@ use crate::harness::Harness;
 use crate::herdr::{self, hc, Terminal};
 use crate::sessions::{self, Talk};
 use crate::store::{Account, Registry};
-use crate::{claude_owner, fsx, herdr_closed, herdr_guard, herdr_sleep, paths};
+use crate::{claude_owner, fsx, herdr_closed, herdr_guard, herdr_sleep, last_model, paths};
 
 /// One agent as it ran: enough to start it again where it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,7 +183,8 @@ fn automatic(old: Option<&Snapshot>, seen: &Seen, minutes: u64) -> Wrote {
 }
 
 /// The agent `pid` on `acc` in the terminal `term`, as a save writes it,
-/// using a conversation already determined for `pid`.
+/// using a conversation already determined for `pid`. Its options are the
+/// launch's as recorded: a resume follows the model (`as_resumed`).
 pub(crate) fn entry_of_talk(
     term: &Terminal,
     pid: u32,
@@ -645,6 +646,32 @@ pub(crate) fn on_owner_in(reg: &Registry, e: &Entry, usable: impl Fn(&Account) -
     }
 }
 
+/// `e` as it resumes: on the account that owns its conversation
+/// ([`on_owner`]), and on the model its conversation last ran on
+/// ([`following_model`]).
+pub(crate) fn as_resumed(c: &Ctx, e: &Entry) -> Entry {
+    as_resumed_in(&c.reg, e, |a| c.signed_in(a))
+}
+
+/// [`as_resumed`] for a caller without a `Ctx`, as [`on_owner_in`].
+pub(crate) fn as_resumed_in(reg: &Registry, e: &Entry, usable: impl Fn(&Account) -> bool) -> Entry {
+    following_model(reg, &on_owner_in(reg, e, usable))
+}
+
+/// `e` with the model its conversation last ran on, which a `/model` in
+/// the conversation may have changed since the launch its options are
+/// from. Only a recorded model option changes; the save keeps the launch's.
+/// As it is when its account is gone or the agent's files name no model.
+pub(crate) fn following_model(reg: &Registry, e: &Entry) -> Entry {
+    let Some(acc) = reg.get(&e.account) else {
+        return e.clone();
+    };
+    Entry {
+        options: last_model::follow(reg, acc, e.session.as_deref(), &e.options),
+        ..e.clone()
+    }
+}
+
 /// Watch the launch of `e` on `acc` for Claude's account question? Not when
 /// Claude is sure not to ask: the transcript binds the conversation to `acc`.
 fn may_ask(c: &Ctx, e: &Entry, acc: &Account) -> bool {
@@ -981,7 +1008,7 @@ fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>
         }
         let parent = e.parent.as_ref().map(|p| moved.get(p).unwrap_or(p).clone());
         let saved = e.clone();
-        let e = &on_owner(c, e);
+        let e = &as_resumed(c, e);
         let r = restore_one(c, e, Destination::Saved(parent.as_deref()), how);
         if let Did::Run { address } = &r.did {
             if !address.is_empty() {
@@ -1525,5 +1552,65 @@ mod tests {
             quoted(&words),
             "cswap claude --cswap=work --model opus --resume abc"
         );
+    }
+
+    /// Started on Fable, switched to Opus with `/model`: the record still
+    /// says Fable, and the resume goes by the transcript.
+    #[test]
+    fn a_resume_runs_on_the_model_the_conversation_last_used() {
+        let sb = crate::testutil::Sandbox::new();
+        let id = "32efd4c2-3347-4240-a60a-61b639bc1ece";
+        let dir = sb.native(Harness::Claude).join("projects/-home-me-code");
+        std::fs::create_dir_all(&dir).unwrap();
+        let reply = |model: &str| {
+            format!(r#"{{"type":"assistant","isSidechain":false,"message":{{"model":"{model}"}}}}"#)
+        };
+        std::fs::write(
+            dir.join(format!("{id}.jsonl")),
+            [reply("claude-fable-5-2"), reply("claude-opus-5-5")].join("\n"),
+        )
+        .unwrap();
+        let reg = Registry::load().unwrap();
+        let saved = Entry {
+            account: "claude-0".into(),
+            account_name: "root".into(),
+            session: Some(id.into()),
+            resume: vec!["--resume".into(), id.into()],
+            options: [
+                "--cswap-replay",
+                "--permission-mode",
+                "auto",
+                "--model",
+                "claude-fable-5-2",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..entry("t7", None)
+        };
+        let resumed = as_resumed_in(&reg, &saved, |_: &Account| true);
+        assert_eq!(
+            quoted(&launch_words(&resumed, "root")),
+            format!("cswap claude --cswap=root --cswap-replay --permission-mode auto --model claude-opus-5-5 --resume {id}")
+        );
+        // Nothing else about the entry changes.
+        assert_eq!(
+            resumed,
+            Entry {
+                options: resumed.options.clone(),
+                ..saved.clone()
+            }
+        );
+        // A launch with no model option keeps following the agent's settings.
+        let bare = Entry {
+            options: vec!["--cswap-replay".into()],
+            ..saved.clone()
+        };
+        assert_eq!(as_resumed_in(&reg, &bare, |_: &Account| true), bare);
+        // A conversation its files do not name a model for keeps its options.
+        let unknown = Entry {
+            session: Some("01a1bf9a-76b0-7b43-bb3d-7bdb7ad98004".into()),
+            ..saved.clone()
+        };
+        assert_eq!(following_model(&reg, &unknown), unknown);
     }
 }
