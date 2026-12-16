@@ -18,6 +18,7 @@ mod markdown;
 mod pages;
 mod theme;
 mod ui;
+mod visibility;
 mod widgets;
 
 #[cfg(test)]

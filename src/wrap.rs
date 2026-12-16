@@ -144,9 +144,13 @@ fn pick_auto<'a>(
     h: Harness,
     settings: &Settings,
 ) -> Result<(&'a Account, String)> {
-    let accounts: Vec<&Account> = reg.of(h).collect();
+    // A disabled account is never picked, not even as the least bad.
+    let accounts: Vec<&Account> = reg
+        .of(h)
+        .filter(|a| crate::access::may_auto_pick(a))
+        .collect();
     if accounts.is_empty() {
-        bail!("no {} account to pick from", h.name());
+        bail!("no enabled {} account to pick from", h.name());
     }
     let ranked = suggest::rank(&accounts, settings, Utc::now());
     let top = ranked.first().expect("not empty");
@@ -169,7 +173,9 @@ fn resolve<'a>(
         Selector::Auto => pick_auto(reg, h, settings).map(|(a, n)| (a, Some(n))),
         Selector::Select => {
             let key = picker::pick(reg, h, settings)?.context("nothing selected")?;
-            Ok((reg.get(&key).context("picked account vanished")?, None))
+            let acc = reg.get(&key).context("picked account vanished")?;
+            crate::access::check_launch(acc)?;
+            Ok((acc, None))
         }
         Selector::Named(names) => {
             let mut found = Vec::new();
@@ -187,6 +193,15 @@ fn resolve<'a>(
                 return Err(
                     unreadable.unwrap_or_else(|| anyhow::anyhow!("`--cswap=` needs an account"))
                 );
+            };
+            // A disabled account in a list is passed over. Named alone, or
+            // with only disabled ones, the launch is refused.
+            let found: Vec<&Account> = found
+                .into_iter()
+                .filter(|a| crate::access::may_auto_pick(a))
+                .collect();
+            let Some(&first) = found.first() else {
+                return Err(anyhow::anyhow!("{}", crate::access::refusal(first)));
             };
             if found.len() == 1 {
                 return Ok((first, None));
@@ -285,6 +300,10 @@ pub fn run(h: Harness, args: Vec<String>) -> Result<()> {
 
     let settings = Settings::load()?;
     let reg = Registry::load()?;
+    if let Ok((healed, Some(note))) = manage::settings_healed(&reg, h) {
+        eprintln!("cswap: {note}");
+        hs.start = healed.start;
+    }
     // A command about the program itself, such as `codex update`: no account
     // is involved, and the program looks for its installation in its own
     // home. So it runs there, whatever account was named.
@@ -468,6 +487,9 @@ fn launch(
     signed_out: SignedOut,
 ) -> Result<std::convert::Infallible> {
     let h = acc.harness;
+    // Every start goes through here, a sleeper's wake included: a disabled
+    // account never starts, whatever ran on it before.
+    crate::access::check_launch(&acc)?;
     let bin = manage::find_bin(h, hs)?;
     if !acc.is_native() {
         if !h.wrappable() {
@@ -678,5 +700,81 @@ mod tests {
         let (sel, rest) = split_args(s(&["--cswap=1", "--cswapper", "--cswap=2"]));
         assert_eq!(sel, Some(Selector::Named(s(&["2"]))));
         assert_eq!(rest, s(&["--cswapper"]));
+    }
+
+    #[test]
+    fn a_disabled_account_is_refused_by_name_and_never_picked() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Grok);
+        let mut a = crate::manage::create(Harness::Grok, "a").unwrap();
+        let b = crate::manage::create(Harness::Grok, "b").unwrap();
+        sb.login(&a);
+        sb.login(&b);
+        crate::manage::set_enabled(&mut a, false).unwrap();
+        let reg = Registry::load().unwrap();
+        let settings = Settings::load().unwrap();
+        let named = |words: &[&str]| Selector::Named(s(words));
+        // By name: refused, with the way back.
+        let err = resolve(&reg, Harness::Grok, &named(&["a"]), &settings)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "grok-1 (a) is disabled. Enable it in the dashboard or run: cswap enable grok-1"
+        );
+        // In a list: passed over, even when it comes first.
+        let (acc, _) = resolve(&reg, Harness::Grok, &named(&["a", "b"]), &settings).unwrap();
+        assert_eq!(acc.key(), "grok-2");
+        // Auto never takes it, not even as the least bad.
+        for _ in 0..3 {
+            let (acc, _) = resolve(&reg, Harness::Grok, &Selector::Auto, &settings).unwrap();
+            assert_ne!(acc.key(), "grok-1");
+        }
+        // A default or a pin that names it falls back to the root login.
+        let (acc, _) =
+            resolve_or_root(&reg, Harness::Grok, &named(&["a"]), Via::Default, &settings).unwrap();
+        assert!(acc.is_native());
+        let (acc, _) =
+            resolve_or_root(&reg, Harness::Grok, &named(&["a"]), Via::Env, &settings).unwrap();
+        assert!(acc.is_native());
+        // Named with the flag: no fallback.
+        assert!(
+            resolve_or_root(&reg, Harness::Grok, &named(&["a"]), Via::Flag, &settings).is_err()
+        );
+        // Enabled again, it starts as before.
+        let mut a = reg.get("grok-1").unwrap().clone();
+        crate::manage::set_enabled(&mut a, true).unwrap();
+        let reg = Registry::load().unwrap();
+        let (acc, _) = resolve(&reg, Harness::Grok, &named(&["a"]), &settings).unwrap();
+        assert_eq!(acc.key(), "grok-1");
+    }
+
+    #[test]
+    fn a_hidden_account_still_launches_and_is_picked() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Grok);
+        let mut a = crate::manage::create(Harness::Grok, "a").unwrap();
+        sb.login(&a);
+        crate::manage::set_shown(&mut a, &crate::access::Tab::ALL, false).unwrap();
+        let reg = Registry::load().unwrap();
+        let settings = Settings::load().unwrap();
+        let (acc, _) =
+            resolve(&reg, Harness::Grok, &Selector::Named(s(&["a"])), &settings).unwrap();
+        assert_eq!(acc.key(), "grok-1");
+    }
+
+    #[test]
+    fn a_direct_start_of_a_disabled_account_is_refused() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Grok);
+        let mut acc = crate::manage::create(Harness::Grok, "sid").unwrap();
+        sb.login(&acc);
+        crate::manage::set_enabled(&mut acc, false).unwrap();
+        // The path a sleeper and a restore take: no selector is read.
+        let err = launch_account(acc, Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "grok-1 (sid) is disabled. Enable it in the dashboard or run: cswap enable grok-1"
+        );
     }
 }

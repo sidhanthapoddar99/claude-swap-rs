@@ -214,7 +214,11 @@ fn account_item(
 
 /// Ask which account of `h` to use. Returns its key.
 pub fn pick(reg: &Registry, h: Harness, settings: &Settings) -> Result<Option<String>> {
-    let accounts: Vec<&Account> = reg.of(h).collect();
+    // A disabled account is not offered: it is on the Accounts page only.
+    let accounts: Vec<&Account> = reg
+        .of(h)
+        .filter(|a| crate::access::may_auto_pick(a))
+        .collect();
     if accounts.is_empty() {
         bail!(
             "there is no {} account. Add one with: cswap add {}",
@@ -262,8 +266,13 @@ pub fn pick_harness(reg: &Registry) -> Result<Option<Harness>> {
         .enumerate()
         .map(|(i, h)| {
             let installed = manage::installed(h);
-            let n = reg.of(h).count();
-            let hs = HarnessSettings::load(h).unwrap_or_default();
+            let n = reg
+                .of(h)
+                .filter(|a| crate::access::may_auto_pick(a))
+                .count();
+            let hs = crate::manage::settings_healed(reg, h)
+                .map(|(hs, _)| hs)
+                .unwrap_or_default();
             let default = match hs.start.as_str() {
                 "root" => "its root login".to_string(),
                 "auto" => "auto".to_string(),

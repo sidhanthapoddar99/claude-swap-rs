@@ -532,9 +532,14 @@ fn row(c: &Ctx, acc: &Account, current: Option<&str>) -> Value {
     v
 }
 
-/// The root login, then the accounts.
+/// The root login, then the enabled accounts: a disabled one is offered in
+/// no menu.
 fn rows(c: &Ctx, h: Harness, current: Option<&str>) -> Vec<Value> {
-    let (roots, rest): (Vec<&Account>, Vec<&Account>) = c.reg.of(h).partition(|a| a.is_native());
+    let (roots, rest): (Vec<&Account>, Vec<&Account>) = c
+        .reg
+        .of(h)
+        .filter(|a| crate::access::may_auto_pick(a))
+        .partition(|a| a.is_native());
     roots
         .into_iter()
         .chain(rest)
@@ -691,6 +696,21 @@ pub struct Allow {
     pub fresh: bool,
     /// Going ahead while sub-agents are still working.
     pub force: bool,
+}
+
+/// Can a switch or a restart start an agent on `target`? Asked before
+/// anything is stopped: a disabled account never starts again, not even for
+/// the agent that runs on it now.
+fn can_start(c: &Ctx, target: &Account) -> Result<()> {
+    crate::access::check_launch(target)?;
+    if !c.signed_in(target) {
+        bail!(
+            "{} is not signed in: run `cswap login {}` first",
+            target.title(),
+            target.key()
+        );
+    }
+    Ok(())
 }
 
 /// Move the agent in terminal `t` to the account `to`.
@@ -871,13 +891,7 @@ pub(crate) fn stop_to_shell(r: &Running, line: &str) -> Result<()> {
 fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switched> {
     let t = r.terminal.address.clone();
     let h = r.acc.harness;
-    if !c.signed_in(target) {
-        bail!(
-            "{} is not signed in: run `cswap login {}` first",
-            target.title(),
-            target.key()
-        );
-    }
+    can_start(c, target)?;
     if let Some(why) = why_not(&r) {
         bail!(why);
     }
@@ -1262,6 +1276,7 @@ fn owner_json(c: &Ctx, h: Harness, id: &str) -> Option<Value> {
     let o = crate::claude_owner::owner(&c.reg, id)?;
     let accounts: Vec<String> = crate::claude_owner::accounts_of(&c.reg, &o)
         .into_iter()
+        .filter(|a| crate::access::may_auto_pick(a))
         .map(Account::key)
         .collect();
     Some(json!({ "accounts": accounts, "binds": o.bound }))
@@ -1721,5 +1736,25 @@ esac
         assert_eq!(quote("two words"), "'two words'");
         assert_eq!(quote("it's"), r"'it'\''s'");
         assert_eq!(quote(""), "''");
+    }
+
+    #[test]
+    fn a_switch_or_restart_to_a_disabled_account_is_refused_before_any_stop() {
+        let sb = Sandbox::new();
+        sb.native(Harness::Claude);
+        let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
+        sb.login(&work);
+        let c = Ctx::load().unwrap();
+        assert!(can_start(&c, c.reg.get("claude-1").unwrap()).is_ok());
+        crate::manage::set_enabled(&mut work, false).unwrap();
+        let c = Ctx::load().unwrap();
+        let err = can_start(&c, c.reg.get("claude-1").unwrap()).unwrap_err();
+        assert!(
+            err.to_string().ends_with("run: cswap enable claude-1"),
+            "{err}"
+        );
+        // The launch menu offers it nowhere.
+        let listed = rows(&c, Harness::Claude, None);
+        assert!(listed.iter().all(|r| r["key"] != "claude-1"), "{listed:?}");
     }
 }

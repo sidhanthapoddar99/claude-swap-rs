@@ -207,6 +207,23 @@ impl HarnessSettings {
         Ok(s)
     }
 
+    /// Read, change and save under the agent's settings lock, for a change
+    /// that must read other files first. Saved only when `f` succeeds and
+    /// changed something.
+    pub fn locked<T>(h: Harness, f: impl FnOnce(&mut HarnessSettings) -> Result<T>) -> Result<T> {
+        let file = paths::harness_settings(h.id());
+        let dir = file.parent().expect("has a parent").to_path_buf();
+        fsx::with_lock(&dir, || {
+            let mut s = HarnessSettings::load(h)?;
+            let before = serde_json::to_value(&s)?;
+            let out = f(&mut s)?;
+            if serde_json::to_value(&s)? != before {
+                fsx::write_json(&file, &s)?;
+            }
+            Ok(out)
+        })
+    }
+
     pub fn update(h: Harness, f: impl FnOnce(&mut HarnessSettings)) -> Result<HarnessSettings> {
         let file = paths::harness_settings(h.id());
         let dir = file.parent().expect("has a parent").to_path_buf();
@@ -355,6 +372,14 @@ pub struct AccountMeta {
     pub grants: Vec<Grant>,
     pub refresh: Refresh,
     pub sync: SyncState,
+    /// Off: never picked, launched or refreshed by itself. See `access`.
+    pub enabled: bool,
+    /// The dashboard pages that leave this account out. See `access`.
+    #[serde(skip_serializing_if = "crate::access::Hidden::is_none")]
+    pub hidden_in: crate::access::Hidden,
+    /// Fields only a newer cswap knows, written back as they were.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for AccountMeta {
@@ -374,6 +399,9 @@ impl Default for AccountMeta {
             grants: Vec::new(),
             refresh: Refresh::default(),
             sync: SyncState::default(),
+            enabled: true,
+            hidden_in: Default::default(),
+            extra: BTreeMap::new(),
         }
     }
 }

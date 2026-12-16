@@ -332,23 +332,204 @@ pub fn set_aliases(acc: &mut Account, aliases: &[String]) -> Result<()> {
 
 /// Make `sel` the default of `h`: the account a bare launch starts on. `sel`
 /// is `root` (the agent's own login), `auto`, or anything that names one
+/// account. Under the agent's settings lock, as every other move of the
+/// default is, so a disable in between cannot leave it on a disabled
 /// account.
 pub fn set_start(h: Harness, sel: &str) -> Result<String> {
-    let value = match sel.trim().to_lowercase().as_str() {
-        "auto" => "auto".to_string(),
-        "root" | "native" | "default" | "0" => "root".to_string(),
-        other => {
-            let reg = Registry::load()?;
-            let acc = reg.find(h, other)?;
-            if acc.is_native() {
-                "root".to_string()
-            } else {
-                acc.meta.id.to_string()
+    HarnessSettings::locked(h, |s| {
+        let value = match sel.trim().to_lowercase().as_str() {
+            "auto" => "auto".to_string(),
+            "root" | "native" | "default" | "0" => "root".to_string(),
+            other => {
+                let reg = Registry::load()?;
+                let acc = reg.find(h, other)?;
+                crate::access::check_launch(acc)?;
+                if acc.is_native() {
+                    "root".to_string()
+                } else {
+                    acc.meta.id.to_string()
+                }
+            }
+        };
+        s.start = value.clone();
+        Ok(value)
+    })
+}
+
+/// Where an agent's default went when its account was disabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultMoved {
+    /// To this account, the next enabled one.
+    To(String),
+    /// To the agent's root login: no enabled account is left.
+    Root,
+}
+
+impl DefaultMoved {
+    /// One sentence about the default, for a toast or a line of output.
+    pub fn note(&self, h: Harness) -> String {
+        let bin = h.spec().bins[0];
+        match self {
+            DefaultMoved::To(title) => format!("`{bin}` now starts on {title}."),
+            DefaultMoved::Root => {
+                format!("`{bin}` now starts on its root login: no enabled account is left.")
             }
         }
-    };
-    HarnessSettings::update(h, |s| s.start = value.clone())?;
-    Ok(value)
+    }
+}
+
+/// What `set_enabled` did beyond the switch itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Enabled {
+    /// The account was already as asked.
+    pub unchanged: bool,
+    pub moved: Option<DefaultMoved>,
+}
+
+impl Enabled {
+    /// One sentence about the default, for a toast or a line of output.
+    pub fn note(&self, h: Harness) -> Option<String> {
+        self.moved.as_ref().map(|m| m.note(h))
+    }
+}
+
+/// Switch an account on or off. Disabling the agent's default moves the
+/// default to the next enabled account after it (by number, round to the
+/// first), or to the root login when none is left. Agents running on it
+/// are left alone, and its usage history stays.
+///
+/// All of it happens under the agent's settings lock, the one `set_start`
+/// takes, reading the account and the default afresh there: two disables at
+/// once, or a disable beside a change of default, cannot leave the default
+/// on a disabled account.
+pub fn set_enabled(acc: &mut Account, on: bool) -> Result<Enabled> {
+    crate::access::check_changeable(acc)?;
+    let h = acc.harness;
+    HarnessSettings::locked(h, |s| {
+        let reg = Registry::load()?;
+        let now = reg
+            .get(&acc.key())
+            .with_context(|| format!("{} no longer exists", acc.key()))?;
+        if now.meta.enabled == on {
+            acc.meta = now.meta.clone();
+            return Ok(Enabled {
+                unchanged: true,
+                moved: None,
+            });
+        }
+        acc.update(|m| m.enabled = on)?;
+        let key = acc.key();
+        let moved = if on {
+            None
+        } else {
+            move_off(&reg, h, s, |a| a.key() == key || !crate::access::enabled(a))
+        };
+        Ok(Enabled {
+            unchanged: false,
+            moved,
+        })
+    })
+}
+
+/// The account `start` names for `h`, when it names one of cswap's: by
+/// number, key, name or alias, as a launch reads it.
+fn named_default<'a>(reg: &'a Registry, h: Harness, start: &str) -> Option<&'a Account> {
+    match start {
+        "root" | "auto" => None,
+        sel => reg.find(h, sel).ok().filter(|a| !a.is_native()),
+    }
+}
+
+/// When `s` names an account that is `off`, move it to the next enabled
+/// account after it, or to root.
+fn move_off(
+    reg: &Registry,
+    h: Harness,
+    s: &mut HarnessSettings,
+    off: impl Fn(&Account) -> bool,
+) -> Option<DefaultMoved> {
+    let from = named_default(reg, h, &s.start).filter(|a| off(a))?;
+    let next = next_enabled(reg, from, &off);
+    s.start = next.map_or("root".to_string(), |a| a.meta.id.to_string());
+    Some(match next {
+        Some(a) => DefaultMoved::To(a.title()),
+        None => DefaultMoved::Root,
+    })
+}
+
+/// The default of `h` names a disabled account (an older cswap, a copied
+/// file or an edit by hand did it): move it as a disable would have, save
+/// it, and say so. `None`, without a lock or a write, when all is well.
+/// `hs` becomes the settings as they are now.
+pub fn heal_default(
+    reg: &Registry,
+    h: Harness,
+    hs: &mut HarnessSettings,
+) -> Result<Option<String>> {
+    let off = |a: &Account| !crate::access::enabled(a);
+    if named_default(reg, h, &hs.start)
+        .filter(|a| off(a))
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let healed = HarnessSettings::locked(h, |s| {
+        let reg = Registry::load()?;
+        let was = named_default(&reg, h, &s.start).map(Account::title);
+        let moved = move_off(&reg, h, s, off);
+        Ok((s.clone(), was.zip(moved)))
+    })?;
+    *hs = healed.0;
+    Ok(healed
+        .1
+        .map(|(was, moved)| format!("{was}, the default, is disabled: {}", moved.note(h))))
+}
+
+/// The settings of `h` as a launch or a listing reads them: a default on a
+/// disabled account is moved first. The note is for a person, said once,
+/// since the move is saved.
+pub fn settings_healed(reg: &Registry, h: Harness) -> Result<(HarnessSettings, Option<String>)> {
+    let mut hs = HarnessSettings::load(h)?;
+    let note = heal_default(reg, h, &mut hs).unwrap_or_else(|e| {
+        Some(format!(
+            "the default of `{}` is a disabled account and could not be moved: {e:#}",
+            h.spec().bins[0]
+        ))
+    });
+    Ok((hs, note))
+}
+
+/// The enabled account of the same agent that comes after `acc` by number,
+/// starting again from the first. `off` leaves out more.
+fn next_enabled<'a>(
+    reg: &'a Registry,
+    acc: &Account,
+    off: impl Fn(&Account) -> bool,
+) -> Option<&'a Account> {
+    let others: Vec<&Account> = reg
+        .of(acc.harness)
+        .filter(|a| !a.is_native() && a.meta.id != acc.meta.id)
+        .filter(|a| crate::access::may_auto_pick(a) && !off(a))
+        .collect();
+    others
+        .iter()
+        .find(|a| a.meta.id > acc.meta.id)
+        .or_else(|| others.first())
+        .copied()
+}
+
+/// Show the account on these pages, or leave it out of them.
+pub fn set_shown(acc: &mut Account, tabs: &[crate::access::Tab], shown: bool) -> Result<()> {
+    crate::access::check_changeable(acc)?;
+    acc.update(|m| {
+        for tab in tabs {
+            if shown {
+                m.hidden_in.remove(tab);
+            } else {
+                m.hidden_in.insert(*tab);
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -548,5 +729,127 @@ mod tests {
         assert_eq!(set_start(Harness::Claude, "default").unwrap(), "root");
         assert_eq!(set_start(Harness::Claude, "native").unwrap(), "root");
         assert!(set_start(Harness::Claude, "nobody").is_err());
+    }
+
+    #[test]
+    fn a_default_left_on_a_disabled_account_is_moved_once_and_never_shown() {
+        let sb = Sandbox::new();
+        sb.native(Harness::Claude);
+        create(Harness::Claude, "a").unwrap();
+        let mut b = create(Harness::Claude, "b").unwrap();
+        // An older cswap, or an edit by hand, names b by its name, then b
+        // is switched off behind cswap's back.
+        HarnessSettings::update(Harness::Claude, |s| s.start = "b".into()).unwrap();
+        b.update(|m| m.enabled = false).unwrap();
+        let reg = Registry::load().unwrap();
+        let hs = HarnessSettings::load(Harness::Claude).unwrap();
+        assert!(!crate::view::is_default(reg.get("claude-2").unwrap(), &hs));
+        let (hs, note) = settings_healed(&reg, Harness::Claude).unwrap();
+        assert_eq!(
+            note.as_deref(),
+            Some("b, the default, is disabled: `claude` now starts on a.")
+        );
+        assert_eq!(hs.start, "1");
+        assert_eq!(HarnessSettings::load(Harness::Claude).unwrap().start, "1");
+        // Said once: it is saved.
+        let (_, again) = settings_healed(&Registry::load().unwrap(), Harness::Claude).unwrap();
+        assert_eq!(again, None);
+    }
+
+    /// A disable reads the account and the default afresh under the lock: a
+    /// stale copy that thinks it is on changes nothing, and a default named
+    /// by name moves as one named by number does.
+    #[test]
+    fn a_disable_reads_the_account_and_the_default_afresh() {
+        let sb = Sandbox::new();
+        sb.native(Harness::Claude);
+        let mut a = create(Harness::Claude, "a").unwrap();
+        let b = create(Harness::Claude, "b").unwrap();
+        HarnessSettings::update(Harness::Claude, |s| s.start = "claude-1".into()).unwrap();
+        let mut stale = a.clone();
+        let done = set_enabled(&mut a, false).unwrap();
+        assert_eq!(done.moved, Some(DefaultMoved::To(b.title())));
+        assert!(set_enabled(&mut stale, false).unwrap().unchanged);
+        assert!(!stale.meta.enabled, "the copy is brought up to date");
+        // A default that is `auto` is left as it is.
+        HarnessSettings::update(Harness::Claude, |s| s.start = "auto".into()).unwrap();
+        let mut b = b;
+        assert_eq!(set_enabled(&mut b, false).unwrap().moved, None);
+        assert_eq!(
+            HarnessSettings::load(Harness::Claude).unwrap().start,
+            "auto"
+        );
+    }
+
+    #[test]
+    fn disabling_the_default_moves_it_to_the_next_enabled_account_then_root() {
+        let sb = Sandbox::new();
+        sb.native(Harness::Claude);
+        let mut a = create(Harness::Claude, "a").unwrap();
+        let mut b = create(Harness::Claude, "b").unwrap();
+        let mut c = create(Harness::Claude, "c").unwrap();
+        let start = || HarnessSettings::load(Harness::Claude).unwrap().start;
+        set_start(Harness::Claude, "b").unwrap();
+        // The next one after it.
+        let done = set_enabled(&mut b, false).unwrap();
+        assert_eq!(done.moved, Some(DefaultMoved::To("c".into())));
+        assert_eq!(start(), "3");
+        assert_eq!(
+            done.note(Harness::Claude).unwrap(),
+            "`claude` now starts on c."
+        );
+        // Round to the first; a disabled one is skipped.
+        assert_eq!(
+            set_enabled(&mut c, false).unwrap().moved,
+            Some(DefaultMoved::To("a".into()))
+        );
+        assert_eq!(start(), "1");
+        // None left: root.
+        assert_eq!(
+            set_enabled(&mut a, false).unwrap().moved,
+            Some(DefaultMoved::Root)
+        );
+        assert_eq!(start(), "root");
+        // A disabled account cannot become the default.
+        let err = set_start(Harness::Claude, "a").unwrap_err().to_string();
+        assert!(err.contains("is disabled"), "{err}");
+        // Enabling changes no default, and saying it twice is no change.
+        let done = set_enabled(&mut a, true).unwrap();
+        assert_eq!(done, Enabled::default());
+        assert!(set_enabled(&mut a, true).unwrap().unchanged);
+        assert_eq!(start(), "root");
+        // Disabling an account that is not the default moves nothing.
+        set_start(Harness::Claude, "a").unwrap();
+        assert_eq!(set_enabled(&mut b, true).unwrap().moved, None);
+        assert_eq!(set_enabled(&mut b, false).unwrap().moved, None);
+        assert_eq!(start(), "1");
+        assert!(
+            !Registry::load()
+                .unwrap()
+                .get("claude-2")
+                .unwrap()
+                .meta
+                .enabled
+        );
+    }
+
+    #[test]
+    fn root_is_never_disabled_or_hidden_and_pages_are_saved() {
+        use crate::access::Tab;
+        let sb = Sandbox::new();
+        sb.native(Harness::Claude);
+        let mut a = create(Harness::Claude, "a").unwrap();
+        let reg = Registry::load().unwrap();
+        let mut root = reg.find(Harness::Claude, "root").unwrap().clone();
+        assert!(set_enabled(&mut root, false).is_err());
+        assert!(set_shown(&mut root, &[Tab::Usage], false).is_err());
+        set_shown(&mut a, &[Tab::Usage, Tab::Resets], false).unwrap();
+        set_shown(&mut a, &[Tab::Resets], true).unwrap();
+        let saved = Registry::load().unwrap().get("claude-1").unwrap().clone();
+        assert_eq!(
+            saved.meta.hidden_in.into_iter().collect::<Vec<_>>(),
+            vec![Tab::Usage]
+        );
+        assert!(saved.meta.enabled);
     }
 }

@@ -140,6 +140,14 @@ pub fn report(
         .checked_sub_days(Days::new(364))
         .context("activity window is out of range")?;
     let (daily, scan) = refresh(dir, registry, false, &mut [])?;
+    // As the dashboard's Analytics counts: a disabled account's tokens stay
+    // in the ledger, but no report adds them in until it is enabled again.
+    let disabled: BTreeSet<String> = registry
+        .accounts
+        .iter()
+        .filter(|a| !crate::access::enabled(a))
+        .map(|a| a.key())
+        .collect();
     let mut totals = Amount::default();
     let mut groups = BTreeMap::<String, Amount>::new();
     let mut days = BTreeMap::<NaiveDate, Amount>::new();
@@ -147,6 +155,9 @@ pub fn report(
     let mut ever_unpriced = BTreeSet::new();
     for row in daily {
         ever_unpriced.extend(row.amount.unpriced.iter().cloned());
+        if disabled.contains(&row.key.account) {
+            continue;
+        }
         let day = local_date(row.key.day);
         if day > today {
             continue;
@@ -239,5 +250,31 @@ mod tests {
             .ever_unpriced
             .iter()
             .eq(["mystery-new", "mystery-old"]));
+    }
+
+    #[test]
+    fn a_disabled_accounts_tokens_are_left_out_of_the_report() {
+        let sb = Sandbox::new();
+        let now = Utc::now();
+        sb.native(Harness::Claude);
+        let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
+        let logs = work.config_dir().join("projects/p");
+        std::fs::create_dir_all(&logs).unwrap();
+        let event = serde_json::json!({
+            "type": "assistant", "sessionId": "s", "requestId": "a", "cwd": "/work",
+            "timestamp": now,
+            "message": {"id": "a", "model": "claude-opus-4-1", "usage": {"input_tokens": 5, "output_tokens": 1}}
+        });
+        std::fs::write(logs.join("s.jsonl"), format!("{event}\n")).unwrap();
+        let dir = crate::paths::usage_dir();
+        let by_account = || {
+            let registry = Registry::load().unwrap();
+            let r = report(&dir, &registry, now, Range::Days(1), Group::Account).unwrap();
+            let rows: Vec<String> = r.rows.iter().map(|r| r.label.clone()).collect();
+            (rows, r.totals.total_tokens)
+        };
+        assert_eq!(by_account(), (vec!["claude-1".to_string()], 6));
+        crate::manage::set_enabled(&mut work, false).unwrap();
+        assert_eq!(by_account(), (Vec::<String>::new(), 0));
     }
 }

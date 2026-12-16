@@ -213,6 +213,35 @@ The **default** is a different thing: it is where `cswap <agent>` starts when yo
 
 One login belongs to one account. If you sign a new account in as someone an account of that agent already holds, cswap says so and adds nothing. The one exception is the root login: an account may hold the same login as its agent's root.
 
+### Disabling an account, and the pages that show it
+
+`v` on an account (or **Enable and show in tabs…** in its menu) opens a small dialog. Space or Enter toggles a box, and the change is saved at once:
+
+```
+[x] Enable account
+[x] Show in tabs
+    [x] Overview
+    [x] Analytics
+    [x] Usage
+    [x] Resets
+```
+
+Everything is on for a new account and for every account you already have.
+
+The Accounts page shows the same table for the picked account, in an **Enable and show** card above Details, when the screen has room for it whole. On a shorter screen a **Shown** line among the account's facts says the same in a few words.
+
+A **disabled** account is set aside without being removed:
+
+- cswap never picks it by itself. It is not the default, not chosen by `--cswap=auto` or from a list such as `--cswap=a,b,c`, and not a target of `cswap herdr switch`. If it was its agent's default, the default moves to the next enabled account, or to the root login when none is left, and cswap says so.
+- A launch that names it is refused: `claude-2 (work) is disabled. Enable it in the dashboard or run: cswap enable claude-2`.
+- Its usage is not fetched in the background or sampled. Its history stays on disk.
+- The dashboard lists it on the Accounts page only, dimmed and tagged `disabled`. Its page choices are greyed in the dialog and kept for when it is enabled again.
+- Agents already running on it go on.
+
+**Show in tabs** picks the pages that list an enabled account. It turns all four on, or all off when all are on, and shows `[-]` when only some are. A page that leaves accounts out of its list also leaves them out of its totals, and says so beside its title, such as `Usage · 2 hidden · 1 disabled`, so its numbers are never partial without a word. A hidden account's usage is still fetched and sampled. The Accounts page always lists every account.
+
+From the command line: `cswap disable <account>`, `cswap enable <account>`, `cswap hide <account> <pages…|all>` and `cswap show <account> <pages…|all>`, where the pages are `overview`, `analytics`, `usage` and `resets`. `cswap list` says which accounts are disabled and which pages leave one out, and `--json` has `enabled` and `hidden_in`. The root logins are always enabled and shown.
+
 To turn a root login into an account, press `c` on the Root page (or run `cswap add <agent> <name>`), name it, and sign in once more. cswap does not copy the root's login into the account. The vendors replace a login's token every time it is renewed, so two copies of one login sign each other out.
 
 ## How accounts work
@@ -571,6 +600,8 @@ login <account>            sign in again
 rename <account> <name>    give an account another name
 alias <account> [names…]   show or set its extra names        (--clear)
 use <agent> [account]      show or set the agent's default
+disable|enable <account>   switch an account off, or on again
+hide|show <account> <pages…>  leave it off dashboard pages, or show it: overview, analytics, usage, resets, all
 remove <account>           delete an account's login          (--yes)
 
 refresh [account]          fetch usage now

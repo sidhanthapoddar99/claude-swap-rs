@@ -65,6 +65,9 @@ fn blocked(
 
 fn judge(acc: &Account, settings: &Settings, now: DateTime<Utc>) -> (Pick, Option<DateTime<Utc>>) {
     let today = store::today();
+    if !crate::access::may_auto_pick(acc) {
+        return blocked(acc, "disabled".to_string(), None);
+    }
     if !acc.harness.logged_in(&acc.config_dir()) {
         return blocked(acc, "not logged in".to_string(), None);
     }
@@ -427,5 +430,22 @@ mod tests {
         acc.meta.refresh.data = Some(snap(&raw));
         let pick = &rank(&[&acc], &settings, now)[0];
         assert!(!pick.usable && pick.headline.contains("Gemini 5h limit reached"));
+    }
+
+    #[test]
+    fn a_disabled_account_is_never_the_best_however_much_it_has_left() {
+        let sb = Sandbox::new();
+        let mut roomy = account(&sb, 1, 0.0, 3, 0.0);
+        let busy = account(&sb, 2, 80.0, 100, 0.0);
+        roomy.meta.enabled = false;
+        let picks = rank(&[&roomy, &busy], &Settings::default(), Utc::now());
+        assert_eq!(picks[0].key, busy.key());
+        let off = picks.iter().find(|p| p.key == roomy.key()).unwrap();
+        assert!(!off.usable);
+        assert_eq!(off.headline, "disabled");
+        assert_eq!(
+            best(&[&roomy], &Settings::default(), Utc::now()).map(|p| p.key),
+            None
+        );
     }
 }

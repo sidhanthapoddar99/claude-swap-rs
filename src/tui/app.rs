@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use super::pages;
 use super::theme::Theme;
 use super::widgets::Hits;
+use crate::access::{self, Tab};
 use crate::harness::{launch, Harness, Local};
 use crate::health::{self, Check};
 use crate::model::{Grant, Source};
@@ -122,6 +123,17 @@ impl Page {
         Page::ALL.iter().position(|p| *p == self).unwrap_or(0)
     }
 
+    /// The account choice of "Show in tabs" this page follows, if any.
+    pub fn tab(self) -> Option<Tab> {
+        match self {
+            Page::Overview => Some(Tab::Overview),
+            Page::Analytics => Some(Tab::Analytics),
+            Page::Usage => Some(Tab::Usage),
+            Page::Resets => Some(Tab::Resets),
+            _ => None,
+        }
+    }
+
     /// The page a word on the command line names: its title, in any case.
     pub fn named(word: &str) -> Option<Page> {
         Page::ALL
@@ -160,6 +172,8 @@ pub enum Action {
     EditAliases(String),
     EditPlan(String),
     EditBilling(String),
+    /// Open the dialog that enables an account and picks its pages.
+    Visibility(String),
     BillingCycle(String, NaiveDate, Option<Cycle>),
     BillingSave(String, NaiveDate, Option<Cycle>, bool),
     AddGrant(String),
@@ -361,6 +375,12 @@ pub enum Modal {
         title: String,
         body: Vec<String>,
     },
+    /// Enable an account and pick the pages that show it. Each toggle
+    /// saves at once; the boxes are read from the account as it is now.
+    Visibility {
+        key: String,
+        sel: usize,
+    },
     Models {
         title: String,
         body: Vec<String>,
@@ -499,6 +519,12 @@ pub struct App {
     /// The same, plus each agent's own login. Only the Root page and the
     /// work behind the scenes (refresh, health, sessions) look here.
     pub all: Registry,
+    /// The accounts each page that follows "Show in tabs" lists: `reg`
+    /// without the disabled ones and the ones hidden there. See `on`.
+    shown: HashMap<Tab, Registry>,
+    /// `reg` without the disabled accounts: what every list but the
+    /// Accounts page's may hold.
+    pub enabled: Registry,
     pub live: Live,
     pub sessions: Vec<Session>,
     pub derived: Derived,
@@ -612,6 +638,8 @@ impl App {
             permission_defaults: HashMap::new(),
             reg: Registry::default(),
             all: Registry::default(),
+            shown: HashMap::new(),
+            enabled: Registry::default(),
             live: Live::new(),
             sessions: Vec::new(),
             derived: Derived::default(),
@@ -674,19 +702,30 @@ impl App {
         if let Ok(reg) = Registry::load() {
             self.all = reg;
         }
+        let mut notes = Vec::new();
         self.hs = Harness::ALL
             .into_iter()
-            .map(|h| (h, HarnessSettings::load(h).unwrap_or_default()))
+            .map(|h| {
+                let (hs, note) = crate::manage::settings_healed(&self.all, h).unwrap_or_default();
+                notes.extend(note);
+                (h, hs)
+            })
             .collect();
+        if !notes.is_empty() {
+            self.say(Tone::Warn, notes.join(" "));
+        }
         self.scan_sessions();
 
         let now = Utc::now();
         let mut d = Derived::default();
         (d.logged_in, d.local) = crate::view::facts(&mut self.all);
         self.reg = Registry::from_accounts(self.all.profiles().cloned().collect());
+        self.derive_lists();
         self.cycle_starts.refresh(&self.all.accounts, now);
         for h in Harness::ALL {
-            let accounts: Vec<&Account> = self.reg.of(h).collect();
+            // A disabled account is never suggested.
+            let accounts: Vec<&Account> = self.enabled.of(h).collect();
+
             d.picks
                 .insert(h, suggest::rank(&accounts, &self.settings, now));
             d.bins.insert(h, manage::find_bin(h, &self.hs[&h]).ok());
@@ -712,6 +751,37 @@ impl App {
         self.last_reload = Instant::now();
         self.last_scan = Instant::now();
         self.clamp();
+    }
+
+    /// Work out the lists the pages show from `reg`: the enabled accounts,
+    /// and the ones each page that follows "Show in tabs" shows.
+    pub(crate) fn derive_lists(&mut self) {
+        self.enabled = Registry::from_accounts(
+            self.reg
+                .accounts
+                .iter()
+                .filter(|a| access::enabled(a))
+                .cloned()
+                .collect(),
+        );
+        self.shown = Tab::ALL
+            .into_iter()
+            .map(|tab| {
+                let on = self
+                    .reg
+                    .accounts
+                    .iter()
+                    .filter(|a| access::shown_on(a, tab));
+                (tab, Registry::from_accounts(on.cloned().collect()))
+            })
+            .collect();
+        self.analytics.left_out = self
+            .reg
+            .accounts
+            .iter()
+            .filter(|a| !access::shown_on(a, Tab::Analytics))
+            .map(Account::key)
+            .collect();
     }
 
     fn read_permission_defaults(&mut self) {
@@ -805,14 +875,30 @@ impl App {
 
     // ---------------------------------------------------------------- rows
 
-    /// Keys of every account, in display order.
-    pub fn account_keys(&self) -> Vec<String> {
-        self.reg.accounts.iter().map(|a| a.key()).collect()
+    /// The accounts `page` lists: on a page that follows "Show in tabs",
+    /// the enabled ones shown there; on the Accounts page, every one.
+    pub fn on(&self, page: Page) -> &Registry {
+        match page.tab().and_then(|tab| self.shown.get(&tab)) {
+            Some(reg) => reg,
+            None if page == Page::Accounts => &self.reg,
+            None => &self.enabled,
+        }
     }
 
-    /// Keys of the accounts that have links to sync: cswap's own.
+    /// What `page` leaves out of its list and its totals, said in a few
+    /// words: `2 hidden · 1 disabled`. None when it shows every account.
+    pub fn left_out(&self, page: Page) -> Option<String> {
+        access::left_out_note(&self.reg.accounts, page.tab()?)
+    }
+
+    /// Keys of the accounts `page` lists, in display order.
+    pub fn account_keys(&self, page: Page) -> Vec<String> {
+        self.on(page).accounts.iter().map(|a| a.key()).collect()
+    }
+
+    /// Keys of the accounts that have links to sync: cswap's own, enabled.
     pub fn sync_keys(&self) -> Vec<String> {
-        self.reg
+        self.enabled
             .accounts
             .iter()
             .filter(|a| !a.is_native())
@@ -827,9 +913,9 @@ impl App {
 
     pub fn rows_len(&self) -> usize {
         match self.page {
-            Page::Overview | Page::Usage | Page::Accounts => self.reg.accounts.len(),
+            Page::Overview | Page::Usage | Page::Accounts => self.on(self.page).accounts.len(),
             // The Overview row, then every account.
-            Page::Analytics => self.reg.accounts.len() + 1,
+            Page::Analytics => self.on(Page::Analytics).accounts.len() + 1,
             Page::Root => self.root_keys().len(),
             Page::Sessions => self.sessions.len(),
             Page::Sync => self.sync_keys().len(),
@@ -861,7 +947,7 @@ impl App {
     pub fn selected_key(&self) -> Option<String> {
         match self.page {
             Page::Overview | Page::Usage | Page::Accounts => {
-                self.account_keys().get(self.row()).cloned()
+                self.account_keys(self.page).get(self.row()).cloned()
             }
             // The Overview row is every account, so no one account's.
             Page::Analytics => pages::analytics::picked_account(self, self.row()).map(|a| a.key()),
@@ -956,6 +1042,7 @@ impl App {
             .accounts
             .iter()
             .filter(|a| self.derived.logged_in.contains(&a.key()))
+            .filter(|a| crate::access::may_refresh_unasked(a))
             .filter(|a| refresh::carrier(&self.all.accounts, a).is_none())
             .map(|a| a.key())
             .collect();
@@ -1557,6 +1644,7 @@ impl App {
             ('b', Some(k)) if on_account => self.dispatch(Action::EditBilling(k)),
             ('n', Some(k)) if on_account => self.dispatch(Action::AddGrant(k)),
             ('x', Some(k)) if on_account => self.dispatch(Action::Remove(k)),
+            ('v', Some(k)) if on_account => self.dispatch(Action::Visibility(k)),
             ('u', Some(k)) if on_account => self.dispatch(Action::Refresh(k)),
             ('m', Some(k)) if matches!(self.page, Page::Accounts | Page::Usage) => {
                 self.dispatch(Action::QuotaModels(k))
@@ -1614,6 +1702,7 @@ impl App {
                 Some((items.len(), sel))
             }
             Some(Modal::Ticks { items, sel, .. }) => Some((items.len(), sel)),
+            Some(Modal::Visibility { sel, .. }) => Some((super::visibility::ROWS.len(), sel)),
             Some(Modal::Models { body, offset, .. }) => Some((body.len(), offset)),
             // The last offset is the one that shows the last row at the bottom.
             Some(Modal::Doc { offset, .. }) => {
@@ -1689,6 +1778,18 @@ impl App {
                     self.dispatch(Action::Tick(i));
                 }
                 KeyCode::Enter | KeyCode::Char('s') => self.dispatch(Action::ModalOk),
+                _ => {}
+            },
+            Modal::Visibility { sel, .. } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.modal = None,
+                KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(super::visibility::ROWS.len() - 1)
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    let i = *sel;
+                    self.dispatch(Action::Tick(i));
+                }
                 _ => {}
             },
             Modal::Input { value, error, .. } => match key.code {
@@ -2096,6 +2197,11 @@ impl App {
                     Then::Plan(key),
                 );
             }
+            Action::Visibility(key) => {
+                if self.all.get(&key).is_some_and(|a| !a.is_native()) {
+                    self.modal = Some(Modal::Visibility { key, sel: 0 });
+                }
+            }
             Action::EditBilling(key) => {
                 let current = self
                     .reg
@@ -2189,6 +2295,9 @@ impl App {
             }
             Action::Launch(key) => {
                 self.modal = None;
+                if let Some(Err(e)) = self.all.get(&key).map(access::check_launch) {
+                    return self.fail(e);
+                }
                 if !self.derived.logged_in.contains(&key) {
                     self.say(Tone::Warn, format!("{key} is not signed in. Press l to sign in."));
                     return;
@@ -2318,6 +2427,9 @@ impl App {
                 }
             }
             Action::Ignore => {}
+            Action::Tick(i) if matches!(self.modal, Some(Modal::Visibility { .. })) => {
+                self.toggle_visibility(i)
+            }
             Action::Tick(i) => {
                 if let Some(Modal::Ticks { items, sel, .. }) = &mut self.modal {
                     if let Some(item) = items.get_mut(i) {
@@ -3141,8 +3253,25 @@ impl App {
         let h = acc.harness;
         let signed_in = self.derived.logged_in.contains(key);
         let is_default = self.is_default(acc);
+        let on = access::enabled(acc);
         let bin = h.spec().bins[0];
         let k = key.to_string();
+        let visibility = if !on {
+            "disabled · on the Accounts page only".to_string()
+        } else {
+            match access::hidden_tabs(acc).as_slice() {
+                [] => "on, on every page".to_string(),
+                hidden if hidden.len() == Tab::ALL.len() => "on, on no page".to_string(),
+                hidden => format!(
+                    "on, not on {}",
+                    hidden
+                        .iter()
+                        .map(|t| t.title())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
+        };
         let item =
             |label: &str, detail: &str, key: char, enabled: bool, action: Action| ChoiceItem {
                 heading: None,
@@ -3198,16 +3327,24 @@ impl App {
                 vec![
                     item(
                         &format!("Open {bin} on this account"),
-                        "closes the dashboard and starts the agent",
+                        if on {
+                            "closes the dashboard and starts the agent"
+                        } else {
+                            "it is disabled"
+                        },
                         'o',
-                        signed_in,
+                        signed_in && on,
                         Action::Launch(k.clone()),
                     ),
                     item(
                         "Set as default",
-                        &default_detail(bin, is_default),
+                        &if on {
+                            default_detail(bin, is_default)
+                        } else {
+                            "it is disabled".to_string()
+                        },
                         'd',
-                        !is_default,
+                        !is_default && on,
                         Action::SetDefault(k.clone()),
                     ),
                 ],
@@ -3245,6 +3382,18 @@ impl App {
                     ),
                 ],
             ),
+            // On its own: it changes where the account shows up and whether
+            // anything starts on it.
+            (
+                "",
+                vec![item(
+                    "Enable and show in tabs…",
+                    &visibility,
+                    'v',
+                    true,
+                    Action::Visibility(k.clone()),
+                )],
+            ),
             // Set apart, so it is not picked by a slip.
             (
                 "",
@@ -3267,6 +3416,28 @@ impl App {
             items,
             sel: 0,
         });
+    }
+
+    /// Toggle row `i` of the visibility dialog and save it at once.
+    fn toggle_visibility(&mut self, i: usize) {
+        let Some(Modal::Visibility { key, sel }) = &mut self.modal else {
+            return;
+        };
+        let Some(row) = super::visibility::ROWS.get(i).copied() else {
+            return;
+        };
+        *sel = i;
+        let key = key.clone();
+        let Some(acc) = self.all.get_mut(&key) else {
+            return;
+        };
+        let done = super::visibility::toggle(acc, row);
+        self.reload();
+        match done {
+            Ok(Some(note)) => self.say(Tone::Info, note),
+            Ok(None) => {}
+            Err(e) => self.fail(e),
+        }
     }
 
     fn login(&mut self, key: &str) {
@@ -3432,7 +3603,11 @@ impl App {
                 }
                 self.page = Page::Accounts;
                 self.focus = Focus::Main;
-                if let Some(i) = self.account_keys().iter().position(|k| k == key) {
+                if let Some(i) = self
+                    .account_keys(Page::Accounts)
+                    .iter()
+                    .position(|k| k == key)
+                {
                     self.sel[Page::Accounts.index()] = i;
                 }
                 self.spawn_refresh(key, false);

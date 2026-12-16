@@ -16,6 +16,7 @@ use crate::harness::Harness;
 use crate::health::{self, Level};
 use crate::model;
 use crate::store::Account;
+use crate::suggest::Pick;
 use crate::tui::app::{Action, App, Focus, Page};
 use crate::tui::theme::{ARROW, DOT};
 use crate::tui::widgets::{self, card, fit, fit_right, width, Hits};
@@ -26,10 +27,14 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         super::no_accounts(f, area, app);
         return;
     }
+    if app.on(Page::Overview).accounts.is_empty() {
+        super::all_left_out(f, area, app);
+        return;
+    }
     // One "use next" line per agent that has somewhere to launch.
     let agents: Vec<Harness> = Harness::ALL
         .into_iter()
-        .filter(|h| app.reg.of(*h).next().is_some())
+        .filter(|h| app.on(Page::Overview).of(*h).next().is_some())
         .filter(|h| app.derived.bins.get(h).is_some_and(|b| b.is_some()))
         .collect();
     let next_h = if agents.is_empty() {
@@ -86,21 +91,17 @@ fn tiles(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, now: DateTime<Ut
     let [a, b, c, d] = Layout::horizontal([Constraint::Ratio(1, 4); 4]).areas(area);
     let big = |color: Color| Style::default().fg(color).add_modifier(Modifier::BOLD);
 
-    // Accounts.
-    let total = app.reg.accounts.len();
-    let signed = app
-        .reg
+    // Accounts: the ones this page shows.
+    let reg = app.on(Page::Overview);
+    let total = reg.accounts.len();
+    let signed = reg
         .accounts
         .iter()
         .filter(|x| app.derived.logged_in.contains(&x.key()))
         .count();
     let agents = Harness::ALL
         .into_iter()
-        .filter(|h| {
-            app.reg
-                .of(*h)
-                .any(|x| app.derived.logged_in.contains(&x.key()))
-        })
+        .filter(|h| reg.of(*h).any(|x| app.derived.logged_in.contains(&x.key())))
         .count();
     tile(
         f,
@@ -117,8 +118,7 @@ fn tiles(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, now: DateTime<Ut
     hits.add(a, Action::Go(Page::Accounts));
 
     // The next weekly reset.
-    let soonest = app
-        .reg
+    let soonest = reg
         .accounts
         .iter()
         .filter(|x| app.derived.logged_in.contains(&x.key()))
@@ -151,8 +151,8 @@ fn tiles(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, now: DateTime<Ut
     hits.add(b, Action::Go(Page::Resets));
 
     // Spare resets held, and the first one to expire.
-    let spare = crate::view::grants(&app.reg, now);
-    let held = crate::view::grant_count(&app.reg, now);
+    let spare = crate::view::grants(reg, now);
+    let held = crate::view::grant_count(reg, now);
     let first = spare.iter().find(|e| e.at.is_some());
     let (value, caption) = match (held, first) {
         (0, _) => (
@@ -163,7 +163,7 @@ fn tiles(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, now: DateTime<Ut
             Span::styled(format!("{n} held"), big(t.info())),
             format!(
                 "{} · {} left",
-                app.reg.get(&e.key).map(Account::title).unwrap_or_default(),
+                reg.get(&e.key).map(Account::title).unwrap_or_default(),
                 e.at.map(|at| model::until(at, now)).unwrap_or_default()
             ),
         ),
@@ -221,6 +221,23 @@ fn tiles(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, now: DateTime<Ut
     hits.add(d, Action::Go(Page::Health));
 }
 
+/// An agent's picks that Overview shows, best first: an account hidden
+/// here is never offered here.
+pub(crate) fn picks_here(app: &App, h: Harness) -> impl Iterator<Item = (&Pick, &Account)> {
+    let here = app.on(Page::Overview);
+    app.derived
+        .picks
+        .get(&h)
+        .into_iter()
+        .flatten()
+        .filter_map(move |p| here.get(&p.key).map(|a| (p, a)))
+}
+
+/// The pick Use next offers for `h`.
+pub(crate) fn next_here(app: &App, h: Harness) -> Option<(&Pick, &Account)> {
+    picks_here(app, h).find(|(p, _)| p.usable)
+}
+
 fn use_next(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, agents: &[Harness]) {
     let t = &app.theme;
     let inner = card(f, area, "Use next", t, None);
@@ -229,8 +246,8 @@ fn use_next(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, agents: &[Har
     // As wide as the longest name on offer, so the reason starts close by.
     let name_w = agents
         .iter()
-        .filter_map(|h| app.best(*h).and_then(|p| app.reg.get(&p.key)))
-        .map(|a| width(&a.title()))
+        .filter_map(|h| next_here(app, *h))
+        .map(|(_, a)| width(&a.title()))
         .max()
         .unwrap_or(0)
         .clamp(4, 22);
@@ -243,11 +260,7 @@ fn use_next(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, agents: &[Har
             Span::styled(format!(" {DOT} "), Style::default().fg(t.harness(*h))),
             Span::styled(fit(h.name(), agent_w), t.s_dim()),
         ];
-        let picks = app.derived.picks.get(h).map(Vec::as_slice).unwrap_or(&[]);
-        match app
-            .best(*h)
-            .and_then(|p| app.reg.get(&p.key).map(|a| (p, a)))
-        {
+        match next_here(app, *h) {
             Some((pick, acc)) => {
                 let cmd = launch_hint(app, acc);
                 // On a narrow terminal the reason matters more than the
@@ -264,9 +277,9 @@ fn use_next(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, agents: &[Har
                 hits.add(rect, Action::AccountMenu(acc.key()));
             }
             None => {
-                let why = picks
-                    .first()
-                    .map(|p| p.headline.clone())
+                let why = picks_here(app, *h)
+                    .next()
+                    .map(|(p, _)| p.headline.clone())
                     .unwrap_or_else(|| "no account".to_string());
                 let room = w.saturating_sub(3 + agent_w);
                 spans.push(Span::styled(
@@ -362,6 +375,7 @@ fn table(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, now: DateTime<Ut
     if inner.height < 2 {
         return;
     }
+    let accounts = &app.on(Page::Overview).accounts;
     let c = cols(inner.width as usize);
     let mut header = vec![Span::raw("   "), head(t, "ACCOUNT", c.name + 1)];
     if c.plan > 0 {
@@ -383,8 +397,8 @@ fn table(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, now: DateTime<Ut
 
     let list_h = inner.height as usize - 1;
     let sel = app.row();
-    let start = scroll_start(sel, app.reg.accounts.len(), list_h);
-    for (i, acc) in app.reg.accounts.iter().enumerate().skip(start).take(list_h) {
+    let start = scroll_start(sel, accounts.len(), list_h);
+    for (i, acc) in accounts.iter().enumerate().skip(start).take(list_h) {
         let rect = Rect::new(inner.x, inner.y + 1 + (i - start) as u16, inner.width, 1);
         let selected = focused && i == sel;
         if selected {

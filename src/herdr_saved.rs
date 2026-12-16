@@ -633,7 +633,7 @@ pub(crate) fn on_owner_in(reg: &Registry, e: &Entry, usable: impl Fn(&Account) -
                 .and_then(|o| {
                     claude_owner::accounts_of(reg, &o)
                         .into_iter()
-                        .find(|a| usable(a))
+                        .find(|a| usable(a) && crate::access::may_auto_pick(a))
                 }),
         });
     match owner {
@@ -790,6 +790,10 @@ fn launch_saved(
     let Some(acc) = Harness::from_id(&e.agent).and_then(|_| c.reg.get(&e.account)) else {
         return skip(format!("the account {} is gone", e.account_name));
     };
+    // Skipped, not dropped: the save keeps it for when it is enabled again.
+    if !crate::access::may_launch(acc) {
+        return skip(crate::access::refusal(acc));
+    }
     if !c.signed_in(acc) {
         return skip(format!("{} is not signed in", acc.title()));
     }
@@ -1320,6 +1324,39 @@ mod tests {
             ..saved.clone()
         };
         assert_eq!(on_owner_in(&reg, &codex, all), codex);
+        // A disabled owner is passed over, saved account gone or not.
+        let mut off = reg.get("claude-1").unwrap().clone();
+        crate::manage::set_enabled(&mut off, false).unwrap();
+        let reg = Registry::load().unwrap();
+        assert_eq!(on_owner_in(&reg, &saved, all), saved);
+        assert_eq!(on_owner_in(&reg, &gone, all), gone);
+    }
+
+    /// A restore or a reopen passes over a disabled account with its
+    /// reason, and the save keeps it, asleep or not.
+    #[test]
+    fn a_saved_agent_on_a_disabled_account_is_skipped_with_the_refusal() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Claude);
+        let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
+        sb.login(&work);
+        crate::manage::set_enabled(&mut work, false).unwrap();
+        let c = Ctx::load().unwrap();
+        let refusal =
+            "claude-1 (work) is disabled. Enable it in the dashboard or run: cswap enable claude-1";
+        for asleep in [false, true] {
+            let how = How {
+                dry_run: false,
+                fresh: false,
+                previous: false,
+                asleep,
+            };
+            for destination in [Destination::Saved(None), Destination::Closed(None)] {
+                let r = restore_one(&c, &entry("t7", None), destination, how);
+                assert_eq!(r.did, Did::Skipped(refusal.into()));
+                assert!(r.line.is_empty());
+            }
+        }
     }
 
     /// A launch's entry takes the place of its terminal's, and leaves no

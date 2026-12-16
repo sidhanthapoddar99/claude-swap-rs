@@ -32,6 +32,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use crate::access;
 use crate::harness::Harness;
 use crate::store::{Account, Registry};
 
@@ -190,7 +191,7 @@ pub(crate) fn instead<'a>(
     accounts_of(reg, owner)
         .into_iter()
         .filter(|a| a.key() != wanted.key())
-        .find(|a| fit(owner, a).is_some_and(better) && usable(a))
+        .find(|a| fit(owner, a).is_some_and(better) && usable(a) && access::may_auto_pick(a))
 }
 
 /// `instead` for conversation `id`, read from its transcript.
@@ -396,6 +397,12 @@ mod tests {
         );
         assert!(bound_to(&reg, ID, work));
         assert!(!bound_to(&reg, ID, me));
+        // A disabled owner is never moved to: the launch stays where it was.
+        let mut off = work.clone();
+        crate::manage::set_enabled(&mut off, false).unwrap();
+        let reg = Registry::load().unwrap();
+        let me = by_label(&reg, "me");
+        assert!(owner_instead(&reg, ID, me, |_| true).is_none());
         // A name that is not a conversation id is never looked for.
         assert!(owner(&reg, "../../.credentials").is_none());
     }

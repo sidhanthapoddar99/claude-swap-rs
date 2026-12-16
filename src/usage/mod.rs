@@ -156,7 +156,11 @@ pub fn resets_cmd(account: Option<&str>, json: bool, cache_pct: bool) -> anyhow:
     let settings = Settings::load()?;
     let accounts = match account {
         Some(account) => vec![registry.find_any(account)?],
-        None => registry.accounts.iter().collect(),
+        None => registry
+            .accounts
+            .iter()
+            .filter(|a| crate::access::enabled(a))
+            .collect(),
     };
     let now = Utc::now();
     let mut output = Vec::new();

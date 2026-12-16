@@ -613,6 +613,7 @@ fn analytics_a_month_is_never_called_a_week() {
         resets_at: Some(Utc::now() + Duration::days(20)),
         window_secs: Some(30 * 86_400),
     }]));
+    app.derive_lists();
     for (w, h) in SIZES {
         let text = screen(&mut app, w, h);
         show(&format!("analytics a monthly account {w}x{h}"), &text);
@@ -642,6 +643,7 @@ fn analytics_a_stale_account_shows_no_current_numbers() {
     for w in &mut snap.windows {
         w.resets_at = Some(Utc::now() - Duration::days(9));
     }
+    app.derive_lists();
     for (w, h) in SIZES {
         let text = screen(&mut app, w, h);
         show(&format!("analytics a stale account {w}x{h}"), &text);
@@ -665,6 +667,7 @@ fn analytics_a_stale_account_shows_no_current_numbers() {
         .find(|a| a.title() == "work")
         .unwrap();
     acc.meta.refresh.error = Some("token expired".into());
+    app.derive_lists();
     let text = screen(&mut app, 120, 40);
     let row = text.lines().find(|l| l.contains(" work ")).unwrap();
     assert!(row.contains("stale") && !row.contains("38%"), "{row}");
@@ -682,6 +685,7 @@ fn analytics_a_stale_row_keeps_the_columns_of_the_overview() {
     for w in &mut acc.meta.refresh.data.as_mut().unwrap().windows {
         w.resets_at = Some(Utc::now() - Duration::days(9));
     }
+    app.derive_lists();
     on(&mut app, Tab::Usage);
     let mut narrow = false;
     for w in 84..=160 {
@@ -1762,4 +1766,68 @@ fn analytics_a_usage_refresh_reads_the_page_again() {
     assert_eq!(app.poll_ms(), 1000);
     app.analytics.loading = true;
     assert_eq!(app.poll_ms(), 100);
+}
+
+/// Overview counts only what the page lists: with every token on an account
+/// left out, it says so (no blank name), and the left-out account's readings,
+/// cycles and picked cycle stop counting.
+#[test]
+fn analytics_overview_leaves_out_what_the_page_leaves_out() {
+    let (_sb, mut app) = demo(false);
+    let out = std::collections::HashSet::from(["claude-1".to_string(), "claude-2".to_string()]);
+    let none = std::collections::HashSet::new();
+    {
+        let d = app.analytics.data.as_ref().unwrap();
+        assert!(d.has_cycles(None, &none));
+        assert!(!d.has_cycles(None, &out));
+        assert!(d.has_cycles(Some("claude-1"), &out), "a pick is its own");
+        let all = d.first_reading(None, &none).unwrap();
+        let side = d.first_reading(Some("claude-2"), &none).unwrap();
+        let without_work = d.first_reading(
+            None,
+            &std::collections::HashSet::from(["claude-1".to_string()]),
+        );
+        assert_eq!(without_work, Some(side));
+        assert!(all <= side);
+        assert_eq!(d.first_reading(None, &out), None);
+    }
+
+    // A cycle of work picked, then work left out: Overview drops it.
+    pick(&mut app, "work");
+    on(&mut app, Tab::Usage);
+    app.analytics.set_view(Choice::Cycle.view());
+    screen(&mut app, 160, 50);
+    key(&mut app, KeyCode::Left);
+    assert!(matches!(
+        app.analytics.view_for(None).filter,
+        super::filter::Filter::Cycle(_)
+    ));
+    app.analytics.left_out.insert("claude-1".into());
+    assert!(!matches!(
+        app.analytics.view_for(None).filter,
+        super::filter::Filter::Cycle(_)
+    ));
+
+    // Every token is work's, and work is hidden here.
+    let mut work = app.reg.get("claude-1").unwrap().clone();
+    crate::manage::set_shown(&mut work, &[crate::access::Tab::Analytics], false).unwrap();
+    app.reload();
+    let today = Utc::now().with_timezone(&chrono::Local).date_naive();
+    let only_work: Vec<Entry> = usage(today, false)
+        .into_iter()
+        .filter(|e| e.account == "claude-1")
+        .collect();
+    app.analytics.data = Some(data(only_work));
+    app.sel[Page::Analytics.index()] = 0;
+    for tab in [Tab::Summary, Tab::Tokens] {
+        on(&mut app, tab);
+        let text = screen(&mut app, 120, 40);
+        show(&format!("analytics {tab:?}, all tokens left out"), &text);
+        assert!(
+            text.contains("all on accounts this page leaves out"),
+            "{tab:?}\n{text}"
+        );
+        assert!(!text.contains("No token usage on  from"), "{tab:?}\n{text}");
+        assert!(!text.contains("Pick Overview above"), "{tab:?}\n{text}");
+    }
 }

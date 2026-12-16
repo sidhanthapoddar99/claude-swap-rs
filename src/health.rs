@@ -237,7 +237,9 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
             ));
         }
         let hs = HarnessSettings::load(h).unwrap_or_default();
-        let accounts: Vec<_> = reg.of(h).collect();
+        // A disabled account is checked by nobody: it never starts, so
+        // nothing about it needs fixing until it is enabled again.
+        let accounts: Vec<_> = reg.of(h).filter(|a| crate::access::enabled(a)).collect();
         match manage::find_bin(h, &hs) {
             Ok(bin) => out.push(check(
                 Level::Ok,
@@ -298,9 +300,9 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
                 ));
             }
             // One login, one account. Said once for each pair.
-            if let Some(other) = manage::duplicate_of(reg, acc)
-                .filter(|o| !acc.is_native() && o.meta.id < acc.meta.id)
-            {
+            if let Some(other) = manage::duplicate_of(reg, acc).filter(|o| {
+                !acc.is_native() && o.meta.id < acc.meta.id && crate::access::enabled(o)
+            }) {
                 out.push(check(
                     Level::Warn,
                     &key,
@@ -510,4 +512,41 @@ pub fn worst(checks: &[Check]) -> Level {
 /// How many checks want attention.
 pub fn attention(checks: &[Check]) -> usize {
     checks.iter().filter(|c| c.level >= Level::Warn).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Sandbox;
+
+    /// A disabled account raises nothing: not its own checks, nor a twin's.
+    #[test]
+    fn a_disabled_account_is_left_out_of_every_check() {
+        let sb = Sandbox::new();
+        sb.demo();
+        let about = |reg: &Registry, key: &str| {
+            run(reg, &Live::default())
+                .into_iter()
+                .filter(|c| c.area == key)
+                .map(|c| c.title)
+                .collect::<Vec<_>>()
+        };
+        let reg = Registry::load().unwrap();
+        let work = reg.find(Harness::Claude, "work").unwrap().clone();
+        let mut side = reg.find(Harness::Claude, "side").unwrap().clone();
+        // The plan of `side` has ended, and it holds `work`'s login.
+        side.update(|m| {
+            m.billing.renews_on = Some(store::today() - chrono::Duration::days(3));
+            m.billing.cancelled = true;
+            m.identity = work.meta.identity.clone();
+        })
+        .unwrap();
+        let reg = Registry::load().unwrap();
+        assert!(!about(&reg, &side.key()).is_empty());
+
+        crate::manage::set_enabled(&mut side, false).unwrap();
+        let reg = Registry::load().unwrap();
+        assert_eq!(about(&reg, &side.key()), Vec::<String>::new());
+        assert_eq!(about(&reg, &work.key()), Vec::<String>::new());
+    }
 }

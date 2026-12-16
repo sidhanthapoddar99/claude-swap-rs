@@ -71,6 +71,7 @@ fn keys() -> Vec<Section> {
                 ("p  b", "plan name · renewal date"),
                 ("n", "note a reset the vendor does not report"),
                 ("u", "refresh just this account"),
+                ("v", "enable or disable it, and pick the pages that show it"),
                 ("x", "remove"),
             ],
         ),

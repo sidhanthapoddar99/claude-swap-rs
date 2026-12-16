@@ -389,7 +389,7 @@ fn name(app: &App, l: &Listed, w: usize) -> Vec<Span<'static>> {
 
 /// The account a row is of. None once it is removed, until the next load.
 fn account<'a>(app: &'a App, l: &Listed) -> Option<&'a Account> {
-    app.reg.accounts.iter().find(|a| a.key() == l.account)
+    super::listed(app).iter().find(|a| a.key() == l.account)
 }
 
 /// The name of the account a row is of.

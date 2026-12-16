@@ -13,7 +13,7 @@ use super::boxes::{plan, scroll};
 use super::{dot, head, limit_lines, name_cell, paint_row, plan_text, row_style, LimitCols};
 use crate::harness::Harness;
 use crate::store::Account;
-use crate::tui::app::{Action, App, Focus};
+use crate::tui::app::{Action, App, Focus, Page};
 use crate::tui::widgets::{self, card_with, fit, Hits};
 
 /// The widest the bar gets.
@@ -86,9 +86,13 @@ fn block(
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let t = &app.theme;
     let now = Utc::now();
-    let accounts = &app.reg.accounts;
-    if accounts.is_empty() {
+    if app.reg.accounts.is_empty() {
         super::no_accounts(f, area, app);
+        return;
+    }
+    let accounts = &app.on(Page::Usage).accounts;
+    if accounts.is_empty() {
+        super::all_left_out(f, area, app);
         return;
     }
     if area.height < 4 || area.width < 12 {
