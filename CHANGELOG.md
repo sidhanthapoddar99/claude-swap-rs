@@ -3,6 +3,64 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.13.3
+
+### Disable an account, and choose the pages that show it
+
+- `v` on an account, or **Enable and show in tabs…** in its menu, opens a
+  dialog with two kinds of box: **Enable account**, and **Show in tabs** with
+  Overview, Analytics, Usage and Resets under it. Space or Enter toggles one,
+  and it is saved at once. Everything is on by default, so no account changes.
+- The Accounts page shows the same table for the picked account in an
+  **Enable and show** card above Details, when there is room for all of it.
+- A disabled account is never picked by itself: not as the default, not by
+  `--cswap=auto`, not from a list such as `--cswap=a,b,c`, not by a herdr
+  switch or a resumed conversation's owner. A launch that names it is refused
+  and says how to enable it. Disabling the default moves the default to the
+  next enabled account, or to the root login when none is left.
+- A disabled account's usage is not fetched in the background or sampled. Its
+  history stays. The dashboard lists it on the Accounts page only, dimmed and
+  tagged `disabled`; its page choices are greyed and kept. Agents already
+  running on it go on, but nothing starts on it again: a herdr switch or
+  restart to it is refused before the agent is stopped, a sleeper on it does
+  not wake (and a running agent on it is not put to sleep), and
+  `cswap herdr restore` and `reopen` skip it with a one-line note and keep it
+  saved, so enabling the account brings it back.
+- Health, its badge, Overview's Attention tile, `cswap doctor`, the
+  Instructions page and `cswap instructions` leave disabled accounts out.
+- A default found on a disabled account (an older cswap, a copied file or an
+  edit by hand) is moved to the next enabled account, or to root, the first
+  time cswap reads it, with one line saying so. Disable, enable, hide, show
+  and the default's moves take the same locks, so two at once cannot leave
+  the default on a disabled account.
+- Account settings keep fields a newer cswap wrote, and page names it knows,
+  when this one saves them. An older cswap that saves this account's settings
+  turns the account back on.
+- An account hidden from a page is left out of that page's list and its
+  totals, and the page says how many it left out beside its title, such as
+  `Usage · 2 hidden`. Its usage is still fetched. "Show in tabs" turns every
+  page on or off, and shows `[-]` when only some are on.
+- New commands: `cswap disable <account>`, `cswap enable <account>`,
+  `cswap hide <account> <pages…|all>` and `cswap show <account> <pages…|all>`.
+  `cswap list` says which accounts are disabled and which pages leave one
+  out; `cswap list --json` and `cswap root --json` have `enabled` and
+  `hidden_in`. `cswap usage`, `cswap resets`, `cswap usage resets`,
+  `cswap sync`, `cswap suggest`, the launch pickers, `cswap herdr menu` and a
+  conversation's owner in `cswap herdr info` leave disabled accounts out
+  unless one is named. `cswap usage report` leaves out a disabled account's
+  tokens, as the dashboard's Analytics does.
+- Use next on Overview offers only accounts Overview shows. Overview and
+  Resets say so when they leave every account out.
+
+### A new Claude start mode
+
+- Claude Code has a new start mode, "Auto, bypass on Shift+Tab": it starts in Auto, where a model reviews each tool call, and adds bypass permissions to the Shift+Tab cycle (`--permission-mode auto --allow-dangerously-skip-permissions`), like "Manual, bypass on Shift+Tab" does for Manual.
+
+### Fixed
+
+- cswap runs its work on a thread with a 16 MB stack. An unoptimised Windows
+  build overflowed the 1 MB main-thread stack, even on `cswap --version`.
+
 ## 1.13.2
 
 ### Where the tokens go: the split by kind, and the cache share

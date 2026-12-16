@@ -216,7 +216,7 @@ impl App {
     }
 
     fn scroll_accounts(&mut self, delta: i64) {
-        let len = self.reg.accounts.len() as i64;
+        let len = super::listed(self).len() as i64;
         let s = &mut self.analytics.accounts;
         *s = (*s as i64 + delta).clamp(0, (len - 1).max(0)) as usize;
     }

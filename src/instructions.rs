@@ -448,7 +448,13 @@ pub fn status(reg: &Registry) -> Status {
             }),
         backup: backup_file().is_file(),
         agents: Harness::ALL.into_iter().map(agent_status).collect(),
-        accounts: reg.accounts.iter().filter_map(account_status).collect(),
+        // A disabled account is left out: nothing starts on it to read it.
+        accounts: reg
+            .accounts
+            .iter()
+            .filter(|a| crate::access::enabled(a))
+            .filter_map(account_status)
+            .collect(),
     }
 }
 
@@ -644,7 +650,7 @@ fn make_folder(h: Harness, done: &mut Done) -> Result<bool> {
 fn sync_accounts(agents: &[Harness], done: &mut Done) -> Result<()> {
     let mut reg = Registry::load()?;
     for acc in reg.accounts.iter_mut() {
-        if acc.is_native() || !agents.contains(&acc.harness) {
+        if acc.is_native() || !agents.contains(&acc.harness) || !crate::access::enabled(acc) {
             continue;
         }
         let hs = HarnessSettings::load(acc.harness)?;

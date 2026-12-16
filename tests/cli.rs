@@ -392,6 +392,138 @@ fn a_signed_out_account_without_a_terminal_is_refused_with_both_ways_out() {
 }
 
 #[test]
+fn a_disabled_account_is_refused_moves_the_default_and_comes_back() {
+    let env = Env::new();
+    env.add_claude("work", "work@example.com");
+    env.add_claude("home", "home@example.com");
+    env.ok(&["use", "claude", "work"]);
+    env.log();
+
+    // Off: the default moves on, and the command says so.
+    let out = env.ok(&["disable", "work"]);
+    assert!(out.contains("claude-1 (work) is disabled"), "{out}");
+    assert!(out.contains("by itself, and the dashboard"), "{out}");
+    assert!(out.contains("`claude` now starts on home."), "{out}");
+    let work = env.account("claude-1");
+    assert_eq!(work["enabled"], false);
+    assert_eq!(work["state"], "disabled");
+    assert_eq!(work["starts_here"], false);
+    assert_eq!(env.account("claude-2")["starts_here"], true);
+    let listed = env.ok(&["list"]);
+    assert!(listed.contains("disabled"), "{listed}");
+    // The herdr menu neither lists it nor starts on it.
+    let menu: Value = serde_json::from_str(&env.ok(&["herdr", "menu"])).unwrap();
+    let claude = menu
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["agent"] == "claude")
+        .unwrap();
+    assert_eq!(claude["start"], "claude-2", "{claude}");
+    assert!(
+        claude["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["key"] != "claude-1" && a["selector"] != "work"),
+        "{claude}"
+    );
+    // Resets of every account leave it out; named, it is there.
+    let resets: Value = serde_json::from_str(&env.ok(&["usage", "resets", "--json"])).unwrap();
+    assert!(
+        resets
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["account"] != "claude-1"),
+        "{resets}"
+    );
+    let resets: Value =
+        serde_json::from_str(&env.ok(&["usage", "resets", "work", "--json"])).unwrap();
+    assert_eq!(resets[0]["account"], "claude-1");
+
+    // A launch that names it is refused, and nothing starts.
+    let err = env.fails(&["claude", "--cswap=work"]);
+    assert!(
+        err.contains(
+            "claude-1 (work) is disabled. Enable it in the dashboard or run: cswap enable claude-1"
+        ),
+        "{err}"
+    );
+    assert_eq!(env.log(), "");
+    // In a list it is passed over.
+    env.ok(&["claude", "--cswap=work,home"]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-2\n"));
+    // It cannot be made the default.
+    let err = env.fails(&["use", "claude", "work"]);
+    assert!(err.contains("is disabled"), "{err}");
+    // The last enabled one off: the agent falls back to its root login.
+    let out = env.ok(&["disable", "home"]);
+    assert!(out.contains("now starts on its root login"), "{out}");
+    // Every account off: said so, not that there are none.
+    let out = env.ok(&["usage"]);
+    assert!(out.contains("Every account is disabled"), "{out}");
+    let out = env.ok(&["sync"]);
+    assert!(
+        out.contains("Every account is disabled, so nothing to sync"),
+        "{out}"
+    );
+    env.ok(&["claude"]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-0\n"));
+    // Root cannot be disabled.
+    let err = env.fails(&["disable", "claude:root"]);
+    assert!(err.contains("always enabled"), "{err}");
+
+    // On again: it starts as before.
+    let out = env.ok(&["enable", "work"]);
+    assert!(out.contains("claude-1 (work) is enabled."), "{out}");
+    assert!(env.ok(&["enable", "work"]).contains("already enabled"));
+    env.ok(&["claude", "--cswap=work"]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-1\n"));
+}
+
+#[test]
+fn pages_are_hidden_and_shown_by_name_or_all() {
+    let env = Env::new();
+    env.add_claude("work", "work@example.com");
+    assert_eq!(env.account("claude-1")["hidden_in"], json!([]));
+    let out = env.ok(&["hide", "work", "usage", "Resets"]);
+    assert!(
+        out.contains("is on overview, analytics (and Accounts)"),
+        "{out}"
+    );
+    assert_eq!(
+        env.account("claude-1")["hidden_in"],
+        json!(["usage", "resets"])
+    );
+    assert!(env.ok(&["list"]).contains("not on usage, resets"));
+    let out = env.ok(&["hide", "work", "all"]);
+    assert!(out.contains("on no dashboard page but Accounts"), "{out}");
+    let out = env.ok(&["show", "work", "all"]);
+    assert!(out.contains("on every dashboard page"), "{out}");
+    assert_eq!(env.account("claude-1")["hidden_in"], json!([]));
+    let err = env.fails(&["hide", "work", "sessions"]);
+    assert!(err.contains("'sessions' is not a page"), "{err}");
+    // `all` does not let a wrong word through.
+    let err = env.fails(&["hide", "work", "all", "bogus"]);
+    assert!(err.contains("'bogus' is not a page"), "{err}");
+    assert_eq!(env.account("claude-1")["hidden_in"], json!([]));
+    // Hidden, it still launches: hiding is about the dashboard only.
+    env.ok(&["hide", "work", "all"]);
+    env.log();
+    env.ok(&["claude", "--cswap=work"]);
+    assert!(env.log().contains("CSWAP_ACCOUNT=claude-1\n"));
+    // A disabled account keeps its choices, and says it is listed nowhere.
+    env.ok(&["disable", "work"]);
+    let out = env.ok(&["show", "work", "usage"]);
+    assert!(out.contains("It is disabled"), "{out}");
+    assert_eq!(
+        env.account("claude-1")["hidden_in"],
+        json!(["overview", "analytics", "resets"])
+    );
+}
+
+#[test]
 fn launch_defaults_reach_direct_and_shim_launches_once() {
     let env = Env::new();
     env.harness_settings(

@@ -42,11 +42,11 @@ fn numbers(app: &App, scope: &Scope, span: &filter::Span) -> Result<Numbers, (St
     let usage = match &d.usage {
         Ok(u) if u.entries.iter().any(|e| scope.keeps(e)) => u,
         Ok(u) if !u.entries.is_empty() => {
-            let name = scope.acc.map(Account::title).unwrap_or_default();
-            return Err((
-                format!("No token usage on {name} from this computer."),
-                false,
-            ));
+            let text = match scope.acc {
+                Some(acc) => format!("No token usage on {} from this computer.", acc.title()),
+                None => format!("{}.", super::LEFT_OUT_ONLY),
+            };
+            return Err((text, false));
         }
         Ok(_) => {
             return Err((

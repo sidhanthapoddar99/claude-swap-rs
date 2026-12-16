@@ -2,10 +2,11 @@
 //! the selected one on the right. Adding, signing in, naming and removing all
 //! start here.
 //!
-//! The right side has four parts. First the facts, a line each. Then every
+//! The right side has five parts. First the facts, a line each. Then every
 //! limit of the account and its pay-as-you-go credit, then the spare resets
-//! it holds. Last, the details: where the account lives, what each fact
-//! means and which key changes it.
+//! it holds, then whether it is enabled and the pages that show it, as the
+//! `v` dialog shows them. Last, the details: where the account lives, what
+//! each fact means and which key changes it.
 
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -154,6 +155,36 @@ fn list(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
 }
 
+/// Where the account shows: on/off, and the pages it chose to stay off.
+fn shown_fact(app: &App, acc: &Account) -> Vec<Span<'static>> {
+    use crate::access::{self, Shown};
+    let t = &app.theme;
+    if !access::enabled(acc) {
+        return vec![
+            Span::styled("disabled", t.s(t.warn())),
+            Span::styled(" · on this page only · press v", t.s_faint()),
+        ];
+    }
+    let pages = |tabs: Vec<access::Tab>| {
+        tabs.iter()
+            .map(|t| t.title())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match access::shown(acc) {
+        Shown::All => vec![Span::styled("on every page", t.s_text())],
+        Shown::None => vec![
+            Span::styled("on no page", t.s_text()),
+            Span::styled(" but this one · press v", t.s_faint()),
+        ],
+        Shown::Some => vec![
+            Span::styled("not on ", t.s_text()),
+            Span::styled(pages(access::hidden_tabs(acc)), t.s_text()),
+            Span::styled(" · press v", t.s_faint()),
+        ],
+    }
+}
+
 fn days(n: i64) -> String {
     match n {
         0 => "today".to_string(),
@@ -238,6 +269,7 @@ fn info(
     now: DateTime<Utc>,
     w: usize,
     spaced: bool,
+    shown: bool,
 ) -> Vec<Line<'static>> {
     let t = &app.theme;
     let key = acc.key();
@@ -287,6 +319,10 @@ fn info(
             plain(acc.meta.aliases.join(", "))
         },
     ));
+    // Said here only when the "Enable and show" card has no room.
+    if shown {
+        lines.push(kv(t, "Shown", LABEL_W, clip(shown_fact(app, acc), room)));
+    }
     gap(&mut lines);
 
     // What runs out when.
@@ -310,15 +346,15 @@ fn info(
     gap(&mut lines);
 
     // How to start it.
-    lines.push(kv(
-        t,
-        "Launch",
-        LABEL_W,
+    let launch = if crate::access::may_launch(acc) {
         vec![Span::styled(
             truncate(&launch_hint(app, acc), room),
             t.s(t.accent()),
-        )],
-    ));
+        )]
+    } else {
+        faint(&format!("disabled · cswap enable {key}"))
+    };
+    lines.push(kv(t, "Launch", LABEL_W, launch));
     let used = match acc.meta.last_used {
         Some(at) => model::ago(at, now),
         None => "never".to_string(),
@@ -560,28 +596,43 @@ fn details(app: &App, acc: &Account, now: DateTime<Utc>, w: usize) -> Vec<Line<'
 
 // ------------------------------------------------------------------ the cards
 
-/// How tall each of four cards is, top to bottom, in `avail` lines. `want`
-/// is what each asks for, borders included; the last one takes what is left.
-/// A card that cannot have three lines is left out, and so is every card
-/// after it. Whatever is over goes to the last card shown.
-fn heights(want: [u16; 3], avail: u16) -> [u16; 4] {
-    let mut out = [0u16; 4];
+/// How tall each card is, top to bottom, in `avail` lines: one for each of
+/// `want`, which is what each asks for, borders included, and one more after
+/// them that takes what is left. A card that cannot have three lines is left
+/// out, and so is every card after it. Whatever is over goes to the last
+/// card shown.
+fn heights(want: &[u16], avail: u16) -> Vec<u16> {
+    let mut out = vec![0u16; want.len() + 1];
     let mut left = avail;
-    for (i, need) in want.into_iter().enumerate() {
+    for (i, need) in want.iter().enumerate() {
         // The first card is always there, however little room it gets.
         if i > 0 && left < 3 {
             break;
         }
-        out[i] = need.min(left);
+        out[i] = (*need).min(left);
         left -= out[i];
     }
-    let shown = out.iter().take(3).all(|h| *h > 0);
+    let shown = out.iter().take(want.len()).all(|h| *h > 0);
     if shown && left >= 3 {
-        out[3] = left;
+        out[want.len()] = left;
     } else if let Some(last) = out.iter_mut().rev().find(|h| **h > 0) {
         *last += left;
     }
     out
+}
+
+/// The cards' heights with the "Enable and show" card, when it fits whole
+/// before the details, else without it: `[info, usage, resets, access,
+/// details]`. A cut table would hide the pages it is about.
+fn layout(info: u16, usage: u16, resets: u16, access: Option<u16>, avail: u16) -> [u16; 5] {
+    if let Some(access) = access {
+        let h = heights(&[info, usage, resets, access], avail);
+        if h[3] >= access {
+            return [h[0], h[1], h[2], h[3], h[4]];
+        }
+    }
+    let h = heights(&[info, usage, resets], avail);
+    [h[0], h[1], h[2], 0, h[3]]
 }
 
 fn detail(f: &mut Frame, area: Rect, app: &App, acc: &Account) {
@@ -597,25 +648,53 @@ fn detail(f: &mut Frame, area: Rect, app: &App, acc: &Account) {
     let (reset_head, mut reset_lines) = resets(app, acc, now, w);
     let reset_n = reset_lines.len() + usize::from(reset_head.is_some());
     let detail_lines = details(app, acc, now, w);
-    // The facts are set apart in groups when all four cards still fit.
-    let tight = info(app, acc, now, w, false);
-    let all = tight.len() + 2 + usage_n + 2 + reset_n + 2 + detail_lines.len() + 2;
-    let info_lines = if all + 2 <= area.height as usize {
-        info(app, acc, now, w, true)
-    } else {
-        tight
-    };
-
-    // Top to bottom: the facts, the usage and the resets get what they need,
-    // and the wordy part what is left.
-    let [info_h, usage_h, resets_h, details_h] = heights(
-        [
-            info_lines.len() as u16 + 2,
+    // Root has no switch and no pages to choose: no card for it.
+    let access_lines = (!acc.is_native()).then(|| crate::tui::visibility::table(t, acc, w));
+    let access_want = access_lines.as_ref().map(|l| l.len() as u16 + 2);
+    // Top to bottom: the facts, the usage, the resets and the switches get
+    // what they need, and the wordy part what is left. With the switches'
+    // card on screen the facts leave out the line that repeats it.
+    let fit = |spaced: bool| {
+        let with = info(app, acc, now, w, spaced, false).len() as u16 + 2;
+        let h = layout(
+            with,
             usage_n as u16 + 2,
             reset_n as u16 + 2,
-        ],
-        area.height,
-    );
+            access_want,
+            area.height,
+        );
+        if h[3] > 0 {
+            return (info(app, acc, now, w, spaced, false), h);
+        }
+        let lines = info(app, acc, now, w, spaced, true);
+        let h = layout(
+            lines.len() as u16 + 2,
+            usage_n as u16 + 2,
+            reset_n as u16 + 2,
+            None,
+            area.height,
+        );
+        (lines, h)
+    };
+    // The facts are set apart in groups when every card still fits whole.
+    let (info_lines, [info_h, usage_h, resets_h, access_h, details_h]) = {
+        let spaced = fit(true);
+        let whole = spaced.1[..4]
+            .iter()
+            .zip([
+                spaced.0.len() + 2,
+                usage_n + 2,
+                reset_n + 2,
+                access_want.unwrap_or(0) as usize,
+            ])
+            .all(|(h, want)| *h as usize == want)
+            && spaced.1[4] as usize >= detail_lines.len() + 2;
+        if whole {
+            spaced
+        } else {
+            fit(false)
+        }
+    };
     // A table's header is the first thing to go when its card is cut.
     if let Some(header) = usage_head.filter(|_| usage_h as usize >= usage_n + 2) {
         usage_lines.insert(0, header);
@@ -677,6 +756,18 @@ fn detail(f: &mut Frame, area: Rect, app: &App, acc: &Account) {
         f.render_widget(Paragraph::new(reset_lines), inner);
         y += resets_h;
     }
+    if let Some(lines) = access_lines.filter(|_| access_h > 0) {
+        let rect = Rect::new(area.x, y, area.width, access_h);
+        let inner = card(f, rect, "Enable and show", t, None);
+        card_note(
+            f,
+            rect,
+            Line::from(Span::styled("v changes", t.s_faint())),
+            t,
+        );
+        f.render_widget(Paragraph::new(lines), inner);
+        y += access_h;
+    }
     if details_h > 0 {
         let rect = Rect::new(area.x, y, area.width, details_h);
         let inner = card(f, rect, "Details", t, None);
@@ -691,16 +782,28 @@ mod tests {
     #[test]
     fn the_cards_share_the_height_top_to_bottom() {
         // Room for all: the last card takes what is left.
-        assert_eq!(heights([9, 6, 4], 30), [9, 6, 4, 11]);
+        assert_eq!(heights(&[9, 6, 4], 30), [9, 6, 4, 11]);
         // No room for the last: what is over goes to the one before it.
-        assert_eq!(heights([9, 6, 4], 21), [9, 6, 6, 0]);
+        assert_eq!(heights(&[9, 6, 4], 21), [9, 6, 6, 0]);
         // A card is cut before it is left out, and left out under three lines.
-        assert_eq!(heights([9, 6, 4], 18), [9, 6, 3, 0]);
-        assert_eq!(heights([9, 6, 4], 17), [9, 8, 0, 0]);
+        assert_eq!(heights(&[9, 6, 4], 18), [9, 6, 3, 0]);
+        assert_eq!(heights(&[9, 6, 4], 17), [9, 8, 0, 0]);
         // The first card is there on any screen.
-        assert_eq!(heights([9, 6, 4], 5), [5, 0, 0, 0]);
+        assert_eq!(heights(&[9, 6, 4], 5), [5, 0, 0, 0]);
         for avail in 3..40 {
-            assert_eq!(heights([9, 6, 4], avail).iter().sum::<u16>(), avail);
+            assert_eq!(heights(&[9, 6, 4], avail).iter().sum::<u16>(), avail);
         }
+    }
+
+    /// The switches' card is drawn whole or not at all.
+    #[test]
+    fn the_enable_and_show_card_is_whole_or_left_out() {
+        use super::layout;
+        assert_eq!(layout(9, 6, 4, Some(8), 40), [9, 6, 4, 8, 13]);
+        // Room for it, but not for the details after it.
+        assert_eq!(layout(9, 6, 4, Some(8), 28), [9, 6, 4, 9, 0]);
+        // Not whole: left out, and the cards before it share the room.
+        assert_eq!(layout(9, 6, 4, Some(8), 25), [9, 6, 4, 0, 6]);
+        assert_eq!(layout(9, 6, 4, None, 40), [9, 6, 4, 0, 21]);
     }
 }

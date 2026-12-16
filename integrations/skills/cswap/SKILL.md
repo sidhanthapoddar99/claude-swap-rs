@@ -62,6 +62,10 @@ cswap extensions                      # which extensions are installed and curre
 Start other agents as `cswap <agent>`, not by their bare name. A bare
 `claude` reaches cswap only when PATH shims are on (`cswap shims` says).
 
+An account the user disabled (`"enabled": false` in `cswap list --json`)
+refuses a launch. Pick another account; do not run `cswap enable` unless the
+user asks for it.
+
 ## Which model to start
 
 Take model names from `cswap models`, never from memory or from a cache file

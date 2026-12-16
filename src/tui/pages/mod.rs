@@ -52,6 +52,7 @@ pub fn status(app: &App, acc: &Account) -> Status {
 
 pub fn status_span(t: &Theme, s: Status) -> Span<'static> {
     let (glyph, color) = match s {
+        Status::Disabled => ("–", t.faint()),
         Status::SignedOut => (RING, t.faint()),
         Status::Fetching => ("…", t.dim()),
         Status::Blocked => (DOT, t.bad()),
@@ -370,10 +371,14 @@ pub fn name_cell(app: &App, acc: &Account, w: usize, bold: bool, tag: bool) -> V
     let tag_used = if tag { tag_w } else { 0 };
     let shown = widgets::truncate(&title, w.saturating_sub(tag_used));
     let mut used = widgets::width(&shown) + tag_used;
-    let mut spans = vec![Span::styled(
-        shown,
-        if bold { t.s_bold() } else { t.s_text() },
-    )];
+    // A disabled account is dimmed wherever it is listed.
+    let style = match (crate::access::enabled(acc), bold) {
+        (false, true) => t.s_dim().add_modifier(Modifier::BOLD),
+        (false, false) => t.s_faint(),
+        (true, true) => t.s_bold(),
+        (true, false) => t.s_text(),
+    };
+    let mut spans = vec![Span::styled(shown, style)];
     if tag {
         spans.push(Span::styled(format!(" {bin}"), t.s_faint()));
     }
@@ -447,6 +452,19 @@ pub fn no_accounts(f: &mut Frame, area: Rect, app: &App) {
         lines.push(&from_root);
     }
     empty(f, area, app, "No accounts yet", &lines);
+}
+
+/// What a page shows when it leaves every account out: they are all
+/// disabled or hidden there.
+pub fn all_left_out(f: &mut Frame, area: Rect, app: &App) {
+    let note = app.left_out(app.page).unwrap_or_default();
+    empty(
+        f,
+        area,
+        app,
+        &format!("No account is shown here ({note})"),
+        &["Show one again from its menu on the Accounts page: press v there."],
+    );
 }
 
 /// ` 3–7 of 12 ` on the bottom border of a list that does not fit.

@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::process::ExitCode;
 
+mod access;
 mod agent_info;
 mod agent_install;
 mod claude_owner;
@@ -568,6 +569,45 @@ enum Cmd {
         clear: bool,
     },
 
+    /// Switch an account on again: picked, launched and refreshed as usual
+    Enable {
+        /// A name, a key such as claude-2, or an email
+        account: String,
+    },
+
+    /// Switch an account off: never picked, launched or refreshed by itself
+    #[command(
+        after_help = "A disabled account is never picked by itself: not as the default (that\nmoves to the next enabled account, or to root), not by --cswap=auto, not from\na list such as --cswap=a,b, not by a herdr switch. A launch that names it is\nrefused. Its usage is not fetched in the background; its history stays. The\ndashboard lists it on the Accounts page only, dimmed. Agents already running\non it go on. `cswap enable <account>` undoes it."
+    )]
+    Disable {
+        /// A name, a key such as claude-2, or an email
+        account: String,
+    },
+
+    /// Show an account on dashboard pages again
+    #[command(
+        after_help = "Examples:\n  cswap show work all             on every page\n  cswap show work usage resets    on Usage and Resets\n\nPages: overview, analytics, usage, resets, or all. The Accounts page always\nlists every account."
+    )]
+    Show {
+        /// A name, a key such as claude-2, or an email
+        account: String,
+        /// overview, analytics, usage, resets, or all
+        #[arg(required = true)]
+        pages: Vec<String>,
+    },
+
+    /// Leave an account off dashboard pages; its usage is still fetched
+    #[command(
+        after_help = "Examples:\n  cswap hide work analytics       not on Analytics\n  cswap hide work all             on the Accounts page only\n\nA page that leaves accounts out says how many beside its title, so its\ntotals are never partial without a word. Usage is still fetched and sampled."
+    )]
+    Hide {
+        /// A name, a key such as claude-2, or an email
+        account: String,
+        /// overview, analytics, usage, resets, or all
+        #[arg(required = true)]
+        pages: Vec<String>,
+    },
+
     /// Show or set an agent's default: where `cswap <agent>` starts
     #[command(
         alias = "default",
@@ -827,6 +867,16 @@ fn help(p: &Paint) -> String {
                     "use <agent> [account]",
                     "the agent's default: where it starts",
                 ),
+                (
+                    "disable <account>",
+                    "never pick, launch or refresh it by itself",
+                ),
+                ("enable <account>", "switch a disabled account on again"),
+                (
+                    "hide <account> <pages>",
+                    "leave it off dashboard pages: overview, usage, all, …",
+                ),
+                ("show <account> <pages>", "show it on those pages again"),
                 ("remove <account>", "delete an account's login"),
             ],
         ),
@@ -1203,6 +1253,10 @@ fn run() -> Result<ExitCode> {
             clear,
         } => cli::alias(&account, &aliases, clear)?,
         Cmd::Use { agent, account } => cli::use_cmd(&agent, account.as_deref())?,
+        Cmd::Enable { account } => cli::enable_cmd(&account, true)?,
+        Cmd::Disable { account } => cli::enable_cmd(&account, false)?,
+        Cmd::Show { account, pages } => cli::show_cmd(&account, &pages, true)?,
+        Cmd::Hide { account, pages } => cli::show_cmd(&account, &pages, false)?,
         Cmd::Root { json } => cli::root(json)?,
         Cmd::Refresh { account } => cli::refresh_cmd(account.as_deref())?,
         Cmd::Extensions { json, what } => match what {
@@ -1284,8 +1338,25 @@ fn run() -> Result<ExitCode> {
     })
 }
 
+/// Stack for the thread that runs cswap. Windows gives the main thread only
+/// 1 MB, which an unoptimised build of the command dispatch outgrows; every
+/// platform gets the same room so a build behaves the same everywhere.
+const STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
-    match run() {
+    let worker = std::thread::Builder::new()
+        .name("cswap".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run);
+    let outcome = match worker {
+        Ok(handle) => match handle.join() {
+            Ok(outcome) => outcome,
+            // The panic message is already printed by the panic hook.
+            Err(_) => return ExitCode::FAILURE,
+        },
+        Err(e) => Err(anyhow::anyhow!("could not start: {e}")),
+    };
+    match outcome {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{} {e:#}", Paint::stderr().bad("cswap:"));

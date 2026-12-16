@@ -151,6 +151,10 @@ pub struct State {
     pub hover: Option<u16>,
     pub grid: std::cell::Cell<Grid>,
     drag: Option<input::Drag>,
+    /// The accounts the page leaves out, disabled or hidden here: the
+    /// Overview pick counts none of their tokens, readings or cycles. The
+    /// dashboard sets it on every reload.
+    pub left_out: std::collections::HashSet<String>,
 }
 
 /// The groupings the Tokens tab offers: one account's tokens split by
@@ -171,13 +175,19 @@ impl State {
         match &self.view.filter {
             Filter::LatestCycle | Filter::Cycle(_) if self.lacks_cycles(account) => &self.plain,
             Filter::Cycle(c) if account.is_some_and(|a| a != c.account) => &filter::LATEST,
+            // A cycle of an account the page leaves out is no longer offered.
+            Filter::Cycle(c) if account.is_none() && self.left_out.contains(&c.account) => {
+                &filter::LATEST
+            }
             _ => &self.view,
         }
     }
 
     /// Known to have no cycles, which is not so before the first load.
     pub fn lacks_cycles(&self, account: Option<&str>) -> bool {
-        self.data.as_ref().is_some_and(|d| !d.has_cycles(account))
+        self.data
+            .as_ref()
+            .is_some_and(|d| !d.has_cycles(account, &self.left_out))
     }
 
     /// Is a cycle the filter in use?
@@ -296,6 +306,9 @@ impl State {
 pub(super) struct Scope<'a> {
     pub acc: Option<&'a Account>,
     key: Option<String>,
+    /// The accounts this page leaves out, disabled or hidden here: the
+    /// Overview row's totals do not count them.
+    left_out: &'a std::collections::HashSet<String>,
 }
 
 impl<'a> Scope<'a> {
@@ -304,12 +317,17 @@ impl<'a> Scope<'a> {
         Scope {
             acc,
             key: acc.map(Account::key),
+            left_out: &app.analytics.left_out,
         }
     }
 
-    /// Is this ledger row the picked account's?
+    /// Is this ledger row the picked account's, or with none picked, one
+    /// of an account the page counts?
     pub fn keeps(&self, e: &Entry) -> bool {
-        self.key.as_deref().is_none_or(|k| e.account == k)
+        match self.key.as_deref() {
+            Some(k) => e.account == k,
+            None => !self.left_out.contains(&e.account),
+        }
     }
 
     /// Is it the pick's, and of a day the filter covers?
@@ -326,6 +344,16 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// Said on the Overview pick when this computer's tokens are all of
+/// accounts the page leaves out.
+pub(super) const LEFT_OUT_ONLY: &str =
+    "This computer's token usage is all on accounts this page leaves out";
+
+/// The accounts this page lists: enabled and shown on Analytics.
+pub(super) fn listed(app: &App) -> &[Account] {
+    &app.on(crate::tui::app::Page::Analytics).accounts
+}
+
 /// The rows of the cycle table: the picked account's, or every account's, the
 /// newest first.
 fn cycle_rows(app: &App) -> Vec<data::Listed<'_>> {
@@ -334,7 +362,7 @@ fn cycle_rows(app: &App) -> Vec<data::Listed<'_>> {
     };
     match selector::account(app, app.row()) {
         Some(acc) => d.listed(std::iter::once(acc.key())),
-        None => d.listed(app.reg.accounts.iter().map(Account::key)),
+        None => d.listed(listed(app).iter().map(Account::key)),
     }
 }
 
@@ -353,7 +381,9 @@ fn context(app: &App, now: DateTime<Utc>) -> filter::Ctx<'_> {
         now,
         today: data.map_or_else(|| fmt::local_day(now), |d| d.today),
         oldest: data.and_then(|d| match app.analytics.tab {
-            Tab::Usage => d.first_reading(scope.key()).map(fmt::local_day),
+            Tab::Usage => d
+                .first_reading(scope.key(), &app.analytics.left_out)
+                .map(fmt::local_day),
             _ => d.first_day(|e| scope.keeps(e)),
         }),
         cycles: cycle_rows(app),
@@ -377,6 +407,10 @@ pub(super) fn no_span(f: &mut Frame, area: Rect, app: &App, why: &str) {
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     if app.reg.accounts.is_empty() {
         super::no_accounts(f, area, app);
+        return;
+    }
+    if listed(app).is_empty() {
+        super::all_left_out(f, area, app);
         return;
     }
     if area.height < 8 {
@@ -548,17 +582,25 @@ pub(super) fn usage_or_say<'a>(
     match state.data.as_ref().map(|d| &d.usage) {
         Some(Ok(u)) if u.entries.iter().any(|e| scope.keeps(e)) => Some(u),
         Some(Ok(u)) if !u.entries.is_empty() => {
-            let name = scope.acc.map(Account::title).unwrap_or_default();
-            super::empty(
-                f,
-                area,
-                app,
-                &format!("No token usage on {name} from this computer"),
-                &[
-                    "Its percentages come from every computer; the tokens only from this one.",
-                    "Pick Overview above for every account's usage here.",
-                ],
-            );
+            match scope.acc {
+                Some(acc) => super::empty(
+                    f,
+                    area,
+                    app,
+                    &format!("No token usage on {} from this computer", acc.title()),
+                    &[
+                        "Its percentages come from every computer; the tokens only from this one.",
+                        "Pick Overview above for every account's usage here.",
+                    ],
+                ),
+                None => super::empty(
+                    f,
+                    area,
+                    app,
+                    LEFT_OUT_ONLY,
+                    &["Show one here from its menu on the Accounts page: press v there."],
+                ),
+            }
             None
         }
         Some(Ok(_)) => {

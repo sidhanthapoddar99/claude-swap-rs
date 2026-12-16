@@ -3,7 +3,7 @@
 //! account's cycles, from reset to reset, from its quota samples. Drawing a frame only
 //! regroups what is here; it never touches a file.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -118,19 +118,31 @@ impl Data {
         out
     }
 
-    /// Does an account have any cycle on record, or, for none, any account?
-    pub fn has_cycles(&self, account: Option<&str>) -> bool {
+    /// Does an account have any cycle on record, or, for none, any account
+    /// but the ones in `left_out`?
+    pub fn has_cycles(&self, account: Option<&str>, left_out: &HashSet<String>) -> bool {
         match account {
             Some(key) => !self.cycle_rows(key).is_empty(),
-            None => self.history.values().any(|h| !h.cycles.is_empty()),
+            None => self
+                .history
+                .iter()
+                .any(|(key, h)| !left_out.contains(key) && !h.cycles.is_empty()),
         }
     }
 
-    /// The first reading of an account's limit, or of any account's.
-    pub fn first_reading(&self, account: Option<&str>) -> Option<DateTime<Utc>> {
+    /// The first reading of an account's limit, or, for none, of any
+    /// account's but the ones in `left_out`.
+    pub fn first_reading(
+        &self,
+        account: Option<&str>,
+        left_out: &HashSet<String>,
+    ) -> Option<DateTime<Utc>> {
         self.history
             .iter()
-            .filter(|(key, _)| account.is_none_or(|a| a == key.as_str()))
+            .filter(|(key, _)| match account {
+                Some(a) => a == key.as_str(),
+                None => !left_out.contains(key.as_str()),
+            })
             .filter_map(|(_, h)| h.series.points.first().map(|p| p.t))
             .min()
     }

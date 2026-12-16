@@ -718,7 +718,7 @@ fn every_account(
     let t = &app.theme;
     let state = &app.analytics;
     let now = Utc::now();
-    let accounts = &app.reg.accounts;
+    let accounts = super::listed(app);
     let keys: Vec<String> = accounts.iter().map(Account::key).collect();
     let briefs: Vec<Brief> = keys.iter().map(|k| brief(d, k, span)).collect();
     let unsampled = briefs.iter().filter(|b| b.series.is_none()).count();

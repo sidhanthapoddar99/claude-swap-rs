@@ -399,7 +399,10 @@ fn the_root_logins_are_on_their_own_page_and_nowhere_else() {
     sb.demo();
     let (mut app, _rx) = app();
     // Only cswap's accounts are rows; an agent's own login is not an account.
-    assert_eq!(app.account_keys(), ["claude-1", "claude-2", "codex-1"]);
+    assert_eq!(
+        app.account_keys(Page::Accounts),
+        ["claude-1", "claude-2", "codex-1"]
+    );
     assert_eq!(app.root_keys(), ["claude-0", "codex-0", "agy-0", "grok-0"]);
     // What only the root logins have: a login and a plan of their own.
     for page in [
@@ -432,7 +435,7 @@ fn every_page_holds_a_frame_with_no_accounts_at_all() {
         sb.native(h);
     }
     let (mut app, _rx) = app();
-    assert!(app.account_keys().is_empty());
+    assert!(app.account_keys(Page::Accounts).is_empty());
     for page in Page::ALL {
         app.dispatch(Action::Go(page));
         for (w, h) in [(ui::MIN_W, ui::MIN_H), (132, 40)] {
@@ -464,13 +467,15 @@ fn the_account_selected_on_the_accounts_page_is_spelled_out() {
     sb.demo();
     let (mut app, _rx) = app();
     app.dispatch(Action::Go(Page::Accounts));
-    let keys = app.account_keys();
+    let keys = app.account_keys(Page::Accounts);
     let work = keys
         .iter()
         .position(|k| k == "claude-1")
         .unwrap_or_else(|| panic!("{keys:?}"));
     app.sel[Page::Accounts.index()] = work;
-    let text = screen(&mut app, 132, 40);
+    // Tall enough for every card whole: the details come last and take
+    // what is left, so a shorter screen cuts them.
+    let text = screen(&mut app, 132, 50);
     show("accounts/work", &text);
     for word in [
         "dev@corp.example",
@@ -488,6 +493,10 @@ fn the_account_selected_on_the_accounts_page_is_spelled_out() {
         "1 to spend",
         "COUNT",
         "weekly",
+        // On or off, and the pages that show it: the `v` dialog's table.
+        "╭ Enable and show",
+        "[x] Enable account",
+        "    [x] Overview",
         // The wordy part comes last.
         "Details",
         "monthly · set by hand",
@@ -510,7 +519,10 @@ fn the_account_selected_on_the_accounts_page_is_spelled_out() {
             .unwrap_or_else(|| panic!("no '{word}'\n{text}"))
     };
     assert!(at("Login") < at("╭ Usage") && at("╭ Usage") < at("╭ Resets"));
-    assert!(at("╭ Resets") < at("╭ Details"));
+    assert!(at("╭ Resets") < at("╭ Enable and show"));
+    assert!(at("╭ Enable and show") < at("╭ Details"));
+    // The card says where it shows, so the facts do not.
+    assert!(!text.contains(" Shown "), "{text}");
     let rows: Vec<&str> = text.lines().collect();
     let add = rows
         .iter()
@@ -2106,7 +2118,7 @@ fn an_account_is_made_the_default_and_wears_a_star_before_its_name() {
     let start = |h| crate::store::HarnessSettings::load(h).unwrap().start;
     assert_eq!(start(Harness::Claude), "1");
     assert_eq!(start(Harness::Codex), "root");
-    let text = screen(&mut app, 132, 40);
+    let text = screen(&mut app, 132, 50);
     show("accounts/default", &text);
     assert!(text.contains("★ work"), "{text}");
     assert_eq!(text.matches("default: root").count(), 1, "{text}");
@@ -2566,7 +2578,7 @@ fn permission_details_name_the_agents_own_mode_and_the_flags_cswap_adds() {
         ),
         (
             Id::StartMode(Harness::Claude),
-            7,
+            8,
             "Claude Code shows: ⏵⏵ bypass permissions on",
             "cswap adds: --permission-mode bypassPermissions",
         ),
@@ -3007,4 +3019,324 @@ fn a_signed_out_account_says_so_on_the_dashboard_whatever_usage_it_kept() {
     sb.login(&acc);
     let (app, _rx) = self::app();
     assert!(app.derived.logged_in.contains(&acc.key()));
+}
+
+/// The demo, with `name` picked on the Accounts page and the keys on it.
+fn on_account(app: &mut App, name: &str) -> String {
+    app.dispatch(Action::Go(Page::Accounts));
+    app.focus = Focus::Main;
+    let i = app
+        .reg
+        .accounts
+        .iter()
+        .position(|a| a.title() == name)
+        .unwrap();
+    app.sel[Page::Accounts.index()] = i;
+    app.reg.accounts[i].key()
+}
+
+/// The lines of a page that name the account `name` as a word.
+fn naming(text: &str, name: &str) -> Vec<String> {
+    let word = format!(" {name} ");
+    text.lines()
+        .filter(|l| l.contains(&word))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_disabled_account_is_on_the_accounts_page_and_nowhere_else() {
+    let sb = Sandbox::new();
+    sb.demo();
+    let reg = Registry::load().unwrap();
+    let mut work = reg.find(Harness::Claude, "work").unwrap().clone();
+    crate::manage::set_enabled(&mut work, false).unwrap();
+    let (mut app, _rx) = app();
+    for page in [
+        Page::Overview,
+        Page::Usage,
+        Page::Resets,
+        Page::Analytics,
+        Page::Sync,
+        Page::Health,
+        Page::Instructions,
+    ] {
+        app.dispatch(Action::Go(page));
+        app.focus = Focus::Main;
+        for (w, h) in [(84, 22), (140, 44)] {
+            let text = screen(&mut app, w, h);
+            show(&format!("disabled work on {page:?} {w}x{h}"), &text);
+            assert!(naming(&text, "work").is_empty(), "{page:?}\n{text}");
+            assert!(!text.contains("dev@corp.example"), "{page:?}\n{text}");
+        }
+        // No row of the page is it, so no key on the page reaches it.
+        for row in 0..app.rows_len() {
+            app.sel[page.index()] = row;
+            assert_ne!(app.selected_key().as_deref(), Some("claude-1"), "{page:?}");
+        }
+    }
+    // The pages that leave it out say so beside their title.
+    for page in [Page::Overview, Page::Usage, Page::Resets, Page::Analytics] {
+        app.dispatch(Action::Go(page));
+        let text = screen(&mut app, 140, 44);
+        let title = text.lines().find(|l| l.contains(page.title())).unwrap();
+        assert!(title.contains("· 1 disabled"), "{title}");
+    }
+    // The menu counts the enabled accounts: side for Claude Code.
+    let text = screen(&mut app, 140, 44);
+    let claude = text
+        .lines()
+        .map(|l| l.chars().take(26).collect::<String>())
+        .find(|l| l.contains("Claude Code"))
+        .unwrap();
+    assert!(
+        claude.trim_end_matches([' ', '│']).ends_with('1'),
+        "{claude}"
+    );
+    // Use next never offers it.
+    assert!(app
+        .best(Harness::Claude)
+        .is_none_or(|p| p.key != "claude-1"));
+
+    // The Accounts page has it, dimmed and tagged.
+    on_account(&mut app, "work");
+    let text = screen(&mut app, 140, 44);
+    show("disabled work on Accounts", &text);
+    assert!(!naming(&text, "work").is_empty(), "{text}");
+    assert!(text.contains("– disabled"), "{text}");
+    // Its "Enable and show" card has the dialog's table, the pages greyed.
+    assert!(text.contains("Enable and show"), "{text}");
+    assert!(text.contains("v changes"), "{text}");
+    assert!(text.contains("[ ] Enable account"), "{text}");
+    assert!(
+        text.contains("[x] Show in tabs      applies once enabled"),
+        "{text}"
+    );
+    assert!(text.contains("    [x] Resets"), "{text}");
+    // The card says it, so the facts do not.
+    assert!(!text.contains(" Shown "), "{text}");
+    assert!(text.contains("disabled · cswap enable claude-1"), "{text}");
+    // No room for the card: the facts say it in one line instead.
+    let text = screen(&mut app, 84, 22);
+    show("disabled work on Accounts 84x22", &text);
+    assert!(!text.contains("Enable and show"), "{text}");
+    assert!(text.contains("Shown      disabled"), "{text}");
+    // Its menu will not open the agent on it, nor make it the default.
+    key(&mut app, KeyCode::Enter);
+    let Some(Modal::Choice { items, .. }) = &app.modal else {
+        panic!("no menu")
+    };
+    for k in ['o', 'd'] {
+        let item = items.iter().find(|i| i.key == Some(k)).unwrap();
+        assert!(!item.enabled && item.detail == "it is disabled", "{item:?}");
+    }
+    let v = items.iter().position(|i| i.key == Some('v')).unwrap();
+    assert_eq!(items[v].label, "Enable and show in tabs…");
+    assert_eq!(items[v].detail, "disabled · on the Accounts page only");
+    // In a group of its own, between ACCOUNT and Remove.
+    assert_eq!(items[v].heading, Some(""));
+    assert_eq!(items[v - 1].key, Some('b'));
+    assert_eq!(items[v + 1].key, Some('x'));
+    assert_eq!(items[v + 1].heading, Some(""));
+    key(&mut app, KeyCode::Esc);
+    // `o` on the page is refused too, and the dashboard stays open.
+    key(&mut app, KeyCode::Char('o'));
+    assert!(app.exit.is_none());
+    assert!(app.toast.as_ref().unwrap().text.contains("is disabled"));
+}
+
+#[test]
+fn a_page_says_how_many_accounts_it_hides_and_leaves_them_out_of_its_list() {
+    let sb = Sandbox::new();
+    sb.demo();
+    let reg = Registry::load().unwrap();
+    let mut side = reg.find(Harness::Claude, "side").unwrap().clone();
+    crate::manage::set_shown(&mut side, &[crate::access::Tab::Usage], false).unwrap();
+    let (mut app, _rx) = app();
+    app.dispatch(Action::Go(Page::Usage));
+    let text = screen(&mut app, 140, 44);
+    show("side hidden on Usage", &text);
+    let title = text.lines().find(|l| l.contains("Usage")).unwrap();
+    assert!(title.contains("Usage  · 1 hidden"), "{title}");
+    assert!(naming(&text, "side").is_empty(), "{text}");
+    assert!(!naming(&text, "work").is_empty(), "{text}");
+    assert_eq!(app.account_keys(Page::Usage), ["claude-1", "codex-1"]);
+    // Every other page still lists it, with no note.
+    for page in [Page::Overview, Page::Resets, Page::Analytics] {
+        app.dispatch(Action::Go(page));
+        let text = screen(&mut app, 140, 44);
+        assert!(!naming(&text, "side").is_empty(), "{page:?}\n{text}");
+        assert!(!text.contains(" hidden"), "{page:?}\n{text}");
+    }
+    // Hidden everywhere: a page with nothing left says why.
+    let mut all = app.reg.clone();
+    for acc in &mut all.accounts {
+        crate::manage::set_shown(acc, &[crate::access::Tab::Usage], false).unwrap();
+    }
+    app.reload();
+    app.dispatch(Action::Go(Page::Usage));
+    let text = screen(&mut app, 140, 44);
+    assert!(
+        text.contains("No account is shown here (3 hidden)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_visibility_dialog_toggles_saves_at_once_and_greys_the_pages_while_off() {
+    use crate::access::Tab;
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, _rx) = app();
+    let k = on_account(&mut app, "work");
+    let saved = || {
+        Registry::load()
+            .unwrap()
+            .get("claude-1")
+            .unwrap()
+            .meta
+            .clone()
+    };
+    // The account's menu has it on `v`, in a group of its own.
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('v'));
+    assert!(matches!(&app.modal, Some(Modal::Visibility { key, sel: 0 }) if *key == k));
+    let text = screen(&mut app, 140, 44);
+    show("visibility dialog", &text);
+    for line in [
+        "[x] Enable account",
+        "[x] Show in tabs",
+        "    [x] Overview",
+        "    [x] Analytics",
+        "    [x] Usage",
+        "    [x] Resets",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+
+    // One page off: saved at once, and the group shows it is mixed.
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Char('j'));
+    }
+    key(&mut app, KeyCode::Char(' '));
+    assert_eq!(
+        saved().hidden_in.into_iter().collect::<Vec<_>>(),
+        [Tab::Analytics]
+    );
+    let text = screen(&mut app, 140, 44);
+    assert!(text.contains("[-] Show in tabs"), "{text}");
+    assert!(text.contains("    [ ] Analytics"), "{text}");
+    // The group turns every page on when only some are, then every one off.
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Enter);
+    assert!(saved().hidden_in.is_empty());
+    key(&mut app, KeyCode::Char(' '));
+    assert_eq!(saved().hidden_in.len(), Tab::ALL.len());
+    assert!(screen(&mut app, 140, 44).contains("[ ] Show in tabs"));
+    key(&mut app, KeyCode::Char(' '));
+    assert!(saved().hidden_in.is_empty());
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char(' '));
+    assert_eq!(
+        saved().hidden_in.into_iter().collect::<Vec<_>>(),
+        [Tab::Overview]
+    );
+
+    // Off: saved at once, and the pages are greyed and stay as they were.
+    key(&mut app, KeyCode::Home);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Up);
+    }
+    key(&mut app, KeyCode::Char(' '));
+    assert!(!saved().enabled);
+    assert!(app
+        .toast
+        .as_ref()
+        .unwrap()
+        .text
+        .starts_with("work is disabled."));
+    let text = screen(&mut app, 140, 44);
+    assert!(text.contains("[ ] Enable account"), "{text}");
+    assert!(text.contains("[-] Show in tabs"), "{text}");
+    assert!(text.contains("applies once enabled"), "{text}");
+    for _ in 0..2 {
+        key(&mut app, KeyCode::Down);
+    }
+    key(&mut app, KeyCode::Char(' '));
+    assert_eq!(
+        saved().hidden_in.into_iter().collect::<Vec<_>>(),
+        [Tab::Overview]
+    );
+    assert!(app
+        .toast
+        .as_ref()
+        .unwrap()
+        .text
+        .starts_with("Enable the account first"));
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Char(' '));
+    assert_eq!(
+        saved().hidden_in.into_iter().collect::<Vec<_>>(),
+        [Tab::Overview]
+    );
+    // The dialog stays open over the page, which still lists it.
+    assert!(matches!(app.modal, Some(Modal::Visibility { .. })));
+    // On again: the choices it kept apply once more.
+    key(&mut app, KeyCode::Char('k'));
+    key(&mut app, KeyCode::Char(' '));
+    assert!(saved().enabled);
+    assert_eq!(app.account_keys(Page::Overview), ["claude-2", "codex-1"]);
+    assert_eq!(
+        app.account_keys(Page::Usage),
+        ["claude-1", "claude-2", "codex-1"]
+    );
+    key(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+}
+
+/// Use next on Overview offers only what Overview shows: an account hidden
+/// there gives way to the next best, though a launch may still pick it.
+#[test]
+fn use_next_on_overview_passes_over_an_account_hidden_there() {
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, _rx) = app();
+    let best = app.best(Harness::Claude).unwrap().key.clone();
+    let mut acc = Registry::load().unwrap().get(&best).unwrap().clone();
+    crate::manage::set_shown(&mut acc, &[crate::access::Tab::Overview], false).unwrap();
+    app.reload();
+    assert_eq!(app.best(Harness::Claude).unwrap().key, best);
+    let next = crate::tui::pages::overview::next_here(&app, Harness::Claude);
+    assert!(next.is_none_or(|(p, _)| p.key != best));
+    app.dispatch(Action::Go(Page::Overview));
+    let text = screen(&mut app, 140, 44);
+    show("Use next with the best hidden on Overview", &text);
+    let line = text
+        .lines()
+        .find(|l| l.contains("Claude Code") && l.contains("│ ● "))
+        .unwrap_or("");
+    assert!(!line.contains(&acc.title()), "{line}\n{text}");
+}
+
+/// A page with every account left out says so, and how to bring one back.
+/// Root is never left out, so this is a computer with no root login.
+#[test]
+fn overview_and_resets_say_when_they_leave_every_account_out() {
+    let sb = Sandbox::new();
+    let native = sb.native(Harness::Claude);
+    let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
+    std::fs::remove_dir_all(&native).unwrap();
+    crate::manage::set_enabled(&mut work, false).unwrap();
+    let (mut app, _rx) = app();
+    assert_eq!(app.reg.accounts.len(), 1);
+    for page in [Page::Overview, Page::Resets] {
+        app.dispatch(Action::Go(page));
+        let text = screen(&mut app, 140, 44);
+        show(&format!("{page:?} with every account left out"), &text);
+        assert!(
+            text.contains("No account is shown here"),
+            "{page:?}\n{text}"
+        );
+    }
 }

@@ -208,7 +208,7 @@ pub fn due(acc: &Account, settings: &Settings, now: DateTime<Utc>) -> bool {
 /// without a login, not while a dead login waits for the user, and not while
 /// a rate limit asks for quiet.
 fn askable(acc: &Account, now: DateTime<Utc>) -> bool {
-    if !acc.harness.logged_in(&acc.config_dir()) {
+    if !crate::access::may_refresh_unasked(acc) || !acc.harness.logged_in(&acc.config_dir()) {
         return false;
     }
     let Some(last) = acc.meta.refresh.last_attempt else {
@@ -261,6 +261,7 @@ pub fn carrier<'a>(all: &'a [Account], root: &Account) -> Option<&'a Account> {
             && o.harness == root.harness
             && same_usage(root, o)
             && !o.meta.refresh.needs_user
+            && crate::access::may_refresh_unasked(o)
             && o.harness.logged_in(&o.config_dir())
     })
 }
@@ -388,7 +389,10 @@ pub fn fetch_many(
 
 /// When the dashboard will next fetch this account, for the header countdown.
 pub fn next_due(acc: &Account, settings: &Settings) -> Option<DateTime<Utc>> {
-    if acc.meta.refresh.needs_user || !acc.harness.logged_in(&acc.config_dir()) {
+    if acc.meta.refresh.needs_user
+        || !crate::access::may_refresh_unasked(acc)
+        || !acc.harness.logged_in(&acc.config_dir())
+    {
         return None;
     }
     let last = acc.meta.refresh.last_attempt?;
@@ -798,5 +802,31 @@ mod tests {
             "taken a moment ago"
         );
         assert!(claim(acc, Schedule::Dashboard(&s), now + Duration::minutes(6)).unwrap());
+    }
+
+    #[test]
+    fn a_disabled_account_is_left_out_of_every_round_but_a_hidden_one_is_not() {
+        let sb = Sandbox::new();
+        let mut off = crate::manage::create(Harness::Claude, "off").unwrap();
+        let mut hidden = crate::manage::create(Harness::Claude, "hidden").unwrap();
+        sb.login(&off);
+        sb.login(&hidden);
+        crate::manage::set_enabled(&mut off, false).unwrap();
+        crate::manage::set_shown(&mut hidden, &crate::access::Tab::ALL, false).unwrap();
+        let settings = Settings::default();
+        let now = Utc::now();
+        let all = [off.clone(), hidden.clone()];
+        for schedule in [
+            Schedule::Dashboard(&settings),
+            Schedule::Background(&settings),
+        ] {
+            assert_eq!(round(&all, schedule, now, |_| false), [hidden.key()]);
+        }
+        let mut stale = off.clone();
+        stale.meta.refresh.last_attempt = Some(now - Duration::hours(3));
+        assert!(!due(&stale, &settings, now));
+        assert!(next_due(&stale, &settings).is_none());
+        stale.meta.enabled = true;
+        assert!(due(&stale, &settings, now));
     }
 }

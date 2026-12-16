@@ -1079,6 +1079,47 @@ mod tests {
     }
 
     #[test]
+    fn claude_auto_with_bypass_on_shift_tab_starts_replays_and_yields_to_restricted() {
+        let _sb = Sandbox::new();
+        let hs = HarnessSettings {
+            start_mode: Some("auto-allow-bypass".into()),
+            ..Default::default()
+        };
+        let first = command(Harness::Claude, &hs, &words(&["hello"]));
+        assert_eq!(
+            argv(&first),
+            [
+                "--permission-mode",
+                "auto",
+                "--allow-dangerously-skip-permissions",
+                "hello"
+            ]
+        );
+        // The replay starts it the same way once, whatever the dashboard
+        // says now, with no flag twice.
+        let mut again = replay(&first);
+        let mut changed = HarnessSettings {
+            start_mode: Some("plan".into()),
+            ..Default::default()
+        };
+        restore_defaults(&mut changed, &mut again);
+        let resumed = argv(&command(Harness::Claude, &changed, &again));
+        assert_eq!(
+            resumed,
+            [
+                "--permission-mode",
+                "auto",
+                "--allow-dangerously-skip-permissions"
+            ]
+        );
+        // `--restricted` drops it, as it drops every automatic bypass.
+        assert_eq!(
+            applied(Harness::Claude, &hs, &["--restricted", "hello"]),
+            ["--restricted", "hello"]
+        );
+    }
+
+    #[test]
     fn claude_prompt_file_values_are_skipped_when_finding_the_subcommand() {
         let hs = HarnessSettings {
             start_mode: Some("plan".into()),

@@ -38,13 +38,18 @@ impl Ctx {
     pub fn load() -> Result<Ctx> {
         let mut reg = Registry::load()?;
         let (logged_in, local) = view::facts(&mut reg);
+        let mut hs = HashMap::new();
+        for h in Harness::ALL {
+            let (s, note) = manage::settings_healed(&reg, h)?;
+            if let Some(note) = note {
+                eprintln!("cswap: {note}");
+            }
+            hs.insert(h, s);
+        }
         Ok(Ctx {
             live: sessions::scan(&reg),
             settings: Settings::load()?,
-            hs: Harness::ALL
-                .into_iter()
-                .map(|h| Ok((h, HarnessSettings::load(h)?)))
-                .collect::<Result<_>>()?,
+            hs,
             logged_in,
             local,
             reg,
@@ -74,6 +79,19 @@ impl Ctx {
             view::State::Stale => self.p.warn(&text),
             _ => self.p.dim(&text),
         }
+    }
+
+    /// The registry without the disabled accounts: what every listing but
+    /// `cswap list` shows.
+    fn enabled(&self) -> Registry {
+        Registry::from_accounts(
+            self.reg
+                .accounts
+                .iter()
+                .filter(|a| crate::access::enabled(a))
+                .cloned()
+                .collect(),
+        )
     }
 
     /// The agents that have at least one cswap account, in their fixed order.
@@ -146,6 +164,8 @@ pub fn account_json(c: &Ctx, acc: &Account) -> serde_json::Value {
         "starts_here": c.is_default(acc),
         "signed_in": c.signed_in(acc),
         "state": c.state(acc).label(),
+        "enabled": crate::access::enabled(acc),
+        "hidden_in": crate::access::hidden_tabs(acc).iter().map(|t| t.id()).collect::<Vec<_>>(),
         "fetched_at": snap.map(|s| s.fetched_at),
         "windows": snap.map(|s| view::listed_windows(s).into_iter().map(|w| json!({
             "kind": w.kind,
@@ -201,6 +221,17 @@ fn usage_cell(c: &Ctx, acc: &Account) -> String {
     }
 }
 
+/// `  · not on usage, resets` after a listed account that chose to stay off
+/// some dashboard pages; empty otherwise.
+fn hidden_text(acc: &Account) -> String {
+    let hidden = crate::access::hidden_tabs(acc);
+    if hidden.is_empty() {
+        return String::new();
+    }
+    let words: Vec<&str> = hidden.iter().map(|t| t.id()).collect();
+    format!("  · not on {}", words.join(", "))
+}
+
 const NO_ACCOUNTS: &str = "No accounts yet. Add one with: cswap add <agent> <name>\n\
      Your agents' own logins are listed by: cswap defaults";
 
@@ -227,14 +258,20 @@ pub fn list(as_json: bool) -> Result<()> {
             } else {
                 " ".to_string()
             };
+            let name = fit(&acc.title(), 18);
             println!(
-                "  {star} {} {} {} {} {}  {}",
+                "  {star} {} {} {} {} {}  {}{}",
                 p.dim(&fit_right(&id_text(acc), 2)),
-                p.bold(&fit(&acc.title(), 18)),
+                if crate::access::enabled(acc) {
+                    p.bold(&name)
+                } else {
+                    p.dim(&name)
+                },
                 p.dim(&fit(acc.email(), 28)),
                 fit(&view::plan_text(acc, &c.local), 10),
                 usage_cell(&c, acc),
                 c.state_text(acc),
+                p.dim(&hidden_text(acc)),
             );
         }
     }
@@ -411,7 +448,7 @@ fn targets(c: &Ctx, account: Option<&str>) -> Result<Vec<String>> {
             .reg
             .accounts
             .iter()
-            .filter(|a| c.signed_in(a))
+            .filter(|a| c.signed_in(a) && crate::access::may_refresh_unasked(a))
             .filter(|a| refresh::carrier(&c.reg.accounts, a).is_none())
             .map(|a| a.key())
             .collect()),
@@ -459,10 +496,20 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
     let p = &c.p;
     let accounts: Vec<&Account> = match account {
         Some(sel) => vec![c.reg.find_any(sel)?],
-        None => c.reg.profiles().collect(),
+        None => c
+            .reg
+            .profiles()
+            .filter(|a| crate::access::enabled(a))
+            .collect(),
     };
     if accounts.is_empty() {
-        println!("{NO_ACCOUNTS}");
+        match c.reg.profiles().next() {
+            Some(_) => println!(
+                "Every account is disabled. Enable one with: cswap enable <account>\n\
+                 `cswap usage <account>` still shows a disabled one."
+            ),
+            None => println!("{NO_ACCOUNTS}"),
+        }
         return Ok(());
     }
     let starts = Starts::read(accounts.iter().copied(), c.now);
@@ -621,12 +668,14 @@ pub fn resets() -> Result<()> {
         }
     };
 
-    let limits = view::limit_resets(&c.reg, &c.logged_in, c.now);
+    // A disabled account is listed by `cswap list` only.
+    let on = c.enabled();
+    let limits = view::limit_resets(&on, &c.logged_in, c.now);
     table(
         "Spare resets",
         true,
         ["RESET", "EXPIRES", "DATE", "USED"],
-        &view::grants(&c.reg, c.now),
+        &view::grants(&on, c.now),
         "none",
     );
     println!();
@@ -646,7 +695,7 @@ pub fn resets() -> Result<()> {
         "Renewals",
         false,
         ["PLAN", "IN", "DATE", ""],
-        &view::renewals(&c.reg),
+        &view::renewals(&on),
         "no renewal date is known",
     );
     println!();
@@ -677,9 +726,16 @@ pub fn suggest_cmd(agent: Option<&str>) -> Result<()> {
             println!();
         }
         println!("{}", p.bold(h.name()));
-        let accounts: Vec<&Account> = c.reg.of(h).filter(|a| !a.is_native()).collect();
+        let accounts: Vec<&Account> = c
+            .reg
+            .of(h)
+            .filter(|a| !a.is_native() && crate::access::may_auto_pick(a))
+            .collect();
         if accounts.is_empty() {
-            println!("  {}", p.dim("no account yet: cswap add <agent> <name>"));
+            println!(
+                "  {}",
+                p.dim("no enabled account: cswap add <agent> <name>")
+            );
             continue;
         }
         let ranked = suggest::rank(&accounts, &c.settings, c.now);
@@ -979,6 +1035,84 @@ pub fn alias(account: &str, aliases: &[String], clear: bool) -> Result<()> {
     Ok(())
 }
 
+/// `cswap enable` and `cswap disable`.
+pub fn enable_cmd(account: &str, on: bool) -> Result<()> {
+    let mut reg = Registry::load()?;
+    let key = reg.find_any(account)?.key();
+    let acc = reg.get_mut(&key).context("the account is gone")?;
+    let done = manage::set_enabled(acc, on)?;
+    let who = format!("{key} ({})", acc.title());
+    match (done.unchanged, on) {
+        (true, true) => println!("{who} is already enabled."),
+        (true, false) => println!("{who} is already disabled."),
+        (false, true) => println!("{who} is enabled."),
+        (false, false) => println!(
+            "{who} is disabled: cswap never picks, launches or refreshes it by itself, \
+             and the dashboard lists it on the Accounts page only. Agents running on it go on."
+        ),
+    }
+    if let Some(note) = done.note(acc.harness) {
+        println!("{note}");
+    }
+    Ok(())
+}
+
+/// The pages named on the command line: their names, or `all`.
+fn tabs(words: &[String]) -> Result<Vec<crate::access::Tab>> {
+    use crate::access::Tab;
+    let mut out = Vec::new();
+    let mut all = false;
+    // Every word is checked, `all` or not, so a typo is never let through.
+    for word in words {
+        if word.trim().eq_ignore_ascii_case("all") {
+            all = true;
+            continue;
+        }
+        let tab = Tab::named(word).with_context(|| {
+            format!("'{word}' is not a page: use overview, analytics, usage, resets or all")
+        })?;
+        if !out.contains(&tab) {
+            out.push(tab);
+        }
+    }
+    if all {
+        return Ok(Tab::ALL.to_vec());
+    }
+    if out.is_empty() {
+        bail!("name a page: overview, analytics, usage, resets or all");
+    }
+    Ok(out)
+}
+
+/// `cswap show` and `cswap hide`: which dashboard pages list an account.
+pub fn show_cmd(account: &str, pages: &[String], show: bool) -> Result<()> {
+    let tabs = tabs(pages)?;
+    let mut reg = Registry::load()?;
+    let key = reg.find_any(account)?.key();
+    let acc = reg.get_mut(&key).context("the account is gone")?;
+    manage::set_shown(acc, &tabs, show)?;
+    let who = format!("{key} ({})", acc.title());
+    let hidden = crate::access::hidden_tabs(acc);
+    let shown: Vec<&str> = crate::access::Tab::ALL
+        .iter()
+        .filter(|t| !hidden.contains(t))
+        .map(|t| t.id())
+        .collect();
+    match shown.as_slice() {
+        [] => println!("{who} is on no dashboard page but Accounts."),
+        s if s.len() == crate::access::Tab::ALL.len() => {
+            println!("{who} is on every dashboard page.")
+        }
+        s => println!("{who} is on {} (and Accounts).", s.join(", ")),
+    }
+    if !crate::access::enabled(acc) {
+        println!(
+            "It is disabled, so only the Accounts page lists it until you run: cswap enable {key}"
+        );
+    }
+    Ok(())
+}
+
 /// `cswap use`: an agent's default, the account a launch that names none starts on.
 pub fn use_cmd(agent: &str, account: Option<&str>) -> Result<()> {
     let h = harness(agent)?;
@@ -1000,7 +1134,10 @@ pub fn use_cmd(agent: &str, account: Option<&str>) -> Result<()> {
     };
     match account {
         None => {
-            let hs = HarnessSettings::load(h)?;
+            let (hs, note) = manage::settings_healed(&Registry::load()?, h)?;
+            if let Some(note) = note {
+                println!("{note}");
+            }
             println!("`{bin}` starts on {}.", describe(&hs.start)?);
             println!(
                 "Change it with: cswap use {} <account | root | auto>",
@@ -1033,15 +1170,20 @@ pub fn sync_cmd(account: Option<&str>, repair: bool, check_only: bool) -> Result
             }
             vec![acc.key()]
         }
+        // A disabled account is synced only when named, as the dashboard does.
         None => reg
             .accounts
             .iter()
-            .filter(|a| !a.is_native())
+            .filter(|a| !a.is_native() && crate::access::enabled(a))
             .map(|a| a.key())
             .collect(),
     };
     if keys.is_empty() {
-        println!("No cswap accounts yet, so nothing to sync. Add one with: cswap add <agent>");
+        if reg.profiles().next().is_some() {
+            println!("Every account is disabled, so nothing to sync. Name one to sync it anyway: cswap sync <account>");
+        } else {
+            println!("No cswap accounts yet, so nothing to sync. Add one with: cswap add <agent>");
+        }
         return Ok(());
     }
     let p = Paint::stdout();
@@ -1167,7 +1309,10 @@ pub fn start(default_only: bool, agent: Option<&str>, args: Vec<String>) -> Resu
     let mut argv = Vec::new();
     if !default_only {
         // With a single account there is nothing to ask.
-        let n = reg.of(h).count();
+        let n = reg
+            .of(h)
+            .filter(|a| crate::access::may_auto_pick(a))
+            .count();
         if n > 1 {
             let settings = Settings::load()?;
             match picker::pick(&reg, h, &settings)? {

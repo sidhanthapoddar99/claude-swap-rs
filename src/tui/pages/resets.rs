@@ -23,7 +23,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::{dot, head, paint_row, row_style, scroll_start};
-use crate::tui::app::{Action, App, Focus};
+use crate::tui::app::{Action, App, Focus, Page};
 use crate::tui::widgets::{self, card, card_note, fit, Hits};
 use crate::view::{self, main_window};
 
@@ -41,10 +41,11 @@ const VIEW_ONLY_SHORT: &str = "  View only. Spend a reset in the agent, never he
 /// The three lists, in the order they are drawn.
 pub fn sections(app: &App) -> [Vec<Row>; PARTS] {
     let now = Utc::now();
+    let reg = app.on(Page::Resets);
     [
-        view::grants(&app.reg, now),
-        view::limit_resets(&app.reg, &app.derived.logged_in, now),
-        view::renewals(&app.reg),
+        view::grants(reg, now),
+        view::limit_resets(reg, &app.derived.logged_in, now),
+        view::renewals(reg),
     ]
 }
 
@@ -155,7 +156,7 @@ fn urgency(app: &App, row: &Row, now: DateTime<Utc>) -> Color {
 }
 
 fn account_cell(app: &App, key: &str, w: usize) -> Vec<Span<'static>> {
-    match app.reg.get(key) {
+    match app.on(Page::Resets).get(key) {
         Some(acc) => {
             let mut spans = vec![dot(app, acc)];
             spans.extend(super::name_cell(app, acc, w.saturating_sub(2), false, true));
@@ -167,7 +168,7 @@ fn account_cell(app: &App, key: &str, w: usize) -> Vec<Span<'static>> {
 
 /// The pace mark on the bar of a row: that of its account's week.
 fn pace(app: &App, row: &Row) -> Option<f64> {
-    let acc = app.reg.get(&row.key)?;
+    let acc = app.on(Page::Resets).get(&row.key)?;
     super::even_pace(app, acc, main_window(acc.snapshot()?)?, Utc::now())
 }
 
@@ -392,6 +393,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         super::no_accounts(f, area, app);
         return;
     }
+    if app.on(Page::Resets).accounts.is_empty() {
+        super::all_left_out(f, area, app);
+        return;
+    }
     let parts = sections(app);
     let total: usize = parts.iter().map(Vec::len).sum();
     let sel = (app.focus == Focus::Main && total > 0).then(|| app.row().min(total - 1));
@@ -422,7 +427,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             .filter(|k| parts.iter().flatten().any(|r| r.key == *k)),
     };
 
-    let spare = view::grant_count(&app.reg, now);
+    let spare = view::grant_count(app.on(Page::Resets), now);
     let monthly = parts[1].iter().any(|r| r.what == "monthly");
     let list = [
         Section {

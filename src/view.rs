@@ -52,6 +52,10 @@ pub fn native_claude_ids(reg: &mut Registry) {
 /// Is `acc` its agent's default: what a bare launch of the agent uses? An
 /// agent has one default at most, and none when it picks by itself (`auto`).
 pub fn is_default(acc: &Account, hs: &HarnessSettings) -> bool {
+    // A disabled account is never where a launch goes, whatever the file says.
+    if !crate::access::enabled(acc) {
+        return false;
+    }
     match hs.start.as_str() {
         "root" => acc.is_native(),
         "auto" => false,
@@ -150,6 +154,8 @@ pub fn usage_windows(snap: &Snapshot) -> Vec<&Window> {
 /// What state an account is in, in one word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    /// Switched off: see `access`.
+    Disabled,
     SignedOut,
     Fetching,
     Blocked,
@@ -160,6 +166,7 @@ pub enum State {
 impl State {
     pub fn label(self) -> String {
         match self {
+            State::Disabled => "disabled".to_string(),
             State::SignedOut => "signed out".to_string(),
             State::Fetching => "waiting".to_string(),
             State::Blocked => "limit hit".to_string(),
@@ -171,6 +178,9 @@ impl State {
 
 /// `fetching` is true while a refresh for the account is in flight.
 pub fn state(acc: &Account, signed_in: bool, fetching: bool, now: DateTime<Utc>) -> State {
+    if !crate::access::enabled(acc) {
+        return State::Disabled;
+    }
     if !signed_in {
         return State::SignedOut;
     }

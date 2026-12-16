@@ -154,7 +154,7 @@ impl Cols {
 
 /// The account a selector row stands for: none for the Overview row.
 pub fn account(app: &App, row: usize) -> Option<&Account> {
-    row.checked_sub(1).and_then(|i| app.reg.accounts.get(i))
+    row.checked_sub(1).and_then(|i| super::listed(app).get(i))
 }
 
 /// The window an account is followed by, while it is signed in and its
@@ -335,7 +335,7 @@ fn row(app: &App, acc: &Account, c: &Cols, selected: bool, now: DateTime<Utc>) -
 /// how many there are when none does.
 fn standing(app: &App, now: DateTime<Utc>) -> (String, Style) {
     let t = &app.theme;
-    let accounts = &app.reg.accounts;
+    let accounts = super::listed(app);
     let (mut out, mut short) = (0, 0);
     for acc in accounts {
         match window(app, acc, now).map(|w| pace(app, acc, w, now)) {
@@ -388,7 +388,7 @@ fn overview_row(app: &App, c: &Cols, selected: bool, now: DateTime<Utc>) -> Line
 
 /// What this computer used of every account's period in progress.
 fn every_period(app: &App) -> Option<Sum> {
-    let accounts = app.reg.accounts.iter();
+    let accounts = super::listed(app).iter();
     accounts
         .filter_map(|a| this_period(app, a))
         .reduce(|mut a, s| {
@@ -437,7 +437,7 @@ fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
 
 /// The columns for the accounts there are, in `w` cells.
 fn cols(app: &App, w: usize) -> Cols {
-    let accounts = &app.reg.accounts;
+    let accounts = super::listed(app);
     // Without colour, a name may carry its agent's command after it.
     let tag = |a: &Account| {
         if app.theme.agents_by_colour() {
@@ -491,7 +491,7 @@ pub fn height(app: &App, page_h: u16) -> u16 {
     if page_h < SHORT {
         return 1;
     }
-    block_h(app.reg.accounts.len() as u16, page_h)
+    block_h(super::listed(app).len() as u16, page_h)
 }
 
 fn block_h(n: u16, page_h: u16) -> u16 {
@@ -558,7 +558,7 @@ fn one_line(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             Span::styled(" this cycle", t.s_dim()),
         ]);
     }
-    let rows = app.reg.accounts.len() + 1;
+    let rows = super::listed(app).len() + 1;
     let place = Line::from(vec![
         Span::styled("↑↓", t.s_accent()),
         Span::styled(format!(" {} of {rows} ", sel + 1), t.s_dim()),
@@ -611,7 +611,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     hits.add(rect, Action::Row(0));
 
     // The accounts under it scroll; the Overview row stays.
-    let accounts = &app.reg.accounts;
+    let accounts = super::listed(app);
     let room = inner.height.saturating_sub(3) as usize;
     let start = crate::tui::pages::scroll_start(sel.saturating_sub(1), accounts.len(), room);
     for (k, acc) in accounts.iter().enumerate().skip(start).take(room) {

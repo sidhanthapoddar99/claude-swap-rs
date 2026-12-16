@@ -227,6 +227,14 @@ pub fn sleep(c: &Ctx, t: &str) -> Result<Slept> {
     if let Some(why) = why_awake(&r) {
         bail!(why);
     }
+    // A sleeper on a disabled account could never wake: leave it running.
+    if !crate::access::may_launch(r.acc) {
+        bail!(
+            "{} is left awake: {}",
+            r.terminal.address,
+            crate::access::refusal(r.acc)
+        );
+    }
     let held = Entry {
         asleep: true,
         ..herdr_saved::entry_of_talk(&r.terminal, r.pid, r.acc, &r.talk)?
@@ -290,6 +298,8 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
             held.account_name
         )
     })?;
+    // Refused before any key goes in, so the sleeper keeps its place.
+    crate::access::check_launch(acc)?;
     if !c.signed_in(acc) {
         bail!(
             "{} is not signed in: run `cswap login {}` first",
@@ -584,6 +594,7 @@ fn become_agent(e: &Entry, prompt: Option<&str>) -> anyhow::Error {
             .get(&e.account)
             .with_context(|| format!("the account {} is gone", e.account_name))?
             .clone();
+        crate::access::check_launch(&acc)?;
         if !acc.harness.logged_in(&acc.config_dir()) {
             bail!(
                 "{} is not signed in: run `cswap login {}` first",
@@ -984,5 +995,21 @@ mod tests {
             Some(Ask::Leave)
         );
         assert_eq!(input.text, "a");
+    }
+
+    /// A sleeper on an account disabled since never wakes: it stays, with
+    /// the refusal, so enabling the account brings it back.
+    #[test]
+    fn a_sleeper_on_a_disabled_account_does_not_wake() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Claude);
+        let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
+        sb.login(&work);
+        crate::manage::set_enabled(&mut work, false).unwrap();
+        let err = become_agent(&entry("claude", &["--resume", "abc"]), Some("go on"));
+        assert_eq!(
+            err.to_string(),
+            "claude-1 (work) is disabled. Enable it in the dashboard or run: cswap enable claude-1"
+        );
     }
 }

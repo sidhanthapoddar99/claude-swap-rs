@@ -114,13 +114,13 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
 
     // When the numbers were last fetched, and when they will be again.
     let last = app
-        .reg
+        .enabled
         .accounts
         .iter()
         .filter_map(|a| a.meta.refresh.last_success)
         .max();
     let next = app
-        .reg
+        .enabled
         .accounts
         .iter()
         .filter_map(|a| refresh::next_due(a, &app.settings))
@@ -202,7 +202,7 @@ fn sidebar(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         let badge = match page {
             Page::Health if attention > 0 => Some((attention.to_string(), t.warn())),
             Page::Resets => {
-                let n = crate::view::grant_count(&app.reg, Utc::now());
+                let n = crate::view::grant_count(app.on(Page::Resets), Utc::now());
                 (n > 0).then(|| (n.to_string(), t.info()))
             }
             Page::Sessions => {
@@ -215,7 +215,7 @@ fn sidebar(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             }
             Page::Sync => {
                 let n: usize = app
-                    .reg
+                    .enabled
                     .accounts
                     .iter()
                     .map(|a| a.meta.sync.shadowed.len())
@@ -259,7 +259,7 @@ fn sidebar(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         );
         ly += 1;
         for h in Harness::ALL {
-            let count = app.reg.of(h).count();
+            let count = app.enabled.of(h).count();
             let installed = app.derived.bins.get(&h).is_some_and(|b| b.is_some());
             let (glyph, color) = if installed {
                 (DOT, t.harness(h))
@@ -289,18 +289,26 @@ fn page(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let t = &app.theme;
     let [title, content] =
         Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(area);
+    // A page that leaves accounts out of its list and its totals says so
+    // beside its title, so its numbers are never partial without a word.
+    let left_out = app
+        .left_out(app.page)
+        .map(|n| format!("  · {n}"))
+        .unwrap_or_default();
     let line = Line::from(vec![
         Span::raw("  "),
         Span::styled(
             app.page.title(),
             Style::default().fg(t.text()).add_modifier(Modifier::BOLD),
         ),
+        Span::styled(left_out.clone(), t.s(t.warn())),
         Span::styled(
             format!(
                 "   {}",
                 widgets::truncate(
                     app.page.blurb(),
-                    (area.width as usize).saturating_sub(width(app.page.title()) + 6)
+                    (area.width as usize)
+                        .saturating_sub(width(app.page.title()) + width(&left_out) + 6)
                 )
             ),
             t.s_faint(),
@@ -464,6 +472,11 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                     key: "b",
                     label: "renewal",
                     action: Action::EditBilling(k.clone()),
+                });
+                chips.push(Chip {
+                    key: "v",
+                    label: "enable · tabs",
+                    action: Action::Visibility(k.clone()),
                 });
                 chips.push(Chip {
                     key: "x",
@@ -701,7 +714,7 @@ fn doc_layout(screen: Rect) -> (Rect, Rect) {
     (rect, body)
 }
 
-fn dialog(f: &mut Frame, screen: Rect, w: u16, h: u16) -> Rect {
+pub(super) fn dialog(f: &mut Frame, screen: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(screen.width.saturating_sub(4));
     let h = h.min(screen.height.saturating_sub(2));
     let rect = Rect::new(
@@ -857,6 +870,7 @@ fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
     hits.clear();
     match modal {
         Modal::Permissions { .. } => permission_picker(f, screen, app, hits),
+        Modal::Visibility { .. } => super::visibility::draw(f, screen, app, hits),
         Modal::Choice {
             title,
             hint,

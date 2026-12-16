@@ -181,7 +181,10 @@ fn home_stops_at_the_oldest_data_of_the_tab() {
     app.analytics.set_view(Choice::Week.view());
     key(&mut app, KeyCode::Home);
     let data = app.analytics.data.as_ref().unwrap();
-    let first = fmt::local_day(data.first_reading(Some("claude-1")).unwrap());
+    let first = fmt::local_day(
+        data.first_reading(Some("claude-1"), &Default::default())
+            .unwrap(),
+    );
     assert_eq!(shown(&app).unwrap().first, first);
     let back = app.analytics.view.back;
     key(&mut app, KeyCode::Left);
