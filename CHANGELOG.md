@@ -56,6 +56,11 @@ What changed in each cswap release. Releases before 1.6.0 are listed on the
 
 - Claude Code has a new start mode, "Auto, bypass on Shift+Tab": it starts in Auto, where a model reviews each tool call, and adds bypass permissions to the Shift+Tab cycle (`--permission-mode auto --allow-dangerously-skip-permissions`), like "Manual, bypass on Shift+Tab" does for Manual.
 
+### Fixed
+
+- cswap runs its work on a thread with a 16 MB stack. An unoptimised Windows
+  build overflowed the 1 MB main-thread stack, even on `cswap --version`.
+
 ## 1.13.2
 
 ### Where the tokens go: the split by kind, and the cache share

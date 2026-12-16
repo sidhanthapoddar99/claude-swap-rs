@@ -1338,8 +1338,25 @@ fn run() -> Result<ExitCode> {
     })
 }
 
+/// Stack for the thread that runs cswap. Windows gives the main thread only
+/// 1 MB, which an unoptimised build of the command dispatch outgrows; every
+/// platform gets the same room so a build behaves the same everywhere.
+const STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
-    match run() {
+    let worker = std::thread::Builder::new()
+        .name("cswap".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run);
+    let outcome = match worker {
+        Ok(handle) => match handle.join() {
+            Ok(outcome) => outcome,
+            // The panic message is already printed by the panic hook.
+            Err(_) => return ExitCode::FAILURE,
+        },
+        Err(e) => Err(anyhow::anyhow!("could not start: {e}")),
+    };
+    match outcome {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{} {e:#}", Paint::stderr().bad("cswap:"));
