@@ -192,7 +192,7 @@ fn read(h: Harness, acc: &Account, now: DateTime<Utc>) -> Listing {
 
 /// Run a listing command; its standard output, or what went wrong.
 fn run(cmd: Command, what: &str) -> std::result::Result<String, String> {
-    match platform::run_bounded(cmd, std::time::Duration::from_secs(LIMIT_SECS)) {
+    match platform::run_unattended(cmd, std::time::Duration::from_secs(LIMIT_SECS)) {
         Ok(ran) if ran.ok => Ok(ran.stdout),
         Ok(ran) => Err(format!(
             "`{what}` failed: {}",
@@ -791,6 +791,30 @@ mod tests {
         );
         write(started - Duration::seconds(CODEX_FETCH_SECS + 1));
         assert!(codex_refreshed(dir.path(), started, &acc).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_models_on_a_dead_login_opens_no_browser_for_any_agent() {
+        let sb = crate::testutil::Sandbox::new();
+        let log = sb.fake_signed_out_agents();
+        let now = Utc::now();
+        for h in [Harness::Codex, Harness::Agy, Harness::Grok] {
+            let acc = account(h, 1);
+            let listing = read(h, &acc, now);
+            assert!(listing.error.is_some(), "{h:?} listed models signed out");
+            // The version check on the settings page runs the same way.
+            assert_eq!(crate::agent_install::version(h), None);
+        }
+        let log = std::fs::read_to_string(log).unwrap();
+        for bin in ["codex", "agy", "grok"] {
+            assert!(
+                log.contains(&format!("argv: {bin}")),
+                "{bin} never ran: {log}"
+            );
+        }
+        assert!(!log.contains("reached a person"), "{log}");
+        assert!(!log.contains("opened"), "{log}");
     }
 
     #[cfg(unix)]

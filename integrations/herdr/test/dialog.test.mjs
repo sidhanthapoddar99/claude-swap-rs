@@ -1,0 +1,463 @@
+// The Restore dialog and the footer at work, with stand-ins for herdr, its
+// elements and cswap: what is asked, what is kept, and what a click does.
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+
+// ---------------------------------------------------------------- stand-ins
+// An element takes every style call and keeps what a test looks at.
+class Element {
+  constructor() { this.kids = []; this.key = undefined; this.click = undefined; }
+  id(v) { this.key = v; return this; }
+  on_click(f) { this.click = f; return this; }
+  child(x) { this.kids.push(x); return this; }
+  children(xs) { this.kids.push(...xs); return this; }
+  when(on, f) { return on ? f(this) : this; }
+}
+const element = () => {
+  const el = new Proxy(new Element(), { get: (o, k) => (k in o || typeof k === "symbol" ? o[k] : k === "then" ? undefined : () => el) });
+  for (const m of ["id", "on_click", "child", "children", "when"]) {
+    const own = Element.prototype[m];
+    el[m] = (...a) => { const r = own.apply(el, a); return m === "when" ? r : el; };
+  }
+  return el;
+};
+const H = (globalThis.herdrStandIn = { store: new Map(), toasts: [], exec: null, props: null, element, View: class {} });
+const herdr = {
+  shared: "(k) => H.store.get(k)",
+  setShared: "(k, v) => { v == null ? H.store.delete(k) : H.store.set(k, structuredClone(v)); }",
+  notify: "(n) => { H.toasts.push(n); }",
+  exec: "(...a) => H.exec(...a)",
+  home: "() => '/home/me'", props: "() => H.props", checking: "() => false", spaces: "() => []",
+  agents: "() => []", panes: "() => []", terminals: "() => H.terminals", layout: "() => H.layout", updates: "() => ({ app: {} })",
+  theme: "() => new Proxy({}, { get: () => '#000000' })",
+  // What these were asked, in order.
+  hc: "(args) => { H.did.push(['hc', ...args]); return H.hc(args); }",
+  run: "(name, args) => { H.did.push([name, args]); return null; }",
+  openOverlay: "(spec) => { H.did.push(['open', spec]); return `o${H.did.length}`; }",
+  closeOverlay: "(id) => { H.did.push(['close', id]); return null; }",
+};
+for (const name of ["focused", "layoutOptions", "machines", "nextCommand", "readTextFile", "setAgentOrder", "settings", "window", "writeTextFile"]) herdr[name] = "() => null";
+const exportsOf = (all) => `const H = globalThis.herdrStandIn;\n${Object.entries(all).map(([k, v]) => `export const ${k} = ${v};`).join("\n")}`;
+const el = "() => H.element()";
+const sources = {
+  herdr: exportsOf(herdr),
+  "gpui-kit": exportsOf({ div: el, svg: "(src) => Object.assign(H.element(), { src })", image: el, View: "H.View" }),
+  "gpui-base": exportsOf({ v_flex: el, h_flex: el, InputState: "class {}", Input: "class {}", ScrollHandle: "class {}" }),
+};
+registerHooks({
+  resolve: (name, ctx, next) => (name in sources ? { url: `standin:${name}`, shortCircuit: true } : next(name, ctx)),
+  load: (url, ctx, next) => (url.startsWith("standin:") ? { format: "module", source: sources[url.slice(8)], shortCircuit: true } : next(url, ctx)),
+});
+const dialog = await import("../mods/cswap-agents/restore.js");
+const { default: List } = await import("../mods/cswap-agents/main.js");
+const { default: Footer } = await import("../mods/cswap-chrome/main.js");
+
+// A call's cx. A long sleep ends when the test says so (`late`).
+const late = [];
+const cx = {
+  spawn: (f) => { f(cx); },
+  sleep: (ms) => (ms < 100 ? Promise.resolve() : new Promise((r) => late.push(r))),
+  notify() {},
+  timer: { after: (_ms, f) => { setImmediate(() => f(cx)); }, every: () => ({ cancel() {} }) },
+};
+const settle = async () => { for (let i = 0; i < 12; i++) await new Promise(setImmediate); };
+const theme = new Proxy({}, { get: () => "#000000" });
+const ok = (v) => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
+const POLICY = { auto_sleep_minutes: 30, keep_pinned_awake: true, restore_asleep: true };
+const OFF = { auto_sleep_minutes: 0, keep_pinned_awake: false, restore_asleep: false };
+const row = (terminal, extra = {}) => ({ terminal, session: `s-${terminal}`, agent: "claude", agent_name: "Claude Code", account: "work", did: "run", there: null, why: null, active_at: 1, ...extra });
+const plan = (...terminals) => ok({ saved_at: 1, now: 2, terminals });
+
+// A dialog over a stand-in cswap: `answers.policy`, `.plan` and `.restore`
+// are what it says; `calls` what it was asked.
+function open(answers) {
+  const calls = [];
+  const cswap = async (args) => {
+    calls.push(args.join(" "));
+    const a = args[1] === "sleep-policy" ? answers.policy ?? ok(POLICY) : args.includes("--dry-run") ? answers.plan : args.includes("--dismiss") ? answers.dismiss : answers.restore;
+    return typeof a === "function" ? a(args) : a;
+  };
+  const view = {};
+  dialog.initRestoreDialog(view, cx, { cswap });
+  const draw = () => dialog.restoreDialog(view, theme, cx);
+  // The agents list: it takes the request and does the work.
+  const list = () => {
+    const job = H.store.get(dialog.RESTORE);
+    H.store.delete(dialog.RESTORE);
+    return dialog.runRestore(job, cx, { cswap, room: 0 });
+  };
+  return { view, calls, draw, list };
+}
+const all = (el, out = []) => {
+  if (el instanceof Element) { out.push(el); for (const k of el.kids) all(k, out); }
+  return out;
+};
+const byId = (el, id) => all(el).find((e) => e.key === id);
+const texts = (el) => all(el).flatMap((e) => e.kids.filter((k) => typeof k === "string"));
+const click = (el, id) => byId(el, id).click({}, cx);
+
+beforeEach(() => { H.props = { restore: true, overlay: 1 }; H.terminals = []; H.layout = null; H.did = []; H.hc = null; H.store.clear(); H.toasts.length = 0; late.length = 0; const kept = new Map(); globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => { kept.set(k, v); } }; });
+
+// -------------------------------------------------------------------- tests
+test("Back asleep starts as cswap has it now, not as the last save had it", async () => {
+  H.store.set("cswap.sleep.policy", POLICY);
+  const d = open({ policy: ok(OFF), plan: plan(row("t7")) });
+  await settle();
+  assert.deepEqual(d.calls, ["herdr sleep-policy --json", "herdr restore --dry-run --json"]);
+  assert.deepEqual(H.store.get("cswap.sleep.policy"), OFF);
+  assert.equal(texts(d.draw()).includes("Back asleep"), true);
+  // A choice made here stays, whatever the settings say.
+  click(d.draw(), "cswap-restore-asleep");
+  await settle();
+  click(d.draw(), "cswap-restore-reload");
+  await settle();
+  assert.equal(d.calls.at(-1), "herdr restore --dry-run --json --asleep");
+});
+
+test("a restore outlives the dialog: the pins move and the toast shows", async () => {
+  H.store.set("cswap.pins", { t7: 5 });
+  const d = open({ plan: plan(row("t7", { pinned: true })), restore: plan(row("t7", { now: "t99", pinned: true })) });
+  await settle();
+  click(d.draw(), "cswap-restore-all");
+  // Closed here: the dialog is not drawn again, and the list goes on.
+  await d.list();
+  assert.deepEqual(H.store.get("cswap.pins"), { t7: 5, t99: 5 });
+  assert.deepEqual(H.toasts.map((n) => n.title), ["1 agent restored"]);
+  assert.equal(d.calls.at(-1), "herdr restore --json --asleep");
+  // A dialog opened later starts from the plan alone.
+  const next = open({ plan: plan(row("t99", { did: "skipped", there: "running", why: "runs" })) });
+  next.draw();
+  await settle();
+  assert.equal(H.store.has("cswap.restore.run"), false);
+  assert.equal(texts(next.draw()).includes("restored"), false);
+});
+
+test("a moved agent stays in its place as restored until Check again", async () => {
+  const answers = { plan: plan(row("t7")), restore: plan(row("t7", { now: "t99" })) };
+  const d = open(answers);
+  await settle();
+  click(d.draw(), "one-t7");
+  assert.equal(texts(d.draw()).includes("starting…"), true);
+  assert.equal(byId(d.draw(), "cswap-restore-all").click, undefined, "a second restore while one is at work");
+  answers.plan = plan(row("t99", { session: "s-t7", did: "skipped", there: "running", why: "runs" }));
+  await d.list();
+  d.draw();
+  await settle();
+  assert.equal(texts(d.draw()).includes("restored"), true);
+  click(d.draw(), "cswap-restore-reload");
+  await settle();
+  // In the folded Running group now.
+  assert.equal(texts(d.draw()).includes("restored"), false);
+});
+
+test("a failure goes away with Check again, and cswap's own words are shown", async () => {
+  const answers = { plan: plan(row("t7")), restore: plan(row("t7", { did: "failed", why: "core reconnecting" })) };
+  const d = open(answers);
+  await settle();
+  click(d.draw(), "one-t7");
+  await d.list();
+  d.draw();
+  await settle();
+  assert.equal(texts(d.draw()).includes("core reconnecting"), true);
+  click(d.draw(), "cswap-restore-reload");
+  await settle();
+  assert.equal(texts(d.draw()).includes("core reconnecting"), false);
+  assert.equal(texts(d.draw()).includes("to restore"), true);
+
+  answers.restore = { code: 1, stdout: "", stderr: "Error: herdr is not running\n" };
+  click(d.draw(), "cswap-restore-all");
+  await d.list();
+  assert.deepEqual(H.toasts.at(-1), { title: "Not restored", body: "herdr is not running", level: "error" });
+  d.draw();
+  await settle();
+  assert.equal(typeof byId(d.draw(), "cswap-restore-all").click, "function", "the dialog stays locked");
+});
+
+test("two restores in the same millisecond are two restores", async (t) => {
+  t.mock.method(Date, "now", () => 1_800_000_000_000);
+  const d = open({ plan: plan(row("t7")), restore: plan(row("t7", { did: "failed", why: "no" })) });
+  await settle();
+  const ids = [];
+  for (let i = 0; i < 3; i++) {
+    click(d.draw(), "cswap-restore-all");
+    ids.push(H.store.get(dialog.RESTORE).id);
+    await d.list();
+    d.draw();
+    await settle();
+    assert.equal(typeof byId(d.draw(), "cswap-restore-all").click, "function", `locked after restore ${i + 1}`);
+  }
+  assert.equal(new Set(ids).size, 3);
+});
+
+test("only the newest plan counts, and nothing is clicked while one is read", async () => {
+  const waiting = [];
+  const d = open({ plan: () => new Promise((r) => waiting.push(r)) });
+  await settle();
+  d.view.r.plan = JSON.parse(plan(row("t7")).stdout);
+  for (const id of ["cswap-restore-all", "one-t7", "cswap-restore-asleep", "cswap-restore-previous", "cswap-restore-reload"]) {
+    assert.equal(byId(d.draw(), id).click, undefined, id);
+  }
+  // Another look starts all the same: the first answer comes last.
+  d.view.r.loading = false;
+  click(d.draw(), "cswap-restore-previous");
+  await settle();
+  waiting[1](plan(row("t8")));
+  await settle();
+  waiting[0](plan(row("t1")));
+  await settle();
+  assert.deepEqual(d.view.r.plan.terminals.map((e) => e.terminal), ["t8"]);
+});
+
+test("every element has an id of its own", async () => {
+  const d = open({ plan: plan(row("t7"), row("t8"), row("t7#saved", { did: "skipped", why: "occupied" })) });
+  await settle();
+  const ids = all(d.draw()).map((e) => e.key).filter(Boolean);
+  assert.equal(ids.includes("state-t8") && ids.includes("time-t8"), true);
+  assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i), []);
+});
+
+test("a request no list takes is dropped, and says so", async () => {
+  const d = open({ plan: plan(row("t7")) });
+  await settle();
+  click(d.draw(), "cswap-restore-all");
+  assert.equal(late.length, 1);
+  late[0]();
+  await settle();
+  assert.deepEqual(H.toasts.map((n) => n.title), ["Nothing was restored"]);
+  assert.equal(H.store.has(dialog.RESTORE) || H.store.has("cswap.restore.run"), false);
+});
+
+// A menu's request goes through the shared store to the list, which takes it
+// by its id and clears it there.
+test("a second request in the same millisecond is taken too", async (t) => {
+  t.mock.method(Date, "now", () => 1_800_000_000_000);
+  H.props = { agentAddress: "t7", overlay: 1 };
+  const menu = new List();
+  const list = new List();
+  const took = [];
+  list.sleepNow = (address) => took.push(`sleep ${address}`);
+  list.wake = (address) => took.push(`wake ${address}`);
+  const click = { stop_propagation() {} };
+  for (const wake of [false, true, false]) {
+    menu.requestSleep(wake, click);
+    list.takeSleep(cx);
+    await settle();
+  }
+  assert.deepEqual(took, ["sleep t7", "wake t7", "sleep t7"]);
+});
+
+// A save reply in which the agents at `terminals` wait, beside one that runs.
+const saveOf = (...terminals) => ({
+  saved_at: 1, agents: terminals.length + 1, waiting: terminals.length, sleep: POLICY,
+  terminals: [{ terminal: "t1", agent: "claude", session: "s-t1" }, ...terminals.map((t) => ({ terminal: t, agent: "claude", session: `s-${t}`, waiting_since: 1 }))],
+});
+// The footer's restore after a stop, with cswap's answers in turn. Gives back
+// what cswap was asked, or null when the footer started nothing.
+async function afterStop(waiting, ...answers) {
+  const footer = new Footer();
+  footer.bin = "cswap";
+  footer.saved = saveOf(...waiting);
+  footer.checkSave = () => {};
+  const calls = [];
+  H.exec = async (_bin, args) => { calls.push(args.join(" ")); return answers.shift(); };
+  const started = footer.restoreAsleep(cx);
+  // The waits between the attempts are timers, which end at once here.
+  for (let i = 0; i < 4; i++) await settle();
+  return started ? calls : null;
+}
+
+test("a failed restore after a stop shows in the dialog, also over a newer save, until all are back", async () => {
+  const down = { code: 1, stdout: "", stderr: "core reconnecting" };
+  const asked = await afterStop(["t7", "t8"], plan(row("t7", { asleep: true, now: "t9" }), row("t8", { did: "failed" })), down, down);
+  // Only those that wait: an agent closed since the last save stays closed.
+  assert.deepEqual(asked, ["herdr restore t7 t8 --asleep --json", "herdr restore t8 --asleep --json", "herdr restore t8 --asleep --json"]);
+  assert.equal(H.store.get("cswap.restore.error").message, "core reconnecting");
+  assert.deepEqual(H.toasts.map((n) => n.title), ["1 agent back, the rest not restored"]);
+
+  // The first attempt wrote a newer save than the one the footer read.
+  const saved = (...terminals) => ok({ saved_at: 999, now: 1000, terminals });
+  const back = row("t9", { did: "skipped", there: "asleep", can_wake: true });
+  const answers = { plan: saved(back, row("t8")), restore: plan(row("t8", { now: "t10" })) };
+  const d = open(answers);
+  await settle();
+  const banner = () => byId(d.draw(), "cswap-restore-startup");
+  assert.match(texts(banner())[0], /failed just now: core reconnecting$/);
+  click(d.draw(), "one-t8");
+  answers.plan = saved(back, row("t10", { session: "s-t8", did: "skipped", there: "running" }));
+  await d.list();
+  d.draw();
+  await settle();
+  assert.equal(banner(), undefined);
+  assert.equal(H.store.has("cswap.restore.error"), false);
+});
+
+test("a failed restore after a stop is tried again on later checks, then left with its line", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const no = () => plan(row("t8", { did: "failed", why: "ended" }));
+  const back = row("t7", { asleep: true, now: "t9" });
+  const line = () => H.store.get("cswap.restore.error")?.message;
+  assert.equal((await afterStop(["t7", "t8"], plan(back, row("t8", { did: "failed" })), no(), no())).length, 3);
+  // What is back is said at once, and what failed when it is given up on.
+  assert.deepEqual(H.toasts.map((n) => n.title), ["1 agent back, asleep"]);
+  assert.equal(line(), "1 agent did not come back");
+  assert.equal(await afterStop(["t8"]), null, "not at the next check");
+
+  now += 2 * 60000;
+  const again = await afterStop(["t8"], no(), no(), no());
+  assert.equal(again[0], "herdr restore t8 --asleep --json");
+  assert.equal(H.toasts.length, 1);
+  now += 2 * 60000;
+  assert.equal(await afterStop(["t8"]), null, "later each time");
+  now += 8 * 60000;
+  await afterStop(["t8"], no(), no(), no());
+  assert.deepEqual(H.toasts.map((n) => n.title), ["1 agent back, asleep", "1 agent did not come back"]);
+  now += 1e10;
+  assert.equal(await afterStop(["t8"]), null, "left to the dialog");
+  assert.equal(line(), "1 agent did not come back");
+});
+
+test("a restore that works on a later try clears the line", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const down = { code: 1, stdout: "", stderr: "core reconnecting" };
+  await afterStop(["t8"], down, down, down);
+  assert.equal(H.store.get("cswap.restore.error").message, "core reconnecting");
+  assert.deepEqual(H.toasts, []);
+  now += 2 * 60000;
+  await afterStop(["t8"], plan(row("t8", { now: "t10" })));
+  assert.equal(H.store.has("cswap.restore.error"), false);
+  assert.deepEqual(H.toasts.map((n) => n.title), ["1 agent back, awake"]);
+});
+
+test("Dismiss takes an agent that waits off the list, and only such a one has it", async () => {
+  const runs = row("t9", { did: "skipped", there: "running" });
+  const answers = { plan: plan(row("t7", { waiting: true }), row("t8"), runs), dismiss: ok({ dismissed: ["t7"] }) };
+  const d = open(answers);
+  await settle();
+  assert.equal(byId(d.draw(), "dismiss-t8"), undefined);
+  answers.plan = plan(row("t8"), runs);
+  click(d.draw(), "dismiss-t7");
+  assert.equal(byId(d.draw(), "cswap-restore-all").click, undefined, "a restore while it is taken off");
+  await settle();
+  assert.deepEqual(d.calls.slice(-3), ["herdr restore t7 --dismiss --json", "herdr sleep-policy --json", "herdr restore --dry-run --json --asleep"]);
+  assert.equal(byId(d.draw(), "one-t7"), undefined);
+  assert.deepEqual(H.toasts, []);
+
+  answers.plan = plan(row("t8", { waiting: true }));
+  answers.dismiss = { code: 1, stdout: "", stderr: "t8 does not wait for a restore" };
+  click(d.draw(), "cswap-restore-reload");
+  await settle();
+  click(d.draw(), "dismiss-t8");
+  await settle();
+  assert.deepEqual(H.toasts.map((n) => n.body), ["t8 does not wait for a restore"]);
+  assert.equal(typeof byId(d.draw(), "dismiss-t8").click, "function");
+});
+
+test("a save by hand brings cswap's sleep settings up to date too", async () => {
+  H.store.set("cswap.sleep.policy", POLICY);
+  const footer = new Footer();
+  footer.bin = "cswap";
+  H.exec = async () => ok({ saved_at: 1, agents: 1, sleep: OFF });
+  footer.checkSave(cx, true);
+  await settle();
+  assert.deepEqual(H.store.get("cswap.sleep.policy"), OFF);
+});
+
+// The footer as it is drawn, with cswap's settings as the last save gave them.
+const FASTGATE = { show: true, path: "/home/me/.local/bin/fastgate" };
+function footer(fastgate, px = 157) {
+  H.props = { footer: true };
+  H.layout = { id: "root", children: [{ id: "sidebar", size: { px: 268 } }, { id: "sidebar-footer", size: { px } }] };
+  if (fastgate !== undefined) H.store.set("cswap.sleep.policy", { ...POLICY, fastgate });
+  const view = new Footer();
+  view.bin = "cswap";
+  return { view, draw: () => view.render(cx) };
+}
+const ROWS = ["settings", "cswap", "fastgate", "spaces", "machines"];
+const rowsOf = (el) => all(el).map((e) => e.key).filter((id) => ROWS.includes(id));
+const resizes = () => H.did.filter(([what]) => what === "layout.resize").map(([, args]) => args);
+
+test("the footer counts the agents that wait, not every saved one", () => {
+  const f = footer();
+  const said = () => texts(byId(f.draw(), "cswap-saved-text"))[0];
+  f.view.saved = saveOf("t7", "t8");
+  assert.equal(said(), "herdr was stopped \u00b7 2 agents to restore");
+  f.view.saved = { ...saveOf(), saved_at: Date.now() / 1000 };
+  assert.equal(said(), "saved just now \u00b7 1 agent");
+});
+
+test("the footer has a fastgate row under cswap, when it is installed and shown", () => {
+  assert.deepEqual(rowsOf(footer(FASTGATE).draw()), ROWS);
+  const without = ROWS.filter((id) => id !== "fastgate");
+  for (const said of [{ ...FASTGATE, show: false }, { show: true, path: null }, { show: false, path: null }, undefined]) {
+    H.store.clear();
+    assert.deepEqual(rowsOf(footer(said).draw()), without, JSON.stringify(said));
+  }
+  const icons = all(footer(FASTGATE).draw()).map((e) => e.src).filter((src) => typeof src === "string");
+  assert.deepEqual(icons, ["mods/workspace-chrome/settings.svg", "mods/cswap-chrome/cswap.svg", "mods/cswap-chrome/fastgate.svg", "mods/workspace-chrome/layers.svg", "mods/workspace-chrome/server.svg"]);
+});
+
+test("the footer is as high as its rows, and a height of a person's own stays", async () => {
+  const f = footer(FASTGATE);
+  f.draw();
+  f.draw();
+  await settle();
+  assert.deepEqual(resizes(), [{ id: "sidebar-footer", px: 185 }]);
+  // Turned off in cswap: back to the height without it.
+  H.did.length = 0;
+  footer({ ...FASTGATE, show: false }, 185).draw();
+  await settle();
+  assert.deepEqual(resizes(), [{ id: "sidebar-footer", px: 157 }]);
+  H.did.length = 0;
+  for (const [said, px] of [[FASTGATE, 185], [undefined, 157], [FASTGATE, 220]]) {
+    H.store.clear();
+    footer(said, px).draw();
+  }
+  await settle();
+  assert.deepEqual(resizes(), []);
+});
+
+test("a click opens fastgate tui in its own terminal, and the cswap row its dashboard", async () => {
+  const f = footer(FASTGATE);
+  H.hc = async () => ok({ address: "t50" });
+  const opened = () => H.did.filter(([what]) => what === "open").map(([, spec]) => spec.layout);
+  click(f.draw(), "fastgate");
+  await settle();
+  const [, ...hc] = H.did.find(([what]) => what === "hc");
+  assert.deepEqual(hc, ["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", "fastgate-dashboard", "--cwd", "/home/me", "--", FASTGATE.path, "tui"]);
+  assert.deepEqual(opened()[0].children.map((c) => c.content), [{ mod: "cswap-chrome", props: { dashboard: "t50", of: "fastgate" } }, { terminal: "t50" }]);
+
+  // A key asks for cswap's while that one is open: it takes its place.
+  H.did.length = 0;
+  click(f.draw(), "cswap");
+  await settle();
+  assert.deepEqual(H.did.map(([what]) => what), ["hc", "close", "open"]);
+  assert.deepEqual(H.did[0].slice(-4), ["--", "cswap", "dashboard", "usage"]);
+
+  // Still running: shown again, not started twice.
+  H.did.length = 0;
+  H.terminals = [{ address: "t50", name: "fastgate-dashboard", state: "live" }];
+  click(f.draw(), "fastgate");
+  await settle();
+  assert.deepEqual(H.did.map(([what]) => what), ["close", "open"]);
+  assert.deepEqual(H.toasts, []);
+});
+
+test("the bar names its program, and closing ends that terminal", () => {
+  const bar = (props) => { H.props = { overlay: 7, ...props }; return new Footer().render(cx); };
+  assert.deepEqual(texts(bar({ dashboard: "t50", of: "fastgate" })).slice(0, 2), ["fastgate", "tests and checks"]);
+  assert.deepEqual(texts(bar({ dashboard: "t9", of: "cswap" })).slice(0, 2), ["cswap", "accounts and usage"]);
+  assert.equal(texts(bar({ dashboard: "t9" }))[0], "cswap", "a bar from before fastgate's");
+  click(bar({ dashboard: "t50", of: "fastgate" }), "cswap-dashboard-close");
+  assert.deepEqual(H.did, [["terminal.kill", { terminal: "t50" }], ["close", 7]]);
+});
+
+test("a key that asks for fastgate where it is not installed says so", async () => {
+  const f = footer({ show: true, path: null });
+  f.view.openDashboard(cx, "fastgate");
+  await settle();
+  assert.deepEqual(H.toasts, [{ title: "Could not open fastgate", body: "fastgate is not installed", level: "error" }]);
+  assert.equal(f.view.busy().has("dashboard"), false);
+});

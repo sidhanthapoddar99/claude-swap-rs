@@ -44,3 +44,61 @@ export class Busy {
     return (this.runs.get(key)?.until ?? 0) > now;
   }
 }
+
+// Restore the agents in `only`, by their saved terminals. A partial restore
+// writes down the agents still missing. Retry just those launches, leaving
+// skips (e.g. a missing folder) for a later try (dueRows) or the user.
+export async function restoreWithRetries(restore, wait, only) {
+  const results = new Map();
+  const delays = [0, 2000, 8000];
+  for (const delay of delays) {
+    if (delay) await wait(delay);
+    try {
+      const rows = await restore(only);
+      if (!Array.isArray(rows)) throw new Error("cswap did not return a restore plan");
+      for (const row of rows) results.set(row.terminal, row);
+      only = rows.filter(row => row.did === "failed" || (row.did === "typed" && !row.started))
+        .map(row => row.terminal);
+      if (!only.length) break;
+    } catch (error) {
+      if (delay === delays[delays.length - 1]) throw error;
+    }
+  }
+  return [...results.values()];
+}
+
+// The automatic restore after a stop tries each agent that waits this many
+// times, on the footer's checks: at once, then no sooner than this long after
+// the try before. After the last it is left to the Restore dialog.
+export const RETRY_MS = [2 * 60000, 10 * 60000];
+export const TRIES = RETRY_MS.length + 1;
+
+// One agent's wait: a later stop gives it a new `waiting_since`, and so new
+// tries. Saves in between change neither.
+const waitOf = (row) => `${row.agent}:${row.session ?? row.terminal}@${row.waiting_since}`;
+
+// The rows of a save reply to restore now. `tries`: `{ wait: { n, at } }`,
+// how often each was tried and when last (ms).
+export function dueRows(rows, tries, now = Date.now()) {
+  return (rows ?? []).filter((row) => {
+    if (row.waiting_since == null) return false;
+    const was = tries[waitOf(row)];
+    return !was || (was.n < TRIES && now - was.at >= RETRY_MS[was.n - 1]);
+  });
+}
+
+// `tries` after `due` was tried. Every row counts, also one that came back: a
+// save that does not see it yet must not start it over and over. A wait that
+// ended (not in `rows`) is dropped.
+export function countTries(rows, tries, due, now = Date.now()) {
+  const next = {};
+  for (const row of rows) {
+    const wait = waitOf(row);
+    if (row.waiting_since != null && tries[wait]) next[wait] = tries[wait];
+  }
+  for (const row of due) next[waitOf(row)] = { n: (tries[waitOf(row)]?.n ?? 0) + 1, at: now };
+  return next;
+}
+
+// Was that the last automatic try of `row`?
+export const triedOut = (row, tries) => (tries[waitOf(row)]?.n ?? 0) >= TRIES;

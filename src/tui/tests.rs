@@ -1027,7 +1027,11 @@ fn settings_change_on_disk() {
     key(&mut app, KeyCode::Char('t'));
     assert_eq!(app.settings_tab, 3);
     key(&mut app, KeyCode::Char('t'));
+    assert_eq!(app.settings_tab, 4);
+    key(&mut app, KeyCode::Char('t'));
     assert_eq!(app.settings_tab, 0);
+    key(&mut app, KeyCode::Char('T'));
+    assert_eq!(app.settings_tab, 4);
     key(&mut app, KeyCode::Char('T'));
     assert_eq!(app.settings_tab, 3);
     key(&mut app, KeyCode::Char('['));
@@ -1074,45 +1078,147 @@ fn settings_change_on_disk() {
     assert!(text.contains("GROK BUILD"), "{text}");
 }
 
-/// Sleep in herdr: the timer steps through its choices and goes round on
-/// Enter; coming back asleep is a switch. Both sit with the herdr save.
+/// The Integrations tab holds herdr's settings, the sleep timer first. The
+/// timer steps through its choices and goes round on Enter; while it is off,
+/// the two settings that need it are greyed and do not change.
 #[test]
-fn herdr_sleep_settings_sit_with_the_herdr_save() {
-    use crate::tui::pages::settings::{rows, Id};
+fn herdrs_settings_have_a_section_under_integrations() {
+    use crate::store::Settings;
+    use crate::tui::pages::settings::{rows, tab, Id, Tab};
     let sb = Sandbox::new();
     sb.demo();
     let (mut app, _rx) = app();
     key(&mut app, KeyCode::Char('0'));
-    while crate::tui::pages::settings::tab(app.settings_tab)
-        != crate::tui::pages::settings::Tab::Shell
-    {
+    let go = |app: &mut App, to: Tab| {
+        while tab(app.settings_tab) != to {
+            key(app, KeyCode::Char('t'));
+        }
+    };
+    go(&mut app, Tab::Shell);
+    assert!(rows(&app).iter().all(|r| !r.label.contains("herdr")));
+    go(&mut app, Tab::Integrations);
+    let labels: Vec<String> = rows(&app).into_iter().map(|r| r.label).collect();
+    assert_eq!(
+        labels,
+        [
+            "Auto sleep after",
+            "Keep pinned agents awake",
+            "herdr restores asleep",
+            "herdr save every",
+            "herdr keeps to cswap",
+            "Show fastgate in the sidebar",
+        ]
+    );
+    for (w, h) in [(ui::MIN_W, ui::MIN_H), (132, 60)] {
+        let text = screen(&mut app, w, h);
+        show(&format!("settings/integrations {w}×{h}"), &text);
+        for word in ["Integrations", "HERDR", "Auto sleep after", "30 min"] {
+            assert!(text.contains(word), "missing '{word}'\n{text}");
+        }
+    }
+
+    let load = || Settings::load().unwrap();
+    let pick = |app: &mut App, id: Id| {
+        app.sel[Page::Settings.index()] = rows(app).iter().position(|r| r.id == Some(id)).unwrap();
+    };
+    // Pinned agents stay awake until someone says otherwise.
+    assert!(load().herdr_pinned_awake);
+    pick(&mut app, Id::HerdrPinnedAwake);
+    key(&mut app, KeyCode::Enter);
+    assert!(!load().herdr_pinned_awake);
+    key(&mut app, KeyCode::Enter);
+    assert!(load().herdr_pinned_awake);
+
+    assert_eq!(load().herdr_sleep_minutes, 30);
+    pick(&mut app, Id::HerdrSleep);
+    for minutes in [60, 120, 360, 1440, 1440] {
+        key(&mut app, KeyCode::Right);
+        assert_eq!(load().herdr_sleep_minutes, minutes);
+    }
+    assert!(screen(&mut app, 132, 60).contains("24 h"));
+    for minutes in [0, 5, 10] {
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(load().herdr_sleep_minutes, minutes);
+    }
+    for minutes in [5, 0, 0] {
+        key(&mut app, KeyCode::Left);
+        assert_eq!(load().herdr_sleep_minutes, minutes);
+    }
+
+    // Off: the two that need the timer say so, and keep their values.
+    for id in [Id::HerdrPinnedAwake, Id::HerdrRestoreAsleep] {
+        pick(&mut app, id);
+        app.toast = None;
+        key(&mut app, KeyCode::Enter);
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Auto sleep after"));
+        let text = screen(&mut app, 132, 60);
+        assert!(
+            text.contains("Turn on \"Auto sleep after\" first"),
+            "{text}"
+        );
+    }
+    assert!(load().herdr_pinned_awake && load().herdr_restore_asleep);
+
+    pick(&mut app, Id::HerdrSleep);
+    key(&mut app, KeyCode::Enter);
+    pick(&mut app, Id::HerdrRestoreAsleep);
+    key(&mut app, KeyCode::Enter);
+    assert!(!load().herdr_restore_asleep);
+}
+
+/// The fastgate row of herdr's sidebar is on unless someone turns it off, and
+/// greyed where fastgate is not installed. The tab looks for it when shown.
+#[test]
+fn the_fastgate_row_of_the_sidebar_has_a_setting() {
+    use crate::store::Settings;
+    use crate::tui::pages::settings::{rows, tab, Id, Tab};
+    let sb = Sandbox::new();
+    sb.demo();
+    let bin = crate::paths::home().join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in crate::platform::program_names("fastgate") {
+        let at = bin.join(name);
+        std::fs::write(&at, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let (mut app, _rx) = app();
+    key(&mut app, KeyCode::Char('0'));
+    assert!(!app.fastgate_found, "looked for before its tab was shown");
+    while tab(app.settings_tab) != Tab::Integrations {
         key(&mut app, KeyCode::Char('t'));
     }
-    let labels: Vec<String> = rows(&app).into_iter().map(|r| r.label).collect();
-    let save = labels.iter().position(|l| l == "herdr save every").unwrap();
-    assert_eq!(labels[save + 1], "herdr sleep after");
-    assert_eq!(labels[save + 2], "herdr restores asleep");
-    let minutes = || crate::store::Settings::load().unwrap().herdr_sleep_minutes;
-    assert_eq!(minutes(), 30);
+    assert!(app.fastgate_found);
+    app.sel[Page::Settings.index()] = rows(&app)
+        .iter()
+        .position(|r| r.id == Some(Id::HerdrFastgate))
+        .unwrap();
+    let on = || Settings::load().unwrap().herdr_fastgate;
+    assert!(on());
+    key(&mut app, KeyCode::Enter);
+    assert!(!on());
+    key(&mut app, KeyCode::Enter);
+    assert!(on());
+
+    // Not installed: still there, greyed, and it says why.
+    app.fastgate_found = false;
+    app.toast = None;
+    key(&mut app, KeyCode::Enter);
+    assert!(on(), "a greyed row changed");
+    let why = "fastgate is not installed";
+    assert_eq!(app.toast.as_ref().unwrap().text, why);
     let text = screen(&mut app, 132, 60);
-    assert!(text.contains("30 min idle"), "{text}");
-
-    let row = |app: &App, id: Id| rows(app).iter().position(|r| r.id == Some(id)).unwrap();
-    app.sel[Page::Settings.index()] = row(&app, Id::HerdrSleep);
-    key(&mut app, KeyCode::Right);
-    assert_eq!(minutes(), 60);
-    key(&mut app, KeyCode::Right);
-    key(&mut app, KeyCode::Right);
-    assert_eq!(minutes(), 120);
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(minutes(), 0);
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(minutes(), 15);
-
-    app.sel[Page::Settings.index()] = row(&app, Id::HerdrRestoreAsleep);
-    assert!(crate::store::Settings::load().unwrap().herdr_restore_asleep);
-    key(&mut app, KeyCode::Enter);
-    assert!(!crate::store::Settings::load().unwrap().herdr_restore_asleep);
+    show("settings/integrations without fastgate", &text);
+    assert!(text.contains("Show fastgate in the sidebar"), "{text}");
+    assert!(text.contains(why), "{text}");
 }
 
 fn permission_row(app: &mut App, id: crate::tui::pages::settings::Id) {

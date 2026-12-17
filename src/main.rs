@@ -211,6 +211,10 @@ enum HerdrCmd {
     Sleep {
         /// The terminal: `t7` or its name
         terminal: String,
+        /// Only when the settings let cswap do it by itself: not with
+        /// auto-sleep off, nor a pinned agent. What the layout's timer passes
+        #[arg(long)]
+        auto: bool,
         /// Print JSON
         #[arg(long)]
         json: bool,
@@ -237,7 +241,7 @@ enum HerdrCmd {
     },
     /// Write down which agent runs in which terminal, to restore later
     Save {
-        /// Leave a save alone that herdr's last stop made worth keeping
+        /// Only when one is due by the setting
         #[arg(long)]
         auto: bool,
         /// As --auto, without waiting for the time between saves: an agent started
@@ -260,9 +264,18 @@ enum HerdrCmd {
         /// Use the save before the last one
         #[arg(long)]
         previous: bool,
-        /// Bring every agent back asleep: nothing loads until it is woken
+        /// Bring every agent back asleep: nothing loads until it is woken.
+        /// A pinned one comes back awake while the settings keep those awake
         #[arg(long)]
         asleep: bool,
+        /// Start nothing: take these out of the save, which keeps an agent
+        /// from before a stop of herdr until it is back
+        #[arg(
+            long,
+            requires = "terminals",
+            conflicts_with_all = ["dry_run", "fresh", "previous", "asleep"]
+        )]
+        dismiss: bool,
         /// Print JSON
         #[arg(long)]
         json: bool,
@@ -450,7 +463,7 @@ enum Cmd {
 
     /// Agents in herdr terminals: which account, switch it, restart it
     #[command(
-        after_help = "Examples:\n  cswap herdr ls                  which account each terminal's agent runs on\n  cswap herdr info t7              the account the agent in t7 runs on\n  cswap herdr switch t7 work      stop it, start it on `work`, same conversation\n  cswap herdr restart t7          stop it, start it again where it is, same conversation\n  cswap herdr sleep t7            stop it and leave a sleeper; Enter or a message wakes it\n  cswap herdr wake t7             wake it: same terminal, conversation and account\n  cswap herdr menu                agents and accounts for a launch menu, as JSON\n  cswap herdr save                write down which agent is in which terminal\n  cswap herdr restore --dry-run   what would be started again after a stop\n  cswap herdr restore             start them again, same conversations\n  cswap herdr restore --asleep    bring them back asleep, to wake one at a time\n  cswap herdr machine off devbox   herdr forgets devbox; cswap keeps what brings it back\n  cswap herdr machine on devbox    add it again, same name\n  cswap herdr install --show      put the cswap layout into herdr and show it\n  cswap herdr status              whether the layout is installed\n\nA switch presses Ctrl+C until the agent leaves, then types the launch on the\nnew account at the shell behind it. A restart does the same on the account it\nis on, so an update takes hold. Both refuse in the middle of a turn, and while\nsub-agents of the agent are still working: a report they send meanwhile would\nbe lost. `--force` goes ahead anyway.\n\nA stop of herdr ends every agent. `save` keeps the list a `restore` needs:\nagent, account, conversation, folder and parent of every terminal. The layout\nsaves every ten minutes; Settings changes that.\n\nA sleeping agent uses no memory but its sleeper's. A message sent to it with\n`hc send` wakes it and becomes its first prompt. Sleep refuses an agent in a\nturn, waiting for you, with sub-agents at work, or whose conversation cswap\ncannot tell."
+        after_help = "Examples:\n  cswap herdr ls                  which account each terminal's agent runs on\n  cswap herdr info t7              the account the agent in t7 runs on\n  cswap herdr switch t7 work      stop it, start it on `work`, same conversation\n  cswap herdr restart t7          stop it, start it again where it is, same conversation\n  cswap herdr sleep t7            stop it and leave a sleeper; Enter or a message wakes it\n  cswap herdr wake t7             wake it: same terminal, conversation and account\n  cswap herdr menu                agents and accounts for a launch menu, as JSON\n  cswap herdr save                write down which agent is in which terminal\n  cswap herdr restore --dry-run   what would be started again after a stop\n  cswap herdr restore             start them again, same conversations\n  cswap herdr restore --asleep    bring them back asleep, to wake one at a time\n  cswap herdr machine off devbox   herdr forgets devbox; cswap keeps what brings it back\n  cswap herdr machine on devbox    add it again, same name\n  cswap herdr install --show      put the cswap layout into herdr and show it\n  cswap herdr status              whether the layout is installed\n\nA switch presses Ctrl+C until the agent leaves, then types the launch on the\nnew account at the shell behind it. A restart does the same on the account it\nis on, so an update takes hold. Both refuse in the middle of a turn, and while\nsub-agents of the agent are still working: a report they send meanwhile would\nbe lost. `--force` goes ahead anyway.\n\nA stop of herdr ends every agent. `save` keeps the list a `restore` needs:\nagent, account, conversation, folder and parent of every terminal. The layout\nsaves every ten minutes; Settings changes that.\n\nA sleeping agent uses no memory but its sleeper's. A message sent to it with\n`hc send` wakes it and becomes its first prompt. Sleep refuses an agent in a\nturn, waiting for you, with sub-agents at work, or whose conversation cswap\ncannot tell. The layout puts idle agents to sleep by itself: Settings, in the\nIntegrations tab, has the timer and keeps pinned agents awake."
     )]
     Herdr {
         #[command(subcommand)]
@@ -1117,7 +1130,11 @@ fn run() -> Result<ExitCode> {
                 force,
                 json,
             } => herdr::restart_cmd(&terminal, herdr::Allow { fresh, force }, json)?,
-            HerdrCmd::Sleep { terminal, json } => herdr_sleep::sleep_cmd(&terminal, json)?,
+            HerdrCmd::Sleep {
+                terminal,
+                auto,
+                json,
+            } => herdr_sleep::sleep_cmd(&terminal, auto, json)?,
             HerdrCmd::Wake { terminal, json } => herdr_sleep::wake_cmd(&terminal, json)?,
             HerdrCmd::SleepPolicy { json } => herdr_sleep::policy_cmd(json)?,
             HerdrCmd::Sleeper { data } => herdr_sleep::sleeper_cmd(&data)?,
@@ -1140,6 +1157,7 @@ fn run() -> Result<ExitCode> {
                 fresh,
                 previous,
                 asleep,
+                dismiss,
                 json,
             } => {
                 let how = herdr_saved::How {
@@ -1148,7 +1166,11 @@ fn run() -> Result<ExitCode> {
                     previous,
                     asleep,
                 };
-                ok = herdr_saved::restore_cmd(&terminals, how, json)?
+                if dismiss {
+                    herdr_saved::dismiss_cmd(&terminals, json)?
+                } else {
+                    ok = herdr_saved::restore_cmd(&terminals, how, json)?
+                }
             }
             HerdrCmd::Closed { forget, json } => herdr_closed::closed_cmd(&forget, json)?,
             HerdrCmd::Reopen { key, json } => ok = herdr_closed::reopen_cmd(&key, json)?,

@@ -81,15 +81,40 @@ pub(crate) fn follow(
     }
 }
 
-/// The model conversation `id` of `acc`'s agent last ran on.
-fn last(reg: &Registry, acc: &Account, id: &str) -> Option<Last> {
+/// The file `acc`'s agent writes conversation `id` to as it goes on. None
+/// when there is none, or the id is not one an agent writes.
+fn file_of(reg: &Registry, acc: &Account, id: &str) -> Option<PathBuf> {
     if !is_id(id) {
         return None;
     }
     match acc.harness {
-        Harness::Claude => claude_last(&crate::claude_owner::transcript(reg, Some(acc), id)?),
-        Harness::Codex => in_tail(&codex_rollout(reg, acc, id)?, codex_line).map(Last::Model),
-        Harness::Grok => grok_model(&grok_summary(reg, acc, id)?).map(Last::Model),
+        Harness::Claude => crate::claude_owner::transcript(reg, Some(acc), id),
+        Harness::Codex => codex_rollout(reg, acc, id),
+        Harness::Grok => grok_summary(reg, acc, id),
+        Harness::Agy => agy_database(reg, acc, id),
+    }
+}
+
+/// When conversation `id` of `acc`'s agent was last written to, in seconds
+/// since 1970: when that agent was last active, awake or not.
+pub(crate) fn active_at(reg: &Registry, acc: &Account, id: &str) -> Option<i64> {
+    let changed = std::fs::metadata(file_of(reg, acc, id)?)
+        .and_then(|m| m.modified())
+        .ok()?;
+    Some(chrono::DateTime::<chrono::Utc>::from(changed).timestamp())
+}
+
+/// The model conversation `id` of `acc`'s agent last ran on.
+fn last(reg: &Registry, acc: &Account, id: &str) -> Option<Last> {
+    // Antigravity's files do not name one.
+    if acc.harness == Harness::Agy {
+        return None;
+    }
+    let path = file_of(reg, acc, id)?;
+    match acc.harness {
+        Harness::Claude => claude_last(&path),
+        Harness::Codex => in_tail(&path, codex_line).map(Last::Model),
+        Harness::Grok => grok_model(&path).map(Last::Model),
         Harness::Agy => None,
     }
 }
@@ -360,6 +385,18 @@ fn grok_summary(reg: &Registry, acc: &Account, id: &str) -> Option<PathBuf> {
 
 fn grok_model(path: &Path) -> Option<String> {
     model_of(&crate::fsx::read_value(path)?["current_model_id"])
+}
+
+// ------------------------------------------------------------- Antigravity
+
+/// The database of Antigravity conversation `id`, or the log its newest
+/// writes are still in, whichever was written last.
+fn agy_database(reg: &Registry, acc: &Account, id: &str) -> Option<PathBuf> {
+    let found = reg
+        .shared_dirs(Harness::Agy, "antigravity-cli/conversations", Some(acc))
+        .into_iter()
+        .flat_map(|dir| ["db", "db-wal"].map(|ext| dir.join(format!("{id}.{ext}"))));
+    crate::fsx::newest(found)
 }
 
 #[cfg(test)]
@@ -735,5 +772,45 @@ mod tests {
         let acc = native(&agy, Harness::Agy);
         let recorded = words(&["--model", "x"]);
         assert_eq!(follow(&agy, acc, Some(ID), &recorded), recorded);
+    }
+
+    #[test]
+    fn a_conversation_was_last_active_when_its_file_was_last_written() {
+        let sb = Sandbox::new();
+        let now = chrono::Utc::now().timestamp();
+        let seen = |h: Harness, files: &[(&str, u64)]| {
+            let (reg, dir) = registry(&sb, h);
+            for (file, seconds) in files {
+                let path = dir.join(file.replace("ID", ID));
+                write(&path, &["{}".to_string()]);
+                age(&path, *seconds);
+            }
+            active_at(&reg, native(&reg, h), ID).map(|at| now - at)
+        };
+        let about = |got: Option<i64>, want: i64| {
+            let got = got.expect("a time");
+            assert!((got - want).abs() <= 5, "{got} s ago, not {want}");
+        };
+        assert_eq!(seen(Harness::Claude, &[]), None);
+        about(
+            seen(Harness::Claude, &[("projects/-home-me/ID.jsonl", 600)]),
+            600,
+        );
+        about(
+            seen(
+                Harness::Codex,
+                &[(
+                    "sessions/2026/12/14/rollout-2026-12-14T14-49-13-ID.jsonl",
+                    700,
+                )],
+            ),
+            700,
+        );
+        // Antigravity's newest writes are in the log beside its database.
+        let agy = [
+            ("antigravity-cli/conversations/ID.db", 90_000),
+            ("antigravity-cli/conversations/ID.db-wal", 800),
+        ];
+        about(seen(Harness::Agy, &agy), 800);
     }
 }

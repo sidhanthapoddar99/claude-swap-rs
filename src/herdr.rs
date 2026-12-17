@@ -65,6 +65,12 @@ pub(crate) fn recorded_options(h: Harness, pid: u32) -> Result<Vec<String>> {
 /// Run `hc` and return what it printed. `CSWAP_HC` names another program,
 /// which is what the tests use.
 pub(crate) fn hc(args: &[&str]) -> Result<String> {
+    hc_output(args, false)?.context("hc returned no output")
+}
+
+// hc reserves exit code 3 for not_found. A connection failure must never
+// be taken as permission to start a second terminal.
+fn hc_output(args: &[&str], allow_missing: bool) -> Result<Option<String>> {
     let bin = std::env::var_os("CSWAP_HC").unwrap_or_else(|| "hc".into());
     let out = Command::new(&bin)
         .args(args)
@@ -72,6 +78,9 @@ pub(crate) fn hc(args: &[&str]) -> Result<String> {
         .env_remove("HC_TERMINAL_ID")
         .output()
         .context("herdr's `hc` could not be run: is herdr installed?")?;
+    if allow_missing && out.status.code() == Some(3) {
+        return Ok(None);
+    }
     if !out.status.success() {
         bail!(
             "hc {}: {}",
@@ -79,7 +88,7 @@ pub(crate) fn hc(args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(Some(String::from_utf8_lossy(&out.stdout).to_string()))
 }
 
 /// How often a watch reads a terminal: each round starts this long after the
@@ -260,6 +269,8 @@ pub(crate) struct Terminal {
     pub(crate) inner_working: Vec<String>,
     /// Does it carry the label that marks a sleeping agent?
     pub(crate) asleep_label: bool,
+    /// Is it pinned in the cswap layout's agents list on this computer?
+    pub(crate) pinned: bool,
     pub(crate) where_label: Option<String>,
     /// The herdr space it was last shown in, by id, from its labels.
     pub(crate) space: Option<String>,
@@ -267,9 +278,18 @@ pub(crate) struct Terminal {
 
 impl Terminal {
     pub(crate) fn get(t: &str) -> Result<Terminal> {
-        let v: Value = serde_json::from_str(&hc(&["get", t, "--json"])?)
-            .context("hc get did not print JSON")?;
-        Ok(Terminal::from_json(&v, t))
+        Self::lookup(t)?.with_context(|| format!("no terminal {t}"))
+    }
+
+    pub(crate) fn lookup(t: &str) -> Result<Option<Terminal>> {
+        let Some(raw) = hc_output(&["get", t, "--json"], true)? else {
+            return Ok(None);
+        };
+        let v: Value = serde_json::from_str(&raw).context("hc get did not print JSON")?;
+        if !matches!(v["state"].as_str(), Some("live" | "finished")) {
+            bail!("hc get {t} did not report a terminal state");
+        }
+        Ok(Some(Terminal::from_json(&v, t)))
     }
 
     /// The terminal as `hc get --json` describes it.
@@ -322,6 +342,7 @@ impl Terminal {
             front_argv: words(&v["foreground"]["argv"]),
             inner_working,
             asleep_label: v["labels"][crate::herdr_sleep::LABEL].is_string(),
+            pinned: text(&v["labels"][crate::herdr_sleep::PIN_LABEL]).is_some(),
             where_label: text(&v["labels"]["where"]),
             space: text(&v["labels"]["herdr.space"]),
         }
@@ -1177,6 +1198,9 @@ pub fn ls_cmd(as_json: bool) -> Result<()> {
                 "pid": pid,
                 "asleep": true,
                 "session": e.session,
+                // The conversation's title, which the sleeper also puts on
+                // its terminal: a sleeper started by an older cswap does not.
+                "title": crate::herdr_sleep::held_title(&c.reg, e),
             })
         });
         let all: Vec<Value> = awake.chain(sleeping).collect();

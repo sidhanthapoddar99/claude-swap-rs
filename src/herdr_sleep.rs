@@ -20,6 +20,11 @@
 //! A sleeper marks its terminal with the label `cswap.asleep`, so the cswap
 //! layout can show it, and takes the label off on every exit path (including
 //! SIGTERM and SIGHUP).
+//!
+//! An awake agent puts its conversation's title on its terminal, and herdr's
+//! lists show it. The sleeper reads the same title from the conversation
+//! (`sessions::title`) and puts it on the terminal in its place, so a row
+//! keeps its title asleep, on every computer that shows the terminal.
 
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -54,6 +59,11 @@ pub const LABEL: &str = "cswap.asleep";
 /// cannot ask its cswap, so it reads the sleeping agent's icon from here. It
 /// stays after a wake: it still names the agent in the terminal.
 pub const AGENT_LABEL: &str = "cswap.agent";
+
+/// The label on a terminal pinned in the agents list. Pins live in the herdr
+/// window's own store, which cswap cannot read, so the list writes them here.
+/// Its value is when it was pinned, in milliseconds since 1970.
+pub const PIN_LABEL: &str = "cswap.pinned";
 
 /// The command a sleeper runs as, after the program's name.
 const SUBCOMMAND: [&str; 2] = ["herdr", "sleeper"];
@@ -130,13 +140,43 @@ pub(crate) fn sleepers() -> Vec<(String, u32, Entry)> {
     out
 }
 
-/// What the cswap layout reads to decide when to put agents to sleep.
+/// May cswap put an agent to sleep, or bring it back asleep, when nobody
+/// asked for that on this agent? Every path that does so by itself asks here.
+pub(crate) fn by_itself(s: &Settings, pinned: bool) -> bool {
+    s.herdr_sleep_minutes > 0 && !stays_awake(s, pinned)
+}
+
+/// Is this a pinned agent that the setting keeps awake? The setting changes
+/// nothing while auto-sleep is off, and Settings greys it then. Nothing
+/// sleeps by itself in that case, so a restore told `--asleep` is a person
+/// asking, and means the pinned ones too. With auto-sleep on it may as well
+/// be the layout's own restore after a stop.
+fn stays_awake(s: &Settings, pinned: bool) -> bool {
+    pinned && s.herdr_pinned_awake && s.herdr_sleep_minutes > 0
+}
+
+/// Does a restore bring an agent back asleep? `asked`: the whole restore was
+/// asked to (`--asleep`). `was`: the agent slept when it was saved.
+pub(crate) fn back_asleep(s: &Settings, asked: bool, was: bool, pinned: bool) -> bool {
+    (asked && !stays_awake(s, pinned)) || (was && by_itself(s, pinned))
+}
+
+/// What the cswap layout reads: when to put agents to sleep, and whether its
+/// sidebar shows fastgate.
 pub fn policy_json(s: &Settings) -> Value {
     json!({
         // 0: never on its own.
         "auto_sleep_minutes": s.herdr_sleep_minutes,
-        "restore_asleep": s.herdr_restore_asleep,
+        // As it works now: it does nothing with auto-sleep off.
+        "keep_pinned_awake": stays_awake(s, true),
+        // With auto-sleep off nothing comes back asleep by itself.
+        "restore_asleep": s.herdr_restore_asleep && by_itself(s, false),
         "label": LABEL,
+        // `path`: null when fastgate is not installed here.
+        "fastgate": {
+            "show": s.herdr_fastgate,
+            "path": crate::integration::fastgate_bin(),
+        },
     })
 }
 
@@ -163,6 +203,46 @@ fn mark(t: &str, agent: &str) {
 /// Take the mark off `t`. Best effort, as `mark`.
 pub(crate) fn unmark(t: &str) {
     let _ = hc(&["label", t, &format!("{LABEL}=")]);
+}
+
+// --------------------------------------------------------------------- title
+
+/// The title of the conversation `e` holds, as its agent names it. None when
+/// the agent keeps none, or its account is gone.
+pub(crate) fn held_title(reg: &Registry, e: &Entry) -> Option<String> {
+    sessions::title(reg, reg.get(&e.account)?, e.session.as_deref()?)
+}
+
+/// The escape that sets a terminal's title (OSC 2). `title` has no control
+/// characters (`sessions::title`); an empty one clears it.
+fn title_escape(title: &str) -> String {
+    format!("\x1b]2;{title}\x07")
+}
+
+/// Shows the held conversation's title on the terminal while the sleeper
+/// holds it, as the awake agent did. Cleared when the sleeper returns; a
+/// wake replaces the process, and the agent sets its own.
+struct TitleGuard(bool);
+
+impl TitleGuard {
+    fn show(title: Option<&str>) -> TitleGuard {
+        let Some(title) = title else {
+            return TitleGuard(false);
+        };
+        let mut out = std::io::stdout();
+        let shown = write!(out, "{}", title_escape(title)).and_then(|()| out.flush());
+        TitleGuard(shown.is_ok())
+    }
+}
+
+impl Drop for TitleGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let mut out = std::io::stdout();
+            let _ = write!(out, "{}", title_escape(""));
+            let _ = out.flush();
+        }
+    }
 }
 
 // -------------------------------------------------------------------- sleep
@@ -218,12 +298,21 @@ pub struct Slept {
     pub manual: String,
 }
 
-/// Stop the agent in `t` and put a sleeper in its place.
-pub fn sleep(c: &Ctx, t: &str) -> Result<Slept> {
+/// Stop the agent in `t` and put a sleeper in its place. `auto`: the layout's
+/// timer asks, not a person, so the settings have to allow it.
+pub fn sleep(c: &Ctx, t: &str, auto: bool) -> Result<Slept> {
     if !cfg!(target_os = "linux") {
         bail!("herdr sleep is supported on Linux only: cswap needs /proc to read a running agent's options and track sleepers");
     }
     let r = herdr::running(c, t)?;
+    if auto && !by_itself(&c.settings, r.terminal.pinned) {
+        let why = if c.settings.herdr_sleep_minutes == 0 {
+            "auto-sleep is off"
+        } else {
+            "it is pinned, and pinned agents stay awake"
+        };
+        bail!("{} was left awake: {why}.", r.terminal.address);
+    }
     if let Some(why) = why_awake(&r) {
         bail!(why);
     }
@@ -629,6 +718,10 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
         .ok()
         .filter(|t| !t.is_empty());
     let p = Paint::stdout();
+    let title = Registry::load()
+        .ok()
+        .and_then(|reg| held_title(&reg, &held));
+    let _title = TitleGuard::show(title.as_deref());
     let mut input = Input::default();
     let mut note: Option<String> = None;
     loop {
@@ -693,9 +786,9 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
 // ------------------------------------------------------------------ commands
 
 /// `cswap herdr sleep <terminal>`.
-pub fn sleep_cmd(t: &str, as_json: bool) -> Result<()> {
+pub fn sleep_cmd(t: &str, auto: bool, as_json: bool) -> Result<()> {
     let c = Ctx::load()?;
-    let s = sleep(&c, t)?;
+    let s = sleep(&c, t, auto)?;
     if as_json {
         let v = json!({
             "terminal": s.terminal,
@@ -787,12 +880,19 @@ pub fn policy_cmd(as_json: bool) -> Result<()> {
         return Ok(());
     }
     match s.herdr_sleep_minutes {
-        0 => println!("Auto-sleep is off."),
-        n => println!("An idle agent goes to sleep after {n} min."),
+        0 => println!("Auto-sleep is off: cswap puts no agent to sleep by itself."),
+        n => println!(
+            "An idle agent goes to sleep after {n} min{}.",
+            if s.herdr_pinned_awake {
+                ", unless it is pinned"
+            } else {
+                ", pinned or not"
+            }
+        ),
     }
     println!(
         "{}",
-        if s.herdr_restore_asleep {
+        if s.herdr_restore_asleep && by_itself(&s, false) {
             "After a stop of herdr, saved agents come back asleep."
         } else {
             "After a stop of herdr, saved agents come back running."
@@ -823,8 +923,13 @@ mod tests {
             outlive: true,
             notify: true,
             asleep: true,
+            pinned: false,
             space: None,
             place: None,
+            waiting_since: None,
+            restore_error: None,
+            displaced_from: None,
+            resume_pid: None,
         }
     }
 
@@ -835,6 +940,41 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         })
+    }
+
+    /// The one rule every path that sleeps by itself asks.
+    #[test]
+    fn auto_sleep_off_and_pins_keep_agents_awake() {
+        let on = Settings::default();
+        assert_eq!((on.herdr_sleep_minutes, on.herdr_pinned_awake), (30, true));
+        assert!(by_itself(&on, false) && !by_itself(&on, true));
+        // Saved asleep, or a restore asked to: asleep, but never a pinned one.
+        assert!(back_asleep(&on, false, true, false) && back_asleep(&on, true, false, false));
+        assert!(!back_asleep(&on, false, false, false));
+        assert!(!back_asleep(&on, true, true, true));
+
+        let unpinned_rule = Settings {
+            herdr_pinned_awake: false,
+            ..Settings::default()
+        };
+        assert!(by_itself(&unpinned_rule, true));
+        assert!(back_asleep(&unpinned_rule, false, true, true));
+
+        let off = Settings {
+            herdr_sleep_minutes: 0,
+            ..Settings::default()
+        };
+        assert!(!by_itself(&off, false) && !by_itself(&off, true));
+        assert!(!back_asleep(&off, false, true, false));
+        // `restore --asleep` is a person asking.
+        assert!(back_asleep(&off, true, false, false));
+        // For a pinned agent too: the pin rule is greyed and does nothing.
+        assert!(back_asleep(&off, true, false, true) && back_asleep(&off, true, true, true));
+        assert!(!back_asleep(&off, false, true, true));
+        assert_eq!(policy_json(&off)["keep_pinned_awake"], false);
+        assert_eq!(policy_json(&on)["keep_pinned_awake"], true);
+        assert_eq!(policy_json(&off)["restore_asleep"], false);
+        assert_eq!(policy_json(&on)["restore_asleep"], true);
     }
 
     #[test]
@@ -999,6 +1139,43 @@ mod tests {
 
     /// A sleeper on an account disabled since never wakes: it stays, with
     /// the refusal, so enabling the account brings it back.
+    #[test]
+    fn a_sleeper_reads_its_conversations_title_through_the_account() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Claude);
+        let work = crate::manage::create(Harness::Claude, "work").unwrap();
+        let id = "331f417b-2a65-495b-800a-ce4414c36502";
+        let folder = work.config_dir().join("projects").join("-tmp-it-s-here");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join(format!("{id}.jsonl")),
+            "{\"type\":\"ai-title\",\"aiTitle\":\"Internet lagging and slow\"}\n",
+        )
+        .unwrap();
+        let reg = Registry::load().unwrap();
+        let mut e = entry("claude", &["--resume", id]);
+        e.session = Some(id.to_string());
+        assert_eq!(
+            held_title(&reg, &e).as_deref(),
+            Some("Internet lagging and slow")
+        );
+        // No conversation, or an account that is gone: no title.
+        e.session = None;
+        assert_eq!(held_title(&reg, &e), None);
+        e.session = Some(id.to_string());
+        e.account = "claude-9".to_string();
+        assert_eq!(held_title(&reg, &e), None);
+    }
+
+    #[test]
+    fn the_title_goes_on_the_terminal_as_osc_2() {
+        assert_eq!(
+            title_escape("Internet lagging"),
+            "\u{1b}]2;Internet lagging\u{7}"
+        );
+        assert_eq!(title_escape(""), "\u{1b}]2;\u{7}");
+    }
+
     #[test]
     fn a_sleeper_on_a_disabled_account_does_not_wake() {
         let sb = crate::testutil::Sandbox::new();

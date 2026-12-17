@@ -2121,7 +2121,7 @@ fn a_corrupt_agy_account_does_not_prevent_other_launches_or_listing() {
 /// `hc ls` lists: the terminals under `t7`. With `hc/swallow` the shell has
 /// text at its prompt that swallows the next line sent, until a Ctrl+C
 /// clears it. `hc/argv-<pid>` is the command line herdr shows for the
-/// program in front, as a JSON array. With `hc/term-pid`, herdr names that
+/// program in front, as a JSON array. With `hc/pinned`, t7 is pinned. With `hc/term-pid`, herdr names that
 /// pid as the terminal's own program. With `hc/guard`, the screen once the
 /// launch is sent is `hc/screen-<guard>.json`: Claude's account question with
 /// the cursor on option 0, 1 or 2; its confirmation of the copy (`c0` on
@@ -2137,25 +2137,48 @@ case "$1" in
   run)
     echo "$*" >> "$dir/log"
     while [ -f "$dir/pause-run" ]; do sleep 0.02; done
-    if [ -d "$dir/launched" ]; then
-      address=t$(($(find "$dir/launched" -type f | wc -l) + 9))
-      parent=null
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --parent) parent="\"$2\""; shift ;;
-          --name)
-            if [ -f "$dir/fail-$2" ]; then echo "launch refused" >&2; exit 1; fi
-            shift ;;
-          cswap) break ;;
-        esac
-        shift
-      done
-      printf '{"address":"%s","state":"live","parent":%s}\n' "$address" "$parent" > "$dir/launched/$address"
-    else address=t9; fi
+    mkdir -p "$dir/launched"
+    address=t$(($(find "$dir/launched" -type f | wc -l) + 9))
+    parent=null
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --parent) parent="\"$2\""; shift ;;
+        --name)
+          if [ -f "$dir/fail-$2" ]; then echo "launch refused" >&2; exit 1; fi
+          shift ;;
+        cswap) break ;;
+      esac
+      shift
+    done
+    pid=800${address#t}
+    proc="$HOME/proc/$pid"
+    mkdir -p "$proc"
+    printf 'HC_TERMINAL_ID=%s\0' "$address" > "$proc/environ"
+    printf '%s\0' "$@" > "$proc/cmdline"
+    if [ "$2" = herdr ]; then
+      echo cswap > "$proc/comm"
+      argv="[\"cswap\",\"herdr\",\"sleeper\",\"$4\"]"
+    else
+      echo "$2" > "$proc/comm"
+      argv="[\"$2\"]"
+    fi
+    printf '{"address":"%s","state":"live","parent":%s,"foreground":{"pid":%s,"argv":%s}}\n' "$address" "$parent" "$pid" "$argv" > "$dir/launched/$address"
     printf '{"address":"%s"}\n' "$address"
     ;;
   get)
-    if [ -f "$dir/launched/$2" ]; then cat "$dir/launched/$2"; exit 0; fi
+    if [ -f "$dir/error-once-$2" ]; then
+      mv "$dir/error-once-$2" "$dir/reconnected-$2"
+      echo "core reconnecting" >&2
+      exit 1
+    fi
+    if [ -f "$dir/error-$2" ]; then echo "core reconnecting" >&2; exit 1; fi
+    if [ -f "$dir/launched/$2" ]; then
+      cat "$dir/launched/$2"
+      if [ -f "$dir/exit-$2" ]; then
+        printf '{"address":"%s","state":"finished"}\n' "$2" > "$dir/launched/$2"
+      fi
+      exit 0
+    fi
     if [ -f "$dir/gone" ]; then echo "no terminal" >&2; exit 3; fi
     if kill -0 "$old" 2>/dev/null; then front=$old
     elif [ -f "$dir/sent" ]; then front=$(cat "$dir/next")
@@ -2170,7 +2193,8 @@ case "$1" in
       case "$(cat "$dir/guard")" in 0|1|2|c0|c1) status=blocked ;; esac
     fi
     printf '"status":{"state":"%s"},' "$status"
-    printf '"labels":{"where":"Engineering / CLI"},'
+    if [ -f "$dir/pinned" ]; then pin=',"cswap.pinned":"1796707788000"'; else pin=''; fi
+    printf '"labels":{"where":"Engineering / CLI"%s},' "$pin"
     if [ -f "$dir/argv-$front" ]; then fargv=$(cat "$dir/argv-$front"); else fargv='[]'; fi
     printf '"foreground":{"pid":%s,"name":"%s","argv":%s}}\n' "$front" "$name" "$fargv"
     ;;
@@ -2908,11 +2932,13 @@ fn a_saved_agent_is_started_again_in_its_terminal_after_a_stop() {
     fs::remove_dir_all(h.join("proc").join(old.trim())).unwrap();
     fs::write(h.join("hc/uptime"), "0").unwrap();
 
-    // The layout's timer does not write an empty list over the one to keep.
+    // The layout's timer goes on saving, and keeps the agent as one that waits.
     let auto: Value =
         serde_json::from_str(&env.ok(&["herdr", "save", "--auto", "--json"])).unwrap();
-    assert_eq!(auto["wrote"], "kept");
+    assert_eq!(auto["wrote"], "yes");
     assert_eq!(auto["pending"], true);
+    assert_eq!(auto["waiting"], 1);
+    assert_eq!(auto["terminals"][0]["waiting_since"], saved["saved_at"]);
     assert_eq!(auto["terminals"][0]["session"], SESSION);
 
     let launch = format!("cswap claude --cswap=root --model opus --resume {SESSION}");
@@ -2925,6 +2951,16 @@ fn a_saved_agent_is_started_again_in_its_terminal_after_a_stop() {
     assert_eq!(plan["terminals"][0]["did"], "typed");
     assert_eq!(plan["terminals"][0]["line"], line.as_str());
     assert_eq!(plan["terminals"][0]["manual"], line.as_str());
+    assert_eq!(plan["terminals"][0]["there"], Value::Null);
+    // What the restore dialog groups and sorts by.
+    assert_eq!(plan["terminals"][0]["place"], "Engineering / CLI");
+    let transcript = h.join(format!(".claude/projects/proj-a/{SESSION}.jsonl"));
+    let written = fs::metadata(transcript).unwrap().modified().unwrap();
+    let written = written
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(plan["terminals"][0]["active_at"], written);
     assert!(!h.join("hc/log").exists(), "a dry run touched the terminal");
 
     let done: Value = serde_json::from_str(&env.ok(&["herdr", "restore", "--json"])).unwrap();
@@ -2938,10 +2974,22 @@ fn a_saved_agent_is_started_again_in_its_terminal_after_a_stop() {
     );
     // What runs now is saved, and the list that was used is kept beside it.
     assert!(env.cswap_home().join("herdr-saved.prev.json").exists());
-    // A second restore finds the agent running and leaves it alone.
+    // A live agent alone cannot confirm which conversation it resumed.
+    let early: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--previous", "--dry-run", "--json"]))
+            .unwrap();
+    assert_eq!(early["terminals"][0]["did"], "skipped");
+    assert!(early["terminals"][0]["there"].is_null());
+    // Once the replacement process reports the saved session it is a match.
+    fs::write(
+        h.join(format!(".claude/sessions/{next}.json")),
+        serde_json::json!({"pid": next, "sessionId": SESSION}).to_string(),
+    )
+    .unwrap();
     let again: Value =
         serde_json::from_str(&env.ok(&["herdr", "restore", "--previous", "--json"])).unwrap();
     assert_eq!(again["terminals"][0]["did"], "skipped");
+    assert_eq!(again["terminals"][0]["there"], "running");
 
     let _ = Command::new("kill").arg(next.to_string()).status();
 }
@@ -3126,6 +3174,496 @@ fn closed_agents(env: &Env) -> PathBuf {
     fs::create_dir_all(env.cswap_home()).unwrap();
     fs::write(env.cswap_home().join("herdr-saved.json"), saved.to_string()).unwrap();
     h.to_path_buf()
+}
+
+#[test]
+fn restore_keeps_missing_folders_across_autosaves_and_preserves_a_better_backup() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let file = env.cswap_home().join("herdr-saved.json");
+    let prev = env.cswap_home().join("herdr-saved.prev.json");
+    let mut save: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut better = save.clone();
+    add_closed_grandchild(&mut better);
+    fs::write(&prev, better.to_string()).unwrap();
+    let missing = h.join("unmounted");
+    save["terminals"][1]["cwd"] = serde_json::json!(missing);
+    save["terminals"][1]["pinned"] = true.into();
+    fs::write(&file, save.to_string()).unwrap();
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--asleep", "--json"])).unwrap();
+    assert_eq!(done["terminals"][0]["now"], "t9");
+    assert_eq!(done["terminals"][1]["did"], "skipped");
+    let auto: Value =
+        serde_json::from_str(&env.ok(&["herdr", "save", "--changed", "--json"])).unwrap();
+    assert_eq!(auto["wrote"], "yes");
+    let entries = auto["terminals"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let child = entries.iter().find(|t| t["terminal"] == "t8").unwrap();
+    assert_eq!(child["parent"], "t9");
+    assert!(child["restore_error"]
+        .as_str()
+        .unwrap()
+        .contains("folder is gone"));
+    assert_eq!(child["session"], save["terminals"][1]["session"]);
+    fs::create_dir(missing).unwrap();
+    let plan: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--dry-run", "--json"])).unwrap();
+    assert_eq!(plan["terminals"][0]["there"], "asleep");
+    assert_eq!(plan["terminals"][1]["did"], "run");
+    assert!(plan["terminals"][1]["why"]
+        .as_str()
+        .unwrap()
+        .contains("folder is gone"));
+    assert_eq!(
+        plan["terminals"][1]["restore_error"],
+        child["restore_error"]
+    );
+    let retry: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--asleep", "--json"])).unwrap();
+    let pinned = &retry["terminals"][1];
+    assert_eq!(pinned["pinned"], true);
+    assert_eq!(pinned["asleep"], false);
+    assert_eq!(pinned["did"], "run");
+    assert_eq!(fs::read_to_string(prev).unwrap(), better.to_string());
+    let after: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    let restored = after["terminals"].as_array().unwrap();
+    assert!(restored.iter().all(|e| e["restore_error"].is_null()));
+    assert!(restored
+        .iter()
+        .any(|e| e["terminal"] == pinned["now"] && e["pinned"] == true && e["asleep"] == false));
+    assert_eq!(
+        fs::read_to_string(h.join("hc/log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+/// After a stop the saves go on: what runs is saved, and each agent that is
+/// not back waits beside it until it is, or until it is dismissed.
+#[test]
+fn saves_go_on_after_a_stop_while_agents_wait() {
+    let env = Env::new();
+    closed_agents(&env);
+    let h = env.home();
+    let file = env.cswap_home().join("herdr-saved.json");
+    let json = |args: &[&str]| -> Value { serde_json::from_str(&env.ok(args)).unwrap() };
+    let mut save: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    save["saved_at"] = 0.into();
+    fs::write(&file, save.to_string()).unwrap();
+
+    // Saving is off: nothing is written, and the answer still says who waits.
+    set_setting(&env, "herdr_save_minutes", 0.into());
+    let off = json(&["herdr", "save", "--auto", "--json"]);
+    assert_eq!((&off["wrote"], &off["waiting"]), (&"off".into(), &2.into()));
+    assert_eq!(fs::read_to_string(&file).unwrap(), save.to_string());
+    set_setting(&env, "herdr_save_minutes", 10.into());
+
+    let first = json(&["herdr", "save", "--auto", "--json"]);
+    assert_eq!(first["wrote"], "yes");
+    assert_eq!(first["waiting"], 2);
+    assert_ne!(first["saved_at"], 0);
+    // The list as the stop left it is the save before.
+    let prev = env.cswap_home().join("herdr-saved.prev.json");
+    let prev: Value = serde_json::from_slice(&fs::read(prev).unwrap()).unwrap();
+    assert_eq!(prev["saved_at"], 0);
+    let closed = json(&["herdr", "closed", "--json"]);
+    assert_eq!(closed["closed"], serde_json::json!([]));
+    let next = json(&["herdr", "save", "--auto", "--json"]);
+    assert_eq!(next["wrote"], "not_due");
+    assert_eq!(next["waiting"], 2);
+
+    // One comes back, in a new terminal: it is saved as it runs.
+    let done = json(&["herdr", "restore", "t7", "--asleep", "--json"]);
+    assert_eq!(done["terminals"][0]["now"], "t9");
+    let saved = json(&["herdr", "save", "--changed", "--json"]);
+    assert_eq!(saved["wrote"], "yes");
+    assert_eq!(
+        (&saved["agents"], &saved["waiting"]),
+        (&2.into(), &1.into())
+    );
+    let rows = saved["terminals"].as_array().unwrap();
+    let of = |t: &str| rows.iter().find(|e| e["terminal"] == t).unwrap();
+    assert!(of("t9")["waiting_since"].is_null());
+    assert_eq!(of("t8")["waiting_since"], 0);
+    assert_eq!(of("t8")["parent"], "t9");
+    // Also with a save by hand.
+    assert_eq!(json(&["herdr", "save", "--json"])["waiting"], 1);
+
+    // A scan that fails keeps the last good save.
+    let before = fs::read(&file).unwrap();
+    fs::write(h.join("hc/error-t9"), "").unwrap();
+    env.fails(&["herdr", "save", "--changed", "--json"]);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    fs::remove_file(h.join("hc/error-t9")).unwrap();
+
+    let plan = json(&["herdr", "restore", "--dry-run", "--json"]);
+    for row in plan["terminals"].as_array().unwrap() {
+        assert_eq!(row["waiting"], row["terminal"] == "t8", "{row}");
+    }
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    env.fails(&["herdr", "restore", "--dismiss"]);
+    let err = env.fails(&["herdr", "restore", "t8", "t9", "--dismiss"]);
+    assert!(err.contains("t9 does not wait for a restore"), "{err}");
+    assert_eq!(fs::read(&file).unwrap(), before, "none or all");
+    let gone = json(&["herdr", "restore", "t8", "--dismiss", "--json"]);
+    assert_eq!(gone["dismissed"], serde_json::json!(["t8"]));
+    let saved = json(&["herdr", "save", "--changed", "--json"]);
+    assert_eq!(saved["pending"], false);
+    assert_eq!(
+        (&saved["agents"], &saved["waiting"]),
+        (&1.into(), &0.into())
+    );
+    assert_eq!(fs::read_to_string(h.join("hc/log")).unwrap(), log);
+}
+
+/// A sleeper whose folder was removed is there, and a wake would fail: the
+/// plan says both, so the Restore dialog does not tell a person to click it.
+#[test]
+fn restore_says_when_a_sleeper_cannot_wake() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let file = env.cswap_home().join("herdr-saved.json");
+    let work = h.join("worktree");
+    fs::create_dir(&work).unwrap();
+    let mut save: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    save["terminals"][0]["cwd"] = serde_json::json!(work);
+    fs::write(&file, save.to_string()).unwrap();
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--asleep", "--json"])).unwrap();
+    assert!(done["terminals"][0]["can_wake"].is_null(), "{done}");
+    let plan = || -> Vec<Value> {
+        let v: Value =
+            serde_json::from_str(&env.ok(&["herdr", "restore", "--dry-run", "--json"])).unwrap();
+        v["terminals"].as_array().unwrap().clone()
+    };
+    assert!(plan()
+        .iter()
+        .all(|row| row["there"] == "asleep" && row["can_wake"] == true));
+    fs::remove_dir(&work).unwrap();
+    let rows = plan();
+    let row = rows.iter().find(|row| row["session"] == SESSION).unwrap();
+    assert_eq!(row["there"], "asleep", "{row}");
+    assert_eq!(row["can_wake"], false, "{row}");
+    let why = row["why"].as_str().unwrap();
+    assert!(
+        why.contains("cannot wake because its folder is gone"),
+        "{why}"
+    );
+    assert!(rows
+        .iter()
+        .any(|row| row["session"] != SESSION && row["can_wake"] == true));
+}
+
+#[test]
+fn restore_does_not_duplicate_a_moved_sleeper_or_replace_a_different_one() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let file = env.cswap_home().join("herdr-saved.json");
+    let mut save: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut duplicate = save["terminals"][0].clone();
+    duplicate["terminal"] = "t4".into();
+    duplicate["name"] = "again".into();
+    save["terminals"].as_array_mut().unwrap().push(duplicate);
+    fs::write(&file, save.to_string()).unwrap();
+    env.ok(&["herdr", "restore", "--asleep", "--json"]);
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    let old: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--previous", "--asleep", "--json"]))
+            .unwrap();
+    assert!(old["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["there"] == "asleep"));
+    // Asleep there, and whether a click would wake it: not without its folder.
+    assert!(old["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["can_wake"] == true));
+    let mut other = save["terminals"][0].clone();
+    other["terminal"] = "t9".into();
+    other["session"] = COPY.into();
+    other["resume"][1] = COPY.into();
+    save["terminals"] = serde_json::json!([other]);
+    save["saved_at"] = 0.into();
+    fs::write(&file, save.to_string()).unwrap();
+    let auto: Value =
+        serde_json::from_str(&env.ok(&["herdr", "save", "--changed", "--json"])).unwrap();
+    assert_eq!(auto["pending"], true);
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--asleep", "--json"])).unwrap();
+    let rows = done["terminals"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["session"] == COPY).unwrap();
+    assert!(row["there"].is_null());
+    assert!(row["why"]
+        .as_str()
+        .unwrap()
+        .contains("different conversation"));
+    assert_eq!(fs::read_to_string(h.join("hc/log")).unwrap(), log);
+    let check = || {
+        let kept: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let rows = kept["terminals"].as_array().unwrap();
+        assert!(rows
+            .iter()
+            .any(|e| e["terminal"] == "t9" && e["session"] == SESSION));
+        let displaced = rows.iter().find(|e| e["session"] == COPY).unwrap();
+        assert_eq!(displaced["restore_error"], row["why"]);
+        assert_eq!(displaced["displaced_from"], "t9");
+        assert_ne!(displaced["terminal"], "t9");
+    };
+    check();
+    let auto: Value =
+        serde_json::from_str(&env.ok(&["herdr", "save", "--changed", "--json"])).unwrap();
+    // It still waits, but a layout that only knows `pending` must not go on
+    // restoring over it.
+    assert_eq!(
+        (&auto["waiting"], &auto["pending"]),
+        (&1.into(), &false.into())
+    );
+    check();
+    let plan: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--dry-run", "--json"])).unwrap();
+    assert!(plan["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["session"] == COPY && row["did"] == "skipped" && row["there"].is_null()));
+}
+
+#[test]
+fn restore_keeps_an_occupied_parent_and_does_not_attach_children_to_the_occupant() {
+    let env = Env::new();
+    let next = herdr_terminal(&env, "claude\0");
+    let h = env.home();
+    let file = env.cswap_home().join("herdr-saved.json");
+    env.ok(&["herdr", "save", "--json"]);
+    let mut save: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let parent = &mut save["terminals"][0];
+    parent["session"] = COPY.into();
+    parent["resume"][1] = COPY.into();
+    let mut child = parent.clone();
+    child["terminal"] = "t8".into();
+    child["parent"] = "t7".into();
+    child["session"] = "0b0c3d2e-1111-4222-8333-944455556666".into();
+    child["resume"][1] = child["session"].clone();
+    save["terminals"].as_array_mut().unwrap().push(child);
+    fs::write(&file, save.to_string()).unwrap();
+    for _ in 0..2 {
+        let done: Value = serde_json::from_str(&env.ok(&["herdr", "restore", "--json"])).unwrap();
+        let rows = done["terminals"].as_array().unwrap();
+        let child = rows.iter().find(|row| row["terminal"] == "t8").unwrap();
+        assert_eq!(child["did"], "skipped");
+        assert_eq!(
+            child["why"],
+            "its parent's terminal holds another conversation"
+        );
+        assert!(!h.join("hc/log").exists());
+        let auto: Value =
+            serde_json::from_str(&env.ok(&["herdr", "save", "--changed", "--json"])).unwrap();
+        let kept = auto["terminals"].as_array().unwrap();
+        assert!(kept
+            .iter()
+            .any(|e| e["terminal"] == "t7" && e["session"] == SESSION));
+        let parent = kept.iter().find(|e| e["session"] == COPY).unwrap();
+        assert_ne!(parent["terminal"], "t7");
+        assert!(kept
+            .iter()
+            .any(|e| e["terminal"] == "t8" && e["parent"] == parent["terminal"]));
+    }
+    let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+    stop(&old);
+    stop(&next.to_string());
+}
+
+#[test]
+fn reopen_during_a_pending_restart_preserves_the_reopened_and_displaced_conversations() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let file = env.cswap_home().join("herdr-saved.json");
+    let mut save: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut closed = save["terminals"][0].clone();
+    closed["last_seen"] = (save["saved_at"].as_i64().unwrap() - 172800).into();
+    fs::write(
+        env.cswap_home().join("herdr-closed.json"),
+        serde_json::json!({"closed": [closed]}).to_string(),
+    )
+    .unwrap();
+    save["saved_at"] = 0.into();
+    let old = &mut save["terminals"][0];
+    old["terminal"] = "t9".into();
+    old["name"] = "previous".into();
+    old["session"] = COPY.into();
+    old["resume"][1] = COPY.into();
+    save["terminals"][1]["parent"] = "t9".into();
+    fs::write(&file, save.to_string()).unwrap();
+    let reopened: Value =
+        serde_json::from_str(&env.ok(&["herdr", "reopen", "fastgate", "--json"])).unwrap();
+    assert_eq!(reopened["address"], "t9");
+    let auto: Value =
+        serde_json::from_str(&env.ok(&["herdr", "save", "--changed", "--json"])).unwrap();
+    assert_eq!(auto["pending"], true);
+    let after: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_ne!(after["saved_at"], 0);
+    let rows = after["terminals"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(auto["waiting"], 2);
+    assert!(rows
+        .iter()
+        .all(|e| (e["session"] == SESSION) == e["waiting_since"].is_null()));
+    assert!(rows
+        .iter()
+        .any(|e| e["terminal"] == "t9" && e["session"] == SESSION));
+    let displaced = rows.iter().find(|e| e["session"] == COPY).unwrap();
+    assert_eq!(displaced["displaced_from"], "t9");
+    assert!(rows
+        .iter()
+        .any(|e| e["terminal"] == "t8" && e["parent"] == displaced["terminal"]));
+    assert_eq!(
+        fs::read_to_string(h.join("hc/log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn restore_does_not_retry_an_unconfirmed_live_launch_even_without_a_name() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let file = env.cswap_home().join("herdr-saved.json");
+    let mut save: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    save["terminals"].as_array_mut().unwrap().truncate(1);
+    save["terminals"][0]["name"] = Value::Null;
+    save["terminals"][0]["pinned"] = true.into();
+    fs::write(&file, save.to_string()).unwrap();
+    fs::write(
+        env.cswap_home().join("herdr-saved.prev.json"),
+        save.to_string(),
+    )
+    .unwrap();
+    fs::write(h.join("hc/error-once-t9"), "").unwrap();
+    let out = env.run(&["herdr", "restore", "--asleep", "--json"]);
+    assert!(!out.status.success());
+    let done: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(done["terminals"][0]["did"], "failed");
+    env.ok(&["herdr", "save", "--changed", "--json"]);
+    for flag in ["t7", "--previous"] {
+        let retry: Value =
+            serde_json::from_str(&env.ok(&["herdr", "restore", "--asleep", "--json", flag]))
+                .unwrap();
+        assert_eq!(retry["terminals"][0]["did"], "skipped");
+        assert!(retry["terminals"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("t9"));
+    }
+    assert_eq!(
+        fs::read_to_string(h.join("hc/log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    fs::write(
+        h.join("hc/launched/t9"),
+        r#"{"address":"t9","state":"finished"}"#,
+    )
+    .unwrap();
+    let retry: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--asleep", "--json", "t7"])).unwrap();
+    assert_eq!(retry["terminals"][0]["now"], "t10");
+    // The process now exists, but the new session file is not readable yet.
+    let auto: Value =
+        serde_json::from_str(&env.ok(&["herdr", "save", "--changed", "--json"])).unwrap();
+    let resumed = &auto["terminals"][0];
+    assert_eq!(resumed["terminal"], "t10");
+    assert_eq!(resumed["session"], SESSION);
+    assert_eq!(resumed["resume"][1], SESSION);
+    let previous: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--previous", "--json"])).unwrap();
+    assert_eq!(previous["terminals"][0]["did"], "skipped");
+    assert_eq!(
+        fs::read_to_string(h.join("hc/log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let pending: Value =
+        serde_json::from_slice(&fs::read(env.cswap_home().join("herdr-starting.json")).unwrap())
+            .unwrap();
+    assert_eq!(pending, serde_json::json!({}));
+}
+
+#[test]
+fn restore_keeps_failures_when_hc_disconnects_or_a_sleeper_exits_immediately() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    fs::write(h.join("hc/error-t7"), "").unwrap();
+    fs::write(h.join("hc/exit-t9"), "").unwrap();
+    let out = env.run(&["herdr", "restore", "--asleep", "--json"]);
+    assert!(!out.status.success());
+    let done: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = done["terminals"].as_array().unwrap();
+    assert_eq!(rows[0]["did"], "failed");
+    assert!(rows[0]["why"].as_str().unwrap().contains("reconnecting"));
+    assert_eq!(rows[1]["did"], "failed");
+    let file = env.cswap_home().join("herdr-saved.json");
+    let kept: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(kept["terminals"].as_array().unwrap().len(), 2);
+    for row in rows {
+        assert!(kept["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["session"] == row["session"] && e["restore_error"] == row["why"]));
+    }
+    assert!(!h.join("hc/log").exists());
+    fs::remove_file(h.join("hc/error-t7")).unwrap();
+    let out = env.run(&["herdr", "restore", "t7", "--asleep", "--json"]);
+    assert!(!out.status.success());
+    let done: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(done["terminals"][0]["did"], "failed");
+    assert!(done["terminals"][0]["why"]
+        .as_str()
+        .unwrap()
+        .contains("did not stay running"));
+    let kept: Value =
+        serde_json::from_slice(&fs::read(env.cswap_home().join("herdr-saved.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept["terminals"][0]["terminal"], "t7");
+    assert_eq!(
+        kept["terminals"][0]["restore_error"],
+        done["terminals"][0]["why"]
+    );
+}
+
+#[test]
+fn restore_uses_one_row_per_terminal_and_never_guesses_a_fresh_session() {
+    let env = Env::new();
+    let next = herdr_terminal(&env, "claude\0");
+    let h = env.home();
+    let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+    let helper = h.join("proc/999999");
+    fs::create_dir(&helper).unwrap();
+    fs::write(helper.join("comm"), "claude").unwrap();
+    fs::write(helper.join("cmdline"), "claude\0").unwrap();
+    fs::write(helper.join("environ"), "HC_TERMINAL_ID=t7\0").unwrap();
+    let save: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
+    assert_eq!(save["agents"], 1);
+    assert_eq!(save["terminals"][0]["session"], SESSION);
+    fs::remove_file(h.join(format!(".claude/projects/proj-a/{SESSION}.jsonl"))).unwrap();
+    let save: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
+    assert_eq!(save["agents"], 1);
+    assert_eq!(save["terminals"][0]["conversation"], "unknown");
+    stop(&old);
+    let _ = Command::new("kill").arg(next.to_string()).status();
 }
 
 #[test]
@@ -3601,7 +4139,11 @@ fn a_restore_brings_the_saved_agents_back_asleep() {
         serde_json::from_str(&env.ok(&["herdr", "sleep-policy", "--json"])).unwrap();
     assert_eq!(
         policy,
-        serde_json::json!({"auto_sleep_minutes": 30, "restore_asleep": true, "label": "cswap.asleep"})
+        serde_json::json!({
+            "auto_sleep_minutes": 30, "keep_pinned_awake": true,
+            "restore_asleep": true, "label": "cswap.asleep",
+            "fastgate": { "show": true, "path": null },
+        })
     );
     let saved: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
     assert_eq!(saved["sleep"], policy);
@@ -3667,6 +4209,171 @@ fn a_restore_brings_the_saved_agents_back_asleep() {
     );
 
     let _ = Command::new("kill").arg(sleeper.to_string()).status();
+}
+
+/// Change one of cswap's settings on disk, as the dashboard does.
+fn set_setting(env: &Env, name: &str, value: Value) {
+    let file = env.cswap_home().join("settings.json");
+    let mut all: Value = fs::read_to_string(&file)
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .unwrap_or_else(|_| serde_json::json!({}));
+    all[name] = value;
+    fs::write(&file, all.to_string()).unwrap();
+}
+
+/// The layout learns from calls it makes anyway whether its sidebar shows
+/// fastgate: cswap's setting, on unless changed, and where fastgate is.
+#[test]
+fn the_layout_is_told_whether_to_show_fastgate() {
+    let env = Env::new();
+    let _sleeper = herdr_terminal(&env, "claude\0");
+    let h = env.home();
+    let said = |args: &[&str]| -> Value { serde_json::from_str(&env.ok(args)).unwrap() };
+    let policy = || said(&["herdr", "sleep-policy", "--json"])["fastgate"].clone();
+    let install = |dir: &str| -> Value {
+        let at = h.join(dir).join("fastgate");
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        write_executable(&at, "#!/bin/sh\n");
+        serde_json::json!(at)
+    };
+    assert_eq!(policy(), serde_json::json!({"show": true, "path": null}));
+    // Where its installer puts it, with a PATH that lacks that folder.
+    let local = install(".local/bin");
+    assert_eq!(policy()["path"], local);
+    // PATH comes first.
+    let on_path = install("bin");
+    assert_eq!(policy()["path"], on_path);
+    assert_eq!(
+        said(&["herdr", "save", "--json"])["sleep"]["fastgate"],
+        policy()
+    );
+
+    set_setting(&env, "herdr_fastgate", false.into());
+    assert_eq!(
+        policy(),
+        serde_json::json!({"show": false, "path": on_path})
+    );
+}
+
+/// The layout's timer (`--auto`) leaves a pinned agent awake, and every agent
+/// with auto-sleep off. A person's own sleep works in both cases.
+#[test]
+fn the_timer_leaves_pinned_agents_awake_and_a_person_does_not_ask_it() {
+    let env = Env::new();
+    let sleeper = herdr_terminal(&env, "claude\0");
+    let h = env.home();
+    next_is_a_sleeper(&env, sleeper);
+
+    fs::write(h.join("hc/pinned"), "").unwrap();
+    let err = env.fails(&["herdr", "sleep", "t7", "--auto"]);
+    assert!(err.contains("t7 was left awake: it is pinned"), "{err}");
+    fs::remove_file(h.join("hc/pinned")).unwrap();
+    set_setting(&env, "herdr_sleep_minutes", 0.into());
+    let err = env.fails(&["herdr", "sleep", "t7", "--auto"]);
+    assert!(err.contains("auto-sleep is off"), "{err}");
+    assert!(!h.join("hc/log").exists(), "a refusal touched the terminal");
+    let policy: Value =
+        serde_json::from_str(&env.ok(&["herdr", "sleep-policy", "--json"])).unwrap();
+    assert_eq!(policy["auto_sleep_minutes"], 0);
+    assert_eq!(policy["restore_asleep"], false);
+
+    // Asked for by name, pinned and with auto-sleep off.
+    fs::write(h.join("hc/pinned"), "").unwrap();
+    let done: Value = serde_json::from_str(&env.ok(&["herdr", "sleep", "t7", "--json"])).unwrap();
+    assert_eq!(done["asleep"], true, "{done}");
+    let _ = Command::new("kill").arg(sleeper.to_string()).status();
+}
+
+/// A restore brings a pinned agent back awake, whether it slept, was pinned
+/// when saved or is pinned now; with auto-sleep off it does so for every
+/// agent that was asleep.
+#[test]
+fn a_restore_brings_pinned_agents_back_awake() {
+    let env = Env::new();
+    let next = herdr_terminal(&env, "claude\0");
+    let h = env.home();
+    fs::write(h.join("hc/pinned"), "").unwrap();
+    let saved: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
+    assert_eq!(saved["terminals"][0]["pinned"], true, "{saved}");
+    let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+    stop(old.trim());
+    fs::remove_dir_all(h.join("proc").join(old.trim())).unwrap();
+
+    // Asleep when the save was made, as `cswap herdr sleep` leaves it.
+    let file = env.cswap_home().join("herdr-saved.json");
+    let save = |pinned: bool| {
+        let mut all: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        all["terminals"][0]["asleep"] = true.into();
+        all["terminals"][0]["pinned"] = pinned.into();
+        fs::write(&file, all.to_string()).unwrap();
+    };
+    let plan = |args: &[&str]| -> Value {
+        let mut all = vec!["herdr", "restore", "--dry-run", "--json"];
+        all.extend(args);
+        let v: Value = serde_json::from_str(&env.ok(&all)).unwrap();
+        v["terminals"][0].clone()
+    };
+    let awake = |row: &Value| {
+        assert_eq!(row["asleep"], false, "{row}");
+        let line = row["line"].as_str().unwrap();
+        assert!(line.contains("cswap claude --cswap=root --resume"), "{row}");
+    };
+    // Pinned now, and pinned when saved with its terminal gone.
+    save(false);
+    awake(&plan(&[]));
+    awake(&plan(&["--asleep"]));
+    save(true);
+    fs::write(h.join("hc/gone"), "").unwrap();
+    let row = plan(&["--asleep"]);
+    awake(&row);
+    assert_eq!(row["pinned"], true);
+    assert_eq!(row["did"], "run");
+    fs::remove_file(h.join("hc/gone")).unwrap();
+    // The setting off: pinned agents are as any other.
+    set_setting(&env, "herdr_pinned_awake", false.into());
+    assert_eq!(plan(&[])["asleep"], true);
+    set_setting(&env, "herdr_pinned_awake", true.into());
+
+    // Not pinned: back asleep as it was, unless auto-sleep is off.
+    fs::remove_file(h.join("hc/pinned")).unwrap();
+    save(false);
+    assert_eq!(plan(&[])["asleep"], true);
+    set_setting(&env, "herdr_sleep_minutes", 0.into());
+    awake(&plan(&[]));
+    assert_eq!(plan(&["--asleep"])["asleep"], true);
+    // The pin rule does nothing then: asked for asleep, a pinned one is too.
+    save(true);
+    awake(&plan(&[]));
+    assert_eq!(plan(&["--asleep"])["asleep"], true);
+    let policy: Value =
+        serde_json::from_str(&env.ok(&["herdr", "sleep-policy", "--json"])).unwrap();
+    assert_eq!(policy["keep_pinned_awake"], false);
+
+    let _ = Command::new("kill").arg(next.to_string()).status();
+}
+
+/// A reopened agent's sub-agents wait asleep under it, but for a pinned one,
+/// and for all of them with auto-sleep off.
+#[test]
+fn a_reopen_leaves_awake_what_may_not_sleep_by_itself() {
+    for (pinned, minutes) in [(true, 30), (false, 0)] {
+        let env = Env::new();
+        let h = closed_agents(&env);
+        let file = env.cswap_home().join("herdr-saved.json");
+        let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        saved["terminals"][1]["pinned"] = pinned.into();
+        fs::write(&file, saved.to_string()).unwrap();
+        set_setting(&env, "herdr_sleep_minutes", minutes.into());
+        let done: Value =
+            serde_json::from_str(&env.ok(&["herdr", "reopen", "scout", "--json"])).unwrap();
+        assert_eq!(done["terminals"][1]["asleep"], false, "{done}");
+        let log = fs::read_to_string(h.join("hc/log")).unwrap();
+        let run = log.lines().rfind(|l| l.starts_with("run ")).unwrap();
+        assert!(
+            run.contains("--parent t9") && run.contains("cswap claude --cswap=root --resume"),
+            "{log}"
+        );
+    }
 }
 
 /// Text that reached the shell before the launch, such as a report with an
