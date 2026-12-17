@@ -42,52 +42,179 @@ pub enum RunError {
     Wait(std::io::Error),
 }
 
-/// Run `cmd` with no input, collect both outputs, and kill it if it is still
-/// running after `limit`. For asking an agent something without a terminal.
-pub fn run_bounded(
+/// The value `BROWSER` gets in an unattended run: a program that opens
+/// nothing, so an opener that honours `BROWSER` (xdg-open without a desktop,
+/// `sensible-browser`) does nothing either.
+#[cfg(unix)]
+pub const NO_BROWSER: &str = "true";
+
+/// Make `cmd` unable to ask the person anything, so it can run with nobody
+/// watching: no stdin, no terminal and no browser.
+///
+/// An agent that finds its login missing or dead starts an interactive sign-in
+/// when it can reach a person. agy's print mode does exactly that: it opens
+/// the Google sign-in page in the browser and waits on the terminal for a
+/// pasted code, unless it has no controlling terminal ("not logged in and no
+/// controlling terminal; cannot complete interactive login"). A closed stdin
+/// is not enough, because a child still reaches the terminal through
+/// `/dev/tty`. So, on Unix, the child starts a new session (`setsid`) and has
+/// no controlling terminal at all, `BROWSER` names a program that opens
+/// nothing, and the display variables a desktop opener needs are removed. On
+/// Windows the child gets a hidden console of its own instead of the
+/// person's. That is weaker: Windows has no `BROWSER` or display to take
+/// away, so an agent that opens the browser without checking for a console
+/// (through `ShellExecute`) still can. agy's behaviour there is unverified.
+pub fn unattended(cmd: &mut Command) {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.env("BROWSER", NO_BROWSER);
+        if cfg!(not(target_os = "macos")) {
+            // xdg-open and agy's own check need one of these to reach a
+            // desktop. macOS opens URLs without them.
+            cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        }
+        // SAFETY: `setsid` is async-signal-safe and is the only call made
+        // between fork and exec. It cannot fail in a freshly forked child,
+        // which leads no process group; if it ever does, the child is not
+        // started, because a child that still has the terminal could sign in.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+/// How long `run_unattended` keeps reading after the child has exited, for
+/// output still in the pipes. A process the child left running can hold the
+/// pipes open for ever; cswap stops waiting for it after this.
+const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run `cmd` with nobody watching (see `unattended`) to completion, or kill
+/// it and everything it started after `limit`. Use this for every agent
+/// binary cswap runs by itself: a usage fetch, a model list, a version check.
+///
+/// It never waits much past `limit`: once the child has exited, the output is
+/// what the pipes gave within `PIPE_GRACE`, even when a process it left
+/// running still holds them open. That process is left alone, because the
+/// child is gone and its process id no longer names it safely.
+pub fn run_unattended(
     mut cmd: Command,
     limit: std::time::Duration,
 ) -> std::result::Result<Ran, RunError> {
-    use std::io::Read;
     use std::process::Stdio;
+    unattended(&mut cmd);
     let mut child = cmd
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(RunError::Start)?;
     // Drain both pipes on threads, so a chatty child cannot block on a full
     // pipe while this thread waits for it to exit.
-    let mut out = child.stdout.take().expect("piped");
-    let mut err = child.stderr.take().expect("piped");
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
+    let out = Drain::start(child.stdout.take().expect("piped"));
+    let err = Drain::start(child.stderr.take().expect("piped"));
     let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= limit => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child);
                 return Err(RunError::TimedOut);
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
-            Err(e) => return Err(RunError::Wait(e)),
+            Err(e) => {
+                kill_tree(&mut child);
+                return Err(RunError::Wait(e));
+            }
         }
     };
+    let until = std::time::Instant::now() + PIPE_GRACE;
     Ok(Ran {
         ok: status.success(),
-        stdout: out_t.join().unwrap_or_default(),
-        stderr: err_t.join().unwrap_or_default(),
+        stdout: out.text(until),
+        stderr: err.text(until),
     })
+}
+
+/// One pipe read to its end on a thread of its own, keeping what it has read
+/// so far where the caller can take it without waiting for the end.
+struct Drain {
+    read: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn start(mut pipe: impl std::io::Read + Send + 'static) -> Drain {
+        let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, done) = std::sync::mpsc::channel();
+        let into = std::sync::Arc::clone(&read);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => into
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(());
+        });
+        Drain { read, done }
+    }
+
+    /// The text read by the end of the pipe, or by `until` if the pipe is
+    /// still open then. The thread goes on alone until the pipe closes.
+    fn text(self, until: std::time::Instant) -> String {
+        let _ = self
+            .done
+            .recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&read).into_owned()
+    }
+}
+
+/// Kill a child that is still running, with everything it started, and reap
+/// it. On Unix the child leads its own process group (`unattended`), so the
+/// group goes; on Windows `taskkill /T` ends the tree, which a wrapper such as
+/// PowerShell running an agent's `.ps1` would otherwise leave behind.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // A pid of 0 or less would name this process's own group, or all.
+        if pid > 0 {
+            // SAFETY: a plain syscall on the group of a child that has not
+            // been reaped yet, so its id still names that group.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Run `cmd` in the foreground and wait. Ctrl-C goes to the child only, so
@@ -295,6 +422,87 @@ mod tests {
     fn this_process_is_alive_and_a_made_up_pid_is_not() {
         assert!(pid_alive(std::process::id()));
         assert!(!pid_alive(0x3fff_fff0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unattended_child_cannot_reach_a_person_or_a_browser() {
+        let script = r#"
+            if ( exec 3</dev/tty ) 2>/dev/null; then echo "tty=yes"; else echo "tty=no"; fi
+            if [ -t 0 ]; then echo "stdin=tty"; else echo "stdin=no"; fi
+            echo "browser=${BROWSER-unset}"
+            echo "display=${DISPLAY-unset} wayland=${WAYLAND_DISPLAY-unset}"
+            if [ -r "/proc/$$/stat" ]; then
+                echo "leader=$([ "$(cut -d' ' -f6 "/proc/$$/stat")" = "$$" ] && echo yes || echo no)"
+            fi
+        "#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script])
+            // What the person's desktop session would pass down.
+            .env("BROWSER", "/usr/bin/firefox")
+            .env("DISPLAY", ":0")
+            .env("WAYLAND_DISPLAY", "wayland-0");
+        let ran = run_unattended(cmd, std::time::Duration::from_secs(10)).unwrap();
+        assert!(ran.ok, "{}", ran.stderr);
+        let out = ran.stdout;
+        assert!(out.contains("tty=no\n"), "{out}");
+        assert!(out.contains("stdin=no\n"), "{out}");
+        assert!(out.contains(&format!("browser={NO_BROWSER}\n")), "{out}");
+        if cfg!(target_os = "linux") {
+            assert!(out.contains("display=unset wayland=unset\n"), "{out}");
+            // A session of its own: no controlling terminal, whatever this
+            // test process has.
+            assert!(out.contains("leader=yes\n"), "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_leaves_a_process_holding_its_output_does_not_hang_the_run() {
+        // The child prints and exits at once; what it started keeps both
+        // pipes open for far longer than the limit.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo hi; echo oops >&2; sleep 8 & exit 0"]);
+        let started = std::time::Instant::now();
+        let ran = run_unattended(cmd, std::time::Duration::from_secs(1)).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(ran.ok);
+        assert_eq!(ran.stdout, "hi\n");
+        assert_eq!(ran.stderr, "oops\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_read_whole_when_the_pipes_close_with_the_child() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 20000 ]; do echo line$i; i=$((i+1)); done",
+        ]);
+        let ran = run_unattended(cmd, std::time::Duration::from_secs(20)).unwrap();
+        assert!(ran.ok);
+        assert_eq!(ran.stdout.lines().count(), 20000);
+        assert!(ran.stdout.ends_with("line19999\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unattended_child_that_hangs_is_killed_with_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("grandchild");
+        let script = format!("(sleep 2; touch '{}') & sleep 30", mark.display());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let started = std::time::Instant::now();
+        let ran = run_unattended(cmd, std::time::Duration::from_millis(300));
+        assert!(matches!(ran, Err(RunError::TimedOut)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        assert!(!mark.exists(), "the grandchild outlived the timeout");
     }
 
     #[cfg(unix)]

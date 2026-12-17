@@ -11,13 +11,14 @@
 //!
 //! The layout asks for a save every minute, with `--auto`, and cswap writes
 //! one when the last is older than the setting says (ten minutes unless
-//! changed; 0 turns it off). Right after a stop that would write an empty
-//! list over the one save worth having, so an automatic save leaves the file
-//! alone when herdr's core started after the file was written and an agent
-//! in it does not run where it did.
-//! A restore, or a save by hand, starts the saving again.
+//! changed; 0 turns it off). When herdr's core started after the file was
+//! written, the agents in it that do not run now ended with a stop: the next
+//! save keeps each of them, marked as waiting (`Entry::waiting_since`), beside
+//! what runs. One waits until its conversation runs again, anywhere, or until
+//! a person dismisses it (`cswap herdr restore <t> --dismiss`). No time ends
+//! the wait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -60,12 +61,31 @@ pub struct Entry {
     /// asleep too.
     #[serde(default)]
     pub asleep: bool,
+    /// It was pinned in the agents list: see `herdr_sleep::by_itself`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// The herdr space its terminal was last shown in, by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
     /// "space / tab" as herdr last wrote it: where a closed agent goes back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// It ended with a stop of herdr, or a restore did not bring it back, and
+    /// it waits for a restore: when the last save that saw it run was made.
+    /// Every save keeps it until its conversation is back or it is dismissed.
+    /// A later stop sets it anew, which gives it new automatic tries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<i64>,
+    /// Why the last restore did not bring it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_error: Option<String>,
+    /// A live occupant owns this address now. In that case `terminal` is
+    /// a unique saved-row selector only, never a destination for hc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displaced_from: Option<String>,
+    /// Identifies a resuming process before it publishes its session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +93,20 @@ pub struct Snapshot {
     /// Seconds since 1970.
     pub saved_at: i64,
     pub terminals: Vec<Entry>,
+}
+
+impl Snapshot {
+    /// When this save was made, if herdr was stopped after that: `started` is
+    /// when its core started. Nothing else ends every agent at once.
+    fn before_stop(&self, started: i64) -> Option<i64> {
+        (started >= self.saved_at).then_some(self.saved_at)
+    }
+
+    /// The agents that wait for a restore.
+    fn waiting(&self) -> usize {
+        let waits = |e: &&Entry| e.waiting_since.is_some();
+        self.terminals.iter().filter(waits).count()
+    }
 }
 
 pub(crate) fn file(previous: bool) -> PathBuf {
@@ -87,7 +121,16 @@ fn read_snapshot(path: &Path) -> Result<Option<Snapshot>> {
     let Some(mut snapshot) = fsx::read_json::<Snapshot>(path)? else {
         return Ok(None);
     };
+    let mut unique = Vec::new();
+    for entry in snapshot.terminals {
+        add_unique(&mut unique, entry);
+    }
+    snapshot.terminals = unique;
     for entry in &mut snapshot.terminals {
+        // A save from before `waiting_since` marked such a row by its error.
+        if entry.restore_error.is_some() {
+            entry.waiting_since.get_or_insert(snapshot.saved_at);
+        }
         if entry
             .options
             .first()
@@ -124,9 +167,6 @@ pub(crate) fn core_started(now: i64) -> Result<i64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wrote {
     Yes,
-    /// The file is from before a stop and lists agents: it is what a restore
-    /// needs, and what runs now is less.
-    Kept,
     /// Automatic saving is turned off.
     Off,
     /// The last save is newer than the time between saves.
@@ -137,45 +177,21 @@ impl Wrote {
     fn word(self) -> &'static str {
         match self {
             Wrote::Yes => "yes",
-            Wrote::Kept => "kept",
             Wrote::Off => "off",
             Wrote::NotDue => "not_due",
         }
     }
 }
 
-/// What herdr and this machine say now, for an automatic save to go by.
-struct Seen {
-    now: i64,
-    /// When herdr's core started.
-    started: i64,
-    /// The agent in each terminal: address and agent id.
-    running: Vec<(String, String)>,
-}
-
-/// Is the file from before a stop, with agents that are not back yet? Both
-/// must hold. The core started after the file was written: nothing else
-/// ends every agent at once. And an agent in the file does not run where it
-/// did: a core that was only restarted keeps its programs, and after a
-/// restore by hand there is nothing left to bring back.
-fn pending(old: Option<&Snapshot>, seen: &Seen) -> bool {
-    old.is_some_and(|o| {
-        seen.started >= o.saved_at
-            && o.terminals.iter().any(|e| {
-                !seen
-                    .running
-                    .contains(&(e.terminal.clone(), e.agent.clone()))
-            })
-    })
-}
-
-/// What an automatic save does now, `minutes` being the time between saves.
-fn automatic(old: Option<&Snapshot>, seen: &Seen, minutes: u64) -> Wrote {
-    if pending(old, seen) {
-        Wrote::Kept
-    } else if minutes == 0 {
+/// What an automatic save does now, `minutes` being the time between saves and
+/// `started` when herdr's core started. The first one after a stop is due at
+/// once: it marks the agents that wait for a restore.
+fn automatic(old: Option<&Snapshot>, now: i64, started: i64, minutes: u64) -> Wrote {
+    if minutes == 0 {
         Wrote::Off
-    } else if old.is_some_and(|o| seen.now - o.saved_at < minutes as i64 * 60) {
+    } else if old
+        .is_some_and(|o| o.before_stop(started).is_none() && now - o.saved_at < minutes as i64 * 60)
+    {
         Wrote::NotDue
     } else {
         Wrote::Yes
@@ -205,7 +221,9 @@ pub(crate) fn entry_of_talk(
         agent: acc.harness.id().to_string(),
         account: acc.key(),
         account_name: acc.title(),
-        conversation: talk.word().to_string(),
+        // A process can appear before the transcript. Restoring it as
+        // "fresh" then silently starts another conversation.
+        conversation: if session.is_some() { "open" } else { "unknown" }.into(),
         session,
         resume,
         options: herdr::recorded_options(acc.harness, pid)?,
@@ -215,8 +233,13 @@ pub(crate) fn entry_of_talk(
         outlive: term.outlive,
         notify: term.notify,
         asleep: false,
+        pinned: term.pinned,
         space: term.space.clone(),
         place: term.where_label.clone(),
+        waiting_since: None,
+        restore_error: None,
+        displaced_from: None,
+        resume_pid: Some(pid),
     })
 }
 
@@ -237,28 +260,125 @@ fn asleep_entry(term: &Terminal, held: &Entry) -> Entry {
         outlive: term.outlive,
         notify: term.notify,
         asleep: true,
+        pinned: term.pinned,
         space: term.space.clone().or_else(|| held.space.clone()),
         place: term.where_label.clone().or_else(|| held.place.clone()),
+        waiting_since: None,
+        restore_error: None,
+        displaced_from: None,
+        resume_pid: None,
         ..held.clone()
+    }
+}
+
+fn same_conversation(a: &Entry, b: &Entry) -> bool {
+    a.agent == b.agent && a.session.is_some() && a.session == b.session
+}
+
+/// Old saves can include a helper with the same terminal id. Prefer the
+/// resumable row regardless of the order in which the processes appeared.
+fn add_unique(out: &mut Vec<Entry>, entry: Entry) {
+    match out.iter_mut().find(|e| e.terminal == entry.terminal) {
+        Some(old) if old.session.is_none() && entry.session.is_some() => *old = entry,
+        Some(_) => {}
+        None => out.push(entry),
     }
 }
 
 /// Every agent in a herdr terminal, as it runs now, and every sleeping one.
 pub(crate) fn taken(c: &Ctx) -> Result<Vec<(Entry, Option<String>)>> {
-    let mut out: Vec<_> = herdr::in_terminals(c)
-        .into_iter()
-        .filter_map(|(address, pid, acc)| {
-            // A terminal herdr no longer has: the agent is on its way out.
-            let term = Terminal::get(&address).ok()?;
-            Some(entry_of(&term, pid, acc).map(|entry| (entry, term.where_label)))
-        })
-        .collect::<Result<_>>()?;
-    for (address, _, held) in herdr_sleep::sleepers() {
-        if let Ok(term) = Terminal::get(&address) {
-            out.push((asleep_entry(&term, &held), term.where_label));
+    let mut out = Vec::new();
+    let mut foreground = HashSet::new();
+    for (address, pid, acc) in herdr::in_terminals(c) {
+        let Some(term) = Terminal::lookup(&address)?.filter(|t| t.live) else {
+            continue;
+        };
+        let entry = entry_of(&term, pid, acc)?;
+        if term
+            .front
+            .and_then(|p| herdr::agent_of(c, p))
+            .is_some_and(|(_, front)| front == pid)
+        {
+            foreground.insert(address);
+            put(&mut out, entry);
+        } else if !foreground.contains(&address) {
+            add_unique(&mut out, entry);
         }
     }
-    Ok(out)
+    for (address, _, held) in herdr_sleep::sleepers() {
+        if let Some(term) = Terminal::lookup(&address)?.filter(|t| t.live) {
+            if let Some(front) = herdr_sleep::sleeper_entry(&term.front_argv) {
+                put(&mut out, asleep_entry(&term, &front));
+            } else if !foreground.contains(&address) {
+                add_unique(&mut out, asleep_entry(&term, &held));
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|e| {
+            let place = e.place.clone();
+            (e, place)
+        })
+        .collect())
+}
+
+/// Is the agent of `e` back, in what runs now? By its conversation, wherever
+/// that runs. One whose conversation was not known cannot be resumed, so any
+/// agent in its terminal ends the wait for it.
+fn is_back(e: &Entry, live: &[Entry]) -> bool {
+    live.iter()
+        .any(|l| same_conversation(l, e) || (e.session.is_none() && l.terminal == e.terminal))
+}
+
+/// Keep the rows of `old` that wait for a restore beside the live scan. All
+/// that are not back do when `old` is from before a stop (`stopped`, see
+/// [`Snapshot::before_stop`]).
+///
+/// The live scan owns each terminal. A displaced conversation still needs
+/// its own selector in the dialog and on the CLI, including for its children.
+fn retain_missing(terminals: &mut Vec<Entry>, old: &[Entry], stopped: Option<i64>) {
+    let mut moved = HashMap::new();
+    for e in parents_first(old) {
+        if let Some(live) = terminals.iter().find(|t| same_conversation(t, e)) {
+            moved.insert(e.terminal.clone(), live.terminal.clone());
+            continue;
+        }
+        let Some(since) = stopped.or(e.waiting_since) else {
+            continue;
+        };
+        if is_back(e, terminals) {
+            continue;
+        }
+        let mut kept = Entry {
+            waiting_since: Some(since),
+            ..e.clone()
+        };
+        if let Some(parent) = e.parent.as_ref().and_then(|p| moved.get(p)) {
+            kept.parent = Some(parent.clone());
+        }
+        if terminals.iter().any(|t| t.terminal == e.terminal) {
+            let mut key = format!("{}#saved", e.terminal);
+            while terminals.iter().chain(old).any(|t| t.terminal == key) {
+                key.push('#');
+            }
+            moved.insert(e.terminal.clone(), key.clone());
+            kept.displaced_from = Some(e.terminal.clone());
+            kept.terminal = key;
+        }
+        terminals.push(kept);
+    }
+}
+
+/// `old` with the rows marked that wait for a restore now, for an answer when
+/// nothing is written. The rows keep the selectors the file has.
+fn marked(old: &Snapshot, live: &[Entry], started: i64) -> Snapshot {
+    let stopped = old.before_stop(started);
+    let mut now = old.clone();
+    for e in &mut now.terminals {
+        e.waiting_since = stopped.or(e.waiting_since).filter(|_| !is_back(e, live));
+    }
+    now
 }
 
 /// What a save did.
@@ -269,7 +389,7 @@ pub struct Saved {
 }
 
 /// An automatic save asked for because an agent started: it is due now,
-/// unless saving is off or the file is what a restore needs.
+/// unless saving is off.
 fn changed_now(wrote: Wrote, changed: bool) -> Wrote {
     if changed && wrote == Wrote::NotDue {
         Wrote::Yes
@@ -286,40 +406,44 @@ fn save(c: &Ctx, auto: bool, changed: bool) -> Result<Saved> {
     let started = core_started(now)?;
     let old = read_snapshot(&file(false))?;
     let wrote = if auto {
-        let seen = Seen {
-            now,
-            started,
-            // A sleeping agent is back too: its sleeper holds its place.
-            running: herdr::in_terminals(c)
-                .into_iter()
-                .map(|(address, _, acc)| (address, acc.harness.id().to_string()))
-                .chain(
-                    herdr_sleep::sleepers()
-                        .into_iter()
-                        .map(|(address, _, held)| (address, held.agent)),
-                )
-                .collect(),
-        };
-        changed_now(
-            automatic(old.as_ref(), &seen, c.settings.herdr_save_minutes),
-            changed,
-        )
+        let due = automatic(old.as_ref(), now, started, c.settings.herdr_save_minutes);
+        changed_now(due, changed)
     } else {
         Wrote::Yes
     };
-    if wrote != Wrote::Yes {
+    let stopped = old.as_ref().and_then(|o| o.before_stop(started));
+    let waits = stopped.is_some() || old.as_ref().is_some_and(|o| o.waiting() > 0);
+    // The marks in the file are as good as the last save. With saving off
+    // none is coming, so what still waits is looked up.
+    if wrote == Wrote::NotDue || (wrote == Wrote::Off && !waits) {
         return Ok(Saved {
             snapshot: old,
             wrote,
         });
     }
-    let (terminals, locations): (Vec<_>, Vec<_>) = taken(c)?.into_iter().unzip();
+    // An error here leaves the file as it is.
+    let scan = taken(c)?;
+    let mut terminals: Vec<_> = scan.iter().map(|(e, _)| e.clone()).collect();
+    if let Some(old) = old.as_ref() {
+        if auto {
+            preserve_starting_sessions(&mut terminals, old, started);
+        }
+        if wrote == Wrote::Off {
+            return Ok(Saved {
+                snapshot: Some(marked(old, &terminals, started)),
+                wrote,
+            });
+        }
+        retain_missing(&mut terminals, &old.terminals, stopped);
+    }
     let snapshot = Snapshot {
         saved_at: now,
         terminals,
     };
-    write_snapshot(old.as_ref(), &snapshot, !auto, started)?;
-    record_sightings(snapshot.terminals.iter().zip(locations), now);
+    // The list as the stop left it stays within reach too.
+    let keep_prev = !auto || (stopped.is_some() && old.as_ref().is_some_and(as_rich_as_previous));
+    write_snapshot(old.as_ref(), &snapshot, keep_prev, started)?;
+    record_sightings(scan.iter().map(|(e, place)| (e, place.clone())), now);
     Ok(Saved {
         snapshot: Some(snapshot),
         wrote,
@@ -380,7 +504,21 @@ pub(crate) fn note_running(c: &Ctx, t: &str, id: &str) -> Result<()> {
         if entry.session.as_deref() != Some(id) {
             return Ok(());
         }
+        // A different occupant may have woken or switched accounts while
+        // this terminal still has an unresolved restore.
+        let displaced = snapshot
+            .terminals
+            .iter()
+            .find(|old| {
+                old.terminal == entry.terminal
+                    && old.waiting_since.is_some()
+                    && !same_conversation(old, &entry)
+            })
+            .cloned();
         put(&mut snapshot.terminals, entry.clone());
+        if let Some(old) = displaced {
+            retain_missing(&mut snapshot.terminals, &[old], None);
+        }
         fsx::write_json(&file(false), &snapshot)?;
         record_sightings(
             std::iter::once((&entry, term.where_label)),
@@ -424,7 +562,47 @@ fn write_snapshot(
     if let Err(err) = herdr_closed::carry(old, snapshot, started) {
         eprintln!("cswap: could not keep the closed agents: {err:#}");
     }
-    fsx::write_json(&file(false), snapshot)
+    fsx::write_json(&file(false), snapshot)?;
+    // Only a positively identified conversation or an ended terminal
+    // releases a pending launch. A connection error keeps the guard.
+    if let Err(err) = retire_launches(snapshot) {
+        eprintln!("cswap: could not update pending launches: {err:#}");
+    }
+    Ok(())
+}
+
+/// A --changed save may run while a restored agent is opening its
+/// transcript. The same address alone could be an unrelated occupant.
+fn same_process_resuming(seen: &Entry, saved: &Entry) -> bool {
+    seen.session.is_none()
+        && seen.resume_pid.is_some()
+        && seen.terminal == saved.terminal
+        && seen.agent == saved.agent
+        && seen.account == saved.account
+        && seen.resume_pid == saved.resume_pid
+        && saved.session.is_some()
+        && saved.restore_error.is_none()
+}
+
+fn preserve_starting_sessions(terminals: &mut [Entry], old: &Snapshot, started: i64) {
+    if started < old.saved_at {
+        for seen in terminals {
+            if let Some(saved) = old
+                .terminals
+                .iter()
+                .find(|e| same_process_resuming(seen, e))
+            {
+                preserve_resume(seen, saved);
+            }
+        }
+    }
+}
+
+fn preserve_resume(seen: &mut Entry, saved: &Entry) {
+    seen.pinned |= saved.pinned;
+    seen.session.clone_from(&saved.session);
+    seen.conversation.clone_from(&saved.conversation);
+    seen.resume.clone_from(&saved.resume);
 }
 
 /// Merge restored entries into the live scan when their terminal is not yet
@@ -438,52 +616,106 @@ fn merge_restored(terminals: &mut Vec<Entry>, extra: Vec<Entry>) {
                     && entry.session.is_some() =>
             {
                 // The process may be visible before its resumed session is.
-                seen.session = entry.session;
-                seen.conversation = entry.conversation;
-                seen.resume = entry.resume;
+                preserve_resume(seen, &entry);
             }
+            // The mod can only transfer a pin once we return the new address.
+            Some(seen) if same_conversation(seen, &entry) => seen.pinned |= entry.pinned,
             Some(_) => {}
             None => terminals.push(entry),
         }
     }
 }
 
-/// Save after a restore, reloading live processes and merging in every agent
-/// or sleeper that this restore just launched. The caller holds the state lock.
-pub(crate) fn save_after_restore(done: &[Outcome], how: How) -> Result<()> {
+/// The row of an agent a restore at `now` did not bring back: it waits.
+fn unresolved(o: &Outcome, now: i64) -> Option<Entry> {
+    let reason = match &o.did {
+        Did::Skipped(why) | Did::Failed(why) => why.clone(),
+        Did::Typed { started: false } => "launch typed but not seen running".into(),
+        _ => return None,
+    };
+    Some(Entry {
+        waiting_since: o.saved.waiting_since.or(Some(now)),
+        restore_error: Some(reason),
+        parent: o.parent.clone(),
+        ..o.saved.clone()
+    })
+}
+
+fn resumable(snapshot: &Snapshot) -> usize {
+    snapshot
+        .terminals
+        .iter()
+        .filter_map(|e| e.session.as_ref().map(|s| (&e.agent, s)))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// May `save` take the place of the save before? Never trade a richer backup
+/// for one with fewer distinct resumable conversations.
+fn as_rich_as_previous(save: &Snapshot) -> bool {
+    read_snapshot(&file(true))
+        .is_ok_and(|prev| prev.is_none_or(|p| resumable(save) >= resumable(&p)))
+}
+
+/// Save a full restore, keeping unresolved work alongside the live scan.
+/// Reopening a closed agent leaves every agent that waits waiting.
+pub(crate) fn save_after_restore(done: &[Outcome], reopening: bool) -> Result<()> {
     let c = Ctx::load()?;
     let now = c.now.timestamp();
     let started = core_started(now)?;
-    let old = read_snapshot(&file(false))?;
+    let old = current()?;
     let mut terminals: Vec<_> = taken(&c)?.into_iter().map(|(entry, _)| entry).collect();
-    let extra = done.iter().filter_map(|o| restored_entry(o, how)).collect();
+    if let Some(old) = &old {
+        preserve_starting_sessions(&mut terminals, old, started);
+    }
+    let extra = done.iter().filter_map(restored_entry).collect();
     merge_restored(&mut terminals, extra);
+    if reopening {
+        if let Some(old) = &old {
+            retain_missing(&mut terminals, &old.terminals, old.before_stop(started));
+        }
+    } else {
+        let missing: Vec<_> = done.iter().filter_map(|o| unresolved(o, now)).collect();
+        retain_missing(&mut terminals, &missing, None);
+    }
     let snapshot = Snapshot {
         saved_at: now,
         terminals,
     };
-    write_snapshot(old.as_ref(), &snapshot, true, started)
+    // A retry must not rotate the original out of reach.
+    let rotate = !reopening
+        && old.as_ref().is_some_and(|o| {
+            !o.terminals.iter().any(|e| e.restore_error.is_some())
+                && done
+                    .iter()
+                    .any(|o| matches!(o.did, Did::Run { .. } | Did::Typed { started: true }))
+                && as_rich_as_previous(o)
+        });
+    write_snapshot(old.as_ref(), &snapshot, rotate, started)
 }
 
 /// The entry of an agent a restore brought back, where it runs now; none
 /// when it did not come back.
-fn restored_entry(o: &Outcome, how: How) -> Option<Entry> {
+fn restored_entry(o: &Outcome) -> Option<Entry> {
     let address = match &o.did {
+        Did::There { .. } => return Some(o.entry.clone()),
         Did::Typed { started: true } => o.entry.terminal.clone(),
         Did::Run { address } if !address.is_empty() => address.clone(),
         _ => return None,
     };
-    let asleep = how.asleep || o.entry.asleep;
     Some(match Terminal::get(&address) {
-        Ok(term) if asleep => asleep_entry(&term, &o.entry),
+        Ok(term) if o.entry.asleep => Entry {
+            pinned: term.pinned || o.entry.pinned,
+            ..asleep_entry(&term, &o.entry)
+        },
         Ok(term) => Entry {
+            resume_pid: term.front,
             terminal: term.address,
             name: term.name,
             parent: term.parent,
             keep: term.keep,
             outlive: term.outlive,
             notify: term.notify,
-            asleep: false,
             space: term.space.or_else(|| o.entry.space.clone()),
             place: term.where_label.or_else(|| o.entry.place.clone()),
             ..o.entry.clone()
@@ -491,7 +723,6 @@ fn restored_entry(o: &Outcome, how: How) -> Option<Entry> {
         Err(_) => Entry {
             terminal: address,
             parent: o.parent.clone(),
-            asleep,
             ..o.entry.clone()
         },
     })
@@ -502,11 +733,14 @@ fn restored_entry(o: &Outcome, how: How) -> Option<Entry> {
 /// in the last save, the one with the terminal, agent and conversation it
 /// was saved with. No other entry changes, nor when the save was made, nor
 /// the save before. The caller holds the state lock.
-fn note_restored(done: &[Outcome], how: How) -> Result<()> {
+fn note_restored(done: &[Outcome], previous: bool) -> Result<()> {
     let Some(mut snapshot) = read_snapshot(&file(false))? else {
         return Ok(());
     };
-    if !note_restored_in(&mut snapshot.terminals, done, |o| restored_entry(o, how)) {
+    let saved_at = snapshot.saved_at;
+    if !note_restored_in(&mut snapshot.terminals, done, |o| {
+        restored_entry(o).or_else(|| (!previous).then(|| unresolved(o, saved_at)).flatten())
+    }) {
         return Ok(());
     }
     fsx::write_json(&file(false), &snapshot)
@@ -533,6 +767,14 @@ fn note_restored_in(
         };
         changed = true;
         let address = entry.terminal.clone();
+        if address != o.saved.terminal {
+            for child in terminals
+                .iter_mut()
+                .filter(|e| e.parent.as_ref() == Some(&o.saved.terminal))
+            {
+                child.parent = Some(address.clone());
+            }
+        }
         terminals[at] = entry;
         let mut i = 0;
         terminals.retain(|e| {
@@ -576,7 +818,8 @@ pub struct How {
     pub dry_run: bool,
     pub fresh: bool,
     pub previous: bool,
-    /// Every agent comes back as a sleeper, not running.
+    /// Every agent comes back as a sleeper, not running, but for a pinned
+    /// one that the settings keep awake.
     pub asleep: bool,
 }
 
@@ -587,15 +830,19 @@ pub enum Did {
     Typed { started: bool },
     /// Its terminal was gone, and a new one was started.
     Run { address: String },
-    /// Left alone, and why. Nothing is wrong.
+    /// Left alone but still needs attention.
     Skipped(String),
+    /// Left alone because the agent is there already, awake or asleep; `why`
+    /// says so for a person. There is nothing to restore.
+    There { asleep: bool, why: String },
     /// It should have come back and did not.
     Failed(String),
 }
 
 pub struct Outcome {
     /// What it was restored as: on the account that owns its conversation,
-    /// resuming the conversation it runs now when its files named one.
+    /// resuming the conversation it runs now when its files named one, and
+    /// asleep only if it came back so.
     pub entry: Entry,
     /// The entry as the save had it.
     pub saved: Entry,
@@ -740,14 +987,18 @@ pub(crate) fn quoted(words: &[String]) -> String {
 
 pub(crate) enum Destination<'a> {
     /// Reuse the saved terminal when available. The parent may be gone.
-    Saved(Option<&'a str>),
+    Saved {
+        parent: Option<&'a str>,
+        terminal: Option<&'a Terminal>,
+    },
     /// Reopen into a new terminal. A supplied parent must be present.
     Closed(Option<&'a str>),
 }
 
 /// Bring one saved agent back: what became of it, what was typed or run,
 /// and what Claude asks that cswap left to a person. `e` is resumed on the
-/// account it names; `on_owner` picks the account first.
+/// account it names, and asleep when it says so; `on_owner` picks the account
+/// and `herdr_sleep::back_asleep` the sleep first.
 pub(crate) fn restore_one(c: &Ctx, e: &Entry, destination: Destination<'_>, how: How) -> Restored {
     let mut learned = None;
     let (did, line, note) = launch_saved(c, e, destination, how, &mut learned);
@@ -770,6 +1021,15 @@ pub(crate) struct Restored {
 }
 
 impl Restored {
+    fn left(did: Did) -> Self {
+        Self {
+            did,
+            line: String::new(),
+            note: None,
+            learned: None,
+        }
+    }
+
     /// `e` as it came back.
     pub(crate) fn entry(&self, e: &Entry) -> Entry {
         match &self.learned {
@@ -777,6 +1037,108 @@ impl Restored {
             None => e.clone(),
         }
     }
+}
+
+fn occupied(e: &Entry, agent: &str, session: Option<&str>) -> String {
+    let why = if agent != e.agent {
+        "a different agent runs there"
+    } else if e.session.is_some() && session.is_some() && session != e.session.as_deref() {
+        "a different conversation is there"
+    } else {
+        "cannot confirm the conversation there"
+    };
+    format!(
+        "{} is occupied: {why}",
+        e.displaced_from.as_ref().unwrap_or(&e.terminal)
+    )
+}
+
+/// `hc run` can succeed while the subsequent observation fails. Remember
+/// its address independently of either snapshot: the same failure can also
+/// prevent a fresh process scan, and --previous must stay read-only. The
+/// herdr state lock covers both this record and the launch.
+fn starting_file() -> PathBuf {
+    paths::root().join("herdr-starting.json")
+}
+
+fn launch_key(e: &Entry) -> String {
+    match &e.session {
+        Some(id) => format!("{}:{id}", e.agent),
+        None => format!("{}:fresh:{}", e.agent, e.terminal),
+    }
+}
+
+fn starting() -> Result<HashMap<String, String>> {
+    Ok(fsx::read_json(&starting_file())?.unwrap_or_default())
+}
+
+fn retire_launches(snapshot: &Snapshot) -> Result<()> {
+    let mut launches = starting()?;
+    let before = launches.len();
+    launches.retain(|key, address| {
+        !snapshot
+            .terminals
+            .iter()
+            .any(|e| e.restore_error.is_none() && e.session.is_some() && launch_key(e) == *key)
+            && Terminal::lookup(address).map_or(true, |term| term.is_some_and(|t| t.live))
+    });
+    if launches.len() != before {
+        fsx::write_json(&starting_file(), &launches)?;
+    }
+    Ok(())
+}
+
+fn still_starting(e: &Entry) -> Result<Option<String>> {
+    let Some(address) = starting()?.remove(&launch_key(e)) else {
+        return Ok(None);
+    };
+    Ok(Terminal::lookup(&address)?
+        .filter(|t| t.live)
+        .map(|t| t.address))
+}
+
+fn unconfirmed(e: &Entry, address: &str, reason: String) -> Did {
+    // The original terminal can still be starting. Do not kill a program
+    // because its session metadata or the core took too long to respond.
+    let remember = || -> Result<()> {
+        let mut launches = starting()?;
+        launches.insert(launch_key(e), address.to_owned());
+        fsx::write_json(&starting_file(), &launches)
+    };
+    match remember() {
+        Ok(()) => Did::Failed(format!("{reason} (launch in {address})")),
+        Err(err) => Did::Skipped(format!("{reason}. Check {address} before retrying: {err}")),
+    }
+}
+
+/// A background launch only acknowledges terminal creation. A sleeper
+/// must still hold this conversation after the first foreground report.
+fn confirm_launch(c: &Ctx, address: &str, e: &Entry, asleep: bool) -> Result<()> {
+    let holds = |term: &Terminal| {
+        herdr_sleep::sleeper_entry(&term.front_argv)
+            .is_some_and(|held| held.agent == e.agent && held.session == e.session)
+    };
+    let started = herdr::wait_for(address, Duration::from_secs(8), |term| {
+        if !term.live {
+            bail!("{address} ended during launch");
+        }
+        if asleep {
+            Ok(holds(term))
+        } else {
+            Ok(herdr::seen_on(&c.reg, term, &e.account))
+        }
+    })?;
+    if !started {
+        bail!("could not confirm the launch in {address}");
+    }
+    if asleep {
+        std::thread::sleep(herdr::POLL * 2);
+        let term = Terminal::get(address)?;
+        if !term.live || !holds(&term) {
+            bail!("the sleeper in {address} did not stay running");
+        }
+    }
+    Ok(())
 }
 
 fn launch_saved(
@@ -797,7 +1159,7 @@ fn launch_saved(
     if !c.signed_in(acc) {
         return skip(format!("{} is not signed in", acc.title()));
     }
-    if e.conversation == "unknown" && !how.fresh {
+    if (e.conversation == "unknown" || e.session.is_none()) && !how.fresh {
         return skip(
             "its conversation was not known when it was saved: `--fresh` starts a new one"
                 .to_string(),
@@ -806,15 +1168,21 @@ fn launch_saved(
     if let Some(cwd) = e.cwd.as_deref().filter(|d| !Path::new(d).is_dir()) {
         return skip(format!("its folder is gone: {cwd}"));
     }
-    let asleep = how.asleep || e.asleep;
+    match still_starting(e) {
+        Ok(Some(address)) => {
+            return skip(format!(
+                "a previous launch in {address} is still live but its conversation is unconfirmed"
+            ))
+        }
+        Err(err) => return (Did::Failed(err.to_string()), String::new(), None),
+        Ok(None) => {}
+    }
+    let asleep = e.asleep;
     if asleep && !cfg!(target_os = "linux") {
         return skip("sleeping agents are supported on Linux only".to_string());
     }
     let words = if asleep {
-        match herdr_sleep::sleeper_words(&Entry {
-            asleep: true,
-            ..e.clone()
-        }) {
+        match herdr_sleep::sleeper_words(e) {
             Ok(words) => words,
             Err(err) => return (Did::Failed(err.to_string()), String::new(), None),
         }
@@ -823,18 +1191,24 @@ fn launch_saved(
     };
 
     // Its own terminal is there: the agent goes back into it.
-    if let Some(term) = matches!(destination, Destination::Saved(_))
-        .then(|| Terminal::get(&e.terminal).ok().filter(|t| t.live))
-        .flatten()
+    let failed = |err: anyhow::Error| (Did::Failed(err.to_string()), String::new(), None);
+    if let Destination::Saved {
+        terminal: Some(term),
+        ..
+    } = destination
     {
-        if let Some((there, _)) = term.front.and_then(|pid| herdr::agent_of(c, pid)) {
-            return skip(format!("{} already runs there", there.harness.name()));
+        // The kernel can see an agent before herdr notices it. A wrapper
+        // may legitimately be the foreground process group leader.
+        if let Some((there, _)) = term
+            .front
+            .into_iter()
+            .chain(term.kernel_front())
+            .find_map(|pid| herdr::agent_now(&c.reg, pid))
+        {
+            return skip(occupied(e, there.harness.id(), None));
         }
-        if herdr_sleep::sleeper_entry(&term.front_argv).is_some() {
-            return skip(format!(
-                "it is asleep there: `cswap herdr wake {}` wakes it",
-                term.address
-            ));
+        if let Some(held) = herdr_sleep::sleeper_entry(&term.front_argv) {
+            return skip(occupied(e, &held.agent, held.session.as_deref()));
         }
         if !term.front_shell {
             return skip("another program is running there".to_string());
@@ -850,7 +1224,11 @@ fn launch_saved(
         if asleep {
             let did = match herdr::launch_until(&term.address, &line, true, herdr_sleep::is_sleeper)
             {
-                Ok(started) => Did::Typed { started },
+                Ok(true) => match confirm_launch(c, &term.address, e, true) {
+                    Ok(()) => Did::Typed { started: true },
+                    Err(err) => Did::Failed(err.to_string()),
+                },
+                Ok(false) => Did::Typed { started: false },
                 Err(e) => Did::Failed(e.to_string()),
             };
             return (did, line, None);
@@ -890,11 +1268,17 @@ fn launch_saved(
 
     // It is gone: a new terminal, under the parent it had if that is there.
     let mut name = e.name.as_deref();
-    if let Some(taken) = name.filter(|name| Terminal::get(name).is_ok_and(|t| t.live)) {
-        if matches!(destination, Destination::Saved(_)) {
-            return skip(format!("a terminal named {taken} is running"));
+    if let Some(taken) = name {
+        match Terminal::lookup(taken) {
+            Err(err) => return failed(err),
+            Ok(Some(t)) if t.live => {
+                if matches!(destination, Destination::Saved { .. }) {
+                    return skip(format!("a terminal named {taken} is running"));
+                }
+                name = None;
+            }
+            _ => {}
         }
-        name = None;
     }
     let mut args: Vec<String> = ["run", "--bg", "--json"].map(String::from).to_vec();
     let mut flag = |name: &str, value: Option<&str>| {
@@ -908,7 +1292,14 @@ fn launch_saved(
         flag("--cwd", Some(cwd));
     }
     let parent = match destination {
-        Destination::Saved(parent) => parent.filter(|p| Terminal::get(p).is_ok_and(|t| t.live)),
+        Destination::Saved {
+            parent: Some(p), ..
+        } => match Terminal::lookup(p) {
+            Ok(Some(t)) if t.live => Some(p),
+            Ok(_) => None,
+            Err(err) => return failed(err),
+        },
+        Destination::Saved { parent: None, .. } => None,
         Destination::Closed(parent) => parent,
     };
     match parent {
@@ -952,27 +1343,30 @@ fn launch_saved(
         },
         Err(e) => return (Did::Failed(e.to_string()), line, None),
     };
-    // A new terminal showed nothing before the launch, so a question on it
-    // came after.
-    let note = (!asleep && may_ask(c, e, acc))
-        .then(|| {
-            let key = acc.key();
-            let started = herdr::wait_for(&address, Duration::from_secs(15), |_| {
-                herdr::runs_on(c, &address, &key)
-            })
-            .unwrap_or(false);
-            let landed = herdr::land(
-                c,
-                &address,
-                &key,
-                Some(String::new()),
-                started,
-                e.session.as_deref(),
+    if let Err(err) = confirm_launch(c, &address, e, asleep) {
+        return (unconfirmed(e, &address, err.to_string()), line, None);
+    }
+    // A new terminal showed nothing before the launch.
+    let mut note = None;
+    if !asleep && may_ask(c, e, acc) {
+        let landed = herdr::land(
+            c,
+            &address,
+            &acc.key(),
+            Some(String::new()),
+            true,
+            e.session.as_deref(),
+        );
+        if !landed.started {
+            return (
+                unconfirmed(e, &address, format!("the agent in {address} did not start")),
+                line,
+                landed.note,
             );
-            *learned = landed.to_write(e.session.as_deref()).map(str::to_string);
-            landed.note
-        })
-        .flatten();
+        }
+        *learned = landed.to_write(e.session.as_deref()).map(str::to_string);
+        note = landed.note;
+    }
     (Did::Run { address }, line, note)
 }
 
@@ -982,14 +1376,19 @@ fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>
         bail!("herdr restore --asleep is supported on Linux only: cswap needs /proc to track sleeping agents");
     }
     let path = file(how.previous);
-    let snapshot = read_snapshot(&path)?.with_context(|| {
+    let mut snapshot = read_snapshot(&path)?.with_context(|| {
         format!(
             "nothing is saved in {}: `cswap herdr save` writes it while the agents run",
             path.display()
         )
     })?;
     // Fails here when herdr is not running, before anything is tried.
-    core_started(c.now.timestamp())?;
+    let started = core_started(c.now.timestamp())?;
+    // In the save before, nothing waits: the last save has what does.
+    let stopped = snapshot.before_stop(started);
+    for e in &mut snapshot.terminals {
+        e.waiting_since = stopped.or(e.waiting_since).filter(|_| !how.previous);
+    }
     let picked = |e: &Entry| {
         only.is_empty()
             || only
@@ -1004,25 +1403,137 @@ fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>
     }) {
         bail!("{missing} is not in the save");
     }
-    let mut moved: HashMap<String, String> = HashMap::new();
+    let live = taken(c)?;
+    // A previous save can refer to the same newly resumed process by its
+    // old address. Its current entry is a reason to wait, not proof of a
+    // session match.
+    let latest = if how.previous { current()? } else { None };
+    let mut moved = HashMap::new();
+    let mut occupied_parents = HashSet::new();
+    let mut attempted = HashSet::new();
     let mut out = Vec::new();
-    for e in parents_first(&snapshot.terminals) {
-        if !picked(e) {
+    for saved in parents_first(&snapshot.terminals) {
+        let present = live
+            .iter()
+            .map(|(e, _)| e)
+            .find(|e| same_conversation(saved, e));
+        if let Some(e) = present {
+            moved.insert(saved.terminal.clone(), e.terminal.clone());
+        }
+        let original = saved.displaced_from.as_ref().unwrap_or(&saved.terminal);
+        let occupant = live.iter().find(|(t, _)| &t.terminal == original);
+        if present.is_none() && occupant.is_some() {
+            occupied_parents.insert(&saved.terminal);
+        }
+        if !picked(saved) {
             continue;
         }
-        let parent = e.parent.as_ref().map(|p| moved.get(p).unwrap_or(p).clone());
-        let saved = e.clone();
-        let e = &as_resumed(c, e);
-        let r = restore_one(c, e, Destination::Saved(parent.as_deref()), how);
+        let parent = saved
+            .parent
+            .as_ref()
+            .map(|p| moved.get(p).unwrap_or(p).clone());
+        let mut e = as_resumed(c, saved);
+        e.waiting_since = None;
+        e.restore_error = None;
+        let manual = manual_line(c, &e);
+        let r = if let Some(found) = present {
+            e = found.clone();
+            let why = if let Some(cwd) = gone_folder(&e).filter(|_| e.asleep) {
+                format!(
+                    "asleep in {}, but cannot wake because its folder is gone: {cwd}",
+                    e.terminal
+                )
+            } else if e.asleep {
+                format!(
+                    "this conversation is asleep in {}: `cswap herdr wake {}` wakes it",
+                    e.terminal, e.terminal
+                )
+            } else {
+                format!("this conversation already runs in {}", e.terminal)
+            };
+            Restored::left(Did::There {
+                asleep: e.asleep,
+                why,
+            })
+        } else if e
+            .session
+            .as_ref()
+            .is_some_and(|id| !attempted.insert((e.agent.clone(), id.clone())))
+        {
+            Restored::left(Did::Skipped(
+                "another row already requested this conversation".into(),
+            ))
+        } else if let Some(starting) =
+            latest
+                .as_ref()
+                .filter(|s| s.saved_at > started)
+                .and_then(|s| {
+                    s.terminals.iter().find(|t| {
+                        same_conversation(t, saved)
+                            && live.iter().any(|(seen, _)| same_process_resuming(seen, t))
+                    })
+                })
+        {
+            Restored::left(Did::Skipped(format!(
+                "waiting for {} to report its conversation",
+                starting.terminal
+            )))
+        } else if let Some((there, _)) = occupant {
+            Restored::left(Did::Skipped(occupied(
+                &e,
+                &there.agent,
+                there.session.as_deref(),
+            )))
+        } else if saved
+            .parent
+            .as_ref()
+            .is_some_and(|p| occupied_parents.contains(p))
+        {
+            Restored::left(Did::Skipped(
+                "its parent's terminal holds another conversation".into(),
+            ))
+        } else if parent.as_ref().is_some_and(|p| {
+            snapshot
+                .terminals
+                .iter()
+                .any(|t| &t.terminal == p && t.displaced_from.is_some())
+        }) {
+            Restored::left(Did::Skipped(
+                "its displaced parent has not been restored yet".into(),
+            ))
+        } else {
+            // Use the same lookup for the pin and the destination. A
+            // reconnect error neither clears a pin nor permits a new launch.
+            let lookup = if e.displaced_from.take().is_some() {
+                // Its former address belongs to a separate saved row.
+                Ok(None)
+            } else {
+                Terminal::lookup(&e.terminal)
+            };
+            match lookup {
+                Err(err) => Restored::left(Did::Failed(err.to_string())),
+                Ok(term) => {
+                    let terminal = term.as_ref().filter(|t| t.live);
+                    e.pinned |= terminal.is_some_and(|t| t.pinned);
+                    e.asleep =
+                        herdr_sleep::back_asleep(&c.settings, how.asleep, e.asleep, e.pinned);
+                    let destination = Destination::Saved {
+                        parent: parent.as_deref(),
+                        terminal,
+                    };
+                    restore_one(c, &e, destination, how)
+                }
+            }
+        };
         if let Did::Run { address } = &r.did {
             if !address.is_empty() {
-                moved.insert(e.terminal.clone(), address.clone());
+                moved.insert(saved.terminal.clone(), address.clone());
             }
         }
         out.push(Outcome {
-            manual: manual_line(c, e),
-            entry: r.entry(e),
-            saved,
+            manual,
+            entry: r.entry(&e),
+            saved: saved.clone(),
             parent,
             did: r.did,
             line: r.line,
@@ -1049,6 +1560,16 @@ fn agent_name(e: &Entry) -> String {
     Harness::from_id(&e.agent).map_or_else(|| e.agent.clone(), |h| h.name().to_string())
 }
 
+/// The folder the agent runs in, when it is not there any more.
+fn gone_folder(e: &Entry) -> Option<&str> {
+    e.cwd.as_deref().filter(|d| !Path::new(d).is_dir())
+}
+
+/// When the agent's conversation was last written to, in seconds since 1970.
+fn active_at(c: &Ctx, e: &Entry) -> Option<i64> {
+    last_model::active_at(&c.reg, c.reg.get(&e.account)?, e.session.as_deref()?)
+}
+
 /// `t107 build-r1`, or the address alone.
 fn called(e: &Entry) -> String {
     match &e.name {
@@ -1066,12 +1587,20 @@ pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
     })?;
     let terminals = s.snapshot.as_ref().map_or(&[][..], |f| &f.terminals);
     let saved_at = s.snapshot.as_ref().map(|f| f.saved_at);
+    let waiting = s.snapshot.as_ref().map_or(0, Snapshot::waiting);
     if as_json {
         let v = json!({
             "file": file(false),
             "wrote": s.wrote.word(),
-            // Agents from before a stop that a restore would bring back.
-            "pending": s.wrote == Wrote::Kept,
+            // How many agents wait for a restore: the rows with
+            // `waiting_since`. `agents` counts every row.
+            "waiting": waiting,
+            // Does one wait that no restore has tried? A layout from before
+            // `waiting` restores the whole list for each save that says so,
+            // and would never stop over an agent that cannot come back.
+            "pending": terminals
+                .iter()
+                .any(|e| e.waiting_since.is_some() && e.restore_error.is_none()),
             "every_minutes": c.settings.herdr_save_minutes,
             // Read here too, so the layout's timer needs no second call.
             "sleep": herdr_sleep::policy_json(&c.settings),
@@ -1083,37 +1612,26 @@ pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    let n = terminals.len();
-    let agents = if n == 1 {
-        "1 agent".to_string()
-    } else {
-        format!("{n} agents")
-    };
+    let count = |n: usize| format!("{n} agent{}", if n == 1 { "" } else { "s" });
+    let agents = count(terminals.len() - waiting);
     let when = saved_at.map_or_else(|| "never".to_string(), |at| ago(&c, at));
     match s.wrote {
         Wrote::Yes => println!("Saved {agents} in {}.", file(false).display()),
-        Wrote::Kept => {
-            println!(
-                "Left the save of {agents} from {when} as it is: herdr was stopped since, and \
-                 they are not back yet."
-            );
-            println!(
-                "{}",
-                c.p.dim("`cswap herdr restore` brings them back; `cswap herdr save` without --auto saves what runs now.")
-            );
-            return Ok(());
-        }
-        Wrote::Off => {
-            println!("Automatic saving is off. Last save: {when}.");
-            return Ok(());
-        }
-        Wrote::NotDue => {
-            println!(
-                "Not due: the last save is from {when}, and cswap saves every {} min.",
-                c.settings.herdr_save_minutes
-            );
-            return Ok(());
-        }
+        Wrote::Off => println!("Automatic saving is off. Last save: {when}."),
+        Wrote::NotDue => println!(
+            "Not due: the last save is from {when}, and cswap saves every {} min.",
+            c.settings.herdr_save_minutes
+        ),
+    }
+    if waiting > 0 {
+        println!(
+            "Not back yet after a stop of herdr: {}. `cswap herdr restore` brings them back, and \
+             `cswap herdr restore <terminal> --dismiss` takes one off the list.",
+            count(waiting)
+        );
+    }
+    if s.wrote != Wrote::Yes {
+        return Ok(());
     }
     for e in terminals {
         let talk = match (&e.session, e.conversation.as_str()) {
@@ -1126,8 +1644,48 @@ pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
             c.p.bold(&format!("{:<6}", e.terminal)),
             agent_name(e),
             e.account_name,
-            c.p.dim(&talk)
+            c.p.dim(&if e.waiting_since.is_some() {
+                format!("{talk} · waits for a restore")
+            } else {
+                talk
+            })
         );
+    }
+    Ok(())
+}
+
+/// `cswap herdr restore <t> --dismiss`: take these out of the save, which
+/// keeps them until they are back otherwise. None goes when one of them does
+/// not wait: the next save would list a running one again anyway.
+pub fn dismiss_cmd(which: &[String], as_json: bool) -> Result<()> {
+    let gone = herdr_closed::with_state_lock(|| {
+        let now = Ctx::load()?.now.timestamp();
+        let mut snapshot = current()?.context("nothing is saved")?;
+        let stopped = snapshot.before_stop(core_started(now)?);
+        let waits = |e: &Entry, o: &String| {
+            (*o == e.terminal || Some(o) == e.name.as_ref())
+                && stopped.or(e.waiting_since).is_some()
+        };
+        if let Some(o) = which
+            .iter()
+            .find(|o| !snapshot.terminals.iter().any(|e| waits(e, o)))
+        {
+            bail!("{o} does not wait for a restore");
+        }
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.terminals)
+            .into_iter()
+            .partition(|e| which.iter().any(|o| waits(e, o)));
+        snapshot.terminals = kept;
+        fsx::write_json(&file(false), &snapshot)?;
+        Ok(gone)
+    })?;
+    if as_json {
+        let v = json!({ "dismissed": gone.iter().map(|e| &e.terminal).collect::<Vec<_>>() });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        for e in &gone {
+            println!("Dismissed {}.", called(e));
+        }
     }
     Ok(())
 }
@@ -1141,9 +1699,9 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
         // Keep the restored save as the previous one, and include agents
         // just launched that are not yet visible in the process scan.
         if !how.dry_run && only.is_empty() && !how.previous {
-            save_after_restore(&result.1, how)?;
+            save_after_restore(&result.1, false)?;
         } else if !how.dry_run {
-            note_restored(&result.1, how)?;
+            note_restored(&result.1, how.previous)?;
         }
         Ok((c, result))
     })?;
@@ -1166,26 +1724,60 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
                         Some(address.clone()).filter(|a| !a.is_empty()),
                         None,
                     ),
-                    Did::Skipped(why) => ("skipped", Some(why.clone()), None, None),
+                    Did::Skipped(why) | Did::There { why, .. } => {
+                        ("skipped", Some(why.clone()), None, None)
+                    }
                     Did::Failed(why) => ("failed", Some(why.clone()), None, None),
                 };
                 json!({
-                    "terminal": o.entry.terminal,
+                    "terminal": o.saved.terminal,
+                    // It ended with a stop, or a restore failed, and it is
+                    // not back: `--dismiss` takes it out of the save.
+                    "waiting": o.saved.waiting_since.is_some()
+                        && !matches!(o.did, Did::There { .. })
+                        && (how.dry_run
+                            || !matches!(o.did, Did::Run { .. } | Did::Typed { started: true })),
+                    "restore_error": o.saved.restore_error,
                     "name": o.entry.name,
                     "agent": o.entry.agent,
                     "agent_name": agent_name(&o.entry),
                     "account": o.entry.account_name,
                     "session": o.entry.session,
                     "did": what,
-                    "asleep": how.asleep || o.entry.asleep,
+                    // A skipped agent that is there already: "running" or
+                    // "asleep". Null for one that something else stops.
+                    "there": match &o.did {
+                        Did::There { asleep: true, .. } => Some("asleep"),
+                        Did::There { asleep: false, .. } => Some("running"),
+                        _ => None,
+                    },
+                    // Can an agent asleep there wake? `why` says what stops
+                    // it. Null for one that is not asleep there.
+                    "can_wake": matches!(o.did, Did::There { asleep: true, .. })
+                        .then(|| gone_folder(&o.entry).is_none()),
+                    // As it comes back: a restore decided that already, and a
+                    // pinned one is awake even with `--asleep`.
+                    "asleep": o.entry.asleep,
+                    "pinned": o.entry.pinned,
                     "now": address,
                     "started": started,
-                    "why": note,
+                    "why": note.or_else(|| if how.dry_run {
+                        o.saved.restore_error.as_ref().map(|why| format!("Last restore failed • {why}"))
+                    } else {
+                        None
+                    }),
                     // Claude asks something cswap left to a person.
                     "note": o.note,
                     "line": o.line,
                     "manual": o.manual,
                     "cwd": o.entry.cwd,
+                    // What a list of them sorts and groups by: the
+                    // conversation's title, when it was last active, and
+                    // the herdr space it was in, by id and as "space / tab".
+                    "title": herdr_sleep::held_title(&c.reg, &o.entry),
+                    "active_at": active_at(&c, &o.entry),
+                    "space": o.entry.space,
+                    "place": o.entry.place,
                 })
             })
             .collect();
@@ -1221,11 +1813,7 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
             "{} on {}{}",
             agent_name(e),
             e.account_name,
-            if how.asleep || e.asleep {
-                ", asleep"
-            } else {
-                ""
-            }
+            if e.asleep { ", asleep" } else { "" }
         );
         let talk = match &e.session {
             Some(_) => "same conversation",
@@ -1239,7 +1827,9 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
                 "{who}: the launch was typed, but the agent is not seen running yet: look at the terminal"
             )),
             Did::Run { address } => format!("{who}, {talk}, now {address}"),
-            Did::Skipped(why) => c.p.dim(&format!("left alone: {why}")),
+            Did::Skipped(why) | Did::There { why, .. } => {
+                c.p.dim(&format!("left alone: {why}"))
+            }
             Did::Failed(why) => c.p.warn(&format!("{who}: not started: {why}")),
         };
         println!("{}  {what}", c.p.bold(&format!("{:<wide$}", called(e))));
@@ -1345,14 +1935,18 @@ mod tests {
         let refusal =
             "claude-1 (work) is disabled. Enable it in the dashboard or run: cswap enable claude-1";
         for asleep in [false, true] {
-            let how = How {
-                dry_run: false,
-                fresh: false,
-                previous: false,
+            let e = Entry {
                 asleep,
+                ..entry("t7", None)
             };
-            for destination in [Destination::Saved(None), Destination::Closed(None)] {
-                let r = restore_one(&c, &entry("t7", None), destination, how);
+            for destination in [
+                Destination::Saved {
+                    parent: None,
+                    terminal: None,
+                },
+                Destination::Closed(None),
+            ] {
+                let r = restore_one(&c, &e, destination, How::default());
                 assert_eq!(r.did, Did::Skipped(refusal.into()));
                 assert!(r.line.is_empty());
             }
@@ -1452,9 +2046,46 @@ mod tests {
             outlive: true,
             notify: true,
             asleep: false,
+            pinned: false,
             space: None,
             place: None,
+            waiting_since: None,
+            restore_error: None,
+            displaced_from: None,
+            resume_pid: None,
         }
+    }
+
+    #[test]
+    fn an_unknown_saved_row_never_replaces_a_known_occupant() {
+        let running = entry("t7", None);
+        let mut old = running.clone();
+        old.session = None;
+        old.conversation = "unknown".into();
+        old.resume.clear();
+        old.restore_error = Some("unknown conversation".into());
+        old.waiting_since = Some(1000);
+        for stopped in [None, Some(1000)] {
+            let mut live = vec![running.clone()];
+            retain_missing(&mut live, std::slice::from_ref(&old), stopped);
+            assert_eq!(live, std::slice::from_ref(&running));
+        }
+    }
+
+    #[test]
+    fn a_different_process_does_not_inherit_the_saved_session() {
+        let mut known = entry("t7", None);
+        known.resume_pid = Some(100);
+        let mut new = known.clone();
+        new.session = None;
+        new.resume.clear();
+        new.resume_pid = Some(101);
+        let old = snap(vec![known]);
+        preserve_starting_sessions(std::slice::from_mut(&mut new), &old, old.saved_at - 1);
+        assert!(new.session.is_none());
+        new.resume_pid = Some(100);
+        preserve_starting_sessions(std::slice::from_mut(&mut new), &old, old.saved_at);
+        assert!(new.session.is_none(), "a reboot can reuse process IDs");
     }
 
     #[test]
@@ -1491,76 +2122,103 @@ mod tests {
         }
     }
 
-    /// Herdr's core started at `started`, and Claude Code runs in `running`.
-    fn seen(now: i64, started: i64, running: &[&str]) -> Seen {
-        Seen {
-            now,
-            started,
-            running: running
-                .iter()
-                .map(|t| (t.to_string(), "claude".to_string()))
-                .collect(),
+    /// The agent of `t` in a conversation of its own.
+    fn talking(t: &str, parent: Option<&str>) -> Entry {
+        Entry {
+            session: Some(format!("s-{t}")),
+            ..entry(t, parent)
         }
     }
 
-    #[test]
-    fn an_automatic_save_keeps_the_list_from_before_a_stop() {
-        let full = snap(vec![entry("t1", None), entry("t2", Some("t1"))]);
-        // herdr started after the save and an agent is not back: kept, with
-        // the timer off too, and however old the file is.
-        assert_eq!(
-            automatic(Some(&full), &seen(99_999, 2000, &["t1"]), 10),
-            Wrote::Kept
-        );
-        assert_eq!(
-            automatic(Some(&full), &seen(99_999, 2000, &[]), 0),
-            Wrote::Kept
-        );
-        // Everything is back, by a restore or by hand: saving goes on.
-        assert_eq!(
-            automatic(Some(&full), &seen(99_999, 2000, &["t1", "t2"]), 10),
-            Wrote::Yes
-        );
-        // Nothing worth keeping.
-        assert_eq!(
-            automatic(Some(&snap(vec![])), &seen(99_999, 2000, &[]), 10),
-            Wrote::Yes
-        );
-        assert_eq!(automatic(None, &seen(99_999, 2000, &[]), 10), Wrote::Yes);
+    fn waiting(terminals: &[Entry]) -> Vec<(&str, i64)> {
+        terminals
+            .iter()
+            .filter_map(|e| Some((e.terminal.as_str(), e.waiting_since?)))
+            .collect()
     }
 
-    /// Saving once stopped for good: a file that only looked like one from
-    /// before a stop was never written over.
     #[test]
-    fn an_agent_that_left_does_not_stop_the_saving() {
-        let full = snap(vec![entry("t1", None), entry("t2", Some("t1"))]);
-        // The same core as at the save: t2 just ended.
-        assert_eq!(
-            automatic(Some(&full), &seen(1600, 500, &["t1"]), 10),
-            Wrote::Yes
-        );
-        assert_eq!(
-            automatic(Some(&full), &seen(1600, 500, &[]), 10),
-            Wrote::Yes
-        );
+    fn an_automatic_save_goes_on_after_a_stop() {
+        let full = snap(vec![talking("t1", None), talking("t2", None)]);
+        // Due at once when herdr started after the save, however new it is.
+        assert_eq!(automatic(Some(&full), 1001, 1000, 10), Wrote::Yes);
+        assert_eq!(automatic(Some(&full), 99_999, 2000, 10), Wrote::Yes);
+        assert_eq!(automatic(None, 99_999, 2000, 10), Wrote::Yes);
+        // With saving off nothing is written, and the answer says who waits.
+        assert_eq!(automatic(Some(&full), 99_999, 2000, 0), Wrote::Off);
+        let now = marked(&full, &[talking("t2", None)], 2000);
+        assert_eq!(waiting(&now.terminals), [("t1", 1000)]);
+        assert_eq!(now.waiting(), 1);
+        assert_eq!(marked(&full, &[], 500), full, "the same core: none waits");
+    }
+
+    /// The rows from before a stop wait beside the live agents, through any
+    /// number of saves and stops, and each clears when its conversation is
+    /// back, also in another terminal.
+    #[test]
+    fn a_row_waits_until_its_conversation_is_back() {
+        let old = [talking("t1", None), talking("t2", Some("t1"))];
+        let new = talking("t5", None);
+        let mut saved = vec![new.clone()];
+        retain_missing(&mut saved, &old, Some(1000));
+        assert_eq!(saved[0], new);
+        assert_eq!(waiting(&saved), [("t1", 1000), ("t2", 1000)]);
+
+        // The next save, in the same core: t5 ended and is not kept.
+        let mut later = vec![talking("t6", None)];
+        retain_missing(&mut later, &saved, None);
+        assert_eq!(waiting(&later), [("t1", 1000), ("t2", 1000)]);
+        assert!(!later.iter().any(|e| e.terminal == "t5"));
+
+        // t1 is back as t9, and t2 hangs under it there.
+        let moved = Entry {
+            terminal: "t9".into(),
+            ..talking("t1", None)
+        };
+        let mut back = vec![moved.clone()];
+        retain_missing(&mut back, &later, None);
+        assert_eq!(back[0], moved);
+        assert_eq!(waiting(&back), [("t2", 1000)]);
+        assert_eq!(back[1].parent.as_deref(), Some("t9"));
+
+        // Another stop: what ran waits too, and the mark is new for both.
+        let mut again = Vec::new();
+        retain_missing(&mut again, &back, Some(5000));
+        assert_eq!(waiting(&again), [("t9", 5000), ("t2", 5000)]);
+    }
+
+    /// Another agent has the terminal of one that waits: both are listed,
+    /// and the one that waits has a selector of its own.
+    #[test]
+    fn a_waiting_row_does_not_give_way_to_another_agent_in_its_terminal() {
+        let mut other = talking("t1", None);
+        other.session = Some("other".into());
+        let mut saved = vec![other.clone()];
+        retain_missing(&mut saved, &[talking("t1", None)], Some(1000));
+        assert_eq!(saved[0], other);
+        assert_eq!(waiting(&saved), [("t1#saved", 1000)]);
+        assert_eq!(saved[1].displaced_from.as_deref(), Some("t1"));
+        // An agent there whose conversation is not known does not end the wait.
+        other.session = None;
+        let mut saved = vec![other];
+        retain_missing(&mut saved, &[talking("t1", None)], Some(1000));
+        assert_eq!(waiting(&saved), [("t1#saved", 1000)]);
     }
 
     #[test]
     fn an_automatic_save_waits_for_the_time_between_saves() {
         let full = snap(vec![entry("t1", None)]);
-        let at = |now| seen(now, 500, &["t1"]);
-        assert_eq!(automatic(Some(&full), &at(1599), 10), Wrote::NotDue);
-        // An agent that just started is saved at once, but never over a
-        // save a restore needs, nor with saving off.
+        let at = |now, minutes| automatic(Some(&full), now, 500, minutes);
+        assert_eq!(at(1599, 10), Wrote::NotDue);
+        // An agent that just started is saved at once, but not with saving off.
         assert_eq!(changed_now(Wrote::NotDue, true), Wrote::Yes);
         assert_eq!(changed_now(Wrote::NotDue, false), Wrote::NotDue);
-        assert_eq!(changed_now(Wrote::Kept, true), Wrote::Kept);
         assert_eq!(changed_now(Wrote::Off, true), Wrote::Off);
-        assert_eq!(automatic(Some(&full), &at(1600), 10), Wrote::Yes);
-        assert_eq!(automatic(Some(&full), &at(1060), 1), Wrote::Yes);
+        assert_eq!(at(1600, 10), Wrote::Yes);
+        assert_eq!(at(1060, 1), Wrote::Yes);
         // Turned off: only a save by hand writes.
-        assert_eq!(automatic(Some(&full), &at(99_999), 0), Wrote::Off);
-        assert_eq!(automatic(None, &at(0), 0), Wrote::Off);
+        assert_eq!(at(99_999, 0), Wrote::Off);
+        assert_eq!(automatic(None, 0, 500, 0), Wrote::Off);
     }
 
     #[test]

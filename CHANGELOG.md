@@ -3,6 +3,70 @@
 What changed in each cswap release. Releases before 1.6.0 are listed on the
 [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
+## 1.13.4
+
+- herdr's automatic save goes on after herdr was stopped. It used to leave the
+  whole list alone for as long as one agent was not back, so new work was not
+  saved. Now each agent from before the stop waits in the list, beside what
+  runs, until its conversation is back in any terminal or you dismiss it: the
+  ✕ in the Restore dialog, or `cswap herdr restore <terminal> --dismiss`. A
+  save by hand keeps them too. The footer counts only the agents still to
+  restore.
+- The automatic restore after a stop tries an agent that did not come back
+  again, after 2 and after 10 more minutes, and then leaves it to the Restore
+  dialog, which says why. One failed try used to end it for the whole list. It
+  starts only the agents that ended with the stop, not one you closed since.
+- The footer of herdr's sidebar has a **fastgate** row under cswap, where
+  fastgate is installed. It opens `fastgate tui` over the window: the tests
+  and checks that run on this machine. **Show fastgate in the sidebar**, in
+  Settings under Integrations, turns the row off.
+- Herdr restore keeps failed and skipped conversations with their reasons,
+  recognises conversations that moved, and checks that a sleeper stays up.
+  Startup waits for the PATH check and retries failed launches up to twice.
+- Opening the dashboard no longer opens the Antigravity sign-in page in the
+  browser. When an Antigravity login was missing or dead (agy installed but
+  never signed in, signed out, or a token Google no longer accepts), the
+  usage check ran `agy`, which signed in by itself through the browser
+  because it could still reach your terminal, and did it again at every
+  refresh. cswap now runs every agent it starts by itself (usage, model
+  lists, version checks) with no terminal and no browser, so the account
+  shows "sign in needed" instead. Only signing in yourself opens the browser.
+
+- A sleeping agent in the herdr agents list keeps the conversation title it
+  showed awake, such as "Internet lagging and slow", instead of the plain
+  "Claude Code". The sleeper reads the title from the conversation (Claude's
+  own or the one you gave it with `/rename`, or a Codex thread's name) and
+  puts it on its terminal, as the awake agent did, so the list on another
+  computer sees it too. A Claude conversation with no title shows its first
+  prompt, cut short. `cswap herdr ls --json` lists a sleeper's `title`, which
+  fixes agents already asleep without waking them.
+- herdr's Restore agents dialog groups its rows, like the agents list: **By
+  date** (Today, Yesterday, This week, Older) or **By space**, and it remembers
+  which. Each row leads with its chat title and has one short state, such as
+  "to restore" or "asleep". Agents to restore come first in their group, and
+  agents already running are folded away at the end. `cswap herdr restore
+  --json` lists each agent's `title`, `active_at`, `space`, `place`,
+  `there` ("running" or "asleep" when it needs no restore) and `can_wake`
+  (false for a sleeper whose folder is gone). A restore goes on when you close
+  the dialog.
+- A very long conversation with no title no longer slows `cswap herdr ls` and
+  the restore list: only the last 16 MB are searched for one.
+- Settings has an **Integrations** tab with a herdr section. The four herdr
+  settings moved there from the Shell tab, and "herdr sleep after" is now
+  **Auto sleep after**: off, 5, 10 or 30 minutes, or 1, 2, 6 or 24 hours. Off
+  now means that cswap puts no agent to sleep by itself: a restore or a reopen
+  also brings agents back awake. Agents already asleep stay so.
+- New setting **Keep pinned agents awake**, on by default: an agent pinned in
+  the agents list is never put to sleep by the timer, and comes back awake
+  after a stop of herdr, still pinned if its terminal is a new one. Sleep in
+  its menu and `cswap herdr sleep` still work on it. With auto-sleep off the
+  setting does nothing, so `cswap herdr restore --asleep` then brings pinned
+  agents back asleep too.
+
+- A program an agent leaves running can no longer hang cswap's usage or
+  model checks, and a timed-out check on Windows now ends the whole process
+  tree.
+
 ## 1.13.3
 
 ### Disable an account, and choose the pages that show it

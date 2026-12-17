@@ -94,6 +94,18 @@ pub fn herdr_found() -> bool {
     herdr_home().is_dir() || crate::fsx::which("hc", None).is_some()
 }
 
+/// The fastgate on this machine: on PATH, or where its installer puts it. The
+/// herdr app may have started with a PATH that lacks that folder.
+pub fn fastgate_bin() -> Option<PathBuf> {
+    crate::fsx::which("fastgate", None).or_else(|| {
+        let dir = paths::home().join(".local").join("bin");
+        crate::platform::program_names("fastgate")
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|p| fs::metadata(p).is_ok_and(|md| crate::platform::is_program(&md)))
+    })
+}
+
 /// May an install write this file? Only the layout's own files and the mods
 /// named after cswap, and nothing that climbs out of herdr's folder.
 fn allowed(path: &str) -> bool {

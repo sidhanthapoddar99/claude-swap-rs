@@ -549,6 +549,9 @@ pub struct App {
     pending_swap: Option<Arc<update::Swap>>,
     /// Where the herdr integration stands, read when its page is opened.
     pub integration: crate::integration::State,
+    /// fastgate is on this machine, read when the Integrations tab of
+    /// Settings is shown.
+    pub fastgate_found: bool,
     /// An install is running on its thread.
     pub installing: bool,
     /// Each agent's version, read when the Harness tab of Settings is shown.
@@ -660,6 +663,7 @@ impl App {
             update_install: UpdateInstall::default(),
             extension_refresh: ExtensionRefresh::default(),
             integration: crate::integration::State::NotInstalled,
+            fastgate_found: false,
             installing: false,
             versions: HashMap::new(),
             versions_asked: false,
@@ -748,6 +752,7 @@ impl App {
         d.newer = update::known_newer();
         self.derived = d;
         self.read_permission_defaults();
+        self.look_for_fastgate();
         self.last_reload = Instant::now();
         self.last_scan = Instant::now();
         self.clamp();
@@ -791,6 +796,13 @@ impl App {
                 .into_iter()
                 .map(|h| (h, launch::agent_defaults(h, &self.all)))
                 .collect();
+        }
+    }
+
+    fn look_for_fastgate(&mut self) {
+        use pages::settings::{tab, Tab};
+        if self.page == Page::Settings && tab(self.settings_tab) == Tab::Integrations {
+            self.fastgate_found = crate::integration::fastgate_bin().is_some();
         }
     }
 
@@ -1516,6 +1528,7 @@ impl App {
             Page::Integrations => self.integration = crate::integration::state(),
             Page::Settings => {
                 self.read_permission_defaults();
+                self.look_for_fastgate();
                 self.read_usage_service();
             }
             _ => {}
@@ -2400,6 +2413,7 @@ impl App {
                 self.sel[Page::Settings.index()] = 0;
                 self.focus = Focus::Main;
                 self.read_permission_defaults();
+                self.look_for_fastgate();
                 self.read_usage_service();
             }
             Action::SettingChange(dir) => pages::settings::change(self, dir),

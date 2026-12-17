@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { FOOTER_PX } from "../mods/cswap-chrome/dashboards.js";
 import { ownCall as agentsOwnCall } from "../mods/cswap-agents/decide.js";
-import { ownCall as chromeOwnCall, Busy } from "../mods/cswap-chrome/runs.js";
+import { ownCall as chromeOwnCall, Busy, RETRY_MS, TRIES, countTries, dueRows, restoreWithRetries, triedOut } from "../mods/cswap-chrome/runs.js";
 
 // A cx whose timer callbacks run as calls of its own copy: `inside` says
 // whether code is running in one now, and `held` holds the callbacks until
@@ -97,6 +98,12 @@ function callsOf(src, name) {
   return found;
 }
 
+test("the layout gives the footer the height it needs without fastgate", () => {
+  const layout = JSON.parse(readFileSync(new URL("../layouts/cswap.json", import.meta.url), "utf8"));
+  const find = (node) => (node.id === "sidebar-footer" ? node : (node.children ?? []).map(find).find(Boolean));
+  assert.equal(find(layout).size.px, FOOTER_PX);
+});
+
 test("the scanner counts top-level arguments only", () => {
   const src = 'ownCall(cx, () => hc(["a", "b"]), this);\n// ownCall(x)\nownCall(cx, f); "ownCall(y)"; a.ownCall(z)';
   assert.deepEqual(callsOf(src, "ownCall"), [{ line: 1, args: 3 }, { line: 3, args: 2 }]);
@@ -104,7 +111,7 @@ test("the scanner counts top-level arguments only", () => {
 
 test("every ownCall in the mods names the view that owns the call", () => {
   const mods = new URL("../mods/", import.meta.url);
-  const files = ["cswap-agents/main.js", "cswap-agents/spaces.js", "cswap-agents/machines.js", "cswap-chrome/main.js"];
+  const files = ["cswap-agents/main.js", "cswap-agents/spaces.js", "cswap-agents/machines.js", "cswap-agents/restore.js", "cswap-chrome/main.js"];
   const unowned = [];
   for (const f of files) {
     for (const c of callsOf(readFileSync(new URL(f, mods), "utf8"), "ownCall")) {
@@ -112,4 +119,59 @@ test("every ownCall in the mods names the view that owns the call", () => {
     }
   }
   assert.deepEqual(unowned, []);
+});
+
+test("startup retries only unconfirmed launches and keeps the other outcomes", async () => {
+  const calls = [], delays = [];
+  const rows = await restoreWithRetries(async only => {
+    calls.push(only);
+    if (calls.length === 1) throw new Error("core reconnecting");
+    if (calls.length === 2) return [
+      { terminal: "t1", did: "run" },
+      { terminal: "t2", did: "failed" },
+      { terminal: "t3", did: "skipped", why: "folder gone" },
+      { terminal: "t4", did: "typed", started: false },
+    ];
+    return only.map(terminal => ({ terminal, did: "typed", started: true }));
+  }, async ms => { delays.push(ms); }, ["t1", "t2", "t3", "t4"]);
+  assert.deepEqual(calls, [["t1", "t2", "t3", "t4"], ["t1", "t2", "t3", "t4"], ["t2", "t4"]]);
+  assert.deepEqual(delays, [2000, 8000]);
+  assert.deepEqual(rows.map(row => row.did), ["run", "typed", "skipped", "typed"]);
+  assert.equal(rows[2].why, "folder gone");
+});
+
+test("startup gives up after three attempts, including malformed results", async () => {
+  let tries = 0;
+  await assert.rejects(restoreWithRetries(async () => { tries++; }, async () => {}, ["t7"]), /restore plan/);
+  assert.equal(tries, 3);
+  tries = 0;
+  const failed = [{ terminal: "t7", did: "failed", why: "ended" }];
+  assert.deepEqual(await restoreWithRetries(async () => { tries++; return failed; }, async () => {}, ["t7"]), failed);
+  assert.equal(tries, 3);
+});
+
+test("an agent that waits is tried three times, later each time, and anew after another stop", () => {
+  const waits = (terminal, since = 100) => ({ agent: "claude", session: `s-${terminal}`, terminal, waiting_since: since });
+  const runs = { agent: "claude", session: "s-t9", terminal: "t9" };
+  const rows = [waits("t7"), waits("t8"), runs];
+  const names = (tries, now, of = rows) => dueRows(of, tries, now).map(row => row.terminal);
+  assert.deepEqual(names({}, 0), ["t7", "t8"], "never one that runs");
+  assert.deepEqual(dueRows(undefined, {}), [], "a cswap that failed lists none");
+
+  let now = 0, tries = {};
+  for (let n = 1; n <= TRIES; n++) {
+    // t8 is back after the first try.
+    const saved = n === 1 ? rows : [waits("t7"), runs];
+    assert.deepEqual(names(tries, now, saved), n === 1 ? ["t7", "t8"] : ["t7"], `try ${n}`);
+    tries = countTries(saved, tries, dueRows(saved, tries, now), now);
+    assert.equal(triedOut(waits("t7"), tries), n === TRIES);
+    // Not again at the next check, a minute later.
+    assert.deepEqual(names(tries, now + 60000, [waits("t7")]), []);
+    now += RETRY_MS[n - 1] ?? 1e12;
+  }
+  assert.deepEqual(names(tries, now, [waits("t7")]), []);
+  // Nothing is kept of t8, and only another stop gives new tries.
+  assert.equal(Object.keys(tries).length, 1);
+  assert.deepEqual(names(tries, now, [{ ...waits("t7"), terminal: "t7#saved" }]), []);
+  assert.deepEqual(names(tries, now, [waits("t7", 200)]), ["t7"]);
 });

@@ -4,7 +4,8 @@
 //! conversation and folder it was. So cswap keeps such agents within reach as
 //! closed ones for a week, and the layout lists them where they were. A click
 //! reopens one: `cswap herdr reopen` starts it again in its conversation,
-//! with its closed sub-agents asleep under it.
+//! with its closed sub-agents asleep under it (awake when cswap may put none
+//! to sleep by itself: see `herdr_sleep::by_itself`).
 //!
 //! A save lists only what runs, so each save carries the agents that ended
 //! since the one before into `herdr-closed.json`. A sub-agent that ended
@@ -12,8 +13,8 @@
 //! one (the row's ✕, or closing it from the layout) keeps it out.
 //!
 //! Agents that ended with a stop of herdr belong to `cswap herdr restore`,
-//! not to this list: until something is saved after such a stop, the save's
-//! own agents are not offered here.
+//! not to this list: the ones a save keeps for it (`waiting_since`) are not
+//! offered here, nor is any of a save from before such a stop.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use serde_json::json;
 use crate::cli::Ctx;
 use crate::herdr;
 use crate::herdr_saved::{self, Destination, Did, Entry, How, Outcome, Snapshot};
-use crate::{fsx, paths};
+use crate::{fsx, herdr_sleep, paths};
 
 /// How long a closed agent stays within reach, in seconds.
 const KEEP_SECS: i64 = 7 * 86_400;
@@ -282,8 +283,14 @@ fn has_live_ancestor(
 /// older rows as well: only their conversations identify them after a stop.
 fn listing(book: &Book, save: Option<&Snapshot>, live: &Live, now: i64) -> Vec<Closed> {
     let mut suppressed = HashSet::new();
+    let save = save.filter(|s| s.saved_at > live.started);
+    let waits: HashSet<_> = save
+        .iter()
+        .flat_map(|s| &s.terminals)
+        .filter(|e| e.waiting_since.is_some())
+        .filter_map(conversation_key)
+        .collect();
     let saved = save
-        .filter(|s| s.saved_at > live.started)
         .into_iter()
         .flat_map(|s| snapshot_rows(s, Some(&live.terminals)))
         .map(|(row, runs)| {
@@ -301,6 +308,7 @@ fn listing(book: &Book, save: Option<&Snapshot>, live: &Live, now: i64) -> Vec<C
                 && (c.last_seen <= live.started || !live.terminals.contains(&c.entry.terminal))
                 && !live.keys.contains(&c.key)
                 && !suppressed.contains(&c.key)
+                && !waits.contains(&c.key)
                 && now - c.last_seen < KEEP_SECS
                 && !book.forgotten.iter().any(|f| f.matches(&c.entry))
                 && !has_live_ancestor(c, &rows, live, &suppressed)
@@ -486,12 +494,13 @@ fn reopen(c: &Ctx, which: &str) -> Result<Reopened> {
     let mut done = Vec::new();
     let how = How::default();
     for (i, row) in tree.iter().enumerate() {
-        // The one clicked comes back awake; its sub-agents wait asleep. Each
-        // on the account that owns its conversation, so Claude does not ask.
+        // The one clicked comes back awake; its sub-agents wait asleep, when
+        // the settings let cswap put them to sleep by itself. Each on the
+        // account that owns its conversation, so Claude does not ask.
         let e = herdr_saved::as_resumed(
             c,
             &Entry {
-                asleep: i > 0,
+                asleep: i > 0 && herdr_sleep::by_itself(&c.settings, row.entry.pinned),
                 ..row.entry.clone()
             },
         );
@@ -499,7 +508,7 @@ fn reopen(c: &Ctx, which: &str) -> Result<Reopened> {
             continue;
         }
         let parent = row.parent_key.as_ref().and_then(|p| moved.get(p)).cloned();
-        let (did, line, note, entry) = if e.asleep && parent.is_none() {
+        let (did, line, note, entry) = if i > 0 && parent.is_none() {
             (
                 Did::Skipped("its parent did not reopen".into()),
                 String::new(),
@@ -530,7 +539,7 @@ fn reopen(c: &Ctx, which: &str) -> Result<Reopened> {
     let address = moved.remove(&tree[0].key);
     if address.is_some() {
         // Save while the lock is still held, before another reopen can list.
-        herdr_saved::save_after_restore(&done, how)?;
+        herdr_saved::save_after_restore(&done, true)?;
     }
     if copied_away(&done).next().is_some() {
         let mut book = read()?;
@@ -551,7 +560,7 @@ fn did_json(d: &Did) -> (&'static str, Option<String>) {
         Did::Typed { started: true } => ("typed", None),
         Did::Typed { started: false } => ("failed", Some("not seen running yet".to_string())),
         Did::Run { .. } => ("run", None),
-        Did::Skipped(why) => ("skipped", Some(why.clone())),
+        Did::Skipped(why) | Did::There { why, .. } => ("skipped", Some(why.clone())),
         Did::Failed(why) => ("failed", Some(why.clone())),
     }
 }
@@ -763,8 +772,13 @@ mod tests {
             outlive: false,
             notify: true,
             asleep: false,
+            pinned: false,
             space: Some("sp1".to_string()),
             place: Some("open-src / fastgate".to_string()),
+            waiting_since: None,
+            restore_error: None,
+            displaced_from: None,
+            resume_pid: None,
         }
     }
 
@@ -837,6 +851,22 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].key, "claude:a");
         assert!(listing(&Book::default(), Some(&old), &restarted, 102).is_empty());
+    }
+
+    /// An agent that waits for a restore is the Restore dialog's, not a
+    /// closed one, whatever the book says about it.
+    #[test]
+    fn an_agent_that_waits_for_a_restore_is_not_listed_as_closed() {
+        let mut waits = entry("t1", "a", None);
+        waits.waiting_since = Some(50);
+        let save = snap(100, vec![waits, entry("t2", "b", None)]);
+        let book = Book {
+            closed: vec![row("t1", "a", 40)],
+            ..Book::default()
+        };
+        let listed = listing(&book, Some(&save), &live(60, &[], &[]), 101);
+        let keys: Vec<&str> = listed.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["claude:b"]);
     }
 
     #[test]

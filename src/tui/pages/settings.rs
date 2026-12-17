@@ -1,4 +1,5 @@
-//! Settings for the dashboard, agents, permissions, and shells.
+//! Settings for the dashboard, agents, permissions, shells and the programs
+//! cswap works with.
 
 use anyhow::Result;
 use ratatui::layout::Rect;
@@ -26,9 +27,16 @@ pub enum Tab {
     Harness,
     Permissions,
     Shell,
+    Integrations,
 }
 
-pub const TABS: [Tab; 4] = [Tab::General, Tab::Harness, Tab::Permissions, Tab::Shell];
+pub const TABS: [Tab; 5] = [
+    Tab::General,
+    Tab::Harness,
+    Tab::Permissions,
+    Tab::Shell,
+    Tab::Integrations,
+];
 
 mod permissions;
 pub use permissions::{choose as choose_permission, PermissionMark};
@@ -44,6 +52,7 @@ impl Tab {
             Tab::Harness => "Harness",
             Tab::Permissions => "Permissions",
             Tab::Shell => "Shell",
+            Tab::Integrations => "Integrations",
         }
     }
 }
@@ -70,8 +79,12 @@ pub enum Id {
     HerdrFixPath,
     /// Minutes idle before the layout puts an agent in herdr to sleep.
     HerdrSleep,
+    /// A pinned agent in herdr does not go to sleep by itself.
+    HerdrPinnedAwake,
     /// After a stop of herdr, the saved agents come back asleep.
     HerdrRestoreAsleep,
+    /// The layout's sidebar has a fastgate row.
+    HerdrFastgate,
     /// Ask GitHub now whether a newer cswap is out.
     CheckNow,
     InstallUpdate,
@@ -118,6 +131,9 @@ pub struct Row {
     pub kind: Kind,
     /// The title of the group this row starts, and the agent it is about.
     pub group: Option<(String, Option<Harness>)>,
+    /// Why it cannot be changed now: another setting makes it count for
+    /// nothing. Drawn dim, and said when someone tries.
+    pub locked: Option<&'static str>,
 }
 
 impl Row {
@@ -129,7 +145,13 @@ impl Row {
             help: help.to_string(),
             kind,
             group: None,
+            locked: None,
         }
+    }
+
+    fn locked(mut self, why: Option<&'static str>) -> Row {
+        self.locked = why;
+        self
     }
 
     /// Start a group at this row.
@@ -542,37 +564,6 @@ fn shells(app: &App) -> Vec<Row> {
             .under("Other programs", None),
         );
     }
-    out.push(value(
-        Id::HerdrSave,
-        "herdr save every",
-        match app.settings.herdr_save_minutes {
-            0 => "off".to_string(),
-            n => format!("{n} min"),
-        },
-        "How often the cswap layout in herdr writes down which agent, account and conversation is in which terminal, so `cswap herdr restore` can bring them back after herdr was stopped or the machine restarted. An agent started after the last save is not in it. Off: only when you press Save in herdr or run `cswap herdr save`.",
-    ));
-    out.push(value(
-        Id::HerdrSleep,
-        "herdr sleep after",
-        match app.settings.herdr_sleep_minutes {
-            0 => "off".to_string(),
-            n if n % 60 == 0 => format!("{} h idle", n / 60),
-            n => format!("{n} min idle"),
-        },
-        "An idle agent holds a few hundred MB, and its MCP servers more. After this long idle, the cswap layout in herdr stops it and leaves a sleeper in its terminal: same place, same conversation, same account. Enter in the terminal, a click on its row or a message sent to it wakes it. An agent in a turn, waiting for you, with sub-agents at work or in the pane you are on is never put to sleep. Off: only `cswap herdr sleep` does it.",
-    ));
-    out.push(toggle(
-        Id::HerdrRestoreAsleep,
-        "herdr restores asleep",
-        app.settings.herdr_restore_asleep,
-        "When herdr starts again after a stop or a reboot, the saved agents come back asleep, as `cswap herdr restore --asleep` does, so nothing loads until you wake it. Off: they come back running.",
-    ));
-    out.push(toggle(
-        Id::HerdrFixPath,
-        "herdr keeps to cswap",
-        app.settings.herdr_fix_path,
-        "herdr keeps the PATH it started with, and after a reboot that one may not have cswap's shims first: an agent herdr then starts by a bare name, as in `hc run claude …`, runs on the root login. With this on, the cswap layout in herdr puts that right by itself when it starts and every few minutes: it restarts herdr's core with the shims first, as `cswap herdr path --fix` does, and running agents keep running. It needs PATH shims on. Off: the layout only tells you.",
-    ));
     out.push(
         note(
             "Pick an account once",
@@ -594,12 +585,69 @@ fn shells(app: &App) -> Vec<Row> {
     out
 }
 
+/// The programs cswap works with, a group each: herdr.
+fn integrations(app: &App) -> Vec<Row> {
+    let s = &app.settings;
+    // With auto-sleep off these two change nothing.
+    let needs_timer = (s.herdr_sleep_minutes == 0).then_some("Turn on \"Auto sleep after\" first");
+    vec![
+        value(
+            Id::HerdrSleep,
+            "Auto sleep after",
+            match s.herdr_sleep_minutes {
+                0 => "off".to_string(),
+                n if n % 60 == 0 => format!("{} h", n / 60),
+                n => format!("{n} min"),
+            },
+            "An agent idle this long is stopped, which frees a few hundred MB, and a sleeper keeps its place and its conversation. Enter in its terminal, a click on its row or a message wakes it. Never one in a turn, waiting for you, with sub-agents at work or in the pane you are on. Off: cswap puts none to sleep by itself and brings them back awake; ones asleep stay so until you wake them.",
+        )
+        .under("herdr", None),
+        toggle(
+            Id::HerdrPinnedAwake,
+            "Keep pinned agents awake",
+            s.herdr_pinned_awake,
+            "An agent you pinned in the agents list never goes to sleep by itself, and comes back awake after a stop of herdr. Sleep in its menu and `cswap herdr sleep` still work on it. Off: pinned agents are treated as any other.",
+        )
+        .locked(needs_timer),
+        toggle(
+            Id::HerdrRestoreAsleep,
+            "herdr restores asleep",
+            s.herdr_restore_asleep,
+            "When herdr starts again after a stop or a reboot, the layout brings the saved agents back asleep by itself, as `cswap herdr restore --asleep` does, so nothing loads until you wake it. Off: nothing comes back until you press Restore in herdr, and then it comes back running.",
+        )
+        .locked(needs_timer),
+        value(
+            Id::HerdrSave,
+            "herdr save every",
+            match s.herdr_save_minutes {
+                0 => "off".to_string(),
+                n => format!("{n} min"),
+            },
+            "How often the cswap layout in herdr writes down which agent, account and conversation is in which terminal, so `cswap herdr restore` can bring them back after herdr was stopped or the machine restarted. An agent started after the last save is not in it. Off: only when you press Save in herdr or run `cswap herdr save`.",
+        ),
+        toggle(
+            Id::HerdrFixPath,
+            "herdr keeps to cswap",
+            s.herdr_fix_path,
+            "herdr keeps the PATH it started with, and after a reboot that one may not have cswap's shims first: an agent herdr then starts by a bare name, as in `hc run claude …`, runs on the root login. With this on, the cswap layout in herdr puts that right by itself when it starts and every few minutes: it restarts herdr's core with the shims first, as `cswap herdr path --fix` does, and running agents keep running. It needs PATH shims on. Off: the layout only tells you.",
+        ),
+        toggle(
+            Id::HerdrFastgate,
+            "Show fastgate in the sidebar",
+            s.herdr_fastgate,
+            "The footer of herdr's sidebar gets a fastgate row under cswap. A click opens `fastgate tui` over the window: the tests and checks that run on this machine, what failed and what is slow. A change shows in herdr within a minute.",
+        )
+        .locked((!app.fastgate_found).then_some("fastgate is not installed")),
+    ]
+}
+
 pub fn rows(app: &App) -> Vec<Row> {
     match tab(app.settings_tab) {
         Tab::General => general(app),
         Tab::Harness => harness(app),
         Tab::Permissions => permissions::rows(app),
         Tab::Shell => shells(app),
+        Tab::Integrations => integrations(app),
     }
 }
 
@@ -648,6 +696,10 @@ pub fn change(app: &mut App, dir: i32) {
     let Some(id) = row.id else {
         return;
     };
+    if let Some(why) = row.locked {
+        app.say(Tone::Info, why);
+        return;
+    }
     let flip_h =
         |h: Harness, f: fn(&mut HarnessSettings)| HarnessSettings::update(h, f).map(|_| ());
     let result: Result<()> = match id {
@@ -684,18 +736,21 @@ pub fn change(app: &mut App, dir: i32) {
         .map(|_| ()),
         Id::HerdrFixPath => Settings::update(|s| s.herdr_fix_path = !s.herdr_fix_path).map(|_| ()),
         Id::HerdrSleep => Settings::update(|s| {
-            let options = [0, 15, 30, 60, 120];
-            s.herdr_sleep_minutes = match dir {
-                // Enter goes round.
-                0 if s.herdr_sleep_minutes >= 120 => 0,
-                0 => step(&options, s.herdr_sleep_minutes, 1),
-                _ => step(&options, s.herdr_sleep_minutes, dir),
-            }
+            // Enter goes round.
+            s.herdr_sleep_minutes = step_or_cycle(
+                &[0, 5, 10, 30, 60, 120, 360, 1440],
+                s.herdr_sleep_minutes,
+                dir,
+            )
         })
         .map(|_| ()),
+        Id::HerdrPinnedAwake => {
+            Settings::update(|s| s.herdr_pinned_awake = !s.herdr_pinned_awake).map(|_| ())
+        }
         Id::HerdrRestoreAsleep => {
             Settings::update(|s| s.herdr_restore_asleep = !s.herdr_restore_asleep).map(|_| ())
         }
+        Id::HerdrFastgate => Settings::update(|s| s.herdr_fastgate = !s.herdr_fastgate).map(|_| ()),
         Id::HistoryDays => Settings::update(|s| {
             s.history_days = step(&[14, 30, 60, 90, 180, 365], s.history_days as u64, dir) as u32
         })
@@ -1108,7 +1163,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             f.render_widget(Paragraph::new(Line::from(spans)), rect);
             continue;
         }
-        let label_style = if selected {
+        let label_style = if row.locked.is_some() {
+            t.s_faint()
+        } else if selected {
             t.s_bold()
         } else if row.id.is_some() {
             t.s_text()
@@ -1122,6 +1179,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         };
         let room = w.saturating_sub(label_w + 2);
         let (text, style) = match row.kind {
+            Kind::Toggle(on) if row.locked.is_some() => {
+                let mark = if on { DOT } else { RING };
+                (format!("{mark} {:<3}", row.value), t.s_faint())
+            }
             Kind::Toggle(true) => (format!("{DOT} on "), t.s(t.ok())),
             Kind::Toggle(false) => (format!("{RING} off"), t.s_faint()),
             Kind::Value if selected => (
@@ -1173,8 +1234,12 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             Paragraph::new(Span::styled("─".repeat(w), t.s(t.border()))),
             Rect::new(inner.x, y, inner.width, 1),
         );
+        let help = match row.locked {
+            Some(why) => format!("{why}. {}", row.help),
+            None => row.help.clone(),
+        };
         f.render_widget(
-            Paragraph::new(Span::styled(row.help.clone(), t.s_dim())).wrap(Wrap { trim: true }),
+            Paragraph::new(Span::styled(help, t.s_dim())).wrap(Wrap { trim: true }),
             Rect::new(
                 inner.x + 1,
                 y + 1,

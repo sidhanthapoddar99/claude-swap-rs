@@ -19,6 +19,9 @@ pub type Live = HashMap<String, Vec<u32>>;
 
 #[cfg(target_os = "linux")]
 mod linux;
+mod title;
+
+pub use title::title;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::launched_conversations;

@@ -16,6 +16,12 @@
 //!   which the vendor says spends no quota. So cswap never reads or renews an
 //!   Antigravity token for usage. The JSON lists model groups and their quota
 //!   buckets under `command.data.groups`. Older bucket shapes are also read.
+//! - Print mode signs in by itself when its login is missing or dead: it
+//!   tries a silent renewal, then opens the Google sign-in page in the
+//!   browser, unless it has no controlling terminal. So cswap runs it with
+//!   none (`platform::run_unattended`), and agy answers "not logged in and no
+//!   controlling terminal; cannot complete interactive login" instead, which
+//!   reads as a sign-in the user must do.
 //!
 //! A fresh config dir makes agy run its self-updater, which replaces the shared
 //! binary, so every cswap launch sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`
@@ -123,11 +129,11 @@ pub fn local(config_dir: &Path, _native: bool) -> Local {
     }
 }
 
-/// Run a command to completion or kill it after `secs`. Returns the exit
-/// success flag, stdout and stderr.
-fn run_bounded(cmd: Command, secs: u64) -> Fetch<(bool, String, String)> {
+/// Run a command with nobody watching, to completion or killed after `secs`.
+/// Returns the exit success flag, stdout and stderr.
+fn run(cmd: Command, secs: u64) -> Fetch<(bool, String, String)> {
     use crate::platform::RunError;
-    match crate::platform::run_bounded(cmd, std::time::Duration::from_secs(secs)) {
+    match crate::platform::run_unattended(cmd, std::time::Duration::from_secs(secs)) {
         Ok(ran) => Ok((ran.ok, ran.stdout, ran.stderr)),
         Err(RunError::Start(e)) => Err(FetchError::new(
             Why::Unsupported,
@@ -166,7 +172,7 @@ pub fn fetch(config_dir: &Path, native: bool) -> Fetch<Fetched> {
     cmd.args(["-p", "/usage", "--output-format", "json"]);
     cmd.current_dir(&cwd);
 
-    let (ok, stdout, stderr) = run_bounded(cmd, 30)?;
+    let (ok, stdout, stderr) = run(cmd, 30)?;
     let mut local = local(config_dir, native);
     match parse(&stdout, Utc::now()) {
         Ok((snapshot, seen)) => {
@@ -179,18 +185,7 @@ pub fn fetch(config_dir: &Path, native: bool) -> Fetch<Fetched> {
             Ok(Fetched { snapshot, local })
         }
         Err(e) => {
-            let said = format!("{stdout}\n{stderr}").to_lowercase();
-            if [
-                "sign in",
-                "signed in",
-                "log in",
-                "login",
-                "unauthenticated",
-                "not authenticated",
-            ]
-            .iter()
-            .any(|w| said.contains(w))
-            {
+            if refused_sign_in(ok, &stdout, &stderr) {
                 return Err(FetchError::new(
                     Why::Rejected,
                     "agy says it is not signed in: run agy once on this account",
@@ -211,6 +206,34 @@ pub fn fetch(config_dir: &Path, native: bool) -> Fetch<Fetched> {
             Err(e)
         }
     }
+}
+
+/// Did agy refuse to answer for want of a login? Only an answer that is not
+/// one counts: a failed run, or one that printed no JSON. An exit 0 with JSON
+/// of a shape cswap does not know is a shape error, even when a field such as
+/// `loginUrl` happens to hold one of the words.
+fn refused_sign_in(ok: bool, stdout: &str, stderr: &str) -> bool {
+    let answered = serde_json::from_str::<Value>(stdout.trim()).is_ok();
+    (!ok || !answered) && says_signed_out(&format!("{stdout}\n{stderr}"))
+}
+
+/// Does agy's answer say the login is missing or dead? Print mode with no
+/// terminal says "Error: authentication failed: ... not logged in and no
+/// controlling terminal; cannot complete interactive login".
+fn says_signed_out(said: &str) -> bool {
+    let said = said.to_lowercase();
+    [
+        "sign in",
+        "signed in",
+        "log in",
+        "logged in",
+        "login",
+        "unauthenticated",
+        "not authenticated",
+        "authentication failed",
+    ]
+    .iter()
+    .any(|w| said.contains(w))
 }
 
 fn get<'a>(v: &'a Value, names: &[&str]) -> Option<&'a Value> {
@@ -730,6 +753,134 @@ mod tests {
         let now = Utc::now();
         assert_eq!(parse("plain text", now).unwrap_err().why, Why::Shape);
         assert_eq!(parse(r#"{"hello": 1}"#, now).unwrap_err().why, Why::Shape);
+    }
+
+    /// What the dashboard's usage fetch did with a dead login: the error it
+    /// gave, and the fake agy's log.
+    fn fetch_signed_out(sb: &crate::testutil::Sandbox, dir: &Path, native: bool) -> (Why, String) {
+        let log = sb.fake_signed_out_agents();
+        let e = fetch(dir, native).unwrap_err();
+        (e.why, std::fs::read_to_string(log).unwrap_or_default())
+    }
+
+    fn assert_no_browser(log: &str) {
+        assert!(log.contains("argv: agy"), "agy never ran: {log}");
+        assert!(!log.contains("reached a person"), "{log}");
+        assert!(!log.contains("opened"), "{log}");
+    }
+
+    #[test]
+    fn a_root_login_that_never_signed_in_asks_the_user_and_opens_no_browser() {
+        // agy installed and run once, or signed out: its dir is there, so
+        // cswap counts the root login as present, but the keyring is empty.
+        let sb = crate::testutil::Sandbox::new();
+        let native = sb.native(Harness::Agy);
+        std::fs::create_dir_all(native.join("antigravity-cli")).unwrap();
+        assert!(logged_in(&native, true));
+        let (why, log) = fetch_signed_out(&sb, &native, true);
+        assert_no_browser(&log);
+        assert_eq!(why, Why::Rejected);
+    }
+
+    #[test]
+    fn an_account_with_a_dead_token_asks_the_user_and_opens_no_browser() {
+        // The token file holds a refresh token Google no longer accepts.
+        let sb = crate::testutil::Sandbox::new();
+        let acc = crate::store::Account {
+            harness: Harness::Agy,
+            meta: crate::store::AccountMeta {
+                id: 2,
+                ..Default::default()
+            },
+        };
+        sb.login(&acc);
+        let dir = acc.config_dir();
+        assert!(logged_in(&dir, false));
+        let (why, log) = fetch_signed_out(&sb, &dir, false);
+        assert_no_browser(&log);
+        assert_eq!(why, Why::Rejected);
+    }
+
+    #[test]
+    fn the_dashboard_stops_asking_a_dead_login_until_it_changes() {
+        use crate::refresh;
+        use crate::store::{Registry, Settings};
+        let sb = crate::testutil::Sandbox::new();
+        let acc = crate::manage::create(Harness::Agy, "work").unwrap();
+        sb.login(&acc);
+        let log = sb.fake_signed_out_agents();
+        let key = acc.key();
+        assert!(refresh::fetch(&key, None, crate::usage::samples::SampleSource::Refresh).is_err());
+        let stored = Registry::load().unwrap().get(&key).unwrap().clone();
+        assert!(stored.meta.refresh.needs_user, "{:?}", stored.meta.refresh);
+        assert!(!refresh::due(
+            &stored,
+            &Settings::default(),
+            Utc::now() + Duration::days(1)
+        ));
+        assert_no_browser(&std::fs::read_to_string(log).unwrap());
+    }
+
+    #[test]
+    fn only_a_failed_or_non_json_answer_counts_as_signed_out() {
+        let refusal = "Error: authentication failed: not logged in and no controlling terminal; cannot complete interactive login";
+        assert!(refused_sign_in(false, "", refusal));
+        // Exit 0 in plain text is still no answer.
+        assert!(refused_sign_in(
+            true,
+            "You are not logged into Antigravity.",
+            ""
+        ));
+        // Exit 0 with JSON cswap cannot read is a new shape, not a sign-out.
+        let changed = r#"{"command":{"data":{"loginUrl":"https://x","plan":"pro"}}}"#;
+        assert!(!refused_sign_in(true, changed, ""));
+        assert!(!refused_sign_in(
+            true,
+            changed,
+            "please sign in to sync settings"
+        ));
+        assert!(!refused_sign_in(
+            false,
+            "",
+            "agy: unknown flag --output-format"
+        ));
+    }
+
+    #[test]
+    fn a_new_json_shape_on_exit_0_is_a_shape_error_not_a_sign_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = crate::testutil::Sandbox::new();
+        let acc = crate::store::Account {
+            harness: Harness::Agy,
+            meta: crate::store::AccountMeta {
+                id: 3,
+                ..Default::default()
+            },
+        };
+        sb.login(&acc);
+        let bin = sb.root().join("agy");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho '{\"command\":{\"data\":{\"loginUrl\":\"https://x\"}}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CSWAP_AGY_BIN", &bin);
+        let e = fetch(&acc.config_dir(), false).unwrap_err();
+        assert_eq!(e.why, Why::Shape, "{}", e.text);
+        assert!(!e.needs_user());
+    }
+
+    #[test]
+    fn agy_print_mode_refusals_read_as_signed_out() {
+        assert!(says_signed_out(
+            "Error: authentication failed: not logged in and no controlling terminal; cannot complete interactive login"
+        ));
+        assert!(says_signed_out(
+            "authentication expired; please sign in again"
+        ));
+        assert!(says_signed_out("You are not logged into Antigravity."));
+        assert!(!says_signed_out("agy: unknown flag --output-format"));
     }
 
     #[test]

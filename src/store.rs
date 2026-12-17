@@ -55,11 +55,17 @@ pub struct Settings {
     /// without the shims first on its `PATH`. Off: it only says so.
     pub herdr_fix_path: bool,
     /// Minutes an agent in herdr sits idle before the cswap layout puts it
-    /// to sleep. 0: never on its own.
+    /// to sleep. 0: cswap puts none to sleep by itself, and brings none back
+    /// asleep. See `herdr_sleep::by_itself`.
     pub herdr_sleep_minutes: u64,
+    /// An agent pinned in the layout's agents list is not put to sleep, or
+    /// brought back asleep, unless a person asks for it on that agent.
+    pub herdr_pinned_awake: bool,
     /// After a stop of herdr, the saved agents come back asleep, so nothing
     /// loads until it is woken.
     pub herdr_restore_asleep: bool,
+    /// The layout's sidebar has a fastgate row, where fastgate is installed.
+    pub herdr_fastgate: bool,
     /// The agents that have a PATH shim, by id. Empty: the feature is off.
     pub shims: Vec<String>,
     /// Login files cswap made itself to hold the shims' `PATH` line, so
@@ -90,7 +96,9 @@ impl Default for Settings {
             herdr_save_minutes: 10,
             herdr_fix_path: true,
             herdr_sleep_minutes: 30,
+            herdr_pinned_awake: true,
             herdr_restore_asleep: true,
+            herdr_fastgate: true,
             shims: Vec::new(),
             shim_files_made: Vec::new(),
             powershell_profile: None,
@@ -876,5 +884,22 @@ mod tests {
         let renewal = snap.renewal_hint.unwrap();
         assert_eq!(renewal.cycle, None);
         assert_eq!(renewal.source, Source::Manual);
+    }
+
+    /// A settings file from before a herdr setting gets its default, and
+    /// keeps it and what else was in the file when something is saved.
+    #[test]
+    fn a_settings_file_without_the_fastgate_setting_shows_the_row() {
+        let _sb = crate::testutil::Sandbox::new();
+        fsx::write_json(
+            &paths::settings_file(),
+            &serde_json::json!({"herdr_sleep_minutes": 60}),
+        )
+        .unwrap();
+        assert!(Settings::load().unwrap().herdr_fastgate);
+        Settings::update(|s| s.herdr_fastgate = false).unwrap();
+        let s = Settings::load().unwrap();
+        assert!(!s.herdr_fastgate);
+        assert_eq!(s.herdr_sleep_minutes, 60);
     }
 }

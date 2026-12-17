@@ -4,10 +4,10 @@
 // in one place. A click in the popup leaves a job in `shared("cswap.goto")`;
 // the agents list, which stays when the popup closes, takes it.
 
-import { div, svg } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, agents, panes, terminals, machines, shared, setShared, layoutOptions, run, openOverlay, closeOverlay, props } from "herdr";
-import { machineOf, sleepState, MACHINES_HIDDEN, hiddenSet, shownSpaces, statusColor, spaceByWhere } from "./decide.js";
+import { machineOf, sleepState, MACHINES_HIDDEN, hiddenSet, shownSpaces, statusColor, spaceByWhere, nextId, ROW_H, GROUP_GAP, HEAD_GAP } from "./decide.js";
 
 export const GOTO = "cswap.goto";
 
@@ -34,6 +34,37 @@ export function spaceMark(t, s, size = 16) {
   return h_flex().size(size).flex_none().rounded(4).bg(fill(t, s.id)).items_center().justify_center()
     .text_size(Math.round(size * 0.6)).font_bold().text_color("#ffffff").child(initial(s.name));
 }
+
+// The agent's icon from the app's program table: a one-color glyph or a picture.
+export function icon(p, size, color) {
+  if (!p?.icon) return null;
+  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}
+
+// A group's header, in the agents list and in the Restore dialog: its label
+// and, when given, its count. The caller adds the click that folds it, and
+// what stands at its right end. As tall as an agent row, so folded headers
+// stack as a list; an open one keeps HEAD_GAP to its first row (each row
+// brings GROUP_GAP).
+export function groupHead(t, { id, label, open, count = null, color = t.dim }) {
+  return h_flex()
+    .id(id)
+    .relative()
+    .px(8)
+    .h(ROW_H)
+    .when(open, (el) => el.mb(HEAD_GAP - GROUP_GAP))
+    .flex_none()
+    .gap(6)
+    .items_center()
+    .text_size(11)
+    .font_medium()
+    .child(div().truncate().text_color(color).child(label))
+    .when(count !== null, (el) => el.child(div().text_color(t.dim).child(String(count))))
+    .child(div().flex_1());
+}
+
+// Which way a header's group is folded.
+export const foldMark = (t, open) => svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim);
 
 // Compute updated space colors without writing shared state inside render;
 // caller writes `setShared("space.colors", kept)` outside render when non-null.
@@ -98,7 +129,7 @@ export function machineHead(t, m, { divider = false, gap = 6, height = 26, id = 
         })
         .child("+")))
       .when(Boolean(fold?.mark), (el) => el.child(fold.mark))
-      .when(Boolean(fold), (el) => el.child(svg(`mods/workspace-chrome/chevron-${fold.open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim))));
+      .when(Boolean(fold), (el) => el.child(foldMark(t, fold.open))));
 }
 
 // herdr's own space menu: rename, worktrees, close.
@@ -108,8 +139,7 @@ export function openSpaceMenu(id) {
 
 // Ask the agents list to show a space: unfold it, scroll to it, select its first agent.
 export function goTo(id) {
-  const prev = shared(GOTO)?.id ?? 0;
-  setShared(GOTO, { id: Math.max(Date.now(), prev + 1), space: id });
+  setShared(GOTO, { id: nextId(shared(GOTO)), space: id });
 }
 
 // ------------------------------------------------------------- the popup

@@ -24,6 +24,10 @@ export const HERDR_PIN = "herdr.pinned";
 // This computer's own state, in herdr's shared store (this computer only).
 // Pinned agents: { address: ms when pinned }.
 export const PINS = "cswap.pins";
+// This computer's pin on its own terminal, for its cswap, which cannot read
+// the shared store (`PIN_LABEL` in src/herdr_sleep.rs): the ms it was pinned.
+// No list shows it, so a pin still shows only on the computer that made it.
+export const PINNED = "cswap.pinned";
 // Set once the herdr.pinned labels and older pins were taken over.
 export const PINS_INHERITED = "cswap.pins.inherited";
 // Set once this computer's kept names were written onto its terminals.
@@ -135,11 +139,21 @@ export const PENDING_NAME_MS = 10000;
 export const pendingKept = (name, at, k, now = Date.now()) =>
   k?.state === "live" && (k.labels?.[NAME] ?? "").trim() !== name && now - at < PENDING_NAME_MS;
 
+// A sleeping agent's conversation title, read as an awake agent's is: from
+// its terminal's title, which cswap's sleeper sets to the conversation's own
+// title (src/sessions/title.rs), as the agent did while awake. A sleeper an
+// older cswap started leaves its command line there; then the title this
+// computer's cswap read (`local`, from `cswap herdr ls`) stands in.
+// `prog`: the agent it holds, whose own name is no title.
+export function sleeperTitle(k, prog, local = null) {
+  return tellingTitle(k?.title, prog) || tellingTitle(local, prog);
+}
+
 // A sleeping agent's row name. Its named tab, the name a list keeps, its
-// pane's or terminal's name, then the agent's kind; the address only when
-// nothing names it.
-export function sleeperName({ address, tab = null, saved = null, pane = null, terminal = null, held = null }) {
-  return tab || saved || pane?.trim() || terminal?.trim() || held || address;
+// pane's or terminal's name, its conversation's title (sleeperTitle), then
+// the agent's kind; the address only when nothing names it.
+export function sleeperName({ address, tab = null, saved = null, pane = null, terminal = null, title = null, held = null }) {
+  return tab || saved || pane?.trim() || terminal?.trim() || title || held || address;
 }
 
 // --------------------------------------------------------------------- pins
@@ -197,9 +211,10 @@ export function prunedPins(pins, all) {
 // it and the label is missing), the end of an asleep label left on an agent
 // that reports a status, and, given `names` (this computer's own record, once,
 // from before names travelled), the name it keeps when the terminal has none.
+// Given `pins`, each pinned terminal carries its pin and no other does.
 // Only live terminals on this computer. `ls`: address → cswap's asleep row.
 // Returns [{ address, labels: ["key=value", ...] }].
-export function labelChores(all, { names = null, ls = null, nowS = Math.floor(Date.now() / 1000) } = {}) {
+export function labelChores(all, { names = null, ls = null, pins = null, nowS = Math.floor(Date.now() / 1000) } = {}) {
   const out = [];
   for (const k of all ?? []) {
     if (k.state !== "live" || machineOf(k.address)) continue;
@@ -211,8 +226,11 @@ export function labelChores(all, { names = null, ls = null, nowS = Math.floor(Da
     const at = asleepSince(k);
     // Stale: herdr hears from an agent there, cswap does not see a sleeper.
     if (at != null && REPORTED.has(k.status) && !row?.asleep && nowS - at > STALE_ASLEEP_S) labels.push(`${ASLEEP}=`);
-    // `key`: the chore, with the label it clears, so a later stale label is a new chore.
-    if (labels.length) out.push({ address: k.address, labels, key: `${k.address} ${labels.join(" ")} @${at ?? ""}` });
+    const pin = k.labels?.[PINNED] ?? "";
+    const wanted = pins?.[k.address] != null ? String(pins[k.address]) : "";
+    if (pins && pin !== wanted) labels.push(`${PINNED}=${wanted}`);
+    // `key`: the chore, with the labels it clears, so a later stale label is a new chore.
+    if (labels.length) out.push({ address: k.address, labels, key: `${k.address} ${labels.join(" ")} @${at ?? ""}${pin && ` ${pin}`}` });
   }
   return out;
 }
@@ -449,6 +467,18 @@ export function selectionSwitch(infos, key) {
   if (addresses.length) return { addresses, why: null };
   const why = movable.length ? "all that can move are there already" : "none can move";
   return { addresses, why };
+}
+
+// The id of a new job in the shared store (takeJob, main.js): the time it was
+// asked, which is how old it is, and always above the last one given out.
+// Whoever takes a job clears it there, so the clock and the store alone could
+// give the next job the same id, and it would pass for one already taken.
+// `prev`: the job there now, which a copy of the mod before a reload may have
+// made.
+let lastId = 0;
+export function nextId(prev = null) {
+  lastId = Math.max(Date.now(), lastId + 1, (prev?.id ?? 0) + 1);
+  return lastId;
 }
 
 export const BUSY = "cswap.busy";

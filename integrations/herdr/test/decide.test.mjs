@@ -2,13 +2,14 @@
 //   node --test integrations/herdr/test/*.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
-  ASLEEP, AGENT, NAME, HERDR_PIN, UNKNOWN_AGENT, SPACE_GAP, HEAD_GAP,
-  machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName,
+  ASLEEP, AGENT, NAME, HERDR_PIN, PINNED, UNKNOWN_AGENT, SPACE_GAP, HEAD_GAP,
+  machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName, sleeperTitle,
   inheritedPins, prunedPins, togglePin, splitPinned, labelChores, gapAbove, machineFoldKey,
   hiddenSet, shownWorld, renamedKeys, renamedAddresses, renamedFolds, machineRows, needsColor, statusColor,
   pendingKept, PENDING_NAME_MS, spaceByWhere, isSleeperArgv, remoteWakeRefusal, withErrors, renameRefusal,
-  newRun, busyStart, busyEnd, busyNext, busyOverdue, BUSY_FORGET_MS, lateVerdict, firstWorking, CswapRunner, SWITCH_MS, BUSY_MARGIN_MS,
+  nextId, newRun, busyStart, busyEnd, busyNext, busyOverdue, BUSY_FORGET_MS, lateVerdict, firstWorking, CswapRunner, SWITCH_MS, BUSY_MARGIN_MS,
   stays, selectionSwitch,
 } from "../mods/cswap-agents/decide.js";
 
@@ -103,6 +104,29 @@ test("a sleeper shows its address only when nothing names it", () => {
   assert.equal(sleeperName({ address: "devbox/t7z" }), "devbox/t7z");
 });
 
+test("a sleeper keeps the title it showed awake", () => {
+  const claude = { key: "claude", name: "Claude Code" };
+  // cswap's sleeper puts the conversation's title on its terminal.
+  const titled = sleeper("t5qq", { title: "Internet lagging and slow" });
+  assert.equal(sleeperTitle(titled, claude), "Internet lagging and slow");
+  // One an older cswap started still shows its command line; cswap herdr ls
+  // read the title from the conversation.
+  const old = sleeper("t315", { title: "cswap herdr sleeper " });
+  assert.equal(sleeperTitle(old, claude), null);
+  assert.equal(sleeperTitle(old, claude, "Computer not waking from sleep"), "Computer not waking from sleep");
+  // The terminal's own title wins over the local read; neither names the agent's kind.
+  assert.equal(sleeperTitle(titled, claude, "Older"), "Internet lagging and slow");
+  assert.equal(sleeperTitle(sleeper("t1", { title: "Claude Code" }), claude, "claude"), null);
+  // The row: a tab named after the agent names nothing, so the title shows,
+  // as it does on the awake row in the same tab.
+  const tab = tabName({ named: true, name: "Claude Code" }, true, ["Claude Code", "claude"]);
+  assert.equal(sleeperName({ address: "t5qq", tab, title: sleeperTitle(titled, claude), held: "Claude Code" }), "Internet lagging and slow");
+  assert.equal(sleeperName({ address: "t315", tab, title: sleeperTitle(old, claude), held: "Claude Code" }), "Claude Code");
+  // A name someone gave still comes first.
+  assert.equal(sleeperName({ address: "t5f9", terminal: "field-designs", title: "Some chat", held: "Claude Code" }), "field-designs");
+  assert.equal(sleeperName({ address: "t5f9", saved: "lead", title: "Some chat" }), "lead");
+});
+
 test("old label pins are taken over only for this computer's terminals", () => {
   const all = [
     { address: "t1", state: "live", labels: { [HERDR_PIN]: "1" } },
@@ -195,6 +219,23 @@ test("this computer fixes its own terminals' labels, never another's", () => {
   // cswap sees a sleeper there: the label is not stale, whatever herdr heard.
   assert.deepEqual(labelChores([all[0]], { ls: new Map([["t7z", { agent: "claude", asleep: true }]]), nowS })
     .map((c) => c.labels), [[`${AGENT}=claude`]]);
+});
+
+test("each pin is written on its own terminal for cswap, and taken off with the pin", () => {
+  const k = (address, pinned) => ({ address, state: "live", status: "idle", labels: pinned ? { [PINNED]: pinned } : {} });
+  const all = [k("t1"), k("t2", "7"), k("t3", "9"), k("t4"), k("devbox/t5")];
+  const pins = { t1: 5, t3: 9, "devbox/t5": 6 };
+  const labels = (chores) => chores.map(({ address, labels }) => ({ address, labels }));
+  assert.deepEqual(labels(labelChores(all, { pins })), [
+    { address: "t1", labels: [`${PINNED}=5`] },
+    { address: "t2", labels: [`${PINNED}=`] },
+  ]);
+  // Pinned, unpinned and pinned again: each is a chore of its own.
+  const key = (pinned, pins) => labelChores([k("t1", pinned)], { pins })[0].key;
+  const keys = [key(null, { t1: 5 }), key("5", {}), key(null, { t1: 8 }), key("8", {})];
+  assert.equal(new Set(keys).size, 4);
+  // Until this computer's pins are known, none is touched.
+  assert.deepEqual(labelChores(all), []);
 });
 
 test("a name given here waits for its label only a while", () => {
@@ -509,4 +550,26 @@ test("a selection moves only the agents that can, and says why when none does", 
   assert.deepEqual(selectionSwitch(infos.filter((i) => i.terminal !== "t2"), "claude-1"), { addresses: [], why: "all that can move are there already" });
   assert.deepEqual(selectionSwitch(infos.slice(2), "claude-2"), { addresses: [], why: "none can move" });
   assert.deepEqual(selectionSwitch(null, "claude-2"), { addresses: [], why: "none can move" });
+});
+
+test("a job's id is the time it was asked, and never one given out before", (t) => {
+  let clock = Date.now() + 60000;
+  t.mock.method(Date, "now", () => clock);
+  const first = nextId();
+  assert.equal(first, clock);
+  // The first was taken and cleared, so the store no longer knows it.
+  assert.deepEqual([nextId(), nextId(null)], [first + 1, first + 2]);
+  // Above the job there now, which an earlier copy of the mod may have made.
+  assert.equal(nextId({ id: first + 50 }), first + 51);
+  clock -= 5000; // the clock was set back
+  assert.equal(nextId(), first + 52);
+  clock += 60000;
+  assert.equal(nextId(), clock);
+});
+
+test("no job in the agents list makes its id by itself", () => {
+  for (const f of ["main.js", "restore.js", "spaces.js", "machines.js"]) {
+    const src = readFileSync(new URL(`../mods/cswap-agents/${f}`, import.meta.url), "utf8");
+    assert.deepEqual(src.match(/\bid(:| =) (Math\.max\()?Date\.now\(\).*/g) ?? [], [], f);
+  }
 });

@@ -10,14 +10,16 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, checking, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, settings, hc, notify, exec, home, nextCommand, readTextFile, writeTextFile } from "herdr";
-import { GOTO, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight, hiddenMachines } from "./spaces.js";
+import { GOTO, icon, groupHead, foldMark, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight, hiddenMachines } from "./spaces.js";
 import { initMachinesMenu, machinesMenu, machinesMenuHeight } from "./machines.js";
+import { RESTORE, initRestoreDialog, notTaken, restoreDialog, runRestore } from "./restore.js";
+import { NO_SPACE, bySpace, duration, placeNames, savedSpace, sections } from "./groups.js";
 import { TraceLog, traceLine, firstLine } from "./trace.js";
 import {
-  ASLEEP, AGENT, NAME, PINS, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP, HEAD_GAP,
-  machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName,
+  ASLEEP, AGENT, NAME, PINS, PINNED, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP,
+  machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName, sleeperTitle,
   inheritedPins, prunedPins, togglePin, splitPinned, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
-  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, working, stays, selectionSwitch, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, ownCall, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
+  pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, working, stays, selectionSwitch, nextId, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, ownCall, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
 const SPAWN = "cswap.spawn";
@@ -128,7 +130,6 @@ const LOG_MAX = 20;
 const ARRANGED_VER = 2;
 const PLACE_TIMEOUT = 8000;
 
-const nextId = (prev) => Math.max(Date.now(), (prev?.id ?? 0) + 1);
 const paneMachine = (p, sp = spaces()) => {
   const s = sp.find((x) => x.tabs.some((tb) => tb.id === p.tab));
   return s ? (s.machine ?? null) : machineOf(p.pane);
@@ -350,18 +351,16 @@ function toggleSidebar() {
   run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
 }
 
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-
 function lead(tab, all = panes()) {
   const mine = all.filter(p => p.tab === tab.id && p.terminal);
   return mine.find(p => p.program?.agent) ?? mine.find(p => p.focused) ?? mine[0];
 }
 
+// A tab's row title: the agent's telling title (decide.js tellingTitle, the
+// one test awake and sleeping rows share) unless someone named the tab.
 function title(tab, l) {
-  const prog = l?.program?.name;
-  const live = clean(l?.title);
-  const telling = live && live !== prog && !/^[~/]|^[A-Za-z]:\\/.test(live) && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
-  return (tab.name === prog || !tab.named) && telling ? live : tab.name;
+  const telling = tellingTitle(l?.title, l?.program);
+  return (tab.name === l?.program?.name || !tab.named) && telling ? telling : tab.name;
 }
 // An error needs you as much as a question does; its mark tells them apart.
 const RANK = { error: 4, blocked: 4, done: 3, working: 2, idle: 1 };
@@ -383,20 +382,6 @@ const SORTS = [
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
 const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
-
-function duration(ms) {
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return "<1m";
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
-}
-
-// The agent's icon from the app's program table: a one-color glyph or a picture.
-function icon(p, size, color) {
-  if (!p?.icon) return null;
-  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
-}
 
 export default class Agents extends View {
   init(_props, cx) {
@@ -423,6 +408,7 @@ export default class Agents extends View {
     if (props()?.sortMenu) return;
     if (props()?.spacesMenu) { viewDragEnd(); initSpacesMenu(this, cx); return; }
     if (props()?.machinesMenu) { viewDragEnd(); initMachinesMenu(this, cx, { cswap, complaint }); return; }
+    if (props()?.restore) { viewDragEnd(); initRestoreDialog(this, cx, { cswap }); return; }
     // Folded spaces, groups and agents, kept across reloads and restarts.
     this.folded = new KeptSet("cswap.folded");
     // The list scrolls to a space the Spaces popup asks for.
@@ -585,14 +571,17 @@ export default class Agents extends View {
 
   // The labels this computer fixes on its own terminals, so the lists on other
   // computers read what this one knows: a sleeper's agent, the end of an
-  // asleep label left on a running agent, and (once) the names kept here.
+  // asleep label left on a running agent, and (once) the names kept here. And
+  // the pins, for this computer's cswap: a changed one is saved a moment later,
+  // so a restore knows it even when its terminal is gone.
   fixLabels(all, cx) {
     if (checking()) return;
     const backfill = !shared(NAMES_LABELLED) && all.some((k) => k.state === "live" && !machineOf(k.address));
-    const chores = labelChores(all, { names: backfill ? shared(NAMES) ?? {} : null, ls: this.lsAsleep })
+    const chores = labelChores(all, { names: backfill ? shared(NAMES) ?? {} : null, ls: this.lsAsleep, pins: shared(PINS_INHERITED) ? pinsHere() : null })
       .filter((c) => !this.labelsAsked.has(c.key));
     if (!chores.length && !backfill) return;
     for (const c of chores) this.labelsAsked.add(c.key);
+    if (chores.some((c) => c.labels.some((l) => l.startsWith(`${PINNED}=`)))) this.saveSoon(cx);
     cx.spawn(async (cx) => {
       if (backfill) setShared(NAMES_LABELLED, true);
       for (const c of chores) await setLabels(c.address, c.labels, cx, this);
@@ -704,7 +693,7 @@ export default class Agents extends View {
     cx.stop_propagation();
     const addresses = restartable(this.groupInfo).map(i => i.terminal);
     closeOverlay(props().overlay);
-    if (addresses.length) setShared(SWITCH, { id: Date.now(), addresses, restart: true, fresh: false, force: false });
+    if (addresses.length) setShared(SWITCH, { id: nextId(shared(SWITCH)), addresses, restart: true, fresh: false, force: false });
   }
 
   requestCloseGroup(cx) {
@@ -941,7 +930,7 @@ export default class Agents extends View {
         trace("switch.none", { to: acc.key, from: "selection", why });
         return;
       }
-      const id = Date.now();
+      const id = nextId(shared(SWITCH));
       trace("switch.ask", { id, addrs: addresses.join(","), to: acc.key, from: "selection" });
       setShared(SWITCH, { id, addresses, key: acc.key, name: acc.name, fresh: false, force: false });
       return;
@@ -956,7 +945,7 @@ export default class Agents extends View {
     const fresh = info.conversation === "unknown";
     const force = working(info).length > 0;
     if (!fresh && !force) {
-      const id = Date.now();
+      const id = nextId(shared(SWITCH));
       trace(job.restart ? "restart.ask" : "switch.ask", { id, addrs: job.addresses.join(","), to: job.key });
       setShared(SWITCH, { id, ...job, fresh: false, force: false });
       return;
@@ -1037,7 +1026,7 @@ export default class Agents extends View {
     // Close first, then hand the job over, as the account popup does: the
     // list's work must not start while this dialog still gets calls.
     const go = () => {
-      const id = Date.now();
+      const id = nextId(shared(SWITCH));
       trace(to.restart ? "restart.ask" : "switch.ask", { id, addrs: to.addresses.join(","), to: to.key, from: "dialog" });
       closeOverlay(props().overlay);
       setShared(SWITCH, { ...to, id });
@@ -1624,6 +1613,14 @@ export default class Agents extends View {
       if (!job?.address) return;
       job.wake ? this.wake(job.address, cx) : this.sleepNow(job.address, cx);
     });
+  }
+
+  // The list's side of a restore the Restore dialog asked for (restore.js).
+  takeRestore(cx) {
+    this.takeJob(RESTORE, "lastRestoreId", cx, (job, cx) => runRestore(job, cx, {
+      cswap: (args, timeout) => cswap(args, timeout, cx, { owner: this }),
+      room: probeRoom(),
+    }), { traced: "restore", stale: notTaken });
   }
 
   // The list's side of a placement or park+keep job from drop.js, cswap-pane
@@ -2533,7 +2530,8 @@ export default class Agents extends View {
     const sub = Boolean(lines);
     const prog = this.heldBy(k);
     const pic = icon(prog, sub ? 14 : 16, t.foreground);
-    const name = sleeperName({ address, tab: label, saved: nameOf(address, k), terminal: k.name, held: prog.name });
+    const title = sleeperTitle(k, prog, this.lsAsleep?.get(address)?.title);
+    const name = sleeperName({ address, tab: label, saved: nameOf(address, k), terminal: k.name, title, held: prog.name });
     const waking = this.waking.has(address);
     const at = this.asleep.get(address);
     const slept = at ? duration(Date.now() - at * 1000) : "";
@@ -2782,7 +2780,7 @@ export default class Agents extends View {
     const closedSig = JSON.stringify((this.closed ?? []).map((c) => closedPlaceHint(c, places)));
     const key = [
       collapsed, byPriority, this.showHidden, this.changedRev ?? 0, this.held?.address, this.held?.rank, this.asleepKey, namesKey, pinsKey, this.closedKey, closedSig,
-      [...(this.lsAsleep?.entries() ?? [])].map(([a, r]) => `${a}:${r.agent}`).join(" "),
+      [...(this.lsAsleep?.entries() ?? [])].map(([a, r]) => `${a}:${r.agent}:${r.title ?? ""}`).join(" "),
       sig(ags, a => [a.address, a.status, a.focused, a.pane, a.tab, a.space, a.space_name, a.title, a.seq, a.program?.key].join("\u0001")),
       sig(all, k => [k.address, k.parent, k.state, k.status, k.name, k.title, k.labels?.where, k.labels?.[NAME], k.labels?.[AGENT], k.program?.key, k.program?.agent].join("\u0001")),
       sig(ps, p => [p.pane, p.tab, p.terminal, p.focused, p.name, p.title, p.program?.key].join("\u0001")),
@@ -2823,8 +2821,7 @@ export default class Agents extends View {
     const local = sp.filter((s) => !s.machine);
     const closedPlace = (c) => {
       const p = closedPlaceHint(c, places);
-      const byName = (c.place ?? "").split(" / ")[0].trim();
-      const s = local.find((x) => x.id === p?.space) ?? local.find((x) => x.id === c.space) ?? (byName ? local.find((x) => x.name === byName) : null) ?? null;
+      const s = savedSpace(local, [p?.space, c.space], c.place);
       return { c, space: s, index: s && p?.space === s.id && Number.isFinite(p.index) ? p.index : Infinity };
     };
     const closedPlaced = closedRoots.map(closedPlace);
@@ -2946,12 +2943,10 @@ export default class Agents extends View {
       return { tab: tb, space: s, lead: mine.find((p) => p.focused) ?? mine[0] };
     });
     if (byPriority) {
-      for (const a of rest) {
+      groups.push(...sections(rest, (a) => {
         const r = rankOf(a) || RANK.idle;
-        const id = `sec-${r}`;
-        if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
-        else groups.push({ id, label: SECTION[r], status: SECTION_STATUS[r], members: [a] });
-      }
+        return { id: `sec-${r}`, label: SECTION[r], status: SECTION_STATUS[r] };
+      }));
       // Tabs with no agent, sleeping agents with panes, and hidden agents: Terminals group at the end.
       const plain = sp.flatMap(plainOf);
       if (topSleep.length || plain.length || shownHidden.length) {
@@ -2961,39 +2956,20 @@ export default class Agents extends View {
     } else {
       // Every space has a header, an empty one too. Hidden agents go under
       // the space they were last in, or under "No space".
-      const bySpace = new Map();
-      for (const a of rest) {
-        if (!bySpace.has(a.space)) bySpace.set(a.space, []);
-        bySpace.get(a.space).push(a);
-      }
-      const sleepBySpace = new Map();
-      for (const e of topSleep) {
-        if (!sleepBySpace.has(e.space.id)) sleepBySpace.set(e.space.id, []);
-        sleepBySpace.get(e.space.id).push(e);
-      }
-      const hiddenIn = new Map();
-      const homeless = [];
-      for (const k of shownHidden) {
-        const s = spaceOf(k, sp);
-        if (!s) { homeless.push(k); continue; }
-        if (!hiddenIn.has(s.id)) hiddenIn.set(s.id, []);
-        hiddenIn.get(s.id).push(k);
-      }
-      const closedIn = new Map();
-      const closedHomeless = [];
-      for (const e of closedPlaced) {
-        if (!e.space) { closedHomeless.push(e); continue; }
-        if (!closedIn.has(e.space.id)) closedIn.set(e.space.id, []);
-        closedIn.get(e.space.id).push(e);
-      }
+      const awakeIn = bySpace(rest, (a) => a.space);
+      const asleepIn = bySpace(topSleep, (e) => e.space.id);
+      const hiddenIn = bySpace(shownHidden, (k) => spaceOf(k, sp)?.id);
+      const closedIn = bySpace(closedPlaced, (e) => e.space?.id);
+      const homeless = hiddenIn.none;
+      const closedHomeless = closedIn.none;
       const spaceGroup = (s) => ({
         id: `sp-${s.id}`, label: s.name, space: s.id, info: s, status: null,
-        members: bySpace.get(s.id) ?? [], sleepers: sleepBySpace.get(s.id) ?? [], tabs: plainOf(s), hidden: hiddenIn.get(s.id) ?? [], closed: closedIn.get(s.id) ?? [],
+        members: awakeIn.of(s.id), sleepers: asleepIn.of(s.id), tabs: plainOf(s), hidden: hiddenIn.of(s.id), closed: closedIn.of(s.id),
         onlySubs: s.tabs.some((tb) => nestedTabs.has(tb.id)),
         onlyPinned: pinnedSpaces.has(s.id),
       });
       // Hidden agents whose space is gone, and closed ones with no place: "No space".
-      const noSpace = (id, hidden, closed) => (hidden.length || closed.length ? [{ id, label: "No space", status: null, members: [], hidden, closed }] : []);
+      const noSpace = (id, hidden, closed) => (hidden.length || closed.length ? [{ id, label: NO_SPACE, status: null, members: [], hidden, closed }] : []);
       // A heading per machine, this computer first, once there is more than one.
       // Each machine's section holds its spaces and its own "No space"; `under`
       // names the heading's fold (kept by machine name on this computer).
@@ -3127,10 +3103,12 @@ export default class Agents extends View {
     if (props()?.sortMenu) return this.sortMenu(t);
     if (props()?.spacesMenu) return spacesMenu(this, t);
     if (props()?.machinesMenu) return machinesMenu(this, t);
+    if (props()?.restore) return restoreDialog(this, t, cx);
     this.takeSwitch(cx);
     this.settleLate(cx);
     this.syncDeadline(cx);
     this.takeSleep(cx);
+    this.takeRestore(cx);
     this.takeSpawn(cx);
     this.takePlace(cx);
     this.takeRename(cx);
@@ -3428,25 +3406,18 @@ export default class Agents extends View {
           : this.statusCell(t, a.status, picked));
     };
 
-    // A group's header; it folds the group. Folded, it says how many and the
-    // most urgent state. As tall as an agent row, so folded headers stack as a
-    // list; an open one keeps HEAD_GAP to its first row (each row brings GROUP_GAP).
+    // A group's header (spaces.js groupHead); it folds the group. Folded, it
+    // says how many and the most urgent state.
     const header = (g) => {
       const open = !this.folded.has(g.id);
       const top = groupTop(g);
       const total = groupTotal(g);
       const dropHere = VIEW_PRESS?.mode === "list" && Boolean(g.space) && VIEW_PRESS.over?.kind === "space" && VIEW_PRESS.over.space === g.space;
-      return h_flex()
-        .id(g.id)
-        .relative()
-        .px(8)
-        .h(ROW_H)
-        .when(open, (el) => el.mb(HEAD_GAP - GROUP_GAP))
-        .flex_none()
-        .gap(6)
-        .items_center()
-        .text_size(11)
-        .font_medium()
+      return groupHead(t, {
+        id: g.id, label: g.label, open,
+        color: g.status ? statusColor(t, g.status) : t.dim,
+        count: byPriority || !open ? total : null,
+      })
         .when(VIEW_PRESS?.mode !== "list", (el) => el.cursor_pointer())
         .hover((s) => s.text_color(t.foreground))
         .when(dropHere, (el) => el.child(div().absolute().left(8).right(8).bottom(0).h(2).bg(t.accent)))
@@ -3466,9 +3437,6 @@ export default class Agents extends View {
         // A space's header: herdr's space menu on a right-click (rename, worktrees, close).
         .when(Boolean(g.info), (el) => el
           .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); viewDragEnd(cx); openSpaceMenu(g.space); }))
-        .child(div().truncate().text_color(g.status ? statusColor(t, g.status) : t.dim).child(g.label))
-        .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(total))))
-        .child(div().flex_1())
         // A space's own +: the start menu, with the new tab in this space.
         .when(!byPriority && Boolean(g.space), (el) => el.child(div().id(`${g.id}-new`).flex_none().px(4).rounded(4)
           .text_size(14).text_color(t.dim).cursor_pointer()
@@ -3482,7 +3450,7 @@ export default class Agents extends View {
           .child("+")))
         .when(!open, (el) => el
           .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
-          .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim)));
+          .child(foldMark(t, open)));
     };
     // A group's rows; sleeping agents draw their sub-agent trees too.
     // A space with no rows gets a placeholder.
@@ -3520,7 +3488,7 @@ export default class Agents extends View {
         ] })),
         // A closed agent goes just before the tab that took its old place.
         ...(g.closed ?? []).map(({ c, index }) => ({ at: index - 0.5, rows: () => [
-          this.closedRow(t, c, { where: byPriority ? (c.place ?? "").split(" / ")[0].trim() || null : null, subs: m.closedTree(c.key) }),
+          this.closedRow(t, c, { where: byPriority ? placeNames(c.place).space : null, subs: m.closedTree(c.key) }),
           ...(this.folded.has(c.key) ? [] : m.closedTree(c.key).map(({ c: k, lines }) => this.closedRow(t, k, { lines }))),
         ] })),
       ];

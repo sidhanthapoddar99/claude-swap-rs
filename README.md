@@ -473,7 +473,9 @@ cswap herdr status             whether it is installed and current
 
 Or open the dashboard's **Integrations** page (`i`) and press Enter. An install writes only `layouts/cswap.*` and `mods/cswap-*`. Your own layout and mods stay as they are, and you switch back in herdr's settings or with `ctrl-shift-l`. A file of yours that is in the way is kept beside the new one as `<file>.mine`, never overwritten. To remove it, switch to another layout and delete those files.
 
-Three keys you can bind in herdr's `keys.json`: `cswap-chrome.dashboard` opens the dashboard popup, `cswap-chrome.restore` opens the restore dialog, and `cswap-agents.accounts` flips the accounts view.
+The footer of the layout's sidebar has rows for herdr's settings, cswap, fastgate, the spaces and the machines. **cswap** opens the dashboard over the window, and **fastgate** opens `fastgate tui` the same way: the tests and checks that run on this machine. The fastgate row shows only where fastgate is installed, and **Show fastgate in the sidebar** on the Settings page, in the Integrations tab, turns it off.
+
+Four keys you can bind in herdr's `keys.json`: `cswap-chrome.dashboard` opens the dashboard popup, `cswap-chrome.fastgate` opens fastgate's, `cswap-chrome.restore` opens the restore dialog, and `cswap-agents.accounts` flips the accounts view.
 
 ### Moving or restarting a running agent from the command line
 
@@ -509,14 +511,15 @@ cswap herdr save               write down which agent, account and conversation 
 cswap herdr restore --dry-run  say what a restore would do
 cswap herdr restore            start them again, each in its conversation
 cswap herdr restore t1x build  only these, by saved address or name
+cswap herdr restore t1x --dismiss  take it off the list: it is not to come back
 cswap herdr path               does herdr start the agents through cswap?
 cswap herdr path --fix         make it: restart herdr's core with the shims first
 cswap herdr path --auto        the same when the setting allows it: what the layout asks
 ```
 
-The layout saves by itself, every 10 minutes unless you change it, so you do not have to think of it before a stop. The time between saves is **herdr save every** on the dashboard's Settings page, under Shell; off leaves only the saves you ask for. An agent started after the last save is not in the list. The list is `~/.cswap/herdr-saved.json`.
+The layout saves by itself, every 10 minutes unless you change it, so you do not have to think of it before a stop. The time between saves is **herdr save every** on the dashboard's Settings page, in the Integrations tab; off leaves only the saves you ask for. An agent started after the last save is not in the list. The list is `~/.cswap/herdr-saved.json`.
 
-In the layout, the row above the footer's line says when the agents were last saved and how many, with **Save** to do it now and **Restore** to open the list. After a stop the row reads "herdr was stopped · 20 agents to restore". The dialog shows what a restore would do with each agent. **Restore** brings one back, **Restore all** every one that is not running, and **Copy command** gives the line that starts an agent by hand, for when a restore does not work: paste it into any terminal.
+In the layout, the row above the footer's line says when the agents were last saved and how many, with **Save** to do it now and **Restore** to open the list. After a stop the row reads "herdr was stopped · 20 agents to restore". The dialog shows what a restore would do with each agent. **Restore** brings one back, **Restore all** every one that is not running, and **Copy command** gives the line that starts an agent by hand, for when a restore does not work: paste it into any terminal. **✕** takes an agent from before the stop off the list.
 
 A restore goes through the list, parents before their sub-agents:
 
@@ -526,7 +529,7 @@ A restore goes through the list, parents before their sub-agents:
 
 Every agent comes back idle: nothing is sent to it. A new terminal is not put in a tab; herdr's own commands show it. Run a restore twice and the second one finds everything running and does nothing.
 
-Right after a stop the automatic save would write an empty list over the one you need. So it leaves the file alone while herdr's core is newer than the list and an agent in the list does not run where it did. Once you restore, save by hand, or have every agent back in its terminal, saving goes on. `cswap herdr restore --dry-run` prints the same lines as Copy command. A restore then saves what runs now, and the list it used stays as `herdr-saved.prev.json`; `cswap herdr restore --previous` uses that one.
+Saving goes on after a stop. Each agent in the list that does not run any more is kept and marked as waiting, beside the agents that run now, and no time ends the wait. It ends when the conversation runs again, in any terminal, or when you dismiss the agent. `cswap herdr restore --dry-run` prints the same lines as Copy command. A restore then saves what runs now, and the list it used stays as `herdr-saved.prev.json`; `cswap herdr restore --previous` uses that one.
 
 To restart herdr without losing anything in the first place, use `hc server restart`: it keeps the programs running.
 
@@ -538,20 +541,26 @@ An idle Claude Code holds about 300 MB, and the MCP servers it starts about 200 
 cswap herdr sleep t7               stop it and leave a sleeper in its place
 cswap herdr wake t7                wake it: same terminal, conversation and account
 cswap herdr restore --asleep       bring the saved agents back asleep
-cswap herdr sleep-policy --json    the auto-sleep timer and the restore setting
+cswap herdr sleep-policy --json    the auto-sleep timer, the pin rule, the restore setting and the fastgate row
 ```
 
 The sleeper shows one line: "💤 work is asleep · press Enter to wake". Enter wakes the agent in the same terminal, on the same account, in the same conversation. Text typed into the sleeper goes to the agent as its first prompt, and `hc send` types its text the same way. So a message sent to a sleeping agent wakes it and is not lost; it arrives once the agent has started, a few seconds later. Ctrl+C leaves the sleeper without waking the agent, and prints the line that starts it by hand.
 
-Sleep refuses an agent in a turn, one waiting for your answer, one with sub-agents or helpers at work, and one whose conversation cswap cannot tell, because waking that one would start a new conversation. It says why. `cswap herdr ls` lists sleeping agents with their account, and a save writes them down as asleep, so a restore brings them back asleep too.
+Sleep refuses an agent in a turn, one waiting for your answer, one with sub-agents or helpers at work, and one whose conversation cswap cannot tell, because waking that one would start a new conversation. It says why. `cswap herdr ls` lists sleeping agents with their account, and a save writes them down as asleep, so a restore brings them back asleep too, unless a setting below keeps them awake.
 
-A sleeping terminal carries the herdr label `cswap.asleep`, set to the time it fell asleep. Two settings sit with **herdr save every** on the Settings page, under Shell. **herdr sleep after** is how long an agent may sit idle before the layout puts it to sleep: off, 15 or 30 minutes, 1 or 2 hours, 30 minutes unless changed. **herdr restores asleep** brings the saved agents back asleep after a stop of herdr, so nothing loads until you wake it. It is on unless changed.
+A sleeping terminal carries the herdr label `cswap.asleep`, set to the time it fell asleep. The settings are on the dashboard's Settings page, in the Integrations tab, under herdr:
+
+- **Auto sleep after** is how long an agent may sit idle before the layout puts it to sleep: off, 5, 10 or 30 minutes, or 1, 2, 6 or 24 hours, 30 minutes unless changed. An agent in a turn, waiting for you, on screen, or with a sub-agent at work never falls asleep, and a sub-agent does not while its parent's terminal runs. Off: cswap puts no agent to sleep by itself, and a restore or a reopen brings agents back awake. Agents already asleep stay so until you wake them.
+- **Keep pinned agents awake** leaves the agents you pinned in the agents list out of all that: the timer passes over them, and a restore brings them back awake, also with `--asleep`. It is on unless changed, and does nothing while auto-sleep is off: `--asleep` then brings every agent back asleep. Pins count on the computer they were made on.
+- **herdr restores asleep** brings the saved agents back asleep by itself after a stop of herdr, so nothing loads until you wake it. An agent that does not come back is tried again after 2 and after 10 more minutes, and then left to the Restore dialog. It is on unless changed, and does nothing while auto-sleep is off.
+
+Sleep in an agent's menu and `cswap herdr sleep` are you asking, so they work on a pinned agent and with auto-sleep off.
 
 Sleeping agents are found through `/proc`, so this is Linux only, like the rest of `cswap herdr ls`. An agent on another machine sleeps only when cswap is installed there.
 
 ### Closed agents come back
 
-An agent whose terminal ends (Ctrl+C, `/exit`, a tab closed by mistake) stays in the sidebar as a closed row, dimmed, in its space at its old place, with its sub-agents under it. A click reopens it in its conversation, in a new terminal with its old tab name and place; its sub-agents come back asleep under it. Hover the row and click ✕ to forget it. Closing an agent from its menu forgets it too, and a closed agent is dropped after a week.
+An agent whose terminal ends (Ctrl+C, `/exit`, a tab closed by mistake) stays in the sidebar as a closed row, dimmed, in its space at its old place, with its sub-agents under it. A click reopens it in its conversation, in a new terminal with its old tab name and place; its sub-agents come back asleep under it (awake when pinned, or with auto-sleep off). Hover the row and click ✕ to forget it. Closing an agent from its menu forgets it too, and a closed agent is dropped after a week.
 
 ```
 cswap herdr closed [--json]          the agents whose terminal ended, from the saves

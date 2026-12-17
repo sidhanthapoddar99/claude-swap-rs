@@ -36,6 +36,9 @@ struct SavedTerminal {
     session: Option<String>,
     #[serde(default)]
     asleep: bool,
+    /// When it was last seen running, for one that waits for a restore.
+    #[serde(default)]
+    waiting_since: Option<i64>,
 }
 
 pub(in crate::usage::ledger) struct History<'a> {
@@ -76,6 +79,7 @@ impl<'a> History<'a> {
             for terminal in saved.terminals {
                 // A restore entry for a sleeping process reflects its old
                 // login. Saving it again does not observe that login running.
+                let seen_at = terminal.waiting_since.unwrap_or(saved.saved_at);
                 if !terminal.asleep && Harness::ALL.iter().any(|h| h.id() == terminal.agent) {
                     if let Some(session) = terminal.session.filter(|id| !id.is_empty()) {
                         let covered =
@@ -84,7 +88,7 @@ impl<'a> History<'a> {
                                 .iter()
                                 .any(|s| {
                                     s.account == terminal.account
-                                        && (s.first_seen..=s.last_seen).contains(&saved.saved_at)
+                                        && (s.first_seen..=s.last_seen).contains(&seen_at)
                                 });
                         if !covered {
                             history
@@ -93,7 +97,7 @@ impl<'a> History<'a> {
                                 .or_default()
                                 .entry(session)
                                 .or_default()
-                                .insert((saved.saved_at, terminal.account));
+                                .insert((seen_at, terminal.account));
                         }
                     }
                 }

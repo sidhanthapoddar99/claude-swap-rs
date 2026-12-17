@@ -37,6 +37,10 @@ impl Sandbox {
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var("XDG_DATA_HOME");
         std::env::remove_var("GROK_SANDBOX");
+        // Nothing a test runs may reach a real browser or desktop.
+        for name in ["BROWSER", "DISPLAY", "WAYLAND_DISPLAY", "CSWAP_FAKE_SID"] {
+            std::env::remove_var(name);
+        }
         for h in Harness::ALL {
             if let Some(name) = h.spec().home_env {
                 std::env::remove_var(name);
@@ -155,6 +159,32 @@ case "$name $*" in
 esac
 "#;
 
+/// A fake agent with a dead login. Like agy's print mode, it signs in by
+/// itself when it can reach a person: it has a terminal (`/dev/tty` opens),
+/// or it still shares the test's session (Linux). Otherwise it says what agy
+/// says and fails.
+const SIGNED_OUT_AGENT: &str = r#"#!/bin/sh
+name=$(basename "$0")
+log="${CSWAP_FAKE_LOG:-/dev/null}"
+echo "argv: $name $*" >> "$log"
+echo "browser: ${BROWSER:-} display: ${DISPLAY:-}${WAYLAND_DISPLAY:-}" >> "$log"
+person=""
+if ( exec 3</dev/tty ) 2>/dev/null; then person="terminal"; fi
+if [ -n "${CSWAP_FAKE_SID:-}" ] && [ -r "/proc/$$/stat" ]; then
+  if [ "$(cut -d' ' -f6 "/proc/$$/stat")" = "$CSWAP_FAKE_SID" ]; then
+    person="$person session"
+  fi
+fi
+if [ -n "$person" ]; then
+  echo "reached a person:$person" >> "$log"
+  echo "Opening browser to authenticate with Google..." >&2
+  "${BROWSER:-:}" "https://accounts.google.com/o/oauth2/v2/auth"
+  exit 1
+fi
+echo "Error: authentication failed: not logged in and no controlling terminal; cannot complete interactive login" >&2
+exit 1
+"#;
+
 impl Sandbox {
     /// Put fake `claude`, `codex`, `agy` and `grok` programs in place and tell
     /// cswap to use them. Returns the file they log to.
@@ -170,6 +200,36 @@ impl Sandbox {
         }
         let log = self.root().join("agents.log");
         std::env::set_var("CSWAP_FAKE_LOG", &log);
+        log
+    }
+
+    /// Put fake agents in place whose login is dead, and which sign in by
+    /// themselves the way agy's print mode does whenever they can reach a
+    /// person. Each one, when it has a terminal or still shares this test's
+    /// session, runs `$BROWSER` on a sign-in URL. `$BROWSER` is set to a stub
+    /// that only writes "opened <url>" to the log, and `DISPLAY` is set, as on
+    /// a desktop. Returns the log.
+    pub fn fake_signed_out_agents(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let log = self.fake_agents();
+        let bin = self.root().join("bin");
+        let script = |path: &Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for h in Harness::ALL {
+            script(&bin.join(h.spec().bins[0]), SIGNED_OUT_AGENT);
+        }
+        let opener = bin.join("opener");
+        script(
+            &opener,
+            "#!/bin/sh\necho \"opened $1\" >> \"${CSWAP_FAKE_LOG:-/dev/null}\"\n",
+        );
+        std::env::set_var("BROWSER", &opener);
+        std::env::set_var("DISPLAY", ":99");
+        // SAFETY: `getsid(0)` only reads this process's session id.
+        let sid = unsafe { libc::getsid(0) };
+        std::env::set_var("CSWAP_FAKE_SID", sid.to_string());
         log
     }
 

@@ -220,7 +220,7 @@ pub fn version(h: Harness) -> Option<String> {
     let bin = manage::find_bin(h, &hs).ok()?;
     let mut cmd = bin_command(&bin);
     cmd.arg("--version");
-    let ran = crate::platform::run_bounded(cmd, Duration::from_secs(8)).ok()?;
+    let ran = crate::platform::run_unattended(cmd, Duration::from_secs(8)).ok()?;
     if !ran.ok {
         return None;
     }
