@@ -484,6 +484,266 @@ Released in [#24](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/24).
 
 Released in [#23](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/23).
 
+## [1.5.1] - 2026-11-20
+
+### Added
+- New setting "herdr keeps to cswap", on by default. Turn it off and the layout only tells you about a PATH problem instead of fixing it.
+
+### Changed
+- The herdr layout fixes herdr's PATH by itself. When it starts, and every ten minutes, it runs `cswap herdr path --auto`, which restarts herdr's core with the cswap shims first when they are missing. Running programs keep running.
+- A restart that leaves herdr as it was is noted and not tried again unless you ask, so the fix can't restart herdr in a loop. Two layout windows never both restart the core.
+
+### Fixed
+- After a reboot, an agent that herdr starts by a bare name, such as `hc run claude …`, runs through cswap again. Before, if herdr was started without the shims on its PATH, it ran on the root login.
+
+Released in [#22](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/22).
+
+## [1.5.0] - 2026-11-16
+
+### Added
+- Right-click an agent in the herdr layout and choose Rename…. A top-level agent is renamed through its tab, and a sub-agent gets a small dialog with its name shown on its row.
+- A + on each space header in the agents list opens cswap's start menu for that space.
+- Right-click an agent for Show on the right, Show below, and Hide or Unhide. A pane's ✕ hides an agent and leaves it running.
+- An eye icon in the Agents header shows hidden agents or leaves them out.
+
+### Changed
+- The herdr top bar no longer shows tabs, because the agents list is enough. It shows the current space and tab.
+- Hidden agents stay greyed under their last space, and tabs with no agent show in the agents list.
+- Countdowns of a day or more show hours too, such as `2d 14h` instead of `3d`. Within a day they stay `14h 05m`, and within an hour `47m`.
+
+Released in [#19](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/19), [#20](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/20) and [#21](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/21).
+
+## [1.4.0] - 2026-11-15
+
+### Added
+- `cswap herdr path` says whether herdr starts agents through cswap. herdr's core keeps the PATH it started with, so when something started it without the cswap shims, an agent started by a bare name ran on the root login.
+- `cswap herdr path --fix` restarts herdr's core with its own environment and the shims first on its PATH. Running programs keep running.
+- The dashboard offers that fix under Integrations when there is something to fix.
+- The herdr layout shows a notice when herdr started with a PATH that skips cswap.
+
+Released in [#18](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/18).
+
+## [1.3.2] - 2026-11-14
+
+### Fixed
+- The automatic herdr save no longer stops for good. One save written without herdr's holder id made every later save take the file for a list from before a stop and leave it alone, so agents started after that were missing from a restore.
+- A saved list now counts as from before a stop only when herdr's core started after it was written and one of its agents no longer runs where it did.
+
+Released in [#17](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/17).
+
+## [1.3.1] - 2026-11-12
+
+### Changed
+- Commands about the installed program itself, such as `codex update` and `claude update`, run on the agent's own home, whatever account is the default or named with `--cswap=`.
+
+### Fixed
+- `codex update` works when it runs through cswap. Before, it ended with "Could not detect the Codex installation method", because cswap moves Codex's home to the account's folder.
+
+Released in [#16](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/16).
+
+## [1.3.0] - 2026-11-12
+
+### Added
+- `cswap herdr save` and `cswap herdr restore`. cswap writes down which agent, account and conversation runs in which herdr terminal, and brings them back after herdr was stopped or the machine restarted.
+- A terminal that is back at a shell gets the launch typed into it. One that is gone is started again under the parent it had.
+- Automatic saving: the layout asks every minute and cswap saves when one is due, every 10 minutes unless you change it, or never. A list from before a stop is never overwritten by an automatic save.
+- A row above the herdr footer shows the time of the last save, with Save and Restore. The restore dialog lists every saved agent, restores one or all, and copies the line that starts an agent by hand.
+
+Released in [#15](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/15).
+
+## [1.2.0] - 2026-11-12
+
+### Added
+- Optional PATH shims, so a bare `claude`, `codex`, `agy` or `grok` reaches cswap from every program, not only from a shell. `cswap shims on|off|status` turns them on or off, and `cswap uninstall` removes them. Health warns when herdr is installed and the shims are off.
+- `cswap herdr restart <t>`, and "Restart agent" in the herdr layout's menu, restart an agent on the same account and conversation.
+- `cswap dashboard <page>` opens the dashboard on a page, and the herdr button opens Usage.
+- On Resets, Enter or a second click fades the other accounts.
+
+### Changed
+- Switch and restart clear the prompt before typing the launch, type it again when the shell swallowed it, and refuse while sub-agents are working. `--force` goes ahead anyway, and the herdr layout asks first.
+- Sub-agents start on their own agent's default, not on the parent's account.
+- Health and Accounts are grouped by agent.
+
+Released in [#14](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/14).
+
+## [1.1.0] - 2026-11-12
+
+### Added
+- A herdr layout in `integrations/herdr/`: accounts in the + menu, a right-click that moves an agent to another account or starts a sub-agent under it, Ctrl+click to move or close several agents at once, each agent's account in the list, and the dashboard in a popup from the sidebar.
+- `cswap herdr install` and `cswap herdr status`, and an Integrations page (key `i`). The layout is fetched from this repository, not built into the binary. An install writes only `layouts/cswap.*` and `mods/cswap-*`, and keeps any file of yours in the way as `<file>.mine`.
+- `cswap herdr ls` shows which account each terminal's agent runs on.
+- Overview has a DEFAULT column with a star.
+
+### Changed
+- Usage is fetched in rounds: one request per login per interval, shared between open dashboards. The header's "updated" and "next in" times now agree.
+- The dot in front of an account name stays a dot on every page but Accounts.
+
+### Fixed
+- Switching an agent that is its terminal's own program no longer ends the terminal.
+
+Released in [#13](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/13).
+
+## [1.0.0] - 2026-11-12
+
+cswap is now an account manager for four coding agents, with a terminal dashboard. Before, it switched Claude Code profiles.
+
+### Added
+- Four agents: Claude Code, Codex, Antigravity (`agy`) and Grok. Each keeps its own login, the root login, and any number of accounts beside it. Accounts share everything but the login.
+- A dashboard. A bare `cswap` opens it, with pages for an overview, usage, resets, accounts, root logins, sync, running sessions, analytics, health, settings and help.
+- `cswap <agent>` starts an agent on its default account. `--cswap` opens a picker, `--cswap=<account>` names one, and `--cswap=a,b,c` takes the first that is free.
+- Settings → Shell chooses which agents each shell wraps.
+- `cswap herdr switch <terminal> <account>` moves a running agent to another account on the same conversation. `cswap herdr info` and `cswap herdr menu` report accounts for herdr menus.
+
+### Changed
+- Usage is fetched in rounds: one round per interval, each login asked once, and two open dashboards share the rounds.
+- Coming from 0.6, run `cswap migrate` to move the old profiles. Nothing is migrated unless you ask.
+
+Released in [#12](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/12).
+
+## [0.6.3] - 2026-08-18
+
+### Added
+- `cswap usage` shows the default Codex login from `~/.codex/auth.json` after the Claude accounts, with the same bars, percentages and reset times: account-wide limits first, then any per-model limit.
+- cswap only reads `~/.codex` and never refreshes its token. An expired token says to run `codex` once.
+- With no Codex install, no login, an unusable `auth.json`, an expired token or no network, the Codex block doesn't show at all, and a user without Codex never pays for a request.
+
+### Changed
+- cswap now reaches a third endpoint, `chatgpt.com/backend-api/codex/usage`, besides Anthropic's two. The README says so.
+
+Released in [#11](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/11).
+
+## [0.6.2] - 2026-08-18
+
+### Added
+- `cswap doctor` lists shadowed names with file counts, dangling links, missing folders, missing logins and attached processes. `cswap doctor --repair` moves a shadowing entry to `~/.local/share/cswap/shadowed/` and puts the link back. It never merges into `~/.claude` and never deletes.
+- Usage and refresh failures show their HTTP status, so a 401 reads differently from a 429. `invalid_grant` is reported as final.
+
+### Changed
+- Migration runs only with `cswap migrate`, and other commands print a one-line reminder. Before, any command, even `cswap --version`, rewrote `config.toml` and renamed profile folders, including under running sessions.
+- `cswap migrate`, `cswap remove` and `cswap doctor --repair` refuse to touch a profile with a running claude (Linux).
+- A profile with no credentials shows "not logged in", with no error number and no usage request spent on it.
+
+### Fixed
+- A real file or folder where a profile's link belongs is now reported. Before, cswap left it alone without a word, so claude could spend hours writing transcripts into it that `~/.claude` and every other profile couldn't see.
+- Links are replaced in one step, so the path is never missing. Before, a running claude could find nothing there and create a real folder in the link's place.
+
+Released in [#10](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/10).
+
+## [0.6.1] - 2026-08-18
+
+### Changed
+- `default` is the live `~/.claude` login, and cswap only reads it. It has no profile folder, aliases or config entry.
+- A profile is an account: one per account, keyed by email, with aliases as labels and its own folder, login and tokens.
+- `cswap login <email>` takes an account email and sets up its folder before claude runs, so the folder never moves. It no longer adopts the current login.
+- Old configs move from `[[account]]` to `[[profile]]` without moving any folder, so `CSWAP_ACTIVE` keeps working in open terminals. The old credential store is set aside, never merged into a profile.
+- Login files are made private (0600) again after every login and before every launch.
+
+### Removed
+- `cswap default <account>` no longer swaps the live login. Use `cswap activate`, `cswap run`, or claude's own `/login`.
+- The `accounts/` credential store. No code path copies credentials between logins any more, and cswap never writes to `~/.claude`.
+
+### Fixed
+- A profile whose email matches the live login runs on its own folder and tokens, shows its own usage and refreshes its own token. Before, it ran on `~/.claude` and showed the default's usage.
+- A profile made with `cswap login --new` no longer ends up with real `plugins/`, `projects/` and `sessions/` folders that hide the shared links.
+- Profiles no longer share `backups` or `.git` with `~/.claude`, and older profiles drop those links by themselves. A shared `.git` made git treat the profile as part of `~/.claude`.
+
+Released in [#9](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/9).
+
+## [0.5.1] - 2026-07-22
+
+### Fixed
+- `cswap activate` with no account opens the picker again. Before, it failed with "no account ''". Upgrading the binary fixes it even in shells still running the old shell integration.
+
+Released in [#8](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/8).
+
+## [0.5.0] - 2026-07-22
+
+### Changed
+- When the shell integration isn't loaded in a terminal, `cswap activate` checks `~/.zshrc` and `~/.bashrc`. If the line is already there, it says to open a new terminal or run `source ~/.zshrc`, instead of asking you to add it.
+- The README and `cswap --help` describe the default from 0.4.0, including that `cswap default <account>` writes to `~/.claude`.
+
+### Removed
+- Per-account history isolation (`isolated = true`). History is always shared. Old configs still load, stale `isolated =` lines are removed with a one-time notice, and profiles that were isolated keep their own `projects/`.
+
+Released in [#6](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/6) and [#7](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/7).
+
+## [0.4.0] - 2026-07-21
+
+### Changed
+- There is no stored default any more. The default is whoever is logged into the live `~/.claude`, and a bare `claude` uses it with no setup.
+- `cswap default` shows the live login and whether it is registered. `cswap default <account>` swaps the live login to that account.
+- Swapping away from a registered account saves its current tokens first, so they stay usable. Swapping away from an unregistered login asks you to type `yes`, or pass `--yes`, because its credentials exist nowhere else.
+- `cswap list` and `cswap usage` start with a Default section, and "active" means only `CSWAP_ACTIVE`.
+- Old `default = "…"` lines are removed from the config on first run, with a one-time notice. `cswap remove` warns when the account is still the live login.
+
+Released in [#5](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/5).
+
+## [0.3.2] - 2026-07-21
+
+### Added
+- `cswap usage` shows a card per account with a bar, percentage and reset countdown for every limit, including per-model ones.
+- `cswap watch` shows the same view on a timer. `r` refreshes now, and `q`, `Esc` or `Ctrl+C` quits.
+
+### Changed
+- `cswap -h` is grouped into Setup, Accounts, Session and Limits.
+- `cswap list` is a table with one row per account: status, account, alias and usage.
+
+### Fixed
+- Network requests time out after 5 seconds to connect and 20 in total, so one unreachable endpoint can't hang `cswap list`.
+
+Released in [#4](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/4).
+
+## [0.3.1] - 2026-07-21
+
+### Added
+- Every command run without its arguments opens a picker or prompt.
+- `cswap alias list`, `cswap alias create` and `cswap alias remove`.
+- Removing an account asks you to confirm.
+
+### Changed
+- An account is its email. Names are gone, and aliases are the only labels, usable everywhere.
+- Usage shows one line per limit window.
+- Older configs, stores and profiles keyed by name move to emails by themselves on first run.
+
+Released in [#3](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/3).
+
+## [0.3.0] - 2026-07-21
+
+### Added
+- `cswap login --new` logs into a fresh account inside cswap, without touching the live `~/.claude` login.
+- Aliases. The email is an account's identity, and its name and aliases are labels.
+- `cswap list` shows Default and Active lines above a table of profiles.
+- Usage is coloured like the status line: green below 70%, yellow below 90%, red above.
+
+### Changed
+- `cswap login --name <name>` on a login that is already registered stops with an error and points to `cswap login --new`.
+
+Released in [#2](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/2).
+
+## [0.2.0] - 2026-07-21
+
+### Added
+- `install.sh`, runnable with `curl`, detects the platform, checks the download's checksum, installs to `~/.local/bin` and asks before adding the shell integration to `~/.zshrc` or `~/.bashrc`. `--yes` and `--no-modify-rc` skip the questions.
+- `cswap upgrade` updates cswap from GitHub Releases, checks the SHA-256 and replaces the binary in one step.
+- `cswap list` mentions a newer version, checked at most once a day and only in a terminal. `CSWAP_NO_UPDATE_CHECK=1` turns this off.
+- A bare `cswap` shows the full help, and `cswap help <command>` explains each command with examples.
+
+Released in [#1](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/1).
+
+## [0.1.0] - 2026-07-21
+
+The first release of cswap: a fast multi-account switcher for Claude Code, in one Rust binary.
+
+### Added
+- Named Claude Code accounts. `cswap login` captures the current login under a name, and `cswap remove` forgets one without touching `~/.claude`.
+- Each account is a profile that shares `~/.claude` through links, so settings, plugins, MCP servers, skills, agents and conversation history are set up once and seen by every account. `claude -r` lists the same conversations on every account.
+- An account can keep its own history with `isolated = true`.
+- `cswap default <account>` sets the account a bare `claude` uses everywhere, `cswap activate <account>` sets it for one terminal, and `cswap run <account>` runs once on an account.
+- `cswap list` shows each account's 5-hour and 7-day usage, and `--quick` skips the usage requests. `cswap watch` is a live usage view that refreshes every 300 seconds, or every `-i <seconds>`.
+- Shell integration with `eval "$(cswap shell-init zsh)"`, or `bash`, wraps `claude` so the active or default account applies. `command claude` skips cswap.
+- cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
+- Builds for Linux, WSL and macOS.
+
 [Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.4...HEAD
 [1.13.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.3...v1.13.4
 [1.13.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.2...v1.13.3
@@ -506,3 +766,23 @@ Released in [#23](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/23).
 [1.7.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.5.1...v1.6.0
+[1.5.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.3.2...v1.4.0
+[1.3.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.3.1...v1.3.2
+[1.3.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.6.3...v1.0.0
+[0.6.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.5.1...v0.6.1
+[0.5.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.3.2...v0.4.0
+[0.3.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/releases/tag/v0.1.0
