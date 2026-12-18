@@ -1,9 +1,9 @@
 // cswap's pane header, a clone of herdr's `pane`. On an agent's pane (awake
 // or asleep) its buttons choose how the agent opens: side peek, center peek
-// or full page, and ✕ hides the pane while the agent keeps running (it stays
-// in the agents list and comes back with a click there). Any other pane gets
-// full page (zoom, when split) and ✕ closes it (unless it has live sub-agents,
-// in which case ✕ hides it instead of closing them).
+// or full page. On any terminal's pane, agent or plain, ✕ hides the pane while
+// the terminal keeps running (it stays in the agents list and comes back with
+// a click there); "End terminal" in the list's menu ends one. A mod's pane, or
+// one of cswap's own terminals, gets a ✕ that closes it (kind.js).
 //
 // The same mod also draws the drop overlay (`{ drop: <terminal> }`, drop.js)
 // while an agent row is dragged from the agents list, and delegates docked
@@ -12,7 +12,8 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, terminals, props, shared, run, theme, home, layout, notify } from "herdr";
-import { paneFrame, viewport, noteRect, noteSize, forgetRect, modeOf, leaveSplit, requestPark, requestSidePeek, isSidePeekPane, onlyPane, isWaking, hasLiveDescendants, ASLEEP, statePill, paneState } from "./views.js";
+import { paneFrame, viewport, noteRect, noteSize, forgetRect, modeOf, leaveSplit, requestPark, requestSidePeek, isSidePeekPane, onlyPane, isWaking, ASLEEP, statePill, paneState } from "./views.js";
+import { hidesOnClose } from "./kind.js";
 import { initDrop, renderDrop } from "./drop.js";
 import { renderBar } from "./bar.js";
 
@@ -83,8 +84,8 @@ export default class Pane extends View {
     if (split || p.zoomed) run("pane.zoom", { pane: p.pane });
   }
 
-  // Hide an agent (awake, asleep or waking): its pane goes and it keeps
-  // running. Never parks the last pane of a space.
+  // Hide a terminal (an agent awake, asleep or waking, or a plain one): its
+  // pane goes and it keeps running. Never parks the last pane of a space.
   hideButton(t, p) {
     return this.button(t, `ph-x-${p.pane}`, "mods/pane/close.svg", "Close from view: it keeps running", false, () => {
       if (onlyPane(p)) {
@@ -112,8 +113,9 @@ export default class Pane extends View {
     const pic = icon(p.program, 14, t.dim);
     const st = paneState(p, k);
     const pane = p.pane;
-    const agent = Boolean(p.terminal && (p.program?.agent || asleep || waking));
-    const hasKids = !agent && hasLiveDescendants(p.terminal, all);
+    // A status means an agent too, as kindOf has it: one herdr has no icon for.
+    const agent = Boolean(p.terminal && (p.program?.agent || st || asleep || waking));
+    const hides = hidesOnClose(p, k);
     const split = ps.filter(x => x.tab === p.tab).length > 1;
     const mode = agent ? modeOf(p.terminal, all) : null;
     const bottom = paneFrame(layout())?.header?.position === "bottom";
@@ -152,12 +154,8 @@ export default class Pane extends View {
           p.zoomed ? "Back to the split" : split ? "Full page: fill the terminal area" : "Full page: how it opens",
           mode === "full" && !split, () => this.fullFrom(p, split, agent))))
       .when(this.hovered, el => el
-        .child(agent
+        .child(hides
           ? this.hideButton(t, p)
-          : hasKids
-            ? this.button(t, `ph-x-${pane}`, "mods/pane/close.svg", "Close blocked: sub-agents are running", false, () => {
-                notify({ title: `${name} has sub-agents running`, body: "Close them first, or use Close agent tree.", level: "warning", timeout: 6000 });
-              })
-            : this.button(t, `ph-x-${pane}`, "mods/pane/close.svg", "Close", false, () => run("pane.close", { pane }))));
+          : this.button(t, `ph-x-${pane}`, "mods/pane/close.svg", "Close", false, () => run("pane.close", { pane }))));
   }
 }

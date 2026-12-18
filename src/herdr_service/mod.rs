@@ -27,6 +27,8 @@ use serde_json::json;
 
 use crate::cli::Ctx;
 use crate::herdr::Terminal;
+use crate::herdr_plain::restore::{self as plain_restore, Back};
+use crate::herdr_plain::Plain;
 use crate::herdr_saved::{self, Did, Entry, How, Outcome, Restore, Wrote};
 use crate::store::Settings;
 use crate::{fsx, herdr_closed, herdr_sleep, paths};
@@ -257,20 +259,28 @@ fn tick(w: &mut Watch) -> Next {
         .into_iter()
         .cloned()
         .collect();
+    let plain: Vec<Plain> = plain_restore::waiting(&snapshot, core.started)
+        .into_iter()
+        .cloned()
+        .collect();
     if saved.wrote == Wrote::Yes {
         log(&format!(
-            "Saved {} agents{}.",
+            "Saved {} agents{}{}.",
             snapshot.terminals.len() - waiting.len(),
             match waiting.len() {
                 0 => String::new(),
                 n => format!("; {n} wait for a restore"),
+            },
+            match plain.len() {
+                0 => String::new(),
+                n => format!("; {n} plain terminals wait"),
             }
         ));
     }
-    if waiting.is_empty() {
+    if waiting.is_empty() && plain.is_empty() {
         return Next::Wait(TICK);
     }
-    restore_due(w, &c.settings, &core, now, &waiting);
+    restore_due(w, &c.settings, &core, now, &waiting, &plain);
     Next::Wait(TICK)
 }
 
@@ -282,10 +292,13 @@ fn restore_due(
     core: &claim::Core,
     now: i64,
     waiting: &[Entry],
+    plain: &[Plain],
 ) {
     // The same rule as the layout's: only "herdr restores asleep" brings
-    // anything back by itself.
-    if !herdr_sleep::restores_asleep(settings) {
+    // agents back by itself. A plain terminal comes back as a shell, or
+    // with a command it was told to run again, whatever that setting says.
+    let agents_too = herdr_sleep::restores_asleep(settings) && !waiting.is_empty();
+    if !herdr_sleep::restores_asleep(settings) && !waiting.is_empty() {
         w.once(
             "asleep-off",
             &format!(
@@ -293,8 +306,11 @@ fn restore_due(
                 waiting.len()
             ),
         );
+    }
+    if !agents_too && plain.is_empty() {
         return;
     }
+    let waiting = if agents_too { waiting } else { &[] };
     let claimed = match herdr_closed::with_state_lock(|| claim::take(By::Service, core, now)) {
         Ok(Ok(claimed)) => claimed,
         Ok(Err(owner)) => {
@@ -317,8 +333,9 @@ fn restore_due(
             w.once(
                 "given-up",
                 &format!(
-                    "{} agents still wait after {} rounds: they are left to Restore in herdr or `cswap herdr restore`.",
+                    "{} agents and {} plain terminals still wait after {} rounds: they are left to Restore in herdr or `cswap herdr restore`.",
                     waiting.len(),
+                    plain.len(),
                     claimed.rounds
                 ),
             );
@@ -326,7 +343,7 @@ fn restore_due(
         return;
     }
     if claimed.rounds == 0 {
-        settle(waiting);
+        settle(waiting, plain);
     }
     // The settle wait can take two minutes: the machine may be going down
     // now, herdr may have started again, or the window may have the claim.
@@ -355,12 +372,17 @@ fn restore_due(
         }
     };
     log(&format!(
-        "Round {}: restoring the {} agents that wait, asleep.",
+        "Round {}: restoring the {} agents that wait, asleep, and {} plain terminals.",
         round.rounds,
-        waiting.len()
+        waiting.len(),
+        plain.len()
     ));
     // By name: with saving off, the marks are in this save's answer only.
-    restore_round(&round, waiting.iter().map(|e| e.terminal.clone()).collect());
+    restore_round(
+        &round,
+        waiting.iter().map(|e| e.terminal.clone()).collect(),
+        !agents_too,
+    );
 }
 
 fn capital(text: &str) -> String {
@@ -371,29 +393,39 @@ fn capital(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The saved terminals of `rows` that herdr is still bringing back: kept
-/// ones that ended with the stop. A terminal herdr cannot be asked about is
-/// counted too: waiting is safe, a second terminal is not.
-fn recovering(rows: &[Entry]) -> Vec<String> {
-    rows.iter()
+/// The saved terminals of `rows` and `plain` that herdr is still bringing
+/// back: kept ones that ended with the stop. A terminal herdr cannot be
+/// asked about is counted too: waiting is safe, a second terminal is not.
+fn recovering(rows: &[Entry], plain: &[Plain]) -> Vec<String> {
+    // A plain terminal is its own only when made at the same time: its
+    // address may be another's now.
+    let agents = rows
+        .iter()
         .filter(|e| e.keep && e.displaced_from.is_none())
-        .filter(|e| match Terminal::lookup(&e.terminal) {
-            Ok(Some(t)) => !t.live && t.keep,
+        .map(|e| (&e.terminal, None));
+    let plain = plain
+        .iter()
+        .filter(|r| r.keep)
+        .map(|r| (&r.terminal, Some(r.created_ms)));
+    agents
+        .chain(plain)
+        .filter(|(t, made)| match Terminal::lookup(t) {
+            Ok(Some(t)) => t.recovering() && made.is_none_or(|ms| t.created_ms == Some(ms)),
             Ok(None) => false,
             Err(_) => true,
         })
-        .map(|e| e.terminal.clone())
+        .map(|(t, _)| t.clone())
         .collect()
 }
 
 /// Wait until herdr has brought back the kept terminals of `rows`, or for
 /// `SETTLE` at most. Otherwise the restore would find such a terminal ended
 /// and start the agent in a new one, beside the empty shell herdr brings back.
-fn settle(rows: &[Entry]) {
+fn settle(rows: &[Entry], plain: &[Plain]) {
     let begun = Instant::now();
     let mut said = false;
     loop {
-        let left = recovering(rows);
+        let left = recovering(rows, plain);
         if left.is_empty() {
             if said {
                 log("herdr brought the kept terminals back.");
@@ -420,13 +452,10 @@ fn settle(rows: &[Entry]) {
 }
 
 /// One round under `claimed`: restore the agents in `only`, the ones that
-/// wait, then retry the launches that failed or were not seen running, as
-/// the layout does. The claim ends with what the round as a whole came to.
-fn restore_round(claimed: &claim::Claim, mut only: Vec<String>) {
-    let how = How {
-        asleep: true,
-        ..How::default()
-    };
+/// wait, and the plain terminals that wait, then retry the launches that
+/// failed or were not seen running, as the layout does. `plain_only`: no
+/// agent. The claim ends with what the round as a whole came to.
+fn restore_round(claimed: &claim::Claim, mut only: Vec<String>, mut plain_only: bool) {
     // Each agent of the round, and whether it is back by its latest try.
     let mut back_by_now: std::collections::BTreeMap<String, bool> = Default::default();
     let delays = std::iter::once(Duration::ZERO).chain(RETRY_WITHIN);
@@ -436,6 +465,11 @@ fn restore_round(claimed: &claim::Claim, mut only: Vec<String>) {
             log("The system is shutting down: no more tries.");
             break;
         }
+        let how = How {
+            asleep: true,
+            plain_only,
+            ..How::default()
+        };
         match herdr_saved::restore_locked(&only, how, Some(By::Service)) {
             Ok((_, Restore::GaveWay(owner))) => {
                 log(&format!(
@@ -444,7 +478,10 @@ fn restore_round(claimed: &claim::Claim, mut only: Vec<String>) {
                 ));
                 return;
             }
-            Ok((_, Restore::Done(_, done))) => {
+            Ok((_, Restore::Done(_, done, plain))) => {
+                for b in &plain {
+                    log(&plain_line(b));
+                }
                 for o in &done {
                     log(&outcome_line(o));
                     back_by_now.insert(o.saved.terminal.clone(), herdr_saved::came_back(&o.did));
@@ -458,13 +495,20 @@ fn restore_round(claimed: &claim::Claim, mut only: Vec<String>) {
                     .iter()
                     .filter(|o| herdr_saved::came_back(&o.did))
                     .count();
+                let plain_back = plain.iter().filter(|b| b.came_back()).count();
                 log(&format!(
-                    "Try {}: {back} of {} back or there already.",
+                    "Try {}: {back} of {} agents and {plain_back} of {} plain terminals back or there already.",
                     i + 1,
-                    done.len()
+                    done.len(),
+                    plain.len()
                 ));
+                // The agents are done: a try more for the plain terminals
+                // still coming back, alone.
                 if only.is_empty() {
-                    break;
+                    if !plain.iter().any(Back::still_waits) {
+                        break;
+                    }
+                    plain_only = true;
                 }
             }
             Err(e) => log(&format!("Try {}: the restore failed: {e:#}", i + 1)),
@@ -494,6 +538,27 @@ fn outcome_line(o: &Outcome) -> String {
     let what = match &o.did {
         Did::Typed { started: true } => format!("back in {}", e.terminal),
         Did::Typed { started: false } => format!("typed into {}, not seen running yet", e.terminal),
+        Did::Run { address } => format!("back in a new terminal, {address}"),
+        Did::There { why, .. } | Did::Skipped(why) => format!("left alone: {why}"),
+        Did::Failed(why) => format!("not started: {why}"),
+    };
+    format!("  {who}: {what}")
+}
+
+/// One plain terminal of a restore, for the log.
+fn plain_line(b: &Back) -> String {
+    let r = &b.row;
+    let who = format!(
+        "{} {}",
+        r.terminal,
+        r.label
+            .as_ref()
+            .or(r.name.as_ref())
+            .or(r.program.as_ref())
+            .map_or("terminal", |n| n)
+    );
+    let what = match &b.did {
+        Did::Typed { .. } => format!("back, `{}` typed at its shell", b.line),
         Did::Run { address } => format!("back in a new terminal, {address}"),
         Did::There { why, .. } | Did::Skipped(why) => format!("left alone: {why}"),
         Did::Failed(why) => format!("not started: {why}"),

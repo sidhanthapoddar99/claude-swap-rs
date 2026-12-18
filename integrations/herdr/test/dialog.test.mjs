@@ -440,7 +440,7 @@ test("a click opens fastgate tui in its own terminal, and the cswap row its dash
   click(f.draw(), "fastgate");
   await settle();
   const [, ...hc] = H.did.find(([what]) => what === "hc");
-  assert.deepEqual(hc, ["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", "fastgate-dashboard", "--cwd", "/home/me", "--", FASTGATE.path, "tui"]);
+  assert.deepEqual(hc, ["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", "fastgate-dashboard", "--label", "cswap.utility=1", "--cwd", "/home/me", "--", FASTGATE.path, "tui"]);
   assert.deepEqual(opened()[0].children.map((c) => c.content), [{ mod: "cswap-chrome", props: { dashboard: "t50", of: "fastgate" } }, { terminal: "t50" }]);
 
   // A key asks for cswap's while that one is open: it takes its place.

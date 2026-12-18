@@ -196,3 +196,31 @@ test("the footer passes --claim window and leaves the restore to the service", (
   // A restore that gave way counts no try and says nothing.
   assert.match(main, /if \(!gaveWay\) \{\s*const now = countTries/);
 });
+
+test("the plain terminals a restore brought back make one toast", async () => {
+  const { plainToast } = await import("../mods/cswap-chrome/runs.js");
+  assert.equal(plainToast([]), null);
+  // Back already, or skipped while herdr brings it back: nothing to say.
+  assert.equal(plainToast([{ did: "there" }, { did: "skipped", why: "herdr is still bringing it back", waiting: true }]), null);
+  assert.equal(plainToast([{ did: "skipped", why: "it is set not to come back", policy: "none" }]), null);
+  assert.equal(plainToast([{ did: "skipped", why: "its folder is gone: /x", policy: "shell" }]).title, "1 terminal not restored");
+  assert.deepEqual(plainToast([{ did: "run" }, { did: "typed" }]), {
+    title: "2 terminals back", body: "Each in its folder, as before the stop of herdr.", level: "success",
+  });
+  assert.equal(plainToast([{ did: "run", note: "its command was not saved: x" }]).level, "warning");
+  assert.deepEqual(plainToast([{ did: "there", terminal: "t6", note: "its command was not saved: x" }]), {
+    title: "t6 is back as a shell", body: "its command was not saved: x", level: "warning",
+  });
+  assert.equal(plainToast([{ did: "there", terminal: "t6", label: "secret", note: "x" }]).title, "secret is back as a shell", "the name the list shows");
+  assert.deepEqual(plainToast([{ did: "run" }, { did: "failed", why: "its folder is gone: /x" }]), {
+    title: "1 terminal back, 1 not", body: "its folder is gone: /x", level: "error",
+  });
+});
+
+test("plain terminals are tried again a minute apart, three times at most", async () => {
+  const { plainDue, PLAIN_GAP_MS, PLAIN_TRIES } = await import("../mods/cswap-chrome/runs.js");
+  assert.equal(plainDue(null, 0), true);
+  assert.equal(plainDue({ n: 1, at: 1000 }, 1000 + PLAIN_GAP_MS - 1), false);
+  assert.equal(plainDue({ n: 1, at: 1000 }, 1000 + PLAIN_GAP_MS), true);
+  assert.equal(plainDue({ n: PLAIN_TRIES, at: 0 }, 10 * PLAIN_GAP_MS), false);
+});

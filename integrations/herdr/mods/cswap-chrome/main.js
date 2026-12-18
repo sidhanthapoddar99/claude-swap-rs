@@ -2,7 +2,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, terminals, agents, panes, spaces, focused, checking, hc, exec, home, openOverlay, closeOverlay, notify, nextCommand } from "herdr";
 import { DASHBOARDS, fastgateRow, footerHeight } from "./dashboards.js";
-import { ownCall, Busy, countTries, dueRows, elsewhere, restoreWithRetries, triedOut } from "./runs.js";
+import { ownCall, Busy, countTries, dueRows, elsewhere, plainDue, plainToast, restoreWithRetries, triedOut } from "./runs.js";
 import { PINS, TURN, count, dueToSleep, isBack, movedPins, restored, startupToast } from "./sleep.js";
 
 // The sidebar's chrome with more rows in the footer: cswap and fastgate, which
@@ -210,10 +210,50 @@ export default class WorkspaceChrome extends View {
     const s = this.saved;
     const p = s?.sleep;
     if (!p || checking()) return;
-    if (!(p.auto_sleep_minutes > 0)) return;
+    if (!s.plain_waiting) this.plainTries = null;
     // cswap's login service restores after this start of herdr: leave it be.
+    const plainDue = s.plain_waiting > 0 && !elsewhere(s.restore_by);
+    if (!(p.auto_sleep_minutes > 0)) {
+      if (plainDue) this.restorePlain(cx);
+      return;
+    }
+    // The agents' restore brings the plain terminals back with them.
     if (s.waiting && p.restore_asleep && !elsewhere(s.restore_by) && this.restoreAsleep(cx)) return;
+    if (plainDue && this.restorePlain(cx)) return;
     this.autoSleep(cx, p);
+  }
+  // Bring back the plain terminals that wait after a stop of herdr, alone:
+  // no agent waits, or "herdr restores asleep" is off. A save follows, and
+  // says whether any still waits, such as a kept one herdr was still
+  // bringing back: that one is tried again PLAIN_GAP_MS later at the
+  // soonest, PLAIN_TRIES times at most. A try counts only when this window
+  // made it, not when the login service has the restore.
+  restorePlain(cx) {
+    if (!plainDue(this.plainTries, Date.now())) return false;
+    const run = this.busy().start("restore", PROBE_MS + 600000 + MARGIN_MS);
+    if (!run) return true;
+    cx.spawn(async cx => {
+      let tried = false;
+      try {
+        const r = await this.cswap(["herdr", "restore", "--plain", "--claim", "window", "--json"], 600000, cx);
+        if (!r.stdout.trim()) throw new Error(r.stderr.trim() || "cswap did not answer");
+        const reply = JSON.parse(r.stdout);
+        if (!elsewhere(reply.claimed_by)) {
+          tried = true;
+          const said = plainToast(reply.plain ?? []);
+          if (said) notify(said);
+        }
+      } catch (error) {
+        tried = true;
+        notify({ title: "Terminals not restored", body: String(error?.message ?? error).trim().split("\n")[0], level: "error" });
+      } finally {
+        this.busy().end("restore", run);
+        if (tried) this.plainTries = { n: (this.plainTries?.n ?? 0) + 1, at: Date.now() };
+      }
+      if (tried) this.checkSave(cx, false);
+      cx.notify();
+    });
+    return true;
   }
   // Restore the agents that wait and are due for a try (dueRows): only those,
   // so an agent closed since the last save stays closed. False when none is.
@@ -228,6 +268,8 @@ export default class WorkspaceChrome extends View {
     if (!run) return true;
     // What the attempts so far did, for when a later one fails.
     const soFar = new Map();
+    // The plain terminals the same calls brought back, by key.
+    const plainSoFar = new Map();
     cx.spawn(async cx => {
       let message = null;
       // Who restores instead, when cswap says this window does not.
@@ -241,6 +283,7 @@ export default class WorkspaceChrome extends View {
             gaveWay = reply.claimed_by;
             return [];
           }
+          for (const row of reply.plain ?? []) plainSoFar.set(row.key, row);
           const rows = reply.terminals;
           // A later retry can fail or the view can close before it ends.
           // Transfer the pins from each successful batch immediately.
@@ -259,6 +302,8 @@ export default class WorkspaceChrome extends View {
           const now = countTries(rows, tries, due);
           localStorage.setItem("restoreTries", JSON.stringify(now));
           this.sayRestored(due, soFar, message, now);
+          const said = plainToast([...plainSoFar.values()]);
+          if (said) notify(said);
         }
       }
       this.checkSave(cx, false);
@@ -408,7 +453,9 @@ export default class WorkspaceChrome extends View {
     if (of === "cswap") return (this.bin ??= await cswapPath(starter(cx, this)));
     return shared(POLICY)?.fastgate?.path ?? null;
   }
-  // A dashboard in a hidden terminal of its own, shown as a dialog: a bar with
+  // A dashboard in a hidden terminal of its own, labelled as cswap's own so
+  // the agents list leaves it out (`UTILITY` in mods/cswap-agents/decide.js),
+  // shown as a dialog: a bar with
   // a close button over the terminal. One that is still running is shown again
   // instead of starting a second, and only one is open at a time.
   openDashboard(cx, of) {
@@ -421,7 +468,7 @@ export default class WorkspaceChrome extends View {
         if (!terminal) {
           const bin = await this.program(of, cx);
           if (!bin) throw new Error(`${title} is not installed`);
-          const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", name, "--cwd", home(), "--", bin, ...args]), this);
+          const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", name, "--label", "cswap.utility=1", "--cwd", home(), "--", bin, ...args]), this);
           if (r.code !== 0) throw new Error(r.stderr || `could not start ${title}`);
           terminal = JSON.parse(r.stdout).address;
         }

@@ -457,7 +457,7 @@ The suggestion follows one idea: use what you would otherwise lose. An account w
 | **+ menu** | Every agent has an arrow that opens its accounts, with how much of each is used. Pick one and the agent starts on it. "Best available" lets cswap choose. |
 | **Right-click an agent** | **Rename…** names it as you name a tab: herdr asks for the name, and the tab and the row both show it. A sub-agent's name is kept by the layout and shown on its row only. **Switch account** shows the account it runs on and moves it to another one: the agent stops and starts again there, in the same conversation. **Add sub-agent…** opens the + menu and starts your pick under that agent, which is told about it. **Restart agent** stops it and starts it again on the same account and conversation, so an update takes hold. Both ask first when sub-agents of that agent are still working, because a report they send meanwhile would be lost. |
 | **Ctrl+click agents** | Select several (Cmd+click on a Mac), then right-click one of them: move them all to one account, restart them, or close them all, one after the other. Switching needs agents of one kind; an agent in the middle of a turn, or with sub-agents at work, stays where it is. |
-| **Panes** | The top bar has no tabs: the agents list shows every tab instead, a tab with no agent (a shell) as a row under its space. Right-click an agent, **Show on the right** or **Show below**, to put it beside the pane you are on. A pane's **✕**, or **Hide** in the right-click menu, hides an agent: the pane goes, the agent keeps running and stays greyed under its space. **Unhide** gives it a tab again. The eye icon beside ⇄ leaves hidden agents out of the list. Other panes close as before. |
+| **Panes** | The top bar has no tabs: the agents list shows every terminal instead, agent or not. A shell, leaf or a dev server is a row of its own, named, pinned, hidden and dragged like an agent, and **End terminal…** in its right-click menu ends it. Right-click an agent, **Show on the right** or **Show below**, to put it beside the pane you are on. A pane's **✕**, or **Hide** in the right-click menu, hides any terminal: the pane goes, it keeps running and stays greyed under its space. **Unhide** gives it a tab again. The eye icon beside ⇄ leaves hidden terminals out of the list. A mod's panel closes as before. |
 | **Agents list** | A **+** on each space's header opens the + menu, and the agent or terminal you pick starts in a new tab in that space. The ⇄ icon beside the sort icon shows each agent's account in place of its time and status. Click it again to go back. |
 | **Sidebar** | **cswap**, between Settings and Add machine, opens this dashboard in a popup over the window, on its Usage page. |
 
@@ -479,7 +479,7 @@ Four keys you can bind in herdr's `keys.json`: `cswap-chrome.dashboard` opens th
 
 ### After a reboot, with or without a window
 
-herdr's core starts at login by itself, but the layout lives in a herdr window. So on Linux cswap also installs a small login service with the layout, as a systemd user unit; it is Linux only for now. It waits for herdr's core, then for herdr to bring its kept terminals back, and restores the saved agents asleep, as the layout does. While it runs it saves what runs, on the "herdr save every" timer. The layout and the service never both restore after one start of herdr: the first one to start claims it, and a running service goes first. **Restore agents at login** under Settings › Integrations turns it off, which removes it. It saves nothing while the machine shuts down, so the agents that end with it stay in the save. A pinned agent that comes back in a new terminal stays pinned.
+herdr's core starts at login by itself, but the layout lives in a herdr window. So on Linux cswap also installs a small login service with the layout, as a systemd user unit; it is Linux only for now. It waits for herdr's core, then for herdr to bring its kept terminals back, and restores the saved agents asleep, as the layout does, and the plain terminals too. While it runs it saves what runs, on the "herdr save every" timer. The layout and the service never both restore after one start of herdr: the first one to start claims it, and a running service goes first. **Restore agents at login** under Settings › Integrations turns it off, which removes it. It saves nothing while the machine shuts down, so the agents that end with it stay in the save. A pinned agent that comes back in a new terminal stays pinned.
 
 ```
 cswap herdr service status     installed, running, and the last restore after a stop
@@ -570,19 +570,23 @@ Sleep in an agent's menu and `cswap herdr sleep` are you asking, so they work on
 
 Sleeping agents are found through `/proc`, so this is Linux only, like the rest of `cswap herdr ls`. An agent on another machine sleeps only when cswap is installed there.
 
-### Closed agents come back
+### Closed agents and terminals come back
 
 An agent whose terminal ends (Ctrl+C, `/exit`, a tab closed by mistake) stays in the sidebar as a closed row, dimmed, in its space at its old place, with its sub-agents under it. A click reopens it in its conversation, in a new terminal with its old tab name and place; its sub-agents come back asleep under it (awake when pinned, or with auto-sleep off). Hover the row and click ✕ to forget it. Closing an agent from its menu forgets it too, and a closed agent is dropped after a week.
 
+A plain terminal that ends (**End terminal…**, `exit`, a program that quits) comes back the same way: a click opens a new terminal in its old folder, with its name and place. A shell comes back as a shell. A read-only viewer (leaf, htop, btop, less, `tail -f`, `fastgate tui`) runs its command again, typed once at a new shell when it ran in one. Any other command runs again only when you choose **On restore › Re-run its command** in the terminal's right-click menu (a terminal of this computer), because a command such as a dev server or a migration can do harm when it runs twice. **Don't restore** keeps a terminal out of restores, and it does not come back after a restart of herdr or of the computer: cswap turns herdr's keep off for it, again each time it is shown in a pane and at each save, and any other choice turns keep back on. Hidden, it still runs until herdr stops. A command line that may hold a secret is not saved at all, and the terminal comes back as a shell, with a note that says why: a header, a user or password flag, a secret in a flag, a setting or any query parameter, a user in a link, a known token anywhere in a word, or a program that takes a password on its command line. A command handed to a shell or a wrapper in one word (`bash -c "…"`, `watch "…"`, `env -S`) is never saved. `env`'s settings are left out. A command line you opt in is stored in a private 0600 file, like shell history. Only terminals that were shown in a pane or started with `--keep` are saved, so the background jobs agents run do not fill the list.
+
+After a reboot or a stop of herdr, the plain terminals come back by themselves, whatever **herdr restores asleep** says, through the layout or the login service. herdr brings a kept terminal back in place as a shell. cswap leaves it there, and when it ran a command that comes back, types that command once at its prompt (until herdr can be told the command itself). It types only into a shell idle at its prompt, and the latest **On restore** choice wins, also one made after the stop. Any other terminal starts again in its folder, as a new tab in its space, under its parent when that is back. One whose folder is gone, or a kept one you ended before the stop, is left out. `cswap herdr restore --plain` does the same by hand, `--previous` brings back only the terminals you name from the save before, `--dry-run` shows what it would do, and `cswap herdr restore <terminal> --dismiss` takes one off the list.
+
 ```
-cswap herdr closed [--json]          the agents whose terminal ended, from the saves
+cswap herdr closed [--json]          the agents and terminals that ended, from the saves
 cswap herdr closed --forget <key>…  keep these out of the list, with their sub-agents
-cswap herdr reopen <key> [--json]    start it again in its conversation, sub-agents asleep
+cswap herdr reopen <key> [--json]    start it again: an agent in its conversation, sub-agents asleep; a terminal in its folder
 ```
 
-Use the conversation key from `cswap herdr closed`, such as `claude:<session>`. An old terminal address or name also works when it identifies one conversation.
+Use the key from `cswap herdr closed`: `claude:<session>` for an agent, `term:<address>:<created>` for a terminal. An old terminal address or name also works when it identifies one row.
 
-cswap knows them from its saves, so the layout saves as soon as an agent starts. Each save keeps the agents that ended since the last one in `~/.cswap/herdr-closed.json`. A sub-agent that ended while an ancestor ran is left out. Agents that ended with a stop of herdr are `cswap herdr restore`'s to bring back.
+cswap knows them from its saves, so the layout saves as soon as an agent or a terminal starts. The save keeps terminals in a list of their own, which an older cswap leaves alone. Each save keeps the agents that ended since the last one in `~/.cswap/herdr-closed.json`. A sub-agent that ended while an ancestor ran is left out. Agents that ended with a stop of herdr are `cswap herdr restore`'s to bring back.
 
 ### Machines off and on
 
@@ -640,7 +644,7 @@ herdr ls|info|switch       agents in herdr terminals: account and switch
 herdr restart <terminal>   start a terminal's agent again, same conversation
 herdr sleep|wake <t>       stop an idle agent to free memory; wake it where it was
 herdr save|restore         write down what runs in herdr; bring it back after a stop
-herdr closed|reopen <t>    agents whose terminal ended; start one again where it was
+herdr closed|reopen <t>    agents and terminals that ended; start one again where it was
 herdr machine off|on <m>   forget another machine, keeping what brings it back; add it again
 herdr path [--fix|--auto]  does herdr start the agents through cswap; make it
 herdr install|status       the cswap layout for herdr

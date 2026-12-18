@@ -226,8 +226,7 @@ fn still(claim: &Claim) -> Result<Option<Claim>> {
 /// is no longer there to write on. The caller holds the herdr state lock.
 pub(crate) fn note_try(
     claim: &Claim,
-    back: usize,
-    not_back: usize,
+    counts: Option<(usize, usize)>,
     error: Option<String>,
     now: i64,
 ) -> Result<bool> {
@@ -235,8 +234,11 @@ pub(crate) fn note_try(
         return Ok(false);
     };
     claim.last_try = Some(now);
-    claim.back = back;
-    claim.not_back = not_back;
+    // None: a try for plain terminals alone, which counts no agent.
+    if let Some((back, not_back)) = counts {
+        claim.back = back;
+        claim.not_back = not_back;
+    }
     claim.error = error;
     write(&claim)?;
     Ok(true)
@@ -428,7 +430,7 @@ mod tests {
             Err(By::Window)
         );
         assert_eq!(owner(&at(CORE), CORE + 4).unwrap(), Some(By::Window));
-        assert!(note_try(&first, 4, 1, None, CORE + 9).unwrap());
+        assert!(note_try(&first, Some((4, 1)), None, CORE + 9).unwrap());
         let on_disk = read().unwrap().unwrap();
         assert_eq!(
             (on_disk.back, on_disk.not_back, on_disk.last_try),
@@ -442,7 +444,7 @@ mod tests {
         assert_eq!(note_round(&next, CORE + 3_602).unwrap().unwrap().rounds, 1);
         // A claim of another start, written meanwhile, is not written over.
         assert_eq!(note_round(&first, CORE + 3_603).unwrap(), None);
-        assert!(!note_try(&first, 1, 0, None, CORE + 3_603).unwrap());
+        assert!(!note_try(&first, Some((1, 0)), None, CORE + 3_603).unwrap());
         assert_eq!(read().unwrap().unwrap().core, CORE + 3_600);
         std::fs::write(file(), "{").unwrap();
         assert!(

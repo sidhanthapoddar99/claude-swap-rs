@@ -7,6 +7,7 @@
 
 import { div } from "gpui-kit";
 import { panes, terminals, spaces, focused, layout, layoutOptions, settings, shared, setShared } from "herdr";
+import { hidesOnClose } from "./kind.js";
 
 // Needs input is yellow: the theme's warning, else its yellow (ansi3); herdr's
 // blocked is red in every theme, and red reads as an error. A copy of
@@ -279,9 +280,10 @@ export function zoneAt(pt, height, terminal, minAt = 0) {
   const fx = (pt.x - box.x) / box.w;
   const fy = (pt.y - box.y) / box.h;
   const near = [["left", fx], ["right", 1 - fx], ["top", fy], ["bottom", 1 - fy]].sort((a, b) => a[1] - b[1])[0];
-  // Only an agent's pane (awake, asleep or waking) is replaced: a shell or a
-  // panel would have nowhere to go, so the middle of one splits too.
-  const replaceable = Boolean(box.pane.terminal && (box.pane.program?.agent || isAsleep(box.pane.terminal) || isWaking(box.pane.terminal)));
+  // Any terminal's pane is replaced: the one there is hidden and keeps
+  // running, as its ✕ would. A mod's panel, or cswap's own terminal, has
+  // nowhere to go, so the middle of one splits too.
+  const replaceable = hidesOnClose(box.pane, terminals().find((k) => k.address === box.pane.terminal));
   const side = near[1] < EDGE || !replaceable ? near[0] : "center";
   const half = { left: [0, 0, 0.5, 1], right: [0.5, 0, 0.5, 1], top: [0, 0, 1, 0.5], bottom: [0, 0.5, 1, 0.5], center: [0, 0, 1, 1] }[side];
   return {

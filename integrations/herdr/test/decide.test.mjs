@@ -11,7 +11,11 @@ import {
   pendingKept, PENDING_NAME_MS, spaceByWhere, isSleeperArgv, remoteWakeRefusal, withErrors, renameRefusal,
   nextId, newRun, busyStart, busyEnd, busyNext, busyOverdue, BUSY_FORGET_MS, lateVerdict, firstWorking, CswapRunner, SWITCH_MS, BUSY_MARGIN_MS,
   stays, selectionSwitch,
+  UTILITY, UTILITY_NAMES, kindOf, plainRows, endAsks, endsWith, endText, spaceCounts, terminalItems,
+  RESTORE, RESTORE_CHOICES, restoreChoice, restoreLabel, closedPlainTip, keepFor, keepsHidden, unkeepShown, UNKEEP_TRIES, UNKEEP_GAP_MS,
 } from "../mods/cswap-agents/decide.js";
+import * as paneKind from "../mods/cswap-pane/kind.js";
+import { DASHBOARDS } from "../mods/cswap-chrome/dashboards.js";
 
 const now = 1_800_000_000_000;
 const sleeper = (address, extra = {}) => ({ address, state: "live", status: null, program: { key: "program", name: "cswap", agent: false }, labels: { [ASLEEP]: String(now / 1000 - 3600) }, ...extra });
@@ -589,4 +593,264 @@ test("a pin a restore carried to a new terminal becomes a pin here, and its labe
   assert.deepEqual(chores.map((c) => c.labels), [[`${PINNED}=1700`, `${PIN_MOVED}=`]]);
   // Not before.
   assert.deepEqual(labelChores([all[0]], { pins: {} }).map((c) => c.labels), []);
+});
+
+// ------------------------------------------------------------ plain terminals
+
+const shellProg = { key: "shell", name: "zsh", shell: true, agent: false };
+const leafProg = { key: "program", name: "leaf", shell: false, agent: false };
+const claudeProg = { key: "claude", name: "Claude Code", shell: false, agent: true };
+
+test("one predicate says what a terminal is: cswap's own, a sleeper, an agent or plain", () => {
+  const k = (extra) => ({ address: "t1", state: "live", program: shellProg, labels: {}, ...extra });
+  assert.equal(kindOf(k({})), "plain");
+  assert.equal(kindOf(k({ program: leafProg })), "plain");
+  assert.equal(kindOf(k({ program: claudeProg })), "agent");
+  assert.equal(kindOf(k({ status: "idle" })), "agent", "a status means an agent, even one herdr has no icon for");
+  assert.equal(kindOf(k({}), { asleep: new Set(["t1"]) }), "sleeper");
+  assert.equal(kindOf(k({ labels: { [UTILITY]: "1" } })), "utility");
+  assert.equal(kindOf(k({ name: "cswap-dashboard" })), "utility", "a dashboard from before the label");
+  assert.equal(kindOf(null), null);
+});
+
+test("cswap's own terminals are known the same way in the list, the pane header and the footer", () => {
+  assert.equal(paneKind.UTILITY, UTILITY);
+  assert.deepEqual([...paneKind.UTILITY_NAMES].sort(), [...UTILITY_NAMES].sort());
+  assert.deepEqual(Object.values(DASHBOARDS).map((d) => d.name).sort(), [...UTILITY_NAMES].sort());
+  // ✕ hides any terminal's pane; a mod's pane or a dashboard closes.
+  assert.equal(paneKind.hidesOnClose({ terminal: "t1" }, { address: "t1", state: "live", program: shellProg }), true);
+  assert.equal(paneKind.hidesOnClose({ terminal: "t2" }, { address: "t2", state: "live", program: claudeProg }), true);
+  assert.equal(paneKind.hidesOnClose({ terminal: null, mod: "files" }, null), false);
+  assert.equal(paneKind.hidesOnClose({ terminal: "t3" }, { address: "t3", state: "live", name: "fastgate-dashboard" }), false);
+  // A terminal that ended leaves its pane to close: nothing is left to hide.
+  assert.equal(paneKind.hidesOnClose({ terminal: "t4" }, { address: "t4", state: "finished", program: shellProg }), false);
+  assert.equal(paneKind.hidesOnClose({ terminal: "t5" }, undefined), false);
+});
+
+test("a plain terminal with a pane is a row shaped like an agent's; cswap's own, sleepers and ended ones are not", () => {
+  const sp = [{ id: "s1", name: "work", tabs: [{ id: "tb1", name: "1" }, { id: "tb2", name: "logs", named: true }] }];
+  const all = [
+    { address: "t1", state: "live", program: claudeProg, status: "idle" },
+    { address: "t2", state: "live", program: shellProg, title: "~/src" },
+    { address: "t3", state: "live", program: leafProg, title: "leaf: todo.md" },
+    { address: "t4", state: "live", program: leafProg, labels: { [UTILITY]: "1" } },
+    { address: "t5", state: "live", program: { key: "program", name: "cswap" } },
+    { address: "t6", state: "finished", program: shellProg },
+  ];
+  const ps = [
+    { pane: "p1", tab: "tb1", terminal: "t1", program: claudeProg, title: "Claude", focused: false },
+    // A shell split beside an agent: a row of its own now.
+    { pane: "p2", tab: "tb1", terminal: "t2", program: shellProg, title: "~/src", name: null, focused: true },
+    { pane: "p3", tab: "tb2", terminal: "t3", program: leafProg, title: "leaf: todo.md", name: "todo", focused: false },
+    { pane: "p4", tab: "tb2", terminal: "t4", program: leafProg },
+    { pane: "p5", tab: "tb2", terminal: "t5", program: { key: "program", name: "cswap" } },
+    { pane: "p6", tab: "tb2", terminal: "t6" },
+    { pane: "p7", tab: "tb2", terminal: null, mod: "files" },
+  ];
+  const rows = plainRows(ps, sp, all, { asleep: new Set(["t5"]), listed: new Map([["t1", "idle"]]) });
+  assert.deepEqual(rows.map((r) => r.address), ["t2", "t3"]);
+  const [shell, leaf] = rows;
+  assert.deepEqual(
+    { pane: shell.pane, space: shell.space, space_name: shell.space_name, tab: shell.tab, tab_index: shell.tab_index, status: shell.status, plain: shell.plain, focused: shell.focused },
+    { pane: "p2", space: "s1", space_name: "work", tab: "tb1", tab_index: 0, status: null, plain: true, focused: true },
+  );
+  assert.deepEqual({ tab_index: leaf.tab_index, tab_name: leaf.tab_name, pane_name: leaf.pane_name, program: leaf.program }, { tab_index: 1, tab_name: "logs", pane_name: "todo", program: leafProg });
+  assert.deepEqual(plainRows([], sp, all), []);
+});
+
+test("an agent that has not reported yet is a row, and nothing agents() lists is a second one", () => {
+  const sp = [{ id: "s1", name: "work", tabs: [{ id: "tb1", name: "1" }] }];
+  const all = [
+    // herdr knows claude, but it has sent no status yet.
+    { address: "t1", state: "live", program: claudeProg, status: null },
+    { address: "t2", state: "live", program: shellProg },
+    { address: "t3", state: "live", program: claudeProg, status: "idle" },
+  ];
+  const ps = [
+    { pane: "p1", tab: "tb1", terminal: "t1", program: claudeProg },
+    { pane: "p2", tab: "tb1", terminal: "t2", program: shellProg },
+    { pane: "p3", tab: "tb1", terminal: "t3", program: claudeProg },
+    { pane: "p4", tab: "tb1", terminal: "t2", program: shellProg },
+  ];
+  // t3 is in agents(); a terminal herdr reports once a moment as plain is not added.
+  const listed = new Map([["t3", "idle"], ["t2", "idle"]]);
+  assert.deepEqual(plainRows(ps, sp, all, { listed }).map((r) => [r.address, r.plain]), [["t1", true]]);
+  // Two panes on one terminal still give one row.
+  assert.deepEqual(plainRows(ps, sp, all, { listed: new Map([["t3", "idle"]]) }).map((r) => r.address), ["t1", "t2"]);
+});
+
+test("a plain terminal's menu has what any terminal can do, and End last", () => {
+  const ids = terminalItems().map((i) => i.id);
+  assert.deepEqual(ids, ["copy", "rename", "right", "below", "hide", "openAs", "restore", "end"]);
+  for (const agentOnly of ["switch", "restart", "sleep", "sub"]) assert.ok(!ids.includes(agentOnly));
+  assert.deepEqual(terminalItems({ canUnpin: true }).map((i) => i.id).slice(-2), ["end", "unpin"]);
+});
+
+test("End finds what herdr's kill ends with a terminal: a child lives on only when it outlives its parent and has a pane or a space", () => {
+  const all = [
+    { address: "t1", state: "live", program: shellProg },
+    // Hidden, dies with its parent: the kill and the core both end it.
+    { address: "t2", state: "live", parent: "t1", name: "worker" },
+    // A finished child is walked through to its live one.
+    { address: "t3", state: "finished", parent: "t1" },
+    { address: "t4", state: "live", parent: "t3", name: "leaf" },
+    // A pane, dies with its parent: the kill stops, but the core ends it.
+    { address: "t5", state: "live", parent: "t1" },
+    // A space label, dies with its parent: the same.
+    { address: "t6", state: "live", parent: "t1", labels: { "herdr.space": "s1" } },
+    // Outlives its parent but hidden: the kill's walk ends it.
+    { address: "t7", state: "live", parent: "t1", die_with_parent: false },
+    { address: "t8", state: "live", parent: "t7" },
+    // Outlives its parent and has a pane: it, and what is under it, live on.
+    { address: "t9", state: "live", parent: "t1", die_with_parent: false },
+    { address: "t10", state: "live", parent: "t9" },
+    // Outlives its parent and has a space label: lives on too.
+    { address: "t11", state: "live", parent: "t1", die_with_parent: false, labels: { "herdr.space": "s1" } },
+  ];
+  const paned = new Set(["t5", "t9"]);
+  assert.deepEqual(endsWith("t1", all, paned).map((k) => k.address).sort(), ["t2", "t4", "t5", "t6", "t7", "t8"]);
+  assert.deepEqual(endsWith("t10", all, paned), []);
+});
+
+test("ending a terminal asks first unless a shell waits at its prompt", () => {
+  assert.equal(endAsks({ program: shellProg }), false);
+  assert.equal(endAsks({ program: leafProg }), true);
+  assert.equal(endAsks({ program: { key: "program", name: "node", shell: false } }), true);
+  assert.equal(endAsks({ program: claudeProg, status: "idle" }), true);
+  assert.equal(endAsks({}), true, "nothing known: ask");
+  // A shell at its prompt that started a worker: ending it ends the worker.
+  assert.equal(endAsks({ program: shellProg }, ["worker"]), true);
+  assert.equal(endText("t5", "leaf"), "t5 is running leaf. Ending the terminal stops it. Hide keeps it running instead.");
+  assert.equal(endText("t1", null, ["worker"]), "t1 is a shell at its prompt. worker, started from it, ends too. Ending the terminal stops them. Hide keeps them running instead.");
+  assert.match(endText("t1", null, ["a", "b", "c", "d"]), /4 terminals started from it end too: a, b, c\u2026\./);
+});
+
+test("the Spaces popup counts what the list shows: agents, sleepers and plain terminals, not cswap's own", () => {
+  const sp = [
+    { id: "s1", name: "work", tabs: [{ id: "tb1" }] },
+    { id: "s2", name: "play", tabs: [{ id: "tb2" }] },
+  ];
+  const ags = [{ address: "t1", space: "s1", status: "idle" }];
+  const all = [
+    { address: "t1", state: "live", program: claudeProg, status: "idle" },
+    { address: "t2", state: "live", program: shellProg },
+    { address: "t3", state: "live", program: leafProg, labels: { where: "play / logs" } },
+    { address: "t4", state: "live", program: { key: "program", name: "cswap" }, labels: { [ASLEEP]: String(Math.floor(now / 1000)), where: "play / x" } },
+    { address: "t5", state: "live", program: leafProg, labels: { [UTILITY]: "1", where: "play / x" } },
+    { address: "t6", state: "finished", program: shellProg, labels: { where: "play / x" } },
+    { address: "t7", state: "live", program: shellProg, status: "error" },
+    { address: "box:t8", state: "live", program: shellProg, labels: { where: "play / x" } },
+  ];
+  const ps = [
+    { pane: "p1", tab: "tb1", terminal: "t1" },
+    { pane: "p2", tab: "tb1", terminal: "t2" },
+    { pane: "p7", tab: "tb2", terminal: "t7" },
+  ];
+  const { count, errors } = spaceCounts({ ags, ps, sp, all, away: (a) => a.startsWith("box:") });
+  assert.deepEqual(Object.fromEntries(count), { s1: 2, s2: 3 });
+  assert.deepEqual([...errors], ["s2"]);
+});
+
+test("a plain terminal's restore choice is its label, and the default clears it", () => {
+  assert.equal(RESTORE, "cswap.restore");
+  assert.deepEqual(RESTORE_CHOICES.map((c) => c.id), ["default", "shell", "command", "none"]);
+  assert.equal(restoreChoice({ labels: {} }), "default");
+  assert.equal(restoreChoice({ labels: { [RESTORE]: "command" } }), "command");
+  assert.equal(restoreChoice({ labels: { [RESTORE]: "none" } }), "none");
+  assert.equal(restoreChoice({ labels: { [RESTORE]: "rerun" } }), "default", "a word cswap does not know");
+  assert.equal(restoreChoice(null), "default");
+  assert.equal(restoreLabel("shell"), "cswap.restore=shell");
+  assert.equal(restoreLabel("default"), "cswap.restore=");
+});
+
+test("Don't restore turns herdr's keep off, and only leaving it turns keep back on", () => {
+  assert.deepEqual(keepFor("default", "none"), ["keep", "--off"]);
+  assert.deepEqual(keepFor("none", "none"), ["keep", "--off"], "a terminal labelled before keep was tied to the choice");
+  for (const next of ["default", "shell", "command"]) {
+    assert.deepEqual(keepFor("none", next), ["keep"], next);
+    assert.equal(keepFor("shell", next), null, "keep is left as it is");
+  }
+});
+
+test("a plain terminal set not to come back loses herdr's keep each time it gets a pane", () => {
+  const none = { [RESTORE]: "none" };
+  const all = [
+    { address: "t1", state: "live", labels: none },
+    { address: "t2", state: "live", labels: none },
+    { address: "t3", state: "live", labels: {} },
+    { address: "t4", state: "finished", labels: none },
+    { address: "box/t5", state: "live", labels: none },
+    { address: "t6", state: "live", labels: none, program: { agent: true, name: "claude" } },
+    { address: "t7", state: "live", labels: none },
+  ];
+  const asleep = new Map([["t7", {}]]);
+  const paneOf = new Map([["t1", "p1"], ["t3", "p3"], ["t4", "p4"], ["box/t5", "p5"], ["t6", "p6"], ["t7", "p7"]]);
+  const first = unkeepShown(all, paneOf, new Map(), { asleep, now: 0 });
+  assert.deepEqual(first.off, ["t1"], "not hidden t2, t3 set to come back, ended t4, another computer's, an agent or a sleeper");
+  assert.deepEqual([...first.seen.keys()], ["t1"]);
+  assert.deepEqual(unkeepShown(all, paneOf, first.seen, { asleep, now: 1 }).off, [], "same pane: done already");
+  // A move between two renders: a new pane, never seen hidden.
+  const moved = new Map([...paneOf, ["t1", "p9"]]);
+  assert.deepEqual(unkeepShown(all, moved, first.seen, { asleep, now: 1 }).off, ["t1"]);
+  const hidden = unkeepShown(all, new Map(), first.seen, { asleep, now: 1 });
+  assert.deepEqual(hidden.off, []);
+  assert.deepEqual(unkeepShown(all, paneOf, hidden.seen, { asleep, now: 2 }).off, ["t1"], "shown again");
+  // herdr still says kept on the same pane: tried again, apart, a few times only.
+  const kept = [{ address: "t1", state: "live", labels: none, keep: true }];
+  let seen = first.seen;
+  assert.deepEqual(unkeepShown(kept, paneOf, seen, { now: UNKEEP_GAP_MS - 1 }).off, [], "not on every render");
+  const tries = [];
+  for (let n = 1; n <= 5; n++) {
+    const r = unkeepShown(kept, paneOf, seen, { now: n * UNKEEP_GAP_MS });
+    tries.push(r.off.length);
+    seen = r.seen;
+  }
+  assert.deepEqual(tries, [1, 1, 0, 0, 0], `${UNKEEP_TRIES} tries in all`);
+  // A change away from none in flight is left to its own job.
+  assert.deepEqual(unkeepShown(all, paneOf, new Map(), { asleep, skip: new Set(["t1"]) }).off, []);
+});
+
+test("hiding keeps every terminal but a plain one of this computer set not to come back", () => {
+  const none = { [RESTORE]: "none" };
+  assert.equal(keepsHidden({ address: "t1", labels: none }), false);
+  assert.equal(keepsHidden({ address: "t1", labels: { [RESTORE]: "shell" } }), true);
+  assert.equal(keepsHidden({ address: "t1", labels: {} }), true);
+  assert.equal(keepsHidden(undefined), true, "one the list does not know yet is kept, as before");
+  assert.equal(keepsHidden({ address: "t1", labels: none, program: { agent: true } }), true, "an agent run in that shell");
+  assert.equal(keepsHidden({ address: "t1", labels: none }, { asleep: new Map([["t1", {}]]) }), true, "a sleeper");
+  assert.equal(keepsHidden({ address: "box/t1", labels: none }), true, "another computer's");
+});
+
+test("On restore is offered for this computer's terminals only", () => {
+  assert.ok(terminalItems().some((it) => it.id === "restore"));
+  assert.ok(!terminalItems({ local: false }).some((it) => it.id === "restore"));
+  assert.equal(terminalItems({ local: false }).length, terminalItems().length - 1);
+});
+
+test("every hc keep in the list goes through the restore choice", () => {
+  const src = readFileSync(new URL("../mods/cswap-agents/main.js", import.meta.url), "utf8");
+  const keeps = src.split("\n").filter((l) => /hc\(\[\s*(\.\.\.words|"keep")/.test(l));
+  assert.equal(keeps.length, 3, keeps.join("\n"));
+  assert.match(src, /hc\(\["keep", "--off", address\]\)/);
+  assert.match(src, /this\.unkeepNone\(all, data\.ps, cx\);/);
+  // render runs these spawns at once; a call starts only after render.
+  for (const m of ["unkeepNone", "fixLabels"]) {
+    const body = src.slice(src.indexOf(`  ${m}(`), src.indexOf("\n  }\n", src.indexOf(`  ${m}(`)));
+    assert.match(body, /cx\.spawn\(async \(cx\) => \{[\s\S]*?await cx\.sleep\(1\);[\s\S]*?(ownCall|setLabels)\(/, m);
+  }
+  assert.match(src, /async function keepHidden\(address, cx, owner\) \{\n  if \(!keepsHidden\(/);
+});
+
+test("a closed plain terminal's row says where it reopens and what it runs", () => {
+  assert.equal(closedPlainTip({ cwd: "/home/me/src/app", policy: "shell" }, "2h"), "Closed, last seen 2h ago. Click to reopen it in app.");
+  assert.equal(
+    closedPlainTip({ cwd: "/home/me/notes", policy: "command", argv: ["leaf", "-w", "todo.md"] }),
+    "Closed. Click to reopen it in notes and run leaf -w todo.md again.",
+  );
+  // A command kept out for a secret, or a shell row, runs nothing.
+  assert.equal(closedPlainTip({ cwd: "/", policy: "command", argv: [] }), "Closed. Click to reopen it in /.");
+  assert.equal(
+    closedPlainTip({ cwd: "/srv", policy: "command", argv: [], refused: "its command was not saved: it may hold a secret (a header)" }),
+    "Closed. Click to reopen it in srv as a shell: its command was not saved: it may hold a secret (a header).",
+  );
 });

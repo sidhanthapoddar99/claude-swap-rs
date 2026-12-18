@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-18
+
+### Added
+- Plain terminals are rows in the herdr sidebar like agents: a shell, leaf or a dev server is listed on its own, even beside an agent in a split or with no pane, and can be renamed, pinned, hidden, dragged and reordered. Its right-click menu has **End terminal…**, which asks first when something other than an idle shell runs there, or when terminals started from it would end too. An agent that has not reported its status yet is listed as well.
+- A plain terminal that ends in herdr (End terminal…, `exit`, a program that quits) stays in the sidebar as a closed row for a week, and a click opens it again in its folder, with its name and place. Read-only viewers such as leaf, htop and `tail -f` run their command again.
+- **On restore** in a plain terminal's right-click menu chooses what comes back after a restart or a reopen: a shell in its folder, its command run again, or nothing. **Don't restore** also keeps herdr from bringing the terminal back after a restart. A command line that looks like it holds a secret is never saved, and the terminal comes back as a shell with a note that says why.
+- Plain terminals come back after a reboot or a stop of herdr, with or without a herdr window: each in its folder and its space, and a read-only viewer or a terminal set to re-run has its command typed once at the shell herdr brings back. `cswap herdr restore --plain` does it by hand.
+
+### Changed
+- The ✕ on any terminal's pane in herdr now hides it, still running, as it already did for agents. Before, it ended a shell or a program.
+
+### Fixed
+- A plain terminal started under an agent in a tab of its own is no longer listed twice, and its right-click menu no longer offers agent-only items.
+- The Spaces popup counts every terminal the herdr sidebar lists in a space, plain and hidden ones too, and no longer only agents.
+- An agent whose status herdr has but whose program it does not know as an agent gets the peek buttons on its pane header.
+- A saved row that is not an agent cswap starts now says so in a restore, instead of "the account … is gone".
+- The herdr sidebar's own label repairs now run: clearing an asleep mark left on a running agent, labelling terminals with their saved names, and recording pins. Before, they never started.
+
+Released in [#46](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/46).
+
 ## [1.13.5] - 2026-12-18
 
 ### Added
@@ -758,7 +778,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.5...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.14.0...HEAD
+[1.14.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.5...v1.14.0
 [1.13.5]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.4...v1.13.5
 [1.13.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.3...v1.13.4
 [1.13.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.2...v1.13.3

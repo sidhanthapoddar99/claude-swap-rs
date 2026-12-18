@@ -7,7 +7,7 @@
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, agents, panes, terminals, machines, shared, setShared, layoutOptions, run, openOverlay, closeOverlay, props } from "herdr";
-import { machineOf, sleepState, MACHINES_HIDDEN, hiddenSet, shownSpaces, statusColor, spaceByWhere, nextId, ROW_H, GROUP_GAP, HEAD_GAP } from "./decide.js";
+import { machineOf, spaceCounts, MACHINES_HIDDEN, hiddenSet, shownSpaces, statusColor, nextId, ROW_H, GROUP_GAP, HEAD_GAP } from "./decide.js";
 
 export const GOTO = "cswap.goto";
 
@@ -156,43 +156,16 @@ export function initSpacesMenu(view, cx) {
 
 const STATUS_RANK = { error: 3, blocked: 3, done: 2, working: 1 };
 
-// Each shown space's agents and sleepers, and the spaces where an agent
-// reports an error (herdr's space state folds it into "blocked"). A hidden
-// machine's terminals count nowhere, and a terminal only ever counts in a
-// space on its own machine.
-function spaceCounts(sp, hidden = hiddenMachines()) {
-  const count = new Map();
-  const errors = new Set();
-  const counted = new Set();
-  const away = (address) => hidden.has(machineOf(address));
-  for (const a of agents()) {
-    if (away(a.address)) continue;
-    count.set(a.space, (count.get(a.space) ?? 0) + 1);
-    counted.add(a.address);
-  }
-  const tabToSpace = new Map(sp.flatMap((s) => s.tabs.map((tb) => [tb.id, s.id])));
-  const paneSpace = new Map();
-  for (const p of panes()) {
-    const sid = tabToSpace.get(p.tab);
-    if (p.terminal && sid) paneSpace.set(p.terminal, sid);
-  }
-  const listed = new Map(agents().map((a) => [a.address, a.status]));
-  for (const k of terminals()) {
-    if (k.state !== "live" || away(k.address)) continue;
-    const sid = paneSpace.get(k.address) ?? spaceByWhere(sp, k)?.id;
-    if (!sid) continue;
-    if (k.status === "error") errors.add(sid);
-    if (counted.has(k.address) || !sleepState(k, { listed }).asleep) continue;
-    count.set(sid, (count.get(sid) ?? 0) + 1);
-  }
-  return { count, errors };
+// Each shown space's count, as the list has them (decide.js spaceCounts).
+function countsOf(sp, hidden = hiddenMachines()) {
+  return spaceCounts({ ags: agents(), ps: panes(), sp, all: terminals(), away: (address) => hidden.has(machineOf(address)) });
 }
 
 export function spacesMenu(view, t) {
   const sp = shownSpaces(spaces(), hiddenMachines());
   const ms = machineList(sp);
   const many = ms.length > 1;
-  const { count, errors } = spaceCounts(sp);
+  const { count, errors } = countsOf(sp);
   const order = ms.flatMap((m) => sp.filter((s) => (s.machine ?? null) === m.name));
   const close = () => closeOverlay(props().overlay);
   const pick = (s) => { close(); goTo(s.id); };

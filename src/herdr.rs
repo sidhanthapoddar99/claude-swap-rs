@@ -44,6 +44,29 @@ const SHELLS: [&str; 9] = [
     "zsh", "bash", "fish", "sh", "dash", "ksh", "nu", "pwsh", "xonsh",
 ];
 
+/// The label on a terminal cswap starts for itself, such as a footer
+/// dashboard: the agents list never shows it (`UTILITY` in
+/// mods/cswap-agents/decide.js).
+pub const UTILITY_LABEL: &str = "cswap.utility";
+
+/// The footer's dashboards by name, for those started before the label
+/// (`UTILITY_NAMES` in mods/cswap-agents/decide.js).
+const UTILITY_NAMES: [&str; 2] = ["cswap-dashboard", "fastgate-dashboard"];
+
+/// What a terminal is to cswap: the one place Rust decides it, as
+/// `kindOf` does in mods/cswap-agents/decide.js.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A coding agent in front: it reports a status, or cswap knows it.
+    Agent,
+    /// cswap's sleeper holds an agent there.
+    Sleeper,
+    /// cswap's own, such as a footer dashboard.
+    Utility,
+    /// Anything else: a shell, leaf, htop, a dev server.
+    Plain,
+}
+
 /// Statuses in which an agent is in the middle of a turn.
 const BUSY: [&str; 2] = ["working", "blocked"];
 
@@ -274,9 +297,38 @@ pub(crate) struct Terminal {
     pub(crate) where_label: Option<String>,
     /// The herdr space it was last shown in, by id, from its labels.
     pub(crate) space: Option<String>,
+    /// Did cswap start it for itself (`UTILITY_LABEL`)?
+    pub(crate) utility: bool,
+    /// The command line it was started with: its shell, or the program.
+    pub(crate) argv: Vec<String>,
+    /// The folder of the program in front, which for a shell at its prompt
+    /// is where the person is now.
+    pub(crate) front_cwd: Option<String>,
+    /// When herdr made it, in ms since 1970: with the address, one terminal
+    /// for all time.
+    pub(crate) created_ms: Option<i64>,
+    /// The name cswap's list shows for it (`cswap.name`).
+    pub(crate) name_label: Option<String>,
+    /// What a restore does with it, when someone chose (`herdr_plain::POLICY_LABEL`).
+    pub(crate) policy_label: Option<String>,
+    /// Why a finished terminal ended, as herdr says ("exited", "killed").
+    pub(crate) reason: Option<String>,
+    /// Its program's exit code, when it exited.
+    pub(crate) exit_code: Option<i64>,
 }
 
 impl Terminal {
+    /// Is herdr still to bring it back: kept, ended, and not by an exit of
+    /// its own or a kill, which herdr leaves final? With neither reason nor
+    /// exit code known it counts as coming back: waiting is safe, a second
+    /// terminal is not.
+    pub(crate) fn recovering(&self) -> bool {
+        !self.live
+            && self.keep
+            && self.exit_code.is_none()
+            && !matches!(self.reason.as_deref(), Some("exited" | "killed"))
+    }
+
     pub(crate) fn get(t: &str) -> Result<Terminal> {
         Self::lookup(t)?.with_context(|| format!("no terminal {t}"))
     }
@@ -293,7 +345,7 @@ impl Terminal {
     }
 
     /// The terminal as `hc get --json` describes it.
-    fn from_json(v: &Value, t: &str) -> Terminal {
+    pub(crate) fn from_json(v: &Value, t: &str) -> Terminal {
         let name = |path: &str| {
             Path::new(path)
                 .file_name()
@@ -346,6 +398,30 @@ impl Terminal {
                 || text(&v["labels"][crate::herdr_sleep::PIN_MOVED_LABEL]).is_some(),
             where_label: text(&v["labels"]["where"]),
             space: text(&v["labels"]["herdr.space"]),
+            utility: text(&v["labels"][UTILITY_LABEL]).is_some()
+                || text(&v["name"]).is_some_and(|n| UTILITY_NAMES.contains(&n.as_str())),
+            argv: words(&v["argv"]),
+            front_cwd: text(&v["foreground"]["cwd"]),
+            created_ms: v["created_ms"].as_i64(),
+            name_label: text(&v["labels"]["cswap.name"]).map(|n| n.trim().to_string()),
+            policy_label: text(&v["labels"][crate::herdr_plain::POLICY_LABEL]),
+            reason: text(&v["reason"]),
+            exit_code: v["exit_code"].as_i64(),
+        }
+    }
+
+    /// What it is. `is_agent`: is this pid, or a parent of it, an agent
+    /// cswap knows (`agent_of`)? An agent that reports a status counts
+    /// even when cswap does not know its account.
+    pub(crate) fn kind(&self, is_agent: impl Fn(u32) -> bool) -> Kind {
+        if self.utility {
+            Kind::Utility
+        } else if crate::herdr_sleep::sleeper_argv(&self.front_argv) {
+            Kind::Sleeper
+        } else if self.status.is_some() || self.front.is_some_and(is_agent) {
+            Kind::Agent
+        } else {
+            Kind::Plain
         }
     }
 
@@ -488,8 +564,17 @@ pub(crate) fn running<'a>(c: &'a Ctx, t: &str) -> Result<Running<'a>> {
     if !terminal.live {
         bail!("{name} has ended");
     }
-    if crate::herdr_sleep::sleeper_entry(&terminal.front_argv).is_some() {
-        bail!("{name} is asleep. Wake it first: cswap herdr wake {name}");
+    match terminal.kind(|pid| agent_of(c, pid).is_some()) {
+        Kind::Sleeper => bail!("{name} is asleep. Wake it first: cswap herdr wake {name}"),
+        Kind::Plain | Kind::Utility => {
+            let what = terminal
+                .front_argv
+                .first()
+                .map(|w| w.rsplit('/').next().unwrap_or(w).to_string())
+                .unwrap_or_else(|| "a program".into());
+            bail!("{name} is a plain terminal running {what}, not an agent")
+        }
+        Kind::Agent => {}
     }
     let (acc, pid) = terminal
         .front
@@ -878,6 +963,47 @@ pub(crate) fn launch_until(
         }
     }
     Ok(false)
+}
+
+/// How long a new shell may take to be in front before a line is typed.
+const PROMPT_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(600)
+} else {
+    Duration::from_secs(10)
+};
+
+/// Type `line` at the shell in `t` once: when the shell is in front, and
+/// never cleared or typed again, so a command that runs and ends at once
+/// runs once. Done once herdr has the line: the screen shows it, or the
+/// send ended. Unlike `launch_until`, nothing is watched for afterwards.
+pub(crate) fn type_once(t: &str, line: &str) -> Result<()> {
+    let ready = wait_for(t, PROMPT_WAIT, |term| {
+        if !term.live {
+            bail!("{t} ended before the line was typed");
+        }
+        Ok(term.front_shell)
+    })?;
+    if !ready {
+        bail!(
+            "no shell came up in {t} within {} s",
+            PROMPT_WAIT.as_secs_f32()
+        );
+    }
+    let mut send = Typing::start(t, line)?;
+    let mut tick = Tick::new();
+    loop {
+        send.look();
+        if send.seen || send.ended()? {
+            return Ok(());
+        }
+        if send.begun.elapsed() >= SEND_LIMIT {
+            bail!(
+                "herdr did not finish typing in {t} within {} s; look at the terminal. The line: {line}",
+                SEND_LIMIT.as_secs()
+            );
+        }
+        tick.wait();
+    }
 }
 
 /// Stop the agent `r` and wait for a shell in its place. `line` is what
@@ -1583,6 +1709,33 @@ mod tests {
         assert!(bare.inner_working.is_empty() && bare.front_argv.is_empty() && !bare.asleep_label);
     }
 
+    /// One answer to "what is this terminal": an agent by its status or by
+    /// cswap knowing the program in front, a sleeper by cswap's sleeper,
+    /// cswap's own by its label or a dashboard's name, else plain.
+    #[test]
+    fn a_terminal_is_an_agent_a_sleeper_cswaps_own_or_plain() {
+        let t = |v: serde_json::Value| Terminal::from_json(&v, "t1");
+        let shell = json!({"address": "t1", "state": "live", "argv": ["/usr/bin/zsh"],
+            "foreground": {"pid": 7, "name": "leaf", "argv": ["leaf", "-w", "todo.md"]}});
+        let none = |_: u32| false;
+        assert_eq!(t(shell.clone()).kind(none), Kind::Plain);
+        // cswap knows the program in front, or it reports a status.
+        assert_eq!(t(shell.clone()).kind(|pid| pid == 7), Kind::Agent);
+        let mut reporting = shell.clone();
+        reporting["status"] = json!({"app": "pi", "state": "idle"});
+        assert_eq!(t(reporting).kind(none), Kind::Agent);
+        let mut asleep = shell.clone();
+        asleep["foreground"]["argv"] =
+            json!(["/home/me/.local/bin/cswap", "herdr", "sleeper", "{}"]);
+        assert_eq!(t(asleep).kind(|_| true), Kind::Sleeper);
+        let mut own = shell.clone();
+        own["labels"] = json!({"cswap.utility": "1"});
+        assert_eq!(t(own).kind(|_| true), Kind::Utility);
+        let mut dashboard = shell;
+        dashboard["name"] = json!("fastgate-dashboard");
+        assert_eq!(t(dashboard).kind(none), Kind::Utility);
+    }
+
     /// The kernel's program in front counts only when it runs, leads the
     /// group, and shares the terminal's session and tty. A key needs herdr
     /// and the kernel to agree; a launch may be seen by either.
@@ -1659,6 +1812,44 @@ mod tests {
         for h in [Harness::Codex, Harness::Grok, Harness::Agy] {
             assert_eq!(after_press(0, h), Duration::from_millis(350), "{h:?}");
         }
+    }
+
+    /// A reopened terminal's command is typed once, after its shell is in
+    /// front: never cleared or typed again, even when nothing is seen
+    /// running afterwards (it may have ended at once).
+    #[cfg(unix)]
+    #[test]
+    fn a_reopened_command_is_typed_exactly_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = crate::testutil::Sandbox::new();
+        let dir = sb.root().to_path_buf();
+        let hc = dir.join("hc");
+        let script = format!(
+            r#"#!/bin/sh
+d='{}'
+case "$1" in
+  send) echo "send $3" >> "$d/calls"; echo "$3" >> "$d/screen" ;;
+  keys) echo "keys $3" >> "$d/calls" ;;
+  read) printf '{{"text":"%s"}}\n' "$(cat "$d/screen" 2>/dev/null | tr '\n' ' ')" ;;
+  get) printf '{{"address":"t5","state":"live","foreground":{{"pid":1,"name":"%s"}}}}\n' "$(cat "$d/front")" ;;
+esac
+"#,
+            dir.display()
+        );
+        std::fs::write(&hc, script).unwrap();
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CSWAP_HC", &hc);
+        let calls = || std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        // The shell is at its prompt, and stays so: the command ended at once.
+        std::fs::write(dir.join("front"), "zsh").unwrap();
+        type_once("t5", "make check").unwrap();
+        assert_eq!(calls(), "send make check\n");
+        // No shell in front: nothing is typed.
+        std::fs::remove_file(dir.join("calls")).unwrap();
+        std::fs::write(dir.join("front"), "vim").unwrap();
+        let err = type_once("t5", "make check").unwrap_err().to_string();
+        assert!(err.contains("no shell came up in t5"), "{err}");
+        assert_eq!(calls(), "");
     }
 
     #[cfg(unix)]
