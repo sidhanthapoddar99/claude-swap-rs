@@ -83,6 +83,8 @@ pub enum Id {
     HerdrPinnedAwake,
     /// After a stop of herdr, the saved agents come back asleep.
     HerdrRestoreAsleep,
+    /// A login service restores herdr's agents and saves them, with no window.
+    HerdrLoginRestore,
     /// The layout's sidebar has a fastgate row.
     HerdrFastgate,
     /// Ask GitHub now whether a newer cswap is out.
@@ -616,6 +618,7 @@ fn integrations(app: &App) -> Vec<Row> {
             "When herdr starts again after a stop or a reboot, the layout brings the saved agents back asleep by itself, as `cswap herdr restore --asleep` does, so nothing loads until you wake it. Off: nothing comes back until you press Restore in herdr, and then it comes back running.",
         )
         .locked(needs_timer),
+        login_restore(s),
         value(
             Id::HerdrSave,
             "herdr save every",
@@ -639,6 +642,32 @@ fn integrations(app: &App) -> Vec<Row> {
         )
         .locked((!app.fastgate_found).then_some("fastgate is not installed")),
     ]
+}
+
+/// "Restore agents at login": the setting, and whether its service is there.
+fn login_restore(s: &Settings) -> Row {
+    if !crate::herdr_service::unit::SUPPORTED {
+        return Row::new(
+            None,
+            Kind::Note,
+            "Restore agents at login",
+            "Linux only".to_string(),
+            "The login service runs on Linux only for now. Here herdr's agents come back after a reboot once a herdr window opens, and the window saves what runs while it is open.",
+        );
+    }
+    let set_up = crate::herdr_service::unit::installed();
+    let (on, word) = match (s.herdr_login_restore, set_up) {
+        (true, true) => (true, "on"),
+        (true, false) => (false, "not set up"),
+        (false, _) => (false, "off"),
+    };
+    Row::new(
+        Some(Id::HerdrLoginRestore),
+        Kind::Toggle(on),
+        "Restore agents at login",
+        word.to_string(),
+        "A small cswap service starts at every login, with or without a herdr window. After a reboot it waits for herdr to bring its terminals back, then restores the saved agents as the layout would, and it saves what runs on the timer below. The layout and the service never both restore the same start of herdr. Off removes the service: the agents come back once a herdr window opens. On \"not set up\", Left turns it off and Enter or Right sets it up. `cswap herdr service status` shows the last restore.",
+    )
 }
 
 pub fn rows(app: &App) -> Vec<Row> {
@@ -751,6 +780,12 @@ pub fn change(app: &mut App, dir: i32) {
             Settings::update(|s| s.herdr_restore_asleep = !s.herdr_restore_asleep).map(|_| ())
         }
         Id::HerdrFastgate => Settings::update(|s| s.herdr_fastgate = !s.herdr_fastgate).map(|_| ()),
+        // On and set up goes off, and so does Left on "not set up", where
+        // setting it up may fail; anything else sets it up.
+        Id::HerdrLoginRestore => {
+            let on = app.settings.herdr_login_restore;
+            crate::herdr_service::set(!(on && (dir < 0 || crate::herdr_service::unit::installed())))
+        }
         Id::HistoryDays => Settings::update(|s| {
             s.history_days = step(&[14, 30, 60, 90, 180, 365], s.history_days as u64, dir) as u32
         })

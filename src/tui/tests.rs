@@ -1104,6 +1104,7 @@ fn herdrs_settings_have_a_section_under_integrations() {
             "Auto sleep after",
             "Keep pinned agents awake",
             "herdr restores asleep",
+            "Restore agents at login",
             "herdr save every",
             "herdr keeps to cswap",
             "Show fastgate in the sidebar",

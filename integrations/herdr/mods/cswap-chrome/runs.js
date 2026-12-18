@@ -67,6 +67,13 @@ export async function restoreWithRetries(restore, wait, only) {
   return [...results.values()];
 }
 
+// Who restores the agents that wait after a start of herdr: cswap's login
+// service (`cswap herdr service`) or this window, never both. cswap keeps a
+// claim per start of herdr's core; a save reply names who has it
+// (`restore_by`), and a restore run with `--claim window` gives way when the
+// service has it (`claimed_by`). Is that someone else?
+export const elsewhere = (by) => by != null && by !== "window";
+
 // The automatic restore after a stop tries each agent that waits this many
 // times, on the footer's checks: at once, then no sooner than this long after
 // the try before. After the last it is left to the Restore dialog.

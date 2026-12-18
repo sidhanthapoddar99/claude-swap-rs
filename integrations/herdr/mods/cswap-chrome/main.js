@@ -2,7 +2,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, terminals, agents, panes, spaces, focused, checking, hc, exec, home, openOverlay, closeOverlay, notify, nextCommand } from "herdr";
 import { DASHBOARDS, fastgateRow, footerHeight } from "./dashboards.js";
-import { ownCall, Busy, countTries, dueRows, restoreWithRetries, triedOut } from "./runs.js";
+import { ownCall, Busy, countTries, dueRows, elsewhere, restoreWithRetries, triedOut } from "./runs.js";
 import { PINS, TURN, count, dueToSleep, isBack, movedPins, restored, startupToast } from "./sleep.js";
 
 // The sidebar's chrome with more rows in the footer: cswap and fastgate, which
@@ -211,7 +211,8 @@ export default class WorkspaceChrome extends View {
     const p = s?.sleep;
     if (!p || checking()) return;
     if (!(p.auto_sleep_minutes > 0)) return;
-    if (s.waiting && p.restore_asleep && this.restoreAsleep(cx)) return;
+    // cswap's login service restores after this start of herdr: leave it be.
+    if (s.waiting && p.restore_asleep && !elsewhere(s.restore_by) && this.restoreAsleep(cx)) return;
     this.autoSleep(cx, p);
   }
   // Restore the agents that wait and are due for a try (dueRows): only those,
@@ -229,11 +230,18 @@ export default class WorkspaceChrome extends View {
     const soFar = new Map();
     cx.spawn(async cx => {
       let message = null;
+      // Who restores instead, when cswap says this window does not.
+      let gaveWay = null;
       try {
         await restoreWithRetries(async only => {
-          const r = await this.cswap(["herdr", "restore", ...only, "--asleep", "--json"], 600000, cx);
+          const r = await this.cswap(["herdr", "restore", ...only, "--asleep", "--claim", "window", "--json"], 600000, cx);
           if (!r.stdout.trim()) throw new Error(r.stderr.trim() || "cswap did not answer");
-          const rows = JSON.parse(r.stdout).terminals;
+          const reply = JSON.parse(r.stdout);
+          if (elsewhere(reply.claimed_by)) {
+            gaveWay = reply.claimed_by;
+            return [];
+          }
+          const rows = reply.terminals;
           // A later retry can fail or the view can close before it ends.
           // Transfer the pins from each successful batch immediately.
           if (Array.isArray(rows)) {
@@ -246,9 +254,12 @@ export default class WorkspaceChrome extends View {
         message = String(error?.message ?? error).trim().split("\n")[0];
       } finally {
         this.busy().end("restore", run);
-        const now = countTries(rows, tries, due);
-        localStorage.setItem("restoreTries", JSON.stringify(now));
-        this.sayRestored(due, soFar, message, now);
+        // Nothing was tried here: no try counts, and there is nothing to say.
+        if (!gaveWay) {
+          const now = countTries(rows, tries, due);
+          localStorage.setItem("restoreTries", JSON.stringify(now));
+          this.sayRestored(due, soFar, message, now);
+        }
       }
       this.checkSave(cx, false);
     });

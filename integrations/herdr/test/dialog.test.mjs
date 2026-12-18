@@ -271,7 +271,7 @@ test("a failed restore after a stop shows in the dialog, also over a newer save,
   const down = { code: 1, stdout: "", stderr: "core reconnecting" };
   const asked = await afterStop(["t7", "t8"], plan(row("t7", { asleep: true, now: "t9" }), row("t8", { did: "failed" })), down, down);
   // Only those that wait: an agent closed since the last save stays closed.
-  assert.deepEqual(asked, ["herdr restore t7 t8 --asleep --json", "herdr restore t8 --asleep --json", "herdr restore t8 --asleep --json"]);
+  assert.deepEqual(asked, ["herdr restore t7 t8 --asleep --claim window --json", "herdr restore t8 --asleep --claim window --json", "herdr restore t8 --asleep --claim window --json"]);
   assert.equal(H.store.get("cswap.restore.error").message, "core reconnecting");
   assert.deepEqual(H.toasts.map((n) => n.title), ["1 agent back, the rest not restored"]);
 
@@ -292,6 +292,20 @@ test("a failed restore after a stop shows in the dialog, also over a newer save,
   assert.equal(H.store.has("cswap.restore.error"), false);
 });
 
+test("the footer leaves the restore after a stop to cswap's login service", async () => {
+  // The service claimed this start of herdr: cswap starts nothing for the window.
+  const asked = await afterStop(["t7", "t8"], ok({ claimed_by: "service", ok: true, terminals: [] }));
+  assert.deepEqual(asked, ["herdr restore t7 t8 --asleep --claim window --json"]);
+  assert.deepEqual(H.toasts, [], "nothing to say: the service restores and logs");
+  assert.equal(H.store.has("cswap.restore.error"), false);
+  assert.equal(localStorage.getItem("restoreTries"), null, "no try counts");
+  // The footer checks again later and gives way again; a reply naming the
+  // window itself is an ordinary restore.
+  const again = await afterStop(["t7"], ok({ claimed_by: "window", ok: true, terminals: [row("t7", { asleep: true, now: "t9" })] }));
+  assert.deepEqual(again, ["herdr restore t7 --asleep --claim window --json"]);
+  assert.deepEqual(H.toasts.map((n) => n.title), ["1 agent back, asleep"]);
+});
+
 test("a failed restore after a stop is tried again on later checks, then left with its line", async (t) => {
   let now = 1_800_000_000_000;
   t.mock.method(Date, "now", () => now);
@@ -306,7 +320,7 @@ test("a failed restore after a stop is tried again on later checks, then left wi
 
   now += 2 * 60000;
   const again = await afterStop(["t8"], no(), no(), no());
-  assert.equal(again[0], "herdr restore t8 --asleep --json");
+  assert.equal(again[0], "herdr restore t8 --asleep --claim window --json");
   assert.equal(H.toasts.length, 1);
   now += 2 * 60000;
   assert.equal(await afterStop(["t8"]), null, "later each time");

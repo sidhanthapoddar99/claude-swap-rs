@@ -65,6 +65,12 @@ pub const AGENT_LABEL: &str = "cswap.agent";
 /// Its value is when it was pinned, in milliseconds since 1970.
 pub const PIN_LABEL: &str = "cswap.pinned";
 
+/// The label a restore puts on the new terminal of a pinned agent whose own
+/// terminal is gone, so the pin goes with it when no window saw the restore.
+/// The agents list takes it over as a pin there and clears it
+/// (`PIN_MOVED` in mods/cswap-agents/decide.js). Its value: ms, as above.
+pub const PIN_MOVED_LABEL: &str = "cswap.pin.moved";
+
 /// The command a sleeper runs as, after the program's name.
 const SUBCOMMAND: [&str; 2] = ["herdr", "sleeper"];
 
@@ -161,6 +167,13 @@ pub(crate) fn back_asleep(s: &Settings, asked: bool, was: bool, pinned: bool) ->
     (asked && !stays_awake(s, pinned)) || (was && by_itself(s, pinned))
 }
 
+/// Does the automatic restore after a stop of herdr bring the agents back
+/// asleep? Only then is there one: with it off they wait for a person. The
+/// layout and the login service both ask here.
+pub(crate) fn restores_asleep(s: &Settings) -> bool {
+    s.herdr_restore_asleep && by_itself(s, false)
+}
+
 /// What the cswap layout reads: when to put agents to sleep, and whether its
 /// sidebar shows fastgate.
 pub fn policy_json(s: &Settings) -> Value {
@@ -170,7 +183,7 @@ pub fn policy_json(s: &Settings) -> Value {
         // As it works now: it does nothing with auto-sleep off.
         "keep_pinned_awake": stays_awake(s, true),
         // With auto-sleep off nothing comes back asleep by itself.
-        "restore_asleep": s.herdr_restore_asleep && by_itself(s, false),
+        "restore_asleep": restores_asleep(s),
         "label": LABEL,
         // `path`: null when fastgate is not installed here.
         "fastgate": {
@@ -892,7 +905,7 @@ pub fn policy_cmd(as_json: bool) -> Result<()> {
     }
     println!(
         "{}",
-        if s.herdr_restore_asleep && by_itself(&s, false) {
+        if restores_asleep(&s) {
             "After a stop of herdr, saved agents come back asleep."
         } else {
             "After a stop of herdr, saved agents come back running."

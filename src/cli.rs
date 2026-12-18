@@ -1514,7 +1514,7 @@ pub fn shims_off() -> Result<()> {
 pub fn uninstall(yes: bool) -> Result<()> {
     let p = Paint::stdout();
     if !yes
-        && !confirm("Remove the background usage service, cswap's PATH shims, shell and login lines, and skill links?")?
+        && !confirm("Remove the background usage service, the herdr login service, cswap's PATH shims, shell and login lines, and skill links?")?
     {
         println!("Nothing was changed.");
         return Ok(());
@@ -1522,6 +1522,14 @@ pub fn uninstall(yes: bool) -> Result<()> {
     let service_error = match crate::usage::service::off() {
         Ok(true) => {
             println!("Background usage service: removed.");
+            None
+        }
+        Ok(false) => None,
+        Err(e) => Some(e),
+    };
+    let herdr_service_error = match crate::herdr_service::unit::off() {
+        Ok(true) => {
+            println!("herdr login service: removed.");
             None
         }
         Ok(false) => None,
@@ -1580,6 +1588,9 @@ pub fn uninstall(yes: bool) -> Result<()> {
     );
     if let Some(error) = service_error {
         return Err(error.context("could not fully remove the background usage service"));
+    }
+    if let Some(error) = herdr_service_error {
+        return Err(error.context("could not fully remove the herdr login service"));
     }
     Ok(())
 }

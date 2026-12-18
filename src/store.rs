@@ -64,6 +64,10 @@ pub struct Settings {
     /// After a stop of herdr, the saved agents come back asleep, so nothing
     /// loads until it is woken.
     pub herdr_restore_asleep: bool,
+    /// A login service (`cswap herdr service`) brings the agents back after
+    /// a reboot without a herdr window, and keeps the save current. Off: the
+    /// service is removed, and only the layout does either.
+    pub herdr_login_restore: bool,
     /// The layout's sidebar has a fastgate row, where fastgate is installed.
     pub herdr_fastgate: bool,
     /// The agents that have a PATH shim, by id. Empty: the feature is off.
@@ -98,6 +102,7 @@ impl Default for Settings {
             herdr_sleep_minutes: 30,
             herdr_pinned_awake: true,
             herdr_restore_asleep: true,
+            herdr_login_restore: true,
             herdr_fastgate: true,
             shims: Vec::new(),
             shim_files_made: Vec::new(),

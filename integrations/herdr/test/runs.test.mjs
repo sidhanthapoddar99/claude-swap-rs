@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { FOOTER_PX } from "../mods/cswap-chrome/dashboards.js";
 import { ownCall as agentsOwnCall } from "../mods/cswap-agents/decide.js";
-import { ownCall as chromeOwnCall, Busy, RETRY_MS, TRIES, countTries, dueRows, restoreWithRetries, triedOut } from "../mods/cswap-chrome/runs.js";
+import { ownCall as chromeOwnCall, Busy, RETRY_MS, TRIES, countTries, dueRows, elsewhere, restoreWithRetries, triedOut } from "../mods/cswap-chrome/runs.js";
 
 // A cx whose timer callbacks run as calls of its own copy: `inside` says
 // whether code is running in one now, and `held` holds the callbacks until
@@ -174,4 +174,25 @@ test("an agent that waits is tried three times, later each time, and anew after 
   assert.equal(Object.keys(tries).length, 1);
   assert.deepEqual(names(tries, now, [{ ...waits("t7"), terminal: "t7#saved" }]), []);
   assert.deepEqual(names(tries, now, [waits("t7", 200)]), ["t7"]);
+});
+
+test("the window restores only when cswap's login service does not", async () => {
+  // A save reply's restore_by and a restore reply's claimed_by.
+  assert.equal(elsewhere(null), false);
+  assert.equal(elsewhere(undefined), false);
+  assert.equal(elsewhere("window"), false);
+  assert.equal(elsewhere("service"), true);
+  // A restore that gave way ends the tries at once: nothing was started.
+  let calls = 0;
+  const rows = await restoreWithRetries(async () => { calls += 1; return []; }, async () => {}, ["t1", "t2"]);
+  assert.deepEqual(rows, []);
+  assert.equal(calls, 1);
+});
+
+test("the footer passes --claim window and leaves the restore to the service", () => {
+  const main = readFileSync(new URL("../mods/cswap-chrome/main.js", import.meta.url), "utf8");
+  assert.match(main, /"--asleep", "--claim", "window", "--json"/);
+  assert.match(main, /!elsewhere\(s\.restore_by\) && this\.restoreAsleep\(cx\)/);
+  // A restore that gave way counts no try and says nothing.
+  assert.match(main, /if \(!gaveWay\) \{\s*const now = countTries/);
 });

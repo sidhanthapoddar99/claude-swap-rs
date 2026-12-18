@@ -22,7 +22,10 @@ export function dueToSleep({ all, policy, pins = {}, looked = new Set(), lastAct
   if (!(minutes > 0)) return [];
   const live = new Map(all.filter(k => k.state === "live").map(k => [k.address, k]));
   const since = (address) => lastActive?.get(address) ?? now;
-  const pinned = (address) => policy.keep_pinned_awake !== false && pins?.[address] != null;
+  // A pin a restore carried counts before the agents list takes it over
+  // (`PIN_MOVED` in mods/cswap-agents/decide.js).
+  const pinned = (address) => policy.keep_pinned_awake !== false
+    && (pins?.[address] != null || !!live.get(address)?.labels?.["cswap.pin.moved"]);
   // Walk through ended intermediaries so a live grandchild still protects its ancestor.
   const byAddr = new Map(all.map(k => [k.address, k]));
   const kept = new Set();

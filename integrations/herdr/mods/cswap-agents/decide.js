@@ -28,6 +28,10 @@ export const PINS = "cswap.pins";
 // the shared store (`PIN_LABEL` in src/herdr_sleep.rs): the ms it was pinned.
 // No list shows it, so a pin still shows only on the computer that made it.
 export const PINNED = "cswap.pinned";
+// A restore puts this on the new terminal of a pinned agent whose own one is
+// gone (`PIN_MOVED_LABEL` in src/herdr_sleep.rs): the ms it was carried. The
+// list takes it over as a pin (carriedPins), then clears it (labelChores).
+export const PIN_MOVED = "cswap.pin.moved";
 // Set once the herdr.pinned labels and older pins were taken over.
 export const PINS_INHERITED = "cswap.pins.inherited";
 // Set once this computer's kept names were written onto its terminals.
@@ -170,6 +174,18 @@ export function inheritedPins(all, legacy = []) {
   return [...out];
 }
 
+// The pins a restore carried to this computer's terminals and this list
+// does not have yet: address → ms. Null when there are none.
+export function carriedPins(all, pins, now = Date.now()) {
+  const out = {};
+  for (const k of all ?? []) {
+    const at = k.labels?.[PIN_MOVED];
+    if (k.state !== "live" || machineOf(k.address) || !at || pins?.[k.address] != null) continue;
+    out[k.address] = Number(at) > 0 ? Number(at) : now;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 export function togglePin(pins, address, now = Date.now()) {
   const next = { ...pins };
   if (next[address] != null) delete next[address];
@@ -229,6 +245,8 @@ export function labelChores(all, { names = null, ls = null, pins = null, nowS = 
     const pin = k.labels?.[PINNED] ?? "";
     const wanted = pins?.[k.address] != null ? String(pins[k.address]) : "";
     if (pins && pin !== wanted) labels.push(`${PINNED}=${wanted}`);
+    // A carried pin, once it is a pin here.
+    if (pins && k.labels?.[PIN_MOVED] && pins[k.address] != null) labels.push(`${PIN_MOVED}=`);
     // `key`: the chore, with the labels it clears, so a later stale label is a new chore.
     if (labels.length) out.push({ address: k.address, labels, key: `${k.address} ${labels.join(" ")} @${at ?? ""}${pin && ` ${pin}`}` });
   }
