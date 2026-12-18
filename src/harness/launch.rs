@@ -585,9 +585,26 @@ fn defaults<'a>(
             && (matches!(session, Session::Full) || m.bundled_sandbox.is_some())
             && !m.blocked_by.is_some_and(|flag| args.has(flag))
     });
+    // Codex exec has no approval flag. A mode that sets approval and a
+    // sandbox together, such as Full access, gives exec only its sandbox.
+    if let Some(m) = mode.filter(|m| matches!(session, Session::Exec) && sets_mode_flag(spec, m)) {
+        return Defaults {
+            mode: None,
+            sandbox: selected(spec.sandboxes, m.bundled_sandbox),
+        };
+    }
     let sandbox =
         sandbox.filter(|_| !sandbox_set && !mode.is_some_and(|m| m.bundled_sandbox.is_some()));
     Defaults { mode, sandbox }
+}
+
+/// Does the choice pass a flag that only sets the approval mode, such as
+/// Codex's --ask-for-approval?
+fn sets_mode_flag(spec: &Spec, choice: &Choice) -> bool {
+    spec.flags
+        .iter()
+        .filter(|flag| flag.setting == Setting::Mode)
+        .any(|flag| choice.args.iter().any(|arg| flag.names.contains(arg)))
 }
 
 /// Add defaults at the agent's session entry point. The same path is used
@@ -943,6 +960,60 @@ mod tests {
                 "never",
                 "--sandbox",
                 "workspace-write",
+                "abc"
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_exec_takes_only_the_sandbox_of_a_mode_that_sets_approval_too() {
+        let mode = |id: &str| HarnessSettings {
+            start_mode: Some(id.into()),
+            ..Default::default()
+        };
+        for (id, sandbox) in [
+            ("full-access", "danger-full-access"),
+            ("preset-read-only", "read-only"),
+            ("preset-agent", "workspace-write"),
+        ] {
+            assert_eq!(
+                applied(Harness::Codex, &mode(id), &["exec", "fix this"]),
+                ["exec", "--sandbox", sandbox, "fix this"],
+                "{id}"
+            );
+        }
+        assert_eq!(
+            applied(
+                Harness::Codex,
+                &mode("approve-for-me"),
+                &["exec", "fix this"]
+            ),
+            ["exec", "--approve-for-me", "fix this"]
+        );
+        assert_eq!(
+            applied(Harness::Codex, &mode("bypass"), &["exec", "fix this"]),
+            [
+                "exec",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "fix this"
+            ]
+        );
+        assert_eq!(
+            applied(
+                Harness::Codex,
+                &mode("full-access"),
+                &["exec", "-s", "read-only", "go"]
+            ),
+            ["exec", "-s", "read-only", "go"]
+        );
+        assert_eq!(
+            applied(Harness::Codex, &mode("full-access"), &["resume", "abc"]),
+            [
+                "resume",
+                "--ask-for-approval",
+                "never",
+                "--sandbox",
+                "danger-full-access",
                 "abc"
             ]
         );

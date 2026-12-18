@@ -104,3 +104,9 @@ test("the restore after a stop says who is back, and who cannot wake", () => {
   assert.deepEqual(startupToast([there, stuck]), { title: "1 sleeping agent cannot wake", body: "Open Restore in the sidebar to see why.", level: "warning" });
   assert.match(startupToast([asleep, stuck]).body, /^1 sleeping agent cannot wake\. Open Restore/);
 });
+
+test("a pin a restore carried keeps an agent awake before the agents list takes it over", () => {
+  const all = [agent("t1", { labels: { "cswap.pin.moved": "1700" } }), agent("t2", { labels: { "cswap.pin.moved": "" } })];
+  assert.deepEqual(due(all), ["t2"]);
+  assert.deepEqual(due(all, { policy: { ...policy, keep_pinned_awake: false } }), ["t1", "t2"]);
+});

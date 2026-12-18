@@ -477,6 +477,18 @@ The footer of the layout's sidebar has rows for herdr's settings, cswap, fastgat
 
 Four keys you can bind in herdr's `keys.json`: `cswap-chrome.dashboard` opens the dashboard popup, `cswap-chrome.fastgate` opens fastgate's, `cswap-chrome.restore` opens the restore dialog, and `cswap-agents.accounts` flips the accounts view.
 
+### After a reboot, with or without a window
+
+herdr's core starts at login by itself, but the layout lives in a herdr window. So on Linux cswap also installs a small login service with the layout, as a systemd user unit; it is Linux only for now. It waits for herdr's core, then for herdr to bring its kept terminals back, and restores the saved agents asleep, as the layout does. While it runs it saves what runs, on the "herdr save every" timer. The layout and the service never both restore after one start of herdr: the first one to start claims it, and a running service goes first. **Restore agents at login** under Settings › Integrations turns it off, which removes it. It saves nothing while the machine shuts down, so the agents that end with it stay in the save. A pinned agent that comes back in a new terminal stays pinned.
+
+```
+cswap herdr service status     installed, running, and the last restore after a stop
+cswap herdr service on         install it and start it now and at every login
+cswap herdr service off        stop it and remove it
+```
+
+Its log is `~/.cswap/logs/herdr-service.log`, and `cswap doctor` says whether it runs.
+
 ### Moving or restarting a running agent from the command line
 
 The layout's menus run these, and they work without it:

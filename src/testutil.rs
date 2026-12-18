@@ -31,6 +31,9 @@ impl Sandbox {
         // herdr may be running on the machine the tests run on; they never
         // ask it anything.
         std::env::set_var("CSWAP_HC", dir.path().join("no-hc"));
+        // Nor the service managers: whether this machine shuts down.
+        std::env::set_var("CSWAP_BUSCTL", dir.path().join("no-busctl"));
+        std::env::set_var("CSWAP_SYSTEMCTL", dir.path().join("no-systemctl"));
         // The shell page lists the login shell and reads its rc file.
         std::env::set_var("SHELL", "/bin/zsh");
         std::env::remove_var("ZDOTDIR");

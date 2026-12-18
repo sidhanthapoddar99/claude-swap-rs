@@ -204,6 +204,12 @@ fn stat(pid: u32) -> Option<String> {
     Some(stat[stat.rfind(')')? + 1..].to_owned())
 }
 
+/// When a process started, in clock ticks since boot (/proc/PID/stat
+/// field 22), where the system lets cswap read it.
+pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
+    stat(pid)?.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// The parent of a process, where the system lets cswap read it.
 pub fn parent(pid: u32) -> Option<u32> {
     stat(pid)?.split_whitespace().nth(1)?.parse().ok()

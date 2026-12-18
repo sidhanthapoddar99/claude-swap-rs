@@ -141,19 +141,19 @@ pub fn command(action: Action, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn text_path(path: &Path) -> Result<&str> {
+pub(crate) fn text_path(path: &Path) -> Result<&str> {
     let text = path
         .to_str()
-        .context("the usage service needs a Unicode path")?;
+        .context("a background service needs a Unicode path")?;
     anyhow::ensure!(
         !text.chars().any(char::is_control),
-        "a usage service path contains a control character"
+        "a background service path contains a control character"
     );
     Ok(text)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn scheduler_env() -> Result<Vec<(String, String)>> {
+pub(crate) fn scheduler_env() -> Result<Vec<(String, String)>> {
     // GUI and user schedulers can start with a different PATH. The usage
     // subprocess needs to find vendor CLIs and use the same cswap store.
     let mut vars = Vec::new();
@@ -165,7 +165,7 @@ fn scheduler_env() -> Result<Vec<(String, String)>> {
     Ok(vars)
 }
 
-fn output(program: &str, args: &[&str]) -> Result<Output> {
+pub(crate) fn output(program: &str, args: &[&str]) -> Result<Output> {
     Command::new(program)
         .args(args)
         .output()
@@ -185,7 +185,7 @@ fn checked(program: &str, args: &[&str]) -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-fn remove(path: &Path) -> Result<bool> {
+pub(crate) fn remove(path: &Path) -> Result<bool> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -203,7 +203,7 @@ fn unregister_with_launcher(path: &Path, unregister: impl FnOnce() -> Result<()>
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-struct ConfigChange {
+pub(crate) struct ConfigChange {
     path: std::path::PathBuf,
     before: Option<Vec<u8>>,
     after: Vec<u8>,
@@ -211,7 +211,7 @@ struct ConfigChange {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl ConfigChange {
-    fn read(path: std::path::PathBuf, after: Vec<u8>) -> Result<Option<Self>> {
+    pub(crate) fn read(path: std::path::PathBuf, after: Vec<u8>) -> Result<Option<Self>> {
         let before = match std::fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -220,7 +220,7 @@ impl ConfigChange {
         Ok(Self::compare(path, before, after))
     }
 
-    fn regenerate(
+    pub(crate) fn regenerate(
         path: std::path::PathBuf,
         render: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Option<Self>> {
@@ -254,7 +254,7 @@ impl ConfigChange {
 /// Restore the old files if writing or reloading fails so a retry can
 /// detect the same changes and the scheduler can still use its prior files.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn apply_changes(
+pub(crate) fn apply_changes(
     changes: Vec<ConfigChange>,
     reload: impl FnOnce() -> Result<()>,
     restore_scheduler: impl FnOnce() -> Result<()>,
@@ -323,6 +323,13 @@ fn systemd_quote(text: &str) -> String {
 
 #[cfg(any(target_os = "linux", test))]
 fn systemd_units(exe: &str, vars: &[(String, String)]) -> (String, String) {
+    let (exe, env) = systemd_exe_env(exe, vars);
+    (systemd_service(&exe, &env), systemd_timer())
+}
+
+/// The quoted `ExecStart` program and the `Environment=` lines of a unit.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn systemd_exe_env(exe: &str, vars: &[(String, String)]) -> (String, String) {
     let exe = systemd_quote(&exe.replace('$', "$$"));
     let env: String = vars
         .iter()
@@ -333,7 +340,7 @@ fn systemd_units(exe: &str, vars: &[(String, String)]) -> (String, String) {
             )
         })
         .collect();
-    (systemd_service(&exe, &env), systemd_timer())
+    (exe, env)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -353,6 +360,14 @@ fn systemd_timer() -> String {
 
 #[cfg(any(target_os = "linux", test))]
 fn refresh_systemd_service(bytes: &[u8]) -> Result<Vec<u8>> {
+    let (exe, env) = recorded_systemd_service(bytes)?;
+    Ok(systemd_service(&exe, &env).into_bytes())
+}
+
+/// The quoted program of `ExecStart` and the `Environment=` lines of a unit
+/// cswap wrote, after checking that the program is still there.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn recorded_systemd_service(bytes: &[u8]) -> Result<(String, String)> {
     let text = std::str::from_utf8(bytes)?;
     let (_, section) = text
         .split_once("[Service]")
@@ -383,7 +398,7 @@ fn refresh_systemd_service(bytes: &[u8]) -> Result<Vec<u8>> {
         match ch {
             '"' => {
                 check_recorded_exe(&decoded)?;
-                return Ok(systemd_service(&start[..index + 2], &env).into_bytes());
+                return Ok((start[..index + 2].to_string(), env));
             }
             '\\' | '%' | '$' => {
                 let (_, escaped) = chars.next().context("incomplete escape in ExecStart")?;
@@ -576,21 +591,26 @@ fn windows_task(host: &str, script: &str) -> [String; 11] {
     ]
 }
 
+/// Where systemd looks for a user's own units.
+#[cfg(target_os = "linux")]
+pub(crate) fn systemd_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::paths::home().join(".config"))
+        .join("systemd/user")
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use crate::paths;
     use std::path::PathBuf;
 
     const SERVICE: &str = "cswap-usage.service";
     const TIMER: &str = "cswap-usage.timer";
 
     fn dir() -> PathBuf {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| paths::home().join(".config"))
-            .join("systemd/user")
+        systemd_dir()
     }
 
     fn available() -> bool {

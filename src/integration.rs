@@ -458,9 +458,15 @@ pub fn install_cmd(show_it: bool, as_json: bool) -> Result<()> {
     if show_it {
         show()?;
     }
+    let service = login_service();
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&done)?);
+        let mut v = serde_json::to_value(&done)?;
+        v["login_service"] = serde_json::json!(service);
+        println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
+    }
+    if let Some(line) = &service {
+        println!("{line}");
     }
     let home = paths::tilde(&done.home);
     if done.written == 0 && done.removed == 0 {
@@ -487,9 +493,29 @@ pub fn install_cmd(show_it: bool, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// With the layout, the login service that restores and saves without a
+/// window, when Settings want it ("Restore agents at login", on unless
+/// turned off) and it is not there yet. What came of it, for a person; none
+/// when nothing was to do. Its failure does not fail the layout's install.
+fn login_service() -> Option<String> {
+    let wanted = crate::store::Settings::load().is_ok_and(|s| s.herdr_login_restore);
+    if !crate::herdr_service::unit::SUPPORTED || !wanted || crate::herdr_service::unit::installed()
+    {
+        return None;
+    }
+    Some(match crate::herdr_service::unit::on() {
+        Ok(()) => "Set up the login service: it brings herdr's agents back after a reboot, with or without a herdr window. `cswap herdr service off` removes it.".to_string(),
+        Err(e) => format!("Could not set up the login service, which brings herdr's agents back after a reboot without a window: {e:#}"),
+    })
+}
+
 /// `cswap herdr status`. False when an install is wanted, so a script can ask.
 pub fn status_cmd(as_json: bool) -> Result<bool> {
     let s = state();
+    // Best effort: the layout's state is what this command answers for.
+    let service = (s != State::NoHerdr)
+        .then(crate::herdr_service::status)
+        .and_then(Result::ok);
     if as_json {
         let (version, by, missing, changed) = match &s {
             State::Installed {
@@ -513,12 +539,43 @@ pub fn status_cmd(as_json: bool) -> Result<bool> {
             "missing": missing,
             "changed": changed,
             "wants_install": s.wants_install(),
+            "login_service": service.as_ref().map(|s| serde_json::json!({
+                "setting": s.setting,
+                "installed": s.unit.installed,
+                "enabled": s.unit.enabled,
+                "runs": s.runs,
+                "last_restore": s.last,
+            })),
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         println!("herdr: {}", s.line());
         if s.wants_install() {
             println!("Install it with: cswap herdr install");
+        }
+        if let Some(service) = service
+            .as_ref()
+            .filter(|_| crate::herdr_service::unit::SUPPORTED)
+        {
+            println!(
+                "Login service: {}",
+                match (
+                    service.setting,
+                    service.unit.installed && service.unit.enabled,
+                    service.runs
+                ) {
+                    (false, _, _) => "off",
+                    (true, false, _) => "on in Settings, not set up: cswap herdr service on",
+                    (true, true, false) => "set up, not running",
+                    (true, true, true) => "runs",
+                }
+            );
+            if let Some(last) = &service.last {
+                println!(
+                    "Last restore after a stop: {}",
+                    crate::herdr_service::last_line(last)
+                );
+            }
         }
     }
     Ok(!s.wants_install())

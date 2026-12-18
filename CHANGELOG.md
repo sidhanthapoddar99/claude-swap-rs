@@ -1,10 +1,24 @@
 # Changelog
 
-All notable changes to cswap are listed here, newest first. Releases before 1.6.0 are on the [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
+All notable changes to cswap are listed here, newest first. Each version is also on the [GitHub releases page](https://github.com/sidhanthapoddar99/claude-swap-rs/releases).
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [1.13.5] - 2026-12-18
+
+### Added
+- herdr's agents come back after a reboot even when no herdr window opens (Linux). A small login service, set up with the layout, waits for herdr, restores the saved agents asleep and keeps the save current. "Restore agents at login" in Settings › Integrations turns it off, `cswap herdr service status` shows its last restore, and `cswap doctor` says whether it runs.
+
+### Changed
+- The herdr window no longer restores agents by itself when cswap's login service runs or has already restored after that start of herdr, so no agent is restored twice.
+- The fastgate row in the herdr sidebar shows fastgate's eagle logo instead of a generic shield.
+
+### Fixed
+- `cswap codex exec` works again when the Codex start mode is Full access, Read only or Edit workspace. cswap passed `--ask-for-approval`, which `codex exec` rejects, and now passes only the mode's sandbox.
+
+Released in [#45](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/45).
 
 ## [1.13.4] - 2026-12-18
 
@@ -744,7 +758,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.4...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.5...HEAD
+[1.13.5]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.4...v1.13.5
 [1.13.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.3...v1.13.4
 [1.13.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.2...v1.13.3
 [1.13.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.1...v1.13.2

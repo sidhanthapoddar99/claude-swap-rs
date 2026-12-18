@@ -99,7 +99,8 @@ terminal (`cswap herdr save`; the layout does it every ten minutes). A
 restore types the launch into a terminal that is back as a shell, and starts
 a terminal that is gone with `hc run` under its old parent. It starts
 programs in other terminals, so run it only when the user asks; `--dry-run`
-is safe.
+is safe. A login service may do it already after a reboot:
+`cswap herdr service status` says when it last restored.
 
 ## Account names
 
@@ -109,8 +110,8 @@ number within the agent (2) and its email. `root` is the agent's own login.
 ## Leave these to the user
 
   add, login, remove, rename, alias, use, migrate, update, sync --repair,
-  herdr install, shims on, shims off, uninstall, setup, install-agent,
-  skill install, instructions section on|off
+  herdr install, herdr service on|off, shims on, shims off, uninstall, setup,
+  install-agent, skill install, instructions section on|off
       They change the user's logins, defaults, programs or setup. Ask first.
   Files under ~/.cswap/accounts/*/config_dir hold tokens. Do not read, print
   or copy them.

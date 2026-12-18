@@ -26,6 +26,7 @@ mod herdr_guard;
 mod herdr_machines;
 mod herdr_path;
 mod herdr_saved;
+mod herdr_service;
 mod herdr_sleep;
 mod history;
 mod http;
@@ -276,8 +277,22 @@ enum HerdrCmd {
             conflicts_with_all = ["dry_run", "fresh", "previous", "asleep"]
         )]
         dismiss: bool,
+        /// As the automatic restore after a stop of herdr, by `service` or
+        /// `window`: it gives way when the other one restores after this
+        /// start of herdr. With no terminals named, the agents that wait
+        #[arg(long, value_enum, conflicts_with_all = ["dry_run", "previous", "dismiss"])]
+        claim: Option<herdr_service::claim::By>,
         /// Print JSON
         #[arg(long)]
+        json: bool,
+    },
+    /// The login service that brings the agents back after a reboot, with
+    /// no herdr window, and keeps the save current
+    Service {
+        #[command(subcommand)]
+        action: HerdrServiceCmd,
+        /// Print JSON
+        #[arg(long, global = true)]
         json: bool,
     },
     /// Agents whose terminal ended, which `reopen` brings back
@@ -336,6 +351,19 @@ enum HerdrCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum HerdrServiceCmd {
+    /// Install it and start it at every login (Settings: "Restore agents at login")
+    On,
+    /// Stop it and remove it
+    Off,
+    /// Whether it is installed and runs, and the last restore after a stop
+    Status,
+    /// What the login service runs: wait for herdr, restore, then save on time
+    #[command(hide = true)]
+    Run,
 }
 
 #[derive(Subcommand)]
@@ -1158,6 +1186,7 @@ fn run() -> Result<ExitCode> {
                 previous,
                 asleep,
                 dismiss,
+                claim,
                 json,
             } => {
                 let how = herdr_saved::How {
@@ -1169,9 +1198,15 @@ fn run() -> Result<ExitCode> {
                 if dismiss {
                     herdr_saved::dismiss_cmd(&terminals, json)?
                 } else {
-                    ok = herdr_saved::restore_cmd(&terminals, how, json)?
+                    ok = herdr_saved::restore_cmd(&terminals, how, claim, json)?
                 }
             }
+            HerdrCmd::Service { action, json } => match action {
+                HerdrServiceCmd::On => herdr_service::on_cmd(json)?,
+                HerdrServiceCmd::Off => herdr_service::off_cmd(json)?,
+                HerdrServiceCmd::Status => ok = herdr_service::status_cmd(json)?,
+                HerdrServiceCmd::Run => herdr_service::run_cmd()?,
+            },
             HerdrCmd::Closed { forget, json } => herdr_closed::closed_cmd(&forget, json)?,
             HerdrCmd::Reopen { key, json } => ok = herdr_closed::reopen_cmd(&key, json)?,
             HerdrCmd::Machine { what, name, json } => {

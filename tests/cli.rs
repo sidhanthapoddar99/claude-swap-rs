@@ -64,6 +64,10 @@ case "$*" in
     esac
     rm -f "$HOME/usage-enabled" ;;
   "--user enable --now cswap-usage.timer") touch "$HOME/usage-enabled" ;;
+  "--user enable --now cswap-herdr.service") touch "$HOME/herdr-enabled" ;;
+  "--user is-enabled cswap-herdr.service") test -f "$HOME/herdr-enabled" ;;
+  "--user stop cswap-herdr.service") rm -f "$HOME/herdr-enabled" ;;
+  "--user try-restart cswap-herdr.service") exit 0 ;;
   "--user is-enabled cswap-usage.timer") test -f "$HOME/usage-enabled" ;;
   "--user disable --now cswap-usage.timer") rm -f "$HOME/usage-enabled" ;;
   "print gui/"*"/org.cswap.usage"|"print user/"*"/org.cswap.usage") test -f "$HOME/usage-enabled" ;;
@@ -4531,12 +4535,12 @@ fn refresh_skips_everything_in_a_home_without_extensions() {
     let env = Env::new();
     assert_eq!(
         extension_statuses(&env.ok(&["extensions", "--json"])),
-        ["not_installed"; 5]
+        ["not_installed"; 6]
     );
-    assert_eq!(env.ok(&["extensions"]).matches("not installed").count(), 5);
+    assert_eq!(env.ok(&["extensions"]).matches("not installed").count(), 6);
     assert_eq!(
         extension_statuses(&env.ok(&["extensions", "refresh", "--json"])),
-        ["skipped"; 5]
+        ["skipped"; 6]
     );
     assert!(!env
         .ok(&["extensions", "refresh"])
@@ -4626,8 +4630,9 @@ fn scheduler_and_shims_keep_their_recorded_binary_and_service_environment() {
 
     let log = env.home().join("scheduler.log");
     fs::write(&log, "").unwrap();
+    let usage_and_shims = |statuses: Vec<String>| [statuses[2].clone(), statuses[4].clone()];
     assert_eq!(
-        &status(&["extensions", "--json"], false)[2..4],
+        usage_and_shims(status(&["extensions", "--json"], false)),
         ["installed_current", "installed_current"]
     );
     assert_eq!(
@@ -4635,7 +4640,7 @@ fn scheduler_and_shims_keep_their_recorded_binary_and_service_environment() {
         "installed_current"
     );
     assert_eq!(
-        &status(&["extensions", "refresh", "--json"], false)[2..4],
+        usage_and_shims(status(&["extensions", "refresh", "--json"], false)),
         ["current", "current"]
     );
     assert!(fs::read_to_string(log).unwrap().is_empty());
@@ -4658,7 +4663,10 @@ fn scheduler_and_shims_keep_their_recorded_binary_and_service_environment() {
         let out = env.run(args);
         assert!(!out.status.success());
         let stdout = text(&out.stdout);
-        assert_eq!(&extension_statuses(&stdout)[2..4], ["failed", "failed"]);
+        assert_eq!(
+            usage_and_shims(extension_statuses(&stdout)),
+            ["failed", "failed"]
+        );
         assert_eq!(stdout.matches("run cswap setup").count(), 2, "{stdout}");
         assert_eq!(fs::read_to_string(config).unwrap(), recorded);
         assert_eq!(fs::read_link(&shim).unwrap(), selected);
@@ -4666,7 +4674,7 @@ fn scheduler_and_shims_keep_their_recorded_binary_and_service_environment() {
 
     env.ok(&["setup", "--yes", "--no-shell"]);
     assert_eq!(
-        &extension_statuses(&env.ok(&["extensions", "--json"]))[2..4],
+        usage_and_shims(extension_statuses(&env.ok(&["extensions", "--json"]))),
         ["installed_current", "installed_current"]
     );
     assert_eq!(
@@ -4695,11 +4703,11 @@ fn refresh_repairs_installed_extensions_without_enabling_or_relinking_them() {
     fs::write(&scheduler_log, "").unwrap();
     assert_eq!(
         extension_statuses(&env.ok(&["extensions", "--json"])),
-        ["installed_current"; 5]
+        ["installed_current"; 6]
     );
     assert_eq!(
         extension_statuses(&env.ok(&["extensions", "refresh", "--json"])),
-        ["current"; 5]
+        ["current"; 6]
     );
     assert!(fs::read_to_string(&scheduler_log)
         .unwrap()
@@ -4739,6 +4747,7 @@ fn refresh_repairs_installed_extensions_without_enabling_or_relinking_them() {
             "installed_changed",
             "installed_current",
             "installed_current",
+            "installed_current",
         ]
     );
     assert_eq!(
@@ -4763,7 +4772,7 @@ fn refresh_repairs_installed_extensions_without_enabling_or_relinking_them() {
     assert!(fs::read_to_string(&scheduler_log).unwrap().is_empty());
     assert_eq!(
         extension_statuses(&env.ok(&["extensions", "refresh", "--json"])),
-        ["updated", "updated", "updated", "current", "current"]
+        ["updated", "updated", "updated", "current", "current", "current"]
     );
     assert!(env
         .ok(&["extensions", "refresh"])
@@ -4821,7 +4830,7 @@ fn refresh_reports_scheduler_failure_and_continues_to_shims() {
     assert!(!out.status.success());
     assert_eq!(
         extension_statuses(&text(&out.stdout)),
-        ["skipped", "skipped", "failed", "current", "skipped"]
+        ["skipped", "skipped", "failed", "skipped", "current", "skipped"]
     );
     assert!(text(&out.stdout).contains("Scheduler refused to reload"));
     assert_eq!(fs::read_to_string(config).unwrap(), stale);
@@ -6831,4 +6840,44 @@ fn usage_heartbeats_skip_regrouping_and_space_changes_reuse_request_shards() {
             .count(),
         shards.len() - 1
     );
+}
+
+/// `cswap herdr service on` writes the login unit and enables it, its status
+/// says so, and `off` (or turning the setting off) stops and removes it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_herdr_login_service_is_installed_and_removed_with_its_setting() {
+    let env = Env::new();
+    let unit = env.home().join(".config/systemd/user/cswap-herdr.service");
+    let enabled = env.home().join("herdr-enabled");
+    let settings = || -> Value {
+        serde_json::from_str(&fs::read_to_string(env.cswap_home().join("settings.json")).unwrap())
+            .unwrap()
+    };
+
+    env.ok(&["herdr", "service", "on"]);
+    let text = fs::read_to_string(&unit).unwrap();
+    assert!(text.contains(" herdr service run\n"), "{text}");
+    assert!(text.contains("WantedBy=default.target"), "{text}");
+    assert!(enabled.exists());
+    assert_eq!(settings()["herdr_login_restore"], true);
+    let status: Value =
+        serde_json::from_str(&env.ok(&["herdr", "service", "status", "--json"])).unwrap();
+    assert_eq!(status["installed"], true);
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["runs"], false);
+    assert_eq!(status["last_restore"], Value::Null);
+
+    env.ok(&["herdr", "service", "off"]);
+    assert!(!unit.exists());
+    assert!(!enabled.exists());
+    assert_eq!(settings()["herdr_login_restore"], false);
+    // Off and not set up: nothing is missing.
+    env.ok(&["herdr", "service", "status"]);
+
+    // On again, then uninstall takes it away with the rest.
+    env.ok(&["herdr", "service", "on"]);
+    assert!(unit.exists());
+    env.ok(&["uninstall", "--yes"]);
+    assert!(!unit.exists());
 }

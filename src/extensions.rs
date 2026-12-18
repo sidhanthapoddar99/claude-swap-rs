@@ -139,6 +139,11 @@ pub fn run(json: bool, refresh: bool) -> Result<bool> {
                 crate::usage::service::refresh,
             ),
             entry(
+                "herdr login service",
+                crate::herdr_service::unit::extension_changed,
+                crate::herdr_service::unit::refresh,
+            ),
+            entry(
                 "PATH shims",
                 crate::shim::extension_changed,
                 crate::shim::refresh,

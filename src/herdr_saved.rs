@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use crate::cli::Ctx;
 use crate::harness::Harness;
 use crate::herdr::{self, hc, Terminal};
+use crate::herdr_service::claim::{self, By, Claim, Core};
 use crate::sessions::{self, Talk};
 use crate::store::{Account, Registry};
 use crate::{claude_owner, fsx, herdr_closed, herdr_guard, herdr_sleep, last_model, paths};
@@ -155,12 +156,40 @@ pub(crate) fn current() -> Result<Option<Snapshot>> {
 /// new one. An error when herdr does not say: a guess here would let an
 /// empty list replace the one a restore needs.
 pub(crate) fn core_started(now: i64) -> Result<i64> {
+    Ok(core(now)?.started)
+}
+
+/// herdr's core as it runs now: when it started, and which process it is.
+pub(crate) fn core(now: i64) -> Result<Core> {
     let v: Value = serde_json::from_str(&hc(&["server", "status", "--json"])?)
         .context("hc server status did not print JSON")?;
     let up = v["uptime_ms"]
         .as_i64()
         .context("hc server status did not say how long herdr has been running")?;
-    Ok(now - up / 1000)
+    let id = v["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .and_then(process_id);
+    Ok(Core {
+        started: now - up / 1000,
+        id,
+    })
+}
+
+/// A process, once for all time: the boot, its pid, and when it started
+/// in the kernel's clock, which neither a suspend nor a set clock moves.
+/// None where /proc cannot say.
+fn process_id(pid: u32) -> Option<String> {
+    let boot = std::fs::read_to_string(
+        sessions::proc_dir()
+            .join("sys")
+            .join("kernel")
+            .join("random")
+            .join("boot_id"),
+    )
+    .ok()?;
+    let ticks = sessions::start_ticks(pid)?;
+    Some(format!("{}:{pid}:{ticks}", boot.trim()))
 }
 
 /// What a save came to.
@@ -171,6 +200,8 @@ pub enum Wrote {
     Off,
     /// The last save is newer than the time between saves.
     NotDue,
+    /// It was due, and the machine began to go down: nothing was written.
+    Held,
 }
 
 impl Wrote {
@@ -179,6 +210,7 @@ impl Wrote {
             Wrote::Yes => "yes",
             Wrote::Off => "off",
             Wrote::NotDue => "not_due",
+            Wrote::Held => "held",
         }
     }
 }
@@ -400,7 +432,7 @@ fn changed_now(wrote: Wrote, changed: bool) -> Wrote {
 
 /// `changed`: an agent started, so an automatic save does not wait for the
 /// time between saves.
-fn save(c: &Ctx, auto: bool, changed: bool) -> Result<Saved> {
+fn save(c: &Ctx, auto: bool, changed: bool, hold: Option<&dyn Fn() -> bool>) -> Result<Saved> {
     let now = c.now.timestamp();
     // Asked also for a save by hand: it fails here when herdr is not running.
     let started = core_started(now)?;
@@ -440,6 +472,13 @@ fn save(c: &Ctx, auto: bool, changed: bool) -> Result<Saved> {
         saved_at: now,
         terminals,
     };
+    // Agents that ended while the scan ran may have ended with the machine.
+    if hold.is_some_and(|hold| hold()) {
+        return Ok(Saved {
+            snapshot: old,
+            wrote: Wrote::Held,
+        });
+    }
     // The list as the stop left it stays within reach too.
     let keep_prev = !auto || (stopped.is_some() && old.as_ref().is_some_and(as_rich_as_previous));
     write_snapshot(old.as_ref(), &snapshot, keep_prev, started)?;
@@ -1316,6 +1355,16 @@ fn launch_saved(
     if !e.notify {
         flag("--no-notify", None);
     }
+    // The pin was on the terminal that is gone: it goes to the new one.
+    let pin;
+    if e.pinned {
+        pin = format!(
+            "{}={}",
+            herdr_sleep::PIN_MOVED_LABEL,
+            chrono::Utc::now().timestamp_millis()
+        );
+        flag("--label", Some(&pin));
+    }
     args.extend(words);
     let line = format!("hc {}", quoted(&args));
     if how.dry_run {
@@ -1546,7 +1595,12 @@ fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>
 // ------------------------------------------------------------------- commands
 
 fn ago(c: &Ctx, at: i64) -> String {
-    let secs = (c.now.timestamp() - at).max(0);
+    ago_at(c.now.timestamp(), at)
+}
+
+/// How long before `now` `at` was, in a few words: "4 min ago".
+pub(crate) fn ago_at(now: i64, at: i64) -> String {
+    let secs = (now - at).max(0);
     match secs {
         0..=89 => "just now".to_string(),
         90..=5399 => format!("{} min ago", (secs + 30) / 60),
@@ -1578,12 +1632,46 @@ fn called(e: &Entry) -> String {
     }
 }
 
+/// An automatic save, as the layout's timer asks for one: written only when
+/// one is due. The layout and the login service both ask every minute; the
+/// state lock lets one write at a time, and the time between saves lets
+/// only the first write in each.
+/// `hold`: asked again after the scan, right before the write; true holds
+/// the write back (the login service asks whether the machine goes down).
+pub(crate) fn auto_save(c: &Ctx, hold: &dyn Fn() -> bool) -> Result<Saved> {
+    herdr_closed::with_state_lock(|| save(c, true, false, Some(hold)))
+}
+
+/// The rows of `snapshot` that wait for a restore.
+pub(crate) fn waiting_rows(snapshot: &Snapshot) -> Vec<&Entry> {
+    snapshot
+        .terminals
+        .iter()
+        .filter(|e| e.waiting_since.is_some())
+        .collect()
+}
+
 /// `cswap herdr save`.
 pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
-    let (c, s) = herdr_closed::with_state_lock(|| {
+    let (c, s, restore_by) = herdr_closed::with_state_lock(|| {
         let c = Ctx::load()?;
-        let s = save(&c, auto || changed, changed)?;
-        Ok((c, s))
+        // An automatic save is not written while the machine goes down: its
+        // agents are ending. One asked for by hand is.
+        let going_down: &dyn Fn() -> bool = &crate::herdr_service::shutdown::going_down;
+        let s = save(
+            &c,
+            auto || changed,
+            changed,
+            (auto || changed).then_some(going_down),
+        )?;
+        // Who restores after this start of herdr. Best effort: the layout
+        // asks again, with --claim, before it restores anything.
+        let now = c.now.timestamp();
+        let restore_by = core(now)
+            .and_then(|core| claim::owner(&core, now))
+            .ok()
+            .flatten();
+        Ok((c, s, restore_by))
     })?;
     let terminals = s.snapshot.as_ref().map_or(&[][..], |f| &f.terminals);
     let saved_at = s.snapshot.as_ref().map(|f| f.saved_at);
@@ -1602,6 +1690,10 @@ pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
                 .iter()
                 .any(|e| e.waiting_since.is_some() && e.restore_error.is_none()),
             "every_minutes": c.settings.herdr_save_minutes,
+            // Who restores the agents that wait, after this start of
+            // herdr: "service" (cswap's login service), "window" (a
+            // layout claimed it), or null when nobody has yet.
+            "restore_by": restore_by.map(By::word),
             // Read here too, so the layout's timer needs no second call.
             "sleep": herdr_sleep::policy_json(&c.settings),
             "saved_at": saved_at,
@@ -1622,6 +1714,7 @@ pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
             "Not due: the last save is from {when}, and cswap saves every {} min.",
             c.settings.herdr_save_minutes
         ),
+        Wrote::Held => println!("Not saved: the system is shutting down. Last save: {when}."),
     }
     if waiting > 0 {
         println!(
@@ -1690,22 +1783,129 @@ pub fn dismiss_cmd(which: &[String], as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `cswap herdr restore`. False when an agent should have come back and did
-/// not.
-pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
-    let (c, (snapshot, done)) = herdr_closed::with_state_lock(|| {
+/// What a restore came to.
+pub(crate) enum Restore {
+    /// It was the automatic one after a stop, and someone else does that.
+    GaveWay(By),
+    Done(Snapshot, Vec<Outcome>),
+}
+
+/// Did this agent come back, or is it there already?
+pub(crate) fn came_back(did: &Did) -> bool {
+    matches!(
+        did,
+        Did::There { .. } | Did::Typed { started: true } | Did::Run { .. }
+    )
+}
+
+/// Should it have come back, and did not? Worth another try.
+pub(crate) fn failed(did: &Did) -> bool {
+    matches!(did, Did::Failed(_) | Did::Typed { started: false })
+}
+
+/// Restore under the state lock. `only`: these rows, or all when empty.
+/// `claim`: this is the automatic restore after a stop, by `By`, which
+/// gives way to whoever claimed it first (see `herdr_service::claim`). It
+/// then restores the rows in `only`, or with none named the rows that wait.
+pub(crate) fn restore_locked(only: &[String], how: How, by: Option<By>) -> Result<(Ctx, Restore)> {
+    herdr_closed::with_state_lock(|| {
         let c = Ctx::load()?;
-        let result = restore(&c, only, how)?;
-        // Keep the restored save as the previous one, and include agents
-        // just launched that are not yet visible in the process scan.
-        if !how.dry_run && only.is_empty() && !how.previous {
-            save_after_restore(&result.1, false)?;
-        } else if !how.dry_run {
-            note_restored(&result.1, how.previous)?;
+        let now = c.now.timestamp();
+        let claimed: Option<(Claim, i64)> = match by {
+            None => None,
+            Some(by) => {
+                let core = core(now)?;
+                match claim::take(by, &core, now)? {
+                    Ok(claimed) => Some((claimed, core.started)),
+                    Err(owner) => return Ok((c, Restore::GaveWay(owner))),
+                }
+            }
+        };
+        // The automatic restore picks the rows that wait: with none named
+        // all of them, else the named ones that still wait (one may have
+        // been restored or dismissed since). With saving off the save on
+        // disk has no marks, and every row of a save from before this start
+        // of herdr waits, as `dismiss_cmd` counts them.
+        let picked: Vec<String>;
+        let only = if let Some((_, started)) = &claimed {
+            let snapshot = current()?.context("nothing is saved")?;
+            let stopped = snapshot.before_stop(*started);
+            let waits = |e: &&Entry| stopped.or(e.waiting_since).is_some();
+            let named = |e: &&Entry| {
+                only.is_empty()
+                    || only
+                        .iter()
+                        .any(|o| *o == e.terminal || Some(o) == e.name.as_ref())
+            };
+            picked = snapshot
+                .terminals
+                .iter()
+                .filter(waits)
+                .filter(named)
+                .map(|e| e.terminal.clone())
+                .collect();
+            if picked.is_empty() {
+                return Ok((c, Restore::Done(snapshot, Vec::new())));
+            }
+            &picked[..]
+        } else {
+            only
+        };
+        let result = restore(&c, only, how).and_then(|result| {
+            // Keep the restored save as the previous one, and include agents
+            // just launched that are not yet visible in the process scan.
+            if !how.dry_run && only.is_empty() && !how.previous {
+                save_after_restore(&result.1, false)?;
+            } else if !how.dry_run {
+                note_restored(&result.1, how.previous)?;
+            }
+            Ok(result)
+        });
+        if let Some((claimed, _)) = &claimed {
+            let (back, not_back, error) = match &result {
+                Ok((_, done)) => {
+                    let back = done.iter().filter(|o| came_back(&o.did)).count();
+                    (back, done.len() - back, None)
+                }
+                Err(err) => (0, 0, Some(format!("{err:#}"))),
+            };
+            // When it ended, not when it began: the next round counts from here.
+            let ended = chrono::Utc::now().timestamp();
+            if let Err(err) = claim::note_try(claimed, back, not_back, error, ended) {
+                eprintln!("cswap: could not write down the restore: {err:#}");
+            }
         }
-        Ok((c, result))
-    })?;
-    let failed = |d: &Did| matches!(d, Did::Failed(_) | Did::Typed { started: false });
+        let (snapshot, done) = result?;
+        Ok((c, Restore::Done(snapshot, done)))
+    })
+}
+
+/// `cswap herdr restore`. False when an agent should have come back and did
+/// not. `by`: see [`restore_locked`].
+pub fn restore_cmd(only: &[String], how: How, by: Option<By>, as_json: bool) -> Result<bool> {
+    let (c, (snapshot, done)) = match restore_locked(only, how, by)? {
+        (c, Restore::Done(snapshot, done)) => (c, (snapshot, done)),
+        (c, Restore::GaveWay(owner)) => {
+            if as_json {
+                let v = json!({
+                    "claimed_by": owner.word(),
+                    "now": c.now.timestamp(),
+                    "dry_run": how.dry_run,
+                    "previous": how.previous,
+                    "asleep": how.asleep,
+                    "ok": true,
+                    "terminals": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!(
+                    "Left alone: {} brings the agents back after this start of herdr.",
+                    owner.name()
+                );
+            }
+            return Ok(true);
+        }
+    };
     let ok = how.dry_run || !done.iter().any(|o| failed(&o.did));
     if as_json {
         let rows: Vec<Value> = done
@@ -1782,6 +1982,8 @@ pub fn restore_cmd(only: &[String], how: How, as_json: bool) -> Result<bool> {
             })
             .collect();
         let v = json!({
+            // Who restored: the one named with --claim, or null.
+            "claimed_by": by.map(By::word),
             "saved_at": snapshot.saved_at,
             "now": c.now.timestamp(),
             "dry_run": how.dry_run,

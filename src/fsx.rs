@@ -189,6 +189,20 @@ pub fn try_with_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<Opt
     out.map(Some)
 }
 
+/// Does another process hold `<dir>/.lock` now, as `with_lock` holds it?
+/// Asks with a shared lock, so two that ask at once do not see each other.
+pub fn lock_held(dir: &Path) -> Result<bool> {
+    let lock = lock_file(dir)?;
+    match lock.try_lock_shared() {
+        Ok(()) => {
+            let _ = lock.unlock();
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 fn lock_file(dir: &Path) -> Result<File> {
     if !dir.exists() {
         private_dir(dir)?;

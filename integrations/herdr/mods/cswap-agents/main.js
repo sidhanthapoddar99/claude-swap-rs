@@ -18,7 +18,7 @@ import { TraceLog, traceLine, firstLine } from "./trace.js";
 import {
   ASLEEP, AGENT, NAME, PINS, PINNED, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName, sleeperTitle,
-  inheritedPins, prunedPins, togglePin, splitPinned, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
+  inheritedPins, carriedPins, prunedPins, togglePin, splitPinned, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
   pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, working, stays, selectionSwitch, nextId, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, ownCall, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
@@ -548,11 +548,12 @@ export default class Agents extends View {
   keepPins(all, cx) {
     if (checking() || this.pinsBusy) return;
     const inherit = shared(PINS_INHERITED) ? null : inheritedPins(all, this.legacyPins);
-    if (!inherit && !prunedPins(pinsHere(), all)) return;
+    const carried = carriedPins(all, pinsHere());
+    if (!inherit && !carried && !prunedPins(pinsHere(), all)) return;
     this.pinsBusy = true;
     cx.spawn(() => {
       try {
-        const next = { ...pinsHere() };
+        const next = { ...pinsHere(), ...(carriedPins(terminals(), pinsHere()) ?? {}) };
         if (inherit && !shared(PINS_INHERITED)) {
           const now = Date.now();
           for (const address of inherit) next[address] ??= now;

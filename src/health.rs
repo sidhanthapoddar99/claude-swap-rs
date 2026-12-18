@@ -223,6 +223,10 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
         }
     }
 
+    if crate::integration::herdr_found() {
+        herdr_service_checks(&mut out);
+    }
+
     instruction_checks(reg, &mut out);
 
     // ---- each harness
@@ -378,6 +382,67 @@ pub fn run(reg: &Registry, live: &Live) -> Vec<Check> {
 
 /// The shared instruction file: lost, saved over, not linked by an agent
 /// that could read it, or too long for Codex.
+/// The login service that brings herdr's agents back after a reboot.
+fn herdr_service_checks(out: &mut Vec<Check>) {
+    // Nothing to set up where it does not run.
+    if !crate::herdr_service::unit::SUPPORTED {
+        return;
+    }
+    let s = match crate::herdr_service::status() {
+        Ok(s) => s,
+        Err(e) => {
+            out.push(check(
+                Level::Warn,
+                "herdr",
+                "cswap cannot tell how the herdr login service stands",
+                format!("{e:#}"),
+            ));
+            return;
+        }
+    };
+    let last = s.last.as_ref().map_or_else(
+        || "no restore after a stop yet".to_string(),
+        |l| {
+            format!(
+                "last restore after a stop: {}",
+                crate::herdr_service::last_line(l)
+            )
+        },
+    );
+    if !s.setting {
+        out.push(check(
+            Level::Info,
+            "herdr",
+            format!("Restore agents at login is off; {last}"),
+            "",
+        ));
+    } else if s.missing() {
+        out.push(check(
+            Level::Warn,
+            "herdr",
+            "the herdr login service is not set up",
+            "Without it, herdr's agents come back after a reboot only once a herdr window opens, and nothing is saved while none is open. `cswap herdr service on` sets it up; or turn \"Restore agents at login\" off in Settings > Integrations.",
+        ));
+    } else if !s.runs {
+        out.push(check(
+            Level::Warn,
+            "herdr",
+            "the herdr login service is set up but not running",
+            format!(
+                "It starts at the next login. `cswap herdr service on` starts it now; its log is {}.",
+                paths::tilde(&crate::herdr_service::log_file())
+            ),
+        ));
+    } else {
+        out.push(check(
+            Level::Ok,
+            "herdr",
+            format!("the herdr login service runs; {last}"),
+            "",
+        ));
+    }
+}
+
 fn instruction_checks(reg: &Registry, out: &mut Vec<Check>) {
     use crate::instructions::{self, Gap, State};
     let s = instructions::status(reg);

@@ -342,7 +342,8 @@ impl Terminal {
             front_argv: words(&v["foreground"]["argv"]),
             inner_working,
             asleep_label: v["labels"][crate::herdr_sleep::LABEL].is_string(),
-            pinned: text(&v["labels"][crate::herdr_sleep::PIN_LABEL]).is_some(),
+            pinned: text(&v["labels"][crate::herdr_sleep::PIN_LABEL]).is_some()
+                || text(&v["labels"][crate::herdr_sleep::PIN_MOVED_LABEL]).is_some(),
             where_label: text(&v["labels"]["where"]),
             space: text(&v["labels"]["herdr.space"]),
         }

@@ -8,7 +8,7 @@ use crate::store::{Account, Registry};
 
 use super::{
     claude_session, codex_open_sessions, command_line, env_value, env_var, file_descriptors,
-    grok_session, is_codex_rollout, proc_dir, stat, Live, Talk,
+    grok_session, is_codex_rollout, proc_dir, start_ticks, Live, Talk,
 };
 
 /// Find harness processes without requiring a herdr terminal or checking their
@@ -86,11 +86,6 @@ pub(crate) fn launched_conversations(reg: &Registry) -> Vec<Conversation> {
     conversations.sort_unstable();
     conversations.dedup();
     conversations
-}
-
-fn start_ticks(pid: u32) -> Option<u64> {
-    // /proc/PID/stat field 22 is the process start time in clock ticks.
-    stat(pid)?.split_whitespace().nth(19)?.parse().ok()
 }
 
 fn launched_conversation(

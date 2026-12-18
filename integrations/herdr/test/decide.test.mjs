@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  ASLEEP, AGENT, NAME, HERDR_PIN, PINNED, UNKNOWN_AGENT, SPACE_GAP, HEAD_GAP,
+  ASLEEP, AGENT, NAME, HERDR_PIN, PINNED, PIN_MOVED, UNKNOWN_AGENT, SPACE_GAP, HEAD_GAP, carriedPins,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName, sleeperTitle,
   inheritedPins, prunedPins, togglePin, splitPinned, labelChores, gapAbove, machineFoldKey,
   hiddenSet, shownWorld, renamedKeys, renamedAddresses, renamedFolds, machineRows, needsColor, statusColor,
@@ -572,4 +572,21 @@ test("no job in the agents list makes its id by itself", () => {
     const src = readFileSync(new URL(`../mods/cswap-agents/${f}`, import.meta.url), "utf8");
     assert.deepEqual(src.match(/\bid(:| =) (Math\.max\()?Date\.now\(\).*/g) ?? [], [], f);
   }
+});
+
+test("a pin a restore carried to a new terminal becomes a pin here, and its label goes", () => {
+  const live = (address, labels = {}) => ({ address, state: "live", labels });
+  const all = [
+    live("t9", { [PIN_MOVED]: "1700" }),
+    live("t8", { [PIN_MOVED]: "" }),
+    live("vps/t7", { [PIN_MOVED]: "5" }),
+    { address: "t6", state: "finished", labels: { [PIN_MOVED]: "6" } },
+  ];
+  assert.deepEqual(carriedPins(all, {}), { t9: 1700 });
+  assert.equal(carriedPins(all, { t9: 1 }), null, "pinned here already");
+  // Once it is a pin, the label is cleared; the pin label is written as usual.
+  const chores = labelChores([all[0]], { pins: { t9: 1700 } });
+  assert.deepEqual(chores.map((c) => c.labels), [[`${PINNED}=1700`, `${PIN_MOVED}=`]]);
+  // Not before.
+  assert.deepEqual(labelChores([all[0]], { pins: {} }).map((c) => c.labels), []);
 });
