@@ -80,6 +80,233 @@ export function sleepState(k, { listed = null, ls = null, lsAt = 0, wokeAt = nul
   return { asleep: seen || fresh || waking, at, reported, waking, expired };
 }
 
+// ------------------------------------------------------------------- kind
+
+// A terminal cswap starts for itself, such as a footer dashboard: never a row.
+// Set as a label when it starts (`UTILITY_LABEL` in src/herdr.rs).
+export const UTILITY = "cswap.utility";
+// The footer's dashboards, by the names they run under (DASHBOARDS in
+// mods/cswap-chrome/dashboards.js), for those started before the label.
+export const UTILITY_NAMES = new Set(["cswap-dashboard", "fastgate-dashboard"]);
+
+// What a terminal is to this list, the one place that says so:
+// - "utility": cswap's own, never listed;
+// - "sleeper": an agent asleep or waking (`asleep`: the addresses the list
+//   counts as asleep, sleepState's answer);
+// - "agent": a program that reports a status, or that herdr knows as an agent;
+// - "plain": anything else: a shell, leaf, htop, a dev server.
+// A plain terminal is a row like an agent; the agent's extras (status,
+// account, sleep) are what it does not have. Null for no terminal.
+export function kindOf(k, { asleep = null } = {}) {
+  if (!k) return null;
+  if (k.labels?.[UTILITY] || UTILITY_NAMES.has(k.name)) return "utility";
+  if (asleep?.has(k.address)) return "sleeper";
+  if (k.program?.agent || REPORTED.has(k.status)) return "agent";
+  return "plain";
+}
+
+// The terminals with a pane that agents() leaves out, as rows shaped like
+// herdr's agents() (AgentInfo), so the list draws, pins, hides, drags and
+// orders them as it does agents: plain terminals, and agents that have not
+// reported a status yet (an older one, one inside tmux, one just started).
+// `plain: true` marks them: `status` is null, and they have no time of their
+// own. Their menu follows kindOf, so an agent still gets an agent's menu.
+// `ps`: panes(), `sp`: spaces(), `all`: terminals(), `listed`: the addresses
+// agents() has, which are never listed twice.
+export function plainRows(ps, sp, all, { asleep = null, listed = null } = {}) {
+  const byAddress = new Map((all ?? []).map((k) => [k.address, k]));
+  const where = new Map();
+  for (const s of sp ?? []) (s.tabs ?? []).forEach((tb, i) => where.set(tb.id, { s, tb, i }));
+  const out = [];
+  const seen = new Set(listed ? [...listed.keys()] : []);
+  for (const p of ps ?? []) {
+    const k = p.terminal ? byAddress.get(p.terminal) : null;
+    if (k?.state !== "live" || seen.has(k.address)) continue;
+    const kind = kindOf(k, { asleep });
+    if (kind !== "plain" && kind !== "agent") continue;
+    const at = where.get(p.tab);
+    if (!at) continue;
+    seen.add(k.address);
+    out.push({
+      address: k.address, pane: p.pane, space: at.s.id, space_name: at.s.name,
+      tab: p.tab, tab_index: at.i, tab_name: at.tb.name ?? "",
+      status: null, since: null, app: null, program: p.program ?? k.program ?? null,
+      title: p.title ?? k.title ?? "", pane_name: p.name ?? null, seq: 0, pinned: false,
+      focused: Boolean(p.focused), plain: true,
+    });
+  }
+  return out;
+}
+
+// The menu of a plain terminal, in order. `gap`: a line above the item.
+// `local`: a terminal of this computer; only those are saved and restored,
+// so only they have On restore.
+export function terminalItems({ canUnpin = false, local = true } = {}) {
+  return [
+    { id: "copy", label: "Copy terminal ID" },
+    { id: "rename", label: "Rename\u2026" },
+    { id: "right", label: "Show on the right", gap: true },
+    { id: "below", label: "Show below" },
+    { id: "hide", label: "Hide" },
+    { id: "openAs", label: "Open as" },
+    ...(local ? [{ id: "restore", label: "On restore" }] : []),
+    { id: "end", label: "End terminal\u2026", gap: true },
+    ...(canUnpin ? [{ id: "unpin", label: "Unpin" }] : []),
+  ];
+}
+
+// What `terminal.kill` on `address` ends besides it: its live descendants,
+// walking through finished ones. Two herdr rules end a child: the kill walks
+// the whole tree but stops at a child with a pane or a herdr.space label, and
+// the core ends every child with its parent unless --outlive-parent. So a
+// child, and what is under it, lives on only when it was started to outlive
+// its parent and has a pane or that label.
+// `all`: terminals(); `paned`: the addresses that have a pane.
+export function endsWith(address, all, paned = new Set()) {
+  const kidsOf = new Map();
+  for (const k of all ?? []) {
+    if (!k.parent) continue;
+    if (!kidsOf.has(k.parent)) kidsOf.set(k.parent, []);
+    kidsOf.get(k.parent).push(k);
+  }
+  const out = [];
+  const seen = new Set([address]);
+  const stack = [...(kidsOf.get(address) ?? [])];
+  while (stack.length) {
+    const k = stack.pop();
+    if (seen.has(k.address)) continue;
+    seen.add(k.address);
+    const shown = paned.has(k.address) || Boolean(k.labels?.["herdr.space"]);
+    if (shown && k.die_with_parent === false) continue;
+    if (k.state === "live") out.push(k);
+    stack.push(...(kidsOf.get(k.address) ?? []));
+  }
+  return out;
+}
+
+// What a restore does with a plain terminal, when someone chose
+// (`POLICY_LABEL` in src/herdr_plain.rs): a shell in its old folder, its
+// command run again, or nothing. With no label, the default: a shell, or
+// the command again for a read-only viewer such as leaf or htop.
+export const RESTORE = "cswap.restore";
+export const RESTORE_CHOICES = [
+  { id: "default", label: "Default", note: "viewers re-run", short: "Default" },
+  { id: "shell", label: "Shell in its folder", short: "Shell" },
+  { id: "command", label: "Re-run its command", short: "Re-run" },
+  { id: "none", label: "Don't restore", short: "Off" },
+];
+export const restoreChoice = (k) => {
+  const v = k?.labels?.[RESTORE];
+  return RESTORE_CHOICES.some((c) => c.id === v && v !== "default") ? v : "default";
+};
+// The label that sets `choice`; the default clears it.
+export const restoreLabel = (choice) => `${RESTORE}=${choice === "default" ? "" : choice}`;
+// herdr itself brings a kept terminal back after a stop, as a shell. So
+// "Don't restore" turns herdr's keep off, and a choice that leaves it turns
+// keep back on. The `hc` words for a change from `prev` to `next`, or null:
+// keep is turned on only where "Don't restore" turned it off.
+export function keepFor(prev, next) {
+  if (next === "none") return ["keep", "--off"];
+  return prev === "none" ? ["keep"] : null;
+}
+// Is `k` a plain terminal of this computer set not to come back? Only such a
+// one has its keep turned off: never an agent or a sleeper that runs in a
+// shell once set so (its menu has no On restore), nor another computer's.
+// `asleep`: the addresses that sleep, as kindOf takes them.
+export const unkept = (k, { asleep = null } = {}) =>
+  kindOf(k, { asleep }) === "plain" && !machineOf(k.address) && restoreChoice(k) === "none";
+// May hiding `k` keep it (`hc keep`)? Not when it is set not to come back.
+export const keepsHidden = (k, opts = {}) => !unkept(k, opts);
+// herdr keeps a terminal it shows in a pane, whoever shows it. So each time
+// an unkept terminal is in a pane it was not in (`paneOf`: address to pane
+// id; a move makes a new pane even between two renders), it needs
+// `hc keep --off` again. While herdr still says it is kept on the same pane,
+// that is tried again UNKEEP_GAP_MS apart, UNKEEP_TRIES times in all, never
+// on every render. `seen`: the last answer's, address to { pane, tries, at }.
+// `skip`: addresses with a change of choice in flight, left alone.
+export const UNKEEP_TRIES = 3;
+export const UNKEEP_GAP_MS = 5000;
+export function unkeepShown(all, paneOf, seen = new Map(), { asleep = null, skip = null, now = Date.now() } = {}) {
+  const next = new Map();
+  const off = [];
+  for (const k of all ?? []) {
+    const pane = paneOf.get(k.address);
+    if (k.state !== "live" || !pane || skip?.has(k.address) || !unkept(k, { asleep })) continue;
+    const was = seen.get(k.address);
+    if (!was || was.pane !== pane) {
+      off.push(k.address);
+      next.set(k.address, { pane, tries: 1, at: now });
+    } else if (k.keep === true && was.tries < UNKEEP_TRIES && now - was.at >= UNKEEP_GAP_MS) {
+      off.push(k.address);
+      next.set(k.address, { pane, tries: was.tries + 1, at: now });
+    } else {
+      next.set(k.address, was);
+    }
+  }
+  return { off, seen: next };
+}
+
+// What a click on a closed plain terminal's row does, for its tooltip.
+// `c`: its row from `cswap herdr closed --json`.
+// A command kept out of the save comes back as a shell, and says why.
+export function closedPlainTip(c, ago = "") {
+  const folder = (c.cwd ?? "").split("/").filter(Boolean).pop() || c.cwd || "its folder";
+  const again = c.policy === "command" && c.argv?.length ? ` and run ${c.argv.join(" ")} again` : "";
+  const why = c.policy === "command" && !c.argv?.length && c.refused ? ` as a shell: ${c.refused}` : "";
+  return `Closed${ago ? `, last seen ${ago} ago` : ""}. Click to reopen it in ${folder}${again}${why}.`;
+}
+
+// Does ending this terminal stop something? Only a shell at its prompt, with
+// nothing started from it that would end too, ends with nothing lost.
+// herdr's `program` follows what runs in front (leaf inside zsh is leaf).
+// `ending`: endsWith's answer.
+export const endAsks = (k, ending = []) => ending.length > 0 || !(k?.program?.shell && !REPORTED.has(k?.status));
+
+// The End terminal dialog's words. `running`: the program in front, or null
+// for a shell at its prompt; `ending`: the names of what ends with it.
+export function endText(address, running, ending = []) {
+  const what = running ? `${address} is running ${running}.` : `${address} is a shell at its prompt.`;
+  const also = ending.length === 0 ? ""
+    : ending.length === 1 ? ` ${ending[0]}, started from it, ends too.`
+    : ` ${ending.length} terminals started from it end too: ${ending.slice(0, 3).join(", ")}${ending.length > 3 ? "\u2026" : ""}.`;
+  return `${what}${also} Ending the terminal stops ${ending.length ? "them" : "it"}. Hide keeps ${ending.length ? "them" : "it"} running instead.`;
+}
+
+// How many terminals each space lists: agents, sleepers and plain
+// terminals, with a pane or hidden under the space they were last in;
+// cswap's own never. Spaces where an agent reports an error are in
+// `errors` (herdr's space state folds it into "blocked"). A hidden
+// machine's terminals count nowhere (`away`), and a terminal counts in a
+// space on its own machine only. `ags`: agents(), `ps`: panes(),
+// `sp`: spaces() as shown, `all`: terminals().
+export function spaceCounts({ ags, ps, sp, all, away = () => false }) {
+  const count = new Map();
+  const errors = new Set();
+  const counted = new Set();
+  const add = (sid, address) => {
+    count.set(sid, (count.get(sid) ?? 0) + 1);
+    counted.add(address);
+  };
+  for (const a of ags ?? []) if (!away(a.address)) add(a.space, a.address);
+  const tabToSpace = new Map((sp ?? []).flatMap((s) => s.tabs.map((tb) => [tb.id, s.id])));
+  const paneSpace = new Map();
+  for (const p of ps ?? []) {
+    const sid = tabToSpace.get(p.tab);
+    if (p.terminal && sid) paneSpace.set(p.terminal, sid);
+  }
+  const listed = new Map((ags ?? []).map((a) => [a.address, a.status]));
+  const live = (all ?? []).filter((k) => k.state === "live" && !away(k.address));
+  const asleep = new Set(live.filter((k) => sleepState(k, { listed }).asleep).map((k) => k.address));
+  for (const k of live) {
+    const sid = paneSpace.get(k.address) ?? spaceByWhere(sp, k)?.id;
+    if (!sid) continue;
+    if (k.status === "error") errors.add(sid);
+    if (counted.has(k.address) || kindOf(k, { asleep }) === "utility") continue;
+    add(sid, k.address);
+  }
+  return { count, errors };
+}
+
 // ------------------------------------------------------------- agent kind
 
 const AGENT_ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", agy: "icons/antigravity.svg", grok: "icons/grok.svg" };

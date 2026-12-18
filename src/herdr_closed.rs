@@ -15,18 +15,25 @@
 //! Agents that ended with a stop of herdr belong to `cswap herdr restore`,
 //! not to this list: the ones a save keeps for it (`waiting_since`) are not
 //! offered here, nor is any of a save from before such a stop.
+//!
+//! Plain terminals are kept the same way, in an array of their own
+//! (`plain`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::cli::Ctx;
 use crate::herdr;
 use crate::herdr_saved::{self, Destination, Did, Entry, How, Outcome, Snapshot};
-use crate::{fsx, herdr_sleep, paths};
+use crate::{fsx, herdr_plain, herdr_sleep, paths};
+
+mod plain;
+pub use plain::ClosedPlain;
+use plain::PlainForgot;
 
 /// How long a closed agent stays within reach, in seconds.
 const KEEP_SECS: i64 = 7 * 86_400;
@@ -62,6 +69,11 @@ struct Book {
     closed: Vec<Closed>,
     #[serde(default)]
     forgotten: Vec<Forgot>,
+    /// Plain terminals, apart so that an older cswap reads the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plain: Vec<ClosedPlain>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plain_forgotten: Vec<PlainForgot>,
 }
 
 thread_local! {
@@ -214,11 +226,20 @@ pub(crate) fn carry(old: Option<&Snapshot>, new: &Snapshot, started: i64) -> Res
         live.terminals.extend(herdr::live_addresses()?);
     }
     let add = old.map_or_else(Vec::new, |o| ended(o, &live));
-    if add.is_empty() && !file().exists() {
+    let add_plain = old.map_or_else(Vec::new, |o| plain::ended(o, started, &live.terminals));
+    if add.is_empty() && add_plain.is_empty() && !file().exists() {
         return Ok(());
     }
     let mut book = read()?;
     merge(&mut book, add, &live, new.saved_at);
+    let running = new.plain.iter().map(herdr_plain::Plain::key).collect();
+    book.plain = plain::merge(
+        std::mem::take(&mut book.plain),
+        add_plain,
+        &mut book.plain_forgotten,
+        &running,
+        new.saved_at,
+    );
     write(&book)
 }
 
@@ -232,7 +253,9 @@ impl Live {
     fn new(started: i64, entries: &[Entry]) -> Self {
         Self {
             started,
-            terminals: entries.iter().map(|e| e.terminal.clone()).collect(),
+            // Not an agent that waits for a restore: its address may be
+            // another terminal's now.
+            terminals: herdr_saved::running_addresses(entries),
             keys: entries.iter().filter_map(conversation_key).collect(),
         }
     }
@@ -317,8 +340,15 @@ fn listing(book: &Book, save: Option<&Snapshot>, live: &Live, now: i64) -> Vec<C
         .collect()
 }
 
-/// The closed agents to offer now. The caller holds the state lock.
-fn closed(c: &Ctx) -> Result<Vec<Closed>> {
+/// What the closed list offers now.
+pub struct Listed {
+    pub agents: Vec<Closed>,
+    pub plain: Vec<ClosedPlain>,
+}
+
+/// The closed agents and plain terminals to offer now. The caller holds
+/// the state lock.
+fn closed(c: &Ctx) -> Result<Listed> {
     let book = read()?;
     let save = herdr_saved::current()?;
     let started = herdr_saved::core_started(c.now.timestamp())?;
@@ -334,7 +364,18 @@ fn closed(c: &Ctx) -> Result<Vec<Closed>> {
                 .filter_map(conversation_key),
         );
     }
-    Ok(listing(&book, save.as_ref(), &live, c.now.timestamp()))
+    let plain = plain::listing(
+        &book.plain,
+        &book.plain_forgotten,
+        save.as_ref(),
+        started,
+        &live.terminals,
+        c.now.timestamp(),
+    );
+    Ok(Listed {
+        agents: listing(&book, save.as_ref(), &live, c.now.timestamp()),
+        plain,
+    })
 }
 
 /// Resolve old CLI aliases only when they identify a single conversation.
@@ -381,6 +422,7 @@ fn forget(c: &Ctx, which: &[String]) -> Result<Vec<String>> {
             Some(Snapshot {
                 saved_at: now,
                 terminals,
+                plain: Vec::new(),
             }),
         )
     } else {
@@ -392,6 +434,9 @@ fn forget(c: &Ctx, which: &[String]) -> Result<Vec<String>> {
         .flat_map(|s| snapshot_rows(s, None).into_iter().map(|(row, _)| row));
     let all = by_key(book.closed.iter().cloned().chain(saved_rows));
     let mut roots = Vec::new();
+    // The selectors that may name a plain terminal: every `live:` one, and
+    // the others that named no agent.
+    let mut for_plain = Vec::new();
     for selector in which {
         let row = match selector.strip_prefix("live:") {
             // Sidebar close uses addresses from the current herdr core only.
@@ -401,17 +446,41 @@ fn forget(c: &Ctx, which: &[String]) -> Result<Vec<String>> {
                 .max_by_key(|r| r.last_seen),
             None => select(&all, selector)?,
         };
+        if row.is_none() || selector.starts_with("live:") {
+            for_plain.push(selector.clone());
+        }
         if let Some(row) = row.filter(|r| !roots.iter().any(|o: &&Closed| o.key == r.key)) {
             roots.push(row);
         }
     }
     let picked = with_subs(&all, roots);
     let mut sessions = forget_in(&mut book, picked.iter().map(|row| &row.entry), now);
-    if !sessions.is_empty() {
+    // A plain terminal's address or name is looked up in what the list
+    // shows, which needs to know when herdr started.
+    let plain_started = if running.is_some() {
+        Some(started)
+    } else if for_plain.iter().any(|w| !w.starts_with("term:")) {
+        herdr_saved::core_started(now).ok()
+    } else {
+        None
+    };
+    let live: HashSet<String> = match plain_started {
+        Some(_) => herdr::live_addresses()?.into_iter().collect(),
+        None => HashSet::new(),
+    };
+    let keys = plain::keys_of(
+        &for_plain,
+        saved.as_ref(),
+        plain_started.map(|at| (at, &live)),
+        &book.plain,
+    )?;
+    plain::forget(&mut book.plain, &mut book.plain_forgotten, &keys, now);
+    if !sessions.is_empty() || !keys.is_empty() {
         write(&book)?;
     }
     sessions.sort();
     sessions.dedup();
+    sessions.extend(keys);
     Ok(sessions)
 }
 
@@ -487,9 +556,8 @@ pub struct Reopened {
 
 /// Start the closed agent `which` again in its conversation, in a new
 /// terminal, with its closed sub-agents asleep under it.
-fn reopen(c: &Ctx, which: &str) -> Result<Reopened> {
-    let list = closed(c)?;
-    let tree = tree_of(&list, which)?;
+fn reopen(c: &Ctx, list: &[Closed], which: &str) -> Result<Reopened> {
+    let tree = tree_of(list, which)?;
     let mut moved: HashMap<String, String> = HashMap::new();
     let mut done = Vec::new();
     let how = How::default();
@@ -565,6 +633,14 @@ fn did_json(d: &Did) -> (&'static str, Option<String>) {
     }
 }
 
+/// A closed plain terminal as the layout reads it: its row, marked plain.
+fn plain_json(k: &ClosedPlain) -> Result<Value> {
+    let mut v = serde_json::to_value(k)?;
+    v["plain"] = json!(true);
+    v["parent_key"] = Value::Null;
+    Ok(v)
+}
+
 /// `cswap herdr closed`.
 pub fn closed_cmd(forget_these: &[String], as_json: bool) -> Result<()> {
     if !forget_these.is_empty() {
@@ -575,9 +651,9 @@ pub fn closed_cmd(forget_these: &[String], as_json: bool) -> Result<()> {
                 serde_json::to_string_pretty(&json!({ "forgotten": gone }))?
             );
         } else if gone.is_empty() {
-            println!("Nothing to forget: none of them is a closed agent with a conversation.");
+            println!("Nothing to forget: none of them is a closed agent or terminal.");
         } else {
-            println!("Forgot {} closed agent(s).", gone.len());
+            println!("Forgot {} closed agent(s) and terminal(s).", gone.len());
         }
         return Ok(());
     }
@@ -587,15 +663,23 @@ pub fn closed_cmd(forget_these: &[String], as_json: bool) -> Result<()> {
         Ok((c, list))
     })?;
     if as_json {
-        let v = json!({ "now": c.now.timestamp(), "closed": list });
+        let mut rows = list
+            .agents
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        for k in &list.plain {
+            rows.push(plain_json(k)?);
+        }
+        let v = json!({ "now": c.now.timestamp(), "closed": rows });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    if list.is_empty() {
-        println!("No closed agents.");
+    if list.agents.is_empty() && list.plain.is_empty() {
+        println!("No closed agents or terminals.");
         return Ok(());
     }
-    for k in &list {
+    for k in &list.agents {
         let e = &k.entry;
         let name = e.name.as_deref().unwrap_or("");
         let place = e.place.as_deref().unwrap_or("no space");
@@ -611,16 +695,142 @@ pub fn closed_cmd(forget_these: &[String], as_json: bool) -> Result<()> {
                 .map_or_else(String::new, |p| format!(" · under {p}"))
         );
     }
+    for k in &list.plain {
+        let r = &k.row;
+        let name = r.label.as_deref().or(r.name.as_deref()).unwrap_or("");
+        let what = match r.rerun() {
+            Some(argv) => format!("runs {} again", herdr_saved::quoted(argv)),
+            None => format!(
+                "{} in {}",
+                r.program.as_deref().unwrap_or("shell"),
+                r.cwd.as_deref().unwrap_or("~")
+            ),
+        };
+        let place = r.place.as_deref().unwrap_or("no space");
+        println!("{}  {name:<20} {what} · {place}", k.key);
+    }
     println!(
         "{}",
-        c.p.dim("`cswap herdr reopen <key>` brings one back in its conversation.")
+        c.p.dim("`cswap herdr reopen <key>` brings one back: an agent in its conversation, a terminal in its folder.")
     );
     Ok(())
 }
 
-/// `cswap herdr reopen`. False when the agent did not come back.
+/// What a reopen did: an agent and its sub-agents, or a plain terminal.
+enum Reopen {
+    Agent(Reopened),
+    Plain {
+        row: ClosedPlain,
+        address: Option<String>,
+        started: herdr_plain::Started,
+    },
+}
+
+/// Start the closed plain terminal `k` again in a new terminal, in its
+/// folder, under its parent when that runs, and take it off the list.
+fn reopen_plain(c: &Ctx, k: &ClosedPlain) -> Result<Reopen> {
+    let parent = match k.row.parent.as_deref() {
+        Some(p) => match herdr::Terminal::lookup(p)? {
+            Some(t) if t.live => Some(p),
+            _ => None,
+        },
+        None => None,
+    };
+    let started = herdr_plain::start(&k.row, parent, false, false, None);
+    let address = match &started.did {
+        Did::Run { address } if !address.is_empty() => Some(address.clone()),
+        _ => None,
+    };
+    if address.is_some() {
+        let mut book = read()?;
+        plain::forget(
+            &mut book.plain,
+            &mut book.plain_forgotten,
+            std::slice::from_ref(&k.key),
+            c.now.timestamp(),
+        );
+        write(&book)?;
+    }
+    Ok(Reopen::Plain {
+        row: k.clone(),
+        address,
+        started,
+    })
+}
+
+/// `cswap herdr reopen`. False when the agent or terminal did not come back.
 pub fn reopen_cmd(which: &str, as_json: bool) -> Result<bool> {
-    let r = with_state_lock(|| reopen(&Ctx::load()?, which))?;
+    let r = with_state_lock(|| {
+        let c = Ctx::load()?;
+        let list = closed(&c)?;
+        // An agent's key, terminal or name wins; else a plain terminal's.
+        if select(&list.agents, which)?.is_none() {
+            if let Some(row) = plain::select(&list.plain, which)? {
+                return reopen_plain(&c, row);
+            }
+        }
+        Ok(Reopen::Agent(reopen(&c, &list.agents, which)?))
+    })?;
+    match r {
+        Reopen::Agent(r) => print_reopened(&r, as_json),
+        Reopen::Plain {
+            row,
+            address,
+            started,
+        } => print_reopened_plain(&row, address, &started, as_json),
+    }
+}
+
+fn print_reopened_plain(
+    k: &ClosedPlain,
+    address: Option<String>,
+    started: &herdr_plain::Started,
+    as_json: bool,
+) -> Result<bool> {
+    let ok = address.is_some();
+    let name = k.row.label.clone().or_else(|| k.row.name.clone());
+    let (did, why) = did_json(&started.did);
+    if as_json {
+        let v = json!({
+            "ok": ok,
+            "plain": true,
+            "key": k.key,
+            "terminal": k.row.terminal,
+            "name": name,
+            "address": address,
+            "space": k.row.space,
+            "place": k.row.place,
+            "reran": k.row.rerun().is_some(),
+            // The hc line it ran, to start it by hand when it failed.
+            "line": started.line,
+            "terminals": [{
+                "key": k.key,
+                "terminal": k.row.terminal,
+                "name": name,
+                "asleep": false,
+                "did": did,
+                "why": why,
+                "now": address,
+                "note": started.note,
+            }],
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(ok);
+    }
+    println!(
+        "{:<6} {}{}{}",
+        k.row.terminal,
+        did,
+        address.map_or_else(String::new, |a| format!(", now {a}")),
+        why.map_or_else(String::new, |w| format!(": {w}"))
+    );
+    if let Some(note) = &started.note {
+        println!("       {note}.");
+    }
+    Ok(ok)
+}
+
+fn print_reopened(r: &Reopened, as_json: bool) -> Result<bool> {
     let ok = r.address.is_some();
     if as_json {
         let rows: Vec<_> = r
@@ -727,7 +937,7 @@ mod tests {
                 row("t7", old, 100),
                 row("t8", "keep0000-0000-4000-8000-000000000003", 100),
             ],
-            forgotten: Vec::new(),
+            ..Book::default()
         };
         assert_eq!(forget_in(&mut book, copied_away(&done), 200), [old]);
         let keys: Vec<&str> = book.closed.iter().map(|c| c.key.as_str()).collect();
@@ -782,10 +992,109 @@ mod tests {
         }
     }
 
+    /// The book holds folders and command lines: only its owner reads it.
+    #[cfg(unix)]
+    #[test]
+    fn the_book_is_written_for_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _sb = crate::testutil::Sandbox::new();
+        write(&Book::default()).unwrap();
+        let mode = std::fs::metadata(file()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// After a stop of herdr, an agent that waits for a restore keeps its
+    /// old address in the save. A plain terminal that has that address now
+    /// is saved, and closed when it ends, all the same.
+    #[test]
+    fn an_agent_that_waits_does_not_hide_a_terminal_with_its_old_address() {
+        let waiting = Entry {
+            waiting_since: Some(50),
+            ..entry("t1", "a", None)
+        };
+        let running = entry("t2", "b", None);
+        let rows = [waiting, running];
+        let live = Live::new(100, &rows);
+        assert!(!live.terminals.contains("t1") && live.terminals.contains("t2"));
+        assert!(
+            live.keys.contains("claude:a"),
+            "its conversation still waits"
+        );
+        assert_eq!(
+            herdr_saved::running_addresses(&rows),
+            ["t2".to_string()].into_iter().collect()
+        );
+        let plain: herdr_plain::Plain =
+            serde_json::from_value(json!({"terminal": "t1", "policy": "shell", "created_ms": 9}))
+                .unwrap();
+        let old = Snapshot {
+            saved_at: 200,
+            terminals: rows.to_vec(),
+            plain: vec![plain],
+        };
+        let closed = plain::ended(&old, 100, &live.terminals);
+        assert_eq!(closed.len(), 1, "t1, the plain terminal, ended");
+    }
+
+    /// An older cswap, whose rows all need an agent and an account, reads
+    /// a save and a closed list with plain terminals in them, and this one
+    /// reads theirs.
+    #[test]
+    fn files_with_plain_terminals_read_in_an_older_cswap() {
+        #[derive(Deserialize)]
+        struct OlderSave {
+            saved_at: i64,
+            terminals: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct OlderBook {
+            closed: Vec<Closed>,
+        }
+        let plain: herdr_plain::Plain = serde_json::from_value(
+            json!({"terminal": "t5", "policy": "command", "argv": ["leaf"], "created_ms": 7}),
+        )
+        .unwrap();
+        let save = Snapshot {
+            saved_at: 100,
+            terminals: vec![entry("t1", "a", None)],
+            plain: vec![plain.clone()],
+        };
+        let text = serde_json::to_string(&save).unwrap();
+        let older: OlderSave = serde_json::from_str(&text).unwrap();
+        assert_eq!((older.saved_at, older.terminals.len()), (100, 1));
+        let book = Book {
+            closed: vec![row("t1", "a", 100)],
+            plain: vec![ClosedPlain {
+                key: plain.key(),
+                row: plain,
+                last_seen: 100,
+            }],
+            ..Book::default()
+        };
+        let older: OlderBook =
+            serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        assert_eq!(older.closed.len(), 1);
+        // Theirs, with no plain array, read here.
+        let theirs = r#"{"saved_at": 5, "terminals": []}"#;
+        assert!(serde_json::from_str::<Snapshot>(theirs)
+            .unwrap()
+            .plain
+            .is_empty());
+        let theirs: Book = serde_json::from_str(r#"{"closed": [], "forgotten": []}"#).unwrap();
+        assert!(theirs.plain.is_empty() && theirs.plain_forgotten.is_empty());
+        // Nothing plain, nothing new written.
+        let bare = Snapshot {
+            plain: Vec::new(),
+            ..save
+        };
+        assert!(!serde_json::to_string(&bare).unwrap().contains("plain"));
+    }
+
     fn snap(at: i64, terminals: Vec<Entry>) -> Snapshot {
         Snapshot {
             saved_at: at,
             terminals,
+            plain: Vec::new(),
         }
     }
 
@@ -956,6 +1265,7 @@ mod tests {
                 agent: None,
                 at: 150,
             }],
+            ..Book::default()
         };
         let save = snap(
             200,

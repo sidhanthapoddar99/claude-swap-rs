@@ -109,3 +109,43 @@ export function countTries(rows, tries, due, now = Date.now()) {
 
 // Was that the last automatic try of `row`?
 export const triedOut = (row, tries) => (tries[waitOf(row)]?.n ?? 0) >= TRIES;
+
+// Plain terminals after a stop of herdr come back whatever the sleep
+// settings say: a shell, or a command typed once. Tries per window, so one
+// that can never come back is not tried forever; herdr brings a kept one
+// back by itself, and cswap skips it until then.
+export const PLAIN_TRIES = 3;
+export const PLAIN_GAP_MS = 60000;
+
+// Is a try for the plain terminals due? `tries`: { n, at } of this window's
+// tries so far, or null.
+export function plainDue(tries, now) {
+  if (!tries) return true;
+  return tries.n < PLAIN_TRIES && now - tries.at >= PLAIN_GAP_MS;
+}
+
+// The toast for the plain rows of `restore --json`: what came back (not
+// what was there already) and what did not, or why one came back as a shell.
+// Null when there is nothing to say.
+export function plainToast(rows) {
+  const back = rows.filter((r) => r.did === "run" || r.did === "typed").length;
+  // Not back for good: a failure, or a skip such as a folder that is gone.
+  // A kept one herdr brings back is still to come, and is tried again.
+  const failed = rows.filter((r) => r.did === "failed" || (r.did === "skipped" && !r.waiting && r.policy !== "none"));
+  const noted = rows.find((r) => r.note);
+  const terms = (n) => `${n} terminal${n === 1 ? "" : "s"}`;
+  if (failed.length) {
+    return {
+      title: back ? `${terms(back)} back, ${failed.length} not` : `${terms(failed.length)} not restored`,
+      body: failed[0].why ?? "cswap could not start it again.",
+      level: "error",
+    };
+  }
+  // A terminal back in place as a shell, its command kept out of the save.
+  if (!back) return noted ? { title: `${noted.label || noted.name || noted.terminal || "A terminal"} is back as a shell`, body: noted.note, level: "warning" } : null;
+  return {
+    title: `${terms(back)} back`,
+    body: noted ? noted.note : "Each in its folder, as before the stop of herdr.",
+    level: noted ? "warning" : "success",
+  };
+}

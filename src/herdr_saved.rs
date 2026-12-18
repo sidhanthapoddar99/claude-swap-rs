@@ -29,6 +29,8 @@ use serde_json::{json, Value};
 use crate::cli::Ctx;
 use crate::harness::Harness;
 use crate::herdr::{self, hc, Terminal};
+use crate::herdr_plain::restore::{self as plain_restore, Back};
+use crate::herdr_plain::{self, Plain};
 use crate::herdr_service::claim::{self, By, Claim, Core};
 use crate::sessions::{self, Talk};
 use crate::store::{Account, Registry};
@@ -94,6 +96,11 @@ pub struct Snapshot {
     /// Seconds since 1970.
     pub saved_at: i64,
     pub terminals: Vec<Entry>,
+    /// The plain terminals (`herdr_plain`), apart from the agents so that an
+    /// older cswap, which needs an agent and an account in every row of
+    /// `terminals`, reads the file and leaves them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain: Vec<Plain>,
 }
 
 impl Snapshot {
@@ -468,9 +475,14 @@ fn save(c: &Ctx, auto: bool, changed: bool, hold: Option<&dyn Fn() -> bool>) -> 
         }
         retain_missing(&mut terminals, &old.terminals, stopped);
     }
+    let (mut plain, idle) = plain_now(c, &terminals, old.as_ref());
+    if let Some(old) = old.as_ref() {
+        plain_restore::carry(&mut plain, &idle, old, started);
+    }
     let snapshot = Snapshot {
         saved_at: now,
         terminals,
+        plain,
     };
     // Agents that ended while the scan ran may have ended with the machine.
     if hold.is_some_and(|hold| hold()) {
@@ -487,6 +499,37 @@ fn save(c: &Ctx, auto: bool, changed: bool, hold: Option<&dyn Fn() -> bool>) -> 
         snapshot: Some(snapshot),
         wrote,
     })
+}
+
+/// The terminals of the agents in `terminals` that run now. One that waits
+/// for a restore ended with a stop of herdr: its address may be a new
+/// terminal's now.
+pub(crate) fn running_addresses(terminals: &[Entry]) -> HashSet<String> {
+    terminals
+        .iter()
+        .filter(|e| e.waiting_since.is_none())
+        .map(|e| e.terminal.clone())
+        .collect()
+}
+
+/// The plain terminals to save beside `terminals`: every one on this
+/// computer that is none of theirs, and those that are a shell idle at its
+/// prompt. Best effort: when herdr cannot say, the last save's stay, none
+/// counted idle, and the agents are saved all the same.
+fn plain_now(
+    c: &Ctx,
+    terminals: &[Entry],
+    old: Option<&Snapshot>,
+) -> (Vec<Plain>, HashSet<String>) {
+    herdr_plain::rows(c, &running_addresses(terminals))
+        .inspect(|(rows, _)| herdr_plain::unkeep_unwanted(rows))
+        .unwrap_or_else(|err| {
+            eprintln!("cswap: could not save the plain terminals: {err:#}");
+            (
+                old.map(|o| o.plain.clone()).unwrap_or_default(),
+                HashSet::new(),
+            )
+        })
 }
 
 /// Note for the usage ledger which account each conversation runs on, and
@@ -585,6 +628,11 @@ fn put(terminals: &mut Vec<Entry>, entry: Entry) {
     }
 }
 
+/// Do two saves list different agents or terminals? Their time aside.
+fn lists_differ(a: &Snapshot, b: &Snapshot) -> bool {
+    a.terminals != b.terminals || a.plain != b.plain
+}
+
 fn write_snapshot(
     old: Option<&Snapshot>,
     snapshot: &Snapshot,
@@ -593,7 +641,7 @@ fn write_snapshot(
 ) -> Result<()> {
     // A save by hand, or the one after a restore, replaces a file that may
     // list more than runs now: that one stays within reach.
-    if keep_prev && old.is_some_and(|o| o.terminals != snapshot.terminals) {
+    if keep_prev && old.is_some_and(|o| lists_differ(o, snapshot)) {
         fsx::write_json(&file(true), &old)?;
     }
     // Agents that ended since the last save stay within reach as closed
@@ -717,9 +765,15 @@ pub(crate) fn save_after_restore(done: &[Outcome], reopening: bool) -> Result<()
         let missing: Vec<_> = done.iter().filter_map(|o| unresolved(o, now)).collect();
         retain_missing(&mut terminals, &missing, None);
     }
+    let (mut plain, idle) = plain_now(&c, &terminals, old.as_ref());
+    if let Some(old) = &old {
+        plain_restore::carry(&mut plain, &idle, old, started);
+    }
+    move_plain_parents(&mut plain, done);
     let snapshot = Snapshot {
         saved_at: now,
         terminals,
+        plain,
     };
     // A retry must not rotate the original out of reach.
     let rotate = !reopening
@@ -777,12 +831,38 @@ fn note_restored(done: &[Outcome], previous: bool) -> Result<()> {
         return Ok(());
     };
     let saved_at = snapshot.saved_at;
-    if !note_restored_in(&mut snapshot.terminals, done, |o| {
+    let agents = note_restored_in(&mut snapshot.terminals, done, |o| {
         restored_entry(o).or_else(|| (!previous).then(|| unresolved(o, saved_at)).flatten())
-    }) {
+    });
+    let parents = move_plain_parents(&mut snapshot.plain, done);
+    if !agents && !parents {
         return Ok(());
     }
     fsx::write_json(&file(false), &snapshot)
+}
+
+/// A plain terminal that waits keeps the address its parent had: when a
+/// restore started that agent again elsewhere, its new one. Only rows that
+/// wait: a live terminal's parent is herdr's own word. True when one
+/// changed.
+fn move_plain_parents(plain: &mut [Plain], done: &[Outcome]) -> bool {
+    let mut changed = false;
+    for o in done {
+        let Did::Run { address } = &o.did else {
+            continue;
+        };
+        if address.is_empty() || *address == o.saved.terminal {
+            continue;
+        }
+        for r in plain
+            .iter_mut()
+            .filter(|r| r.waiting_since.is_some() && r.parent.as_ref() == Some(&o.saved.terminal))
+        {
+            r.parent = Some(address.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// [`note_restored`] on a list: true when an entry changed.
@@ -860,6 +940,8 @@ pub struct How {
     /// Every agent comes back as a sleeper, not running, but for a pinned
     /// one that the settings keep awake.
     pub asleep: bool,
+    /// Only the plain terminals that wait: no agent.
+    pub plain_only: bool,
 }
 
 /// What became of one saved agent.
@@ -1188,7 +1270,16 @@ fn launch_saved(
     learned: &mut Option<String>,
 ) -> (Did, String, Option<String>) {
     let skip = |why: String| (Did::Skipped(why), String::new(), None);
-    let Some(acc) = Harness::from_id(&e.agent).and_then(|_| c.reg.get(&e.account)) else {
+    // A row a person wrote, or another tool's, may name no agent cswap runs.
+    if Harness::from_id(&e.agent).is_none() {
+        let known: Vec<&str> = Harness::ALL.iter().map(|h| h.id()).collect();
+        return skip(format!(
+            "\"{}\" is not an agent cswap starts: it starts {}",
+            e.agent,
+            known.join(", ")
+        ));
+    }
+    let Some(acc) = c.reg.get(&e.account) else {
         return skip(format!("the account {} is gone", e.account_name));
     };
     // Skipped, not dropped: the save keeps it for when it is enabled again.
@@ -1420,7 +1511,14 @@ fn launch_saved(
 }
 
 /// Bring the saved agents back. `only` picks some by address or name.
-fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>)> {
+/// The agents and the plain terminals a restore did. `plain_all`: every
+/// plain terminal that waits, whatever `only` names (the automatic restore).
+fn restore(
+    c: &Ctx,
+    only: &[String],
+    how: How,
+    plain_all: bool,
+) -> Result<(Snapshot, Vec<Outcome>, Vec<Back>)> {
     if how.asleep && !cfg!(target_os = "linux") {
         bail!("herdr restore --asleep is supported on Linux only: cswap needs /proc to track sleeping agents");
     }
@@ -1444,12 +1542,32 @@ fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>
                 .iter()
                 .any(|o| *o == e.terminal || Some(o) == e.name.as_ref())
     };
+    let named_plain = |r: &Plain| {
+        only.iter().any(|o| {
+            *o == r.terminal
+                || Some(o) == r.name.as_ref()
+                || Some(o) == r.label.as_ref()
+                || *o == r.key()
+        })
+    };
+    // With --plain, a name must be a plain terminal's: an agent's would
+    // be left alone without a word.
     if let Some(missing) = only.iter().find(|o| {
-        !snapshot
-            .terminals
-            .iter()
-            .any(|e| **o == e.terminal || Some(*o) == e.name.as_ref())
+        (how.plain_only
+            || !snapshot
+                .terminals
+                .iter()
+                .any(|e| **o == e.terminal || Some(*o) == e.name.as_ref()))
+            && !snapshot.plain.iter().any(|r| {
+                **o == r.terminal
+                    || Some(*o) == r.name.as_ref()
+                    || Some(*o) == r.label.as_ref()
+                    || **o == r.key()
+            })
     }) {
+        if how.plain_only {
+            bail!("{missing} is not a plain terminal in the save");
+        }
         bail!("{missing} is not in the save");
     }
     let live = taken(c)?;
@@ -1474,7 +1592,7 @@ fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>
         if present.is_none() && occupant.is_some() {
             occupied_parents.insert(&saved.terminal);
         }
-        if !picked(saved) {
+        if !picked(saved) || how.plain_only {
             continue;
         }
         let parent = saved
@@ -1589,7 +1707,43 @@ fn restore(c: &Ctx, only: &[String], how: How) -> Result<(Snapshot, Vec<Outcome>
             note: r.note,
         });
     }
-    Ok((snapshot, out))
+    // The plain terminals: those that wait, or those named. From the save
+    // before, only those named: its rows may run elsewhere now, or have
+    // been closed on purpose, and nothing there says which.
+    let plain = plain_restore::restore(
+        &snapshot,
+        started,
+        how.previous,
+        |r, waits| {
+            if how.previous {
+                named_plain(r)
+            } else if plain_all || only.is_empty() {
+                waits
+            } else {
+                named_plain(r)
+            }
+        },
+        &moved,
+        how.dry_run,
+    );
+    Ok((snapshot, out, plain))
+}
+
+/// Write down in the last save what a restore did with its plain
+/// terminals. The caller holds the state lock.
+fn note_plain(done: &[Back]) -> Result<()> {
+    if done.is_empty() {
+        return Ok(());
+    }
+    let Some(mut snapshot) = read_snapshot(&file(false))? else {
+        return Ok(());
+    };
+    let now = chrono::Utc::now().timestamp();
+    let started = core_started(now)?;
+    if plain_restore::note(&mut snapshot, done, started, now) {
+        fsx::write_json(&file(false), &snapshot)?;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------- commands
@@ -1653,7 +1807,7 @@ pub(crate) fn waiting_rows(snapshot: &Snapshot) -> Vec<&Entry> {
 
 /// `cswap herdr save`.
 pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
-    let (c, s, restore_by) = herdr_closed::with_state_lock(|| {
+    let (c, s, restore_by, plain_waiting) = herdr_closed::with_state_lock(|| {
         let c = Ctx::load()?;
         // An automatic save is not written while the machine goes down: its
         // agents are ending. One asked for by hand is.
@@ -1667,11 +1821,17 @@ pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
         // Who restores after this start of herdr. Best effort: the layout
         // asks again, with --claim, before it restores anything.
         let now = c.now.timestamp();
-        let restore_by = core(now)
-            .and_then(|core| claim::owner(&core, now))
-            .ok()
+        let core = core(now).ok();
+        let restore_by = core
+            .as_ref()
+            .and_then(|core| claim::owner(core, now).ok())
             .flatten();
-        Ok((c, s, restore_by))
+        // Unknown when herdr does not answer: none is restored then.
+        let plain_waiting = match (&s.snapshot, &core) {
+            (Some(snapshot), Some(core)) => plain_restore::waiting(snapshot, core.started).len(),
+            _ => 0,
+        };
+        Ok((c, s, restore_by, plain_waiting))
     })?;
     let terminals = s.snapshot.as_ref().map_or(&[][..], |f| &f.terminals);
     let saved_at = s.snapshot.as_ref().map(|f| f.saved_at);
@@ -1683,6 +1843,9 @@ pub fn save_cmd(auto: bool, changed: bool, as_json: bool) -> Result<()> {
             // How many agents wait for a restore: the rows with
             // `waiting_since`. `agents` counts every row.
             "waiting": waiting,
+            // How many plain terminals wait for a restore: `restore
+            // --plain` brings them back, whatever the sleep settings say.
+            "plain_waiting": plain_waiting,
             // Does one wait that no restore has tried? A layout from before
             // `waiting` restores the whole list for each save that says so,
             // and would never stop over an agent that cannot come back.
@@ -1759,25 +1922,47 @@ pub fn dismiss_cmd(which: &[String], as_json: bool) -> Result<()> {
             (*o == e.terminal || Some(o) == e.name.as_ref())
                 && stopped.or(e.waiting_since).is_some()
         };
-        if let Some(o) = which
-            .iter()
-            .find(|o| !snapshot.terminals.iter().any(|e| waits(e, o)))
-        {
+        let started = core_started(now)?;
+        let plain_waits = |r: &Plain, o: &String| {
+            (*o == r.terminal
+                || Some(o) == r.name.as_ref()
+                || Some(o) == r.label.as_ref()
+                || *o == r.key())
+                && plain_restore::waits(&snapshot, r, started).is_some()
+        };
+        if let Some(o) = which.iter().find(|o| {
+            !snapshot.terminals.iter().any(|e| waits(e, o))
+                && !snapshot.plain.iter().any(|r| plain_waits(r, o))
+        }) {
             bail!("{o} does not wait for a restore");
         }
+        let (gone_plain, kept_plain): (Vec<_>, Vec<_>) = snapshot
+            .plain
+            .clone()
+            .into_iter()
+            .partition(|r| which.iter().any(|o| plain_waits(r, o)));
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.terminals)
             .into_iter()
             .partition(|e| which.iter().any(|o| waits(e, o)));
         snapshot.terminals = kept;
+        snapshot.plain = kept_plain;
         fsx::write_json(&file(false), &snapshot)?;
-        Ok(gone)
+        Ok((gone, gone_plain))
     })?;
+    let (gone, gone_plain) = gone;
     if as_json {
-        let v = json!({ "dismissed": gone.iter().map(|e| &e.terminal).collect::<Vec<_>>() });
+        let v = json!({
+            "dismissed": gone.iter().map(|e| &e.terminal).collect::<Vec<_>>(),
+            "dismissed_plain": gone_plain.iter().map(Plain::key).collect::<Vec<_>>(),
+        });
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         for e in &gone {
             println!("Dismissed {}.", called(e));
+        }
+        for r in &gone_plain {
+            let who = r.label.as_ref().or(r.name.as_ref()).unwrap_or(&r.terminal);
+            println!("Dismissed terminal {who}.");
         }
     }
     Ok(())
@@ -1787,7 +1972,7 @@ pub fn dismiss_cmd(which: &[String], as_json: bool) -> Result<()> {
 pub(crate) enum Restore {
     /// It was the automatic one after a stop, and someone else does that.
     GaveWay(By),
-    Done(Snapshot, Vec<Outcome>),
+    Done(Snapshot, Vec<Outcome>, Vec<Back>),
 }
 
 /// Did this agent come back, or is it there already?
@@ -1827,6 +2012,7 @@ pub(crate) fn restore_locked(only: &[String], how: How, by: Option<By>) -> Resul
         // disk has no marks, and every row of a save from before this start
         // of herdr waits, as `dismiss_cmd` counts them.
         let picked: Vec<String>;
+        let mut how = how;
         let only = if let Some((_, started)) = &claimed {
             let snapshot = current()?.context("nothing is saved")?;
             let stopped = snapshot.before_stop(*started);
@@ -1844,47 +2030,59 @@ pub(crate) fn restore_locked(only: &[String], how: How, by: Option<By>) -> Resul
                 .filter(named)
                 .map(|e| e.terminal.clone())
                 .collect();
+            // No agent waits: the plain terminals that do, alone.
             if picked.is_empty() {
-                return Ok((c, Restore::Done(snapshot, Vec::new())));
+                if plain_restore::waiting(&snapshot, *started).is_empty() {
+                    return Ok((c, Restore::Done(snapshot, Vec::new(), Vec::new())));
+                }
+                how.plain_only = true;
             }
             &picked[..]
         } else {
             only
         };
-        let result = restore(&c, only, how).and_then(|result| {
+        let result = restore(&c, only, how, claimed.is_some()).and_then(|result| {
             // Keep the restored save as the previous one, and include agents
             // just launched that are not yet visible in the process scan.
-            if !how.dry_run && only.is_empty() && !how.previous {
+            // Not for the plain terminals alone: the agents that wait stay.
+            if !how.dry_run && only.is_empty() && !how.previous && !how.plain_only {
                 save_after_restore(&result.1, false)?;
             } else if !how.dry_run {
                 note_restored(&result.1, how.previous)?;
             }
+            // The save before is never written: only the last save waits.
+            if !how.dry_run && !how.previous {
+                note_plain(&result.2)?;
+            }
             Ok(result)
         });
         if let Some((claimed, _)) = &claimed {
-            let (back, not_back, error) = match &result {
-                Ok((_, done)) => {
+            // The counts are of agents: a try for plain terminals alone
+            // leaves the last ones as they are.
+            let (counts, error) = match &result {
+                Ok(_) if how.plain_only => (None, None),
+                Ok((_, done, _)) => {
                     let back = done.iter().filter(|o| came_back(&o.did)).count();
-                    (back, done.len() - back, None)
+                    (Some((back, done.len() - back)), None)
                 }
-                Err(err) => (0, 0, Some(format!("{err:#}"))),
+                Err(err) => (Some((0, 0)), Some(format!("{err:#}"))),
             };
             // When it ended, not when it began: the next round counts from here.
             let ended = chrono::Utc::now().timestamp();
-            if let Err(err) = claim::note_try(claimed, back, not_back, error, ended) {
+            if let Err(err) = claim::note_try(claimed, counts, error, ended) {
                 eprintln!("cswap: could not write down the restore: {err:#}");
             }
         }
-        let (snapshot, done) = result?;
-        Ok((c, Restore::Done(snapshot, done)))
+        let (snapshot, done, plain) = result?;
+        Ok((c, Restore::Done(snapshot, done, plain)))
     })
 }
 
 /// `cswap herdr restore`. False when an agent should have come back and did
 /// not. `by`: see [`restore_locked`].
 pub fn restore_cmd(only: &[String], how: How, by: Option<By>, as_json: bool) -> Result<bool> {
-    let (c, (snapshot, done)) = match restore_locked(only, how, by)? {
-        (c, Restore::Done(snapshot, done)) => (c, (snapshot, done)),
+    let (c, (snapshot, done, plain)) = match restore_locked(only, how, by)? {
+        (c, Restore::Done(snapshot, done, plain)) => (c, (snapshot, done, plain)),
         (c, Restore::GaveWay(owner)) => {
             if as_json {
                 let v = json!({
@@ -1895,6 +2093,7 @@ pub fn restore_cmd(only: &[String], how: How, by: Option<By>, as_json: bool) -> 
                     "asleep": how.asleep,
                     "ok": true,
                     "terminals": [],
+                    "plain": [],
                 });
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
@@ -1906,7 +2105,9 @@ pub fn restore_cmd(only: &[String], how: How, by: Option<By>, as_json: bool) -> 
             return Ok(true);
         }
     };
-    let ok = how.dry_run || !done.iter().any(|o| failed(&o.did));
+    let ok = how.dry_run
+        || !(done.iter().any(|o| failed(&o.did))
+            || plain.iter().any(|b| matches!(b.did, Did::Failed(_))));
     if as_json {
         let rows: Vec<Value> = done
             .iter()
@@ -1991,6 +2192,8 @@ pub fn restore_cmd(only: &[String], how: How, by: Option<By>, as_json: bool) -> 
             "asleep": how.asleep,
             "ok": ok,
             "terminals": rows,
+            // The plain terminals it brought back, or tried to.
+            "plain": plain.iter().map(plain_json).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(ok);
@@ -2048,15 +2251,141 @@ pub fn restore_cmd(only: &[String], how: How, by: Option<By>, as_json: bool) -> 
             println!("{:<wide$}  {}", "", c.p.dim(line));
         }
     }
-    if done.is_empty() {
+    if done.is_empty() && plain.is_empty() {
         println!("{}", c.p.dim("The save lists no agent."));
     }
+    for b in &plain {
+        let who = b
+            .row
+            .label
+            .as_ref()
+            .or(b.row.name.as_ref())
+            .unwrap_or(&b.row.terminal);
+        let what = match &b.did {
+            Did::Typed { .. } if how.dry_run => format!("type `{}` at its shell", b.line),
+            Did::Run { .. } if how.dry_run => "start a new terminal for it".to_string(),
+            Did::Typed { .. } => format!("back, `{}` typed at its shell", b.line),
+            Did::Run { address } => format!("back in a new terminal, {address}"),
+            Did::Skipped(why) | Did::There { why, .. } => c.p.dim(&format!("left alone: {why}")),
+            Did::Failed(why) => c.p.warn(&format!("not started: {why}")),
+        };
+        println!("{}  {what}", c.p.bold(&format!("terminal {who}")));
+        if let Some(note) = &b.note {
+            println!("  {}", c.p.warn(&format!("{note}.")));
+        }
+        if how.dry_run && matches!(b.did, Did::Run { .. }) {
+            println!("  {}", c.p.dim(&b.line));
+        }
+    }
     Ok(ok)
+}
+
+/// One plain terminal of a restore, as `restore --json` lists it.
+fn plain_json(b: &Back) -> Value {
+    let (did, why, now) = match &b.did {
+        Did::Typed { .. } => ("typed", None, Some(b.row.terminal.clone())),
+        Did::Run { address } => ("run", None, Some(address.clone()).filter(|a| !a.is_empty())),
+        Did::There { why, .. } => ("there", Some(why.clone()), Some(b.row.terminal.clone())),
+        Did::Skipped(why) => ("skipped", Some(why.clone()), None),
+        Did::Failed(why) => ("failed", Some(why.clone()), None),
+    };
+    json!({
+        "key": b.row.key(),
+        "terminal": b.row.terminal,
+        "name": b.row.name,
+        "label": b.row.label,
+        "program": b.row.program,
+        "cwd": b.row.cwd,
+        "policy": b.row.policy.word(),
+        "did": did,
+        "why": why,
+        "now": now,
+        // Is it still to come back: a later restore tries it again.
+        "waiting": b.still_waits(),
+        "line": b.line,
+        "note": b.note,
+        "space": b.row.space,
+        "place": b.row.place,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The save turns herdr's keep off for a plain terminal of this computer
+    /// set not to come back that herdr still keeps, one call each, and goes
+    /// on past a failure. Never for one not kept, one set to come back, a
+    /// sleeper, an agent or another computer's.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_stops_herdr_keeping_a_plain_terminal_set_not_to_come_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = crate::testutil::Sandbox::new();
+        let dir = sb.root().to_path_buf();
+        let hc = dir.join("hc");
+        let script = format!(
+            r#"#!/bin/sh
+d='{}'
+echo "$*" >> "$d/calls"
+case "$1" in
+  ls) cat "$d/ls.json" ;;
+  get) [ -f "$d/$2.json" ] || exit 3; cat "$d/$2.json" ;;
+  keep) [ "$3" = t7 ] && {{ echo "no such terminal" >&2; exit 1; }}; echo '{{}}' ;;
+esac
+"#,
+            dir.display()
+        );
+        std::fs::write(&hc, script).unwrap();
+        std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CSWAP_HC", &hc);
+        let addresses = ["t1", "t2", "t3", "t4", "t5", "box/t6", "t7"];
+        let ls = serde_json::json!({"terminals": addresses.iter().map(|a| serde_json::json!({"address": a})).collect::<Vec<_>>()});
+        std::fs::write(dir.join("ls.json"), ls.to_string()).unwrap();
+        let none = serde_json::json!({"where": "s / tab", herdr_plain::POLICY_LABEL: "none"});
+        let term = |address: &str, keep: bool, labels: &Value, front: Value, extra: Value| {
+            let mut v = serde_json::json!({
+                "address": address, "state": "live", "keep": keep, "argv": ["/usr/bin/zsh"],
+                "pid": 10, "cwd": "/", "created_ms": 1, "labels": labels, "foreground": front,
+            });
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            std::fs::write(dir.join(format!("{address}.json")), v.to_string()).unwrap();
+        };
+        let shell = serde_json::json!({"pid": 10, "name": "zsh", "argv": ["-zsh"], "cwd": "/"});
+        let no = serde_json::json!({});
+        term("t1", true, &none, shell.clone(), no.clone());
+        term("t2", false, &none, shell.clone(), no.clone()); // not kept now
+        let shown = serde_json::json!({"where": "s / tab"});
+        term("t3", true, &shown, shell.clone(), no.clone()); // set to come back
+        let sleeper = serde_json::json!({"pid": 11, "name": "cswap", "argv": ["cswap", "herdr", "sleeper", "x"], "cwd": "/"});
+        term("t4", true, &none, sleeper, no.clone());
+        term(
+            "t5",
+            true,
+            &none,
+            shell.clone(),
+            serde_json::json!({"status": {"state": "idle"}}),
+        ); // an agent
+        term("t7", true, &none, shell, no);
+        let c = Ctx::load().unwrap();
+        let (rows, _) = plain_now(&c, &[], None);
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        let keeps: Vec<_> = calls.lines().filter(|l| l.starts_with("keep")).collect();
+        assert_eq!(keeps, ["keep --off t1", "keep --off t7"], "{calls}");
+        assert!(
+            !calls.contains("box/t6"),
+            "another computer's is never looked at: {calls}"
+        );
+        // The failure on t7 is passed over: the save has its rows.
+        let saved: Vec<_> = rows.iter().map(|r| r.terminal.as_str()).collect();
+        assert!(saved.contains(&"t1") && saved.contains(&"t7"), "{saved:?}");
+        assert!(
+            !saved.contains(&"t5") && !saved.contains(&"t4"),
+            "{saved:?}"
+        );
+    }
 
     /// A sleeper's payload or a save names an account; the conversation is
     /// bound to another one. It resumes on the owner, keeping all else; a
@@ -2316,11 +2645,113 @@ mod tests {
         assert_eq!(live, [resumed]);
     }
 
+    /// When a restore starts an agent in a new terminal, a plain terminal
+    /// that waits under it follows it there; a live one keeps the parent
+    /// herdr says it has.
+    #[test]
+    fn a_waiting_plain_terminal_follows_its_parent_to_its_new_terminal() {
+        let plain = |t: &str, waits: bool| -> Plain {
+            let mut r: Plain = serde_json::from_value(
+                json!({"terminal": t, "policy": "shell", "created_ms": 1, "parent": "t1"}),
+            )
+            .unwrap();
+            r.waiting_since = waits.then_some(5);
+            r
+        };
+        let mut rows = vec![plain("t5", true), plain("t6", false)];
+        let done = [Outcome {
+            entry: entry("t1", None),
+            saved: entry("t1", None),
+            did: Did::Run {
+                address: "t50".into(),
+            },
+            parent: None,
+            line: String::new(),
+            manual: String::new(),
+            note: None,
+        }];
+        assert!(move_plain_parents(&mut rows, &done));
+        assert_eq!(rows[0].parent.as_deref(), Some("t50"));
+        assert_eq!(rows[1].parent.as_deref(), Some("t1"));
+    }
+
+    /// A row that names no agent cswap starts says so, not that its
+    /// account is gone.
+    #[test]
+    fn a_row_that_is_no_agent_says_so() {
+        let _sb = crate::testutil::Sandbox::new();
+        let c = Ctx::load().unwrap();
+        let e = Entry {
+            agent: "leaf".into(),
+            ..entry("t1", None)
+        };
+        let destination = Destination::Saved {
+            parent: None,
+            terminal: None,
+        };
+        let (did, _, _) = launch_saved(&c, &e, destination, How::default(), &mut None);
+        let Did::Skipped(why) = did else {
+            panic!("{did:?}");
+        };
+        assert!(
+            why.starts_with("\"leaf\" is not an agent cswap starts: it starts claude"),
+            "{why}"
+        );
+    }
+
+    /// The save and the one before hold folders and command lines: only
+    /// their owner reads them.
+    #[cfg(unix)]
+    #[test]
+    fn the_saves_are_written_for_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _sb = crate::testutil::Sandbox::new();
+        let first = snap(vec![entry("t1", None)]);
+        write_snapshot(None, &first, true, 0).unwrap();
+        write_snapshot(Some(&first), &snap(vec![entry("t2", None)]), true, 0).unwrap();
+        for previous in [false, true] {
+            let mode = std::fs::metadata(file(previous))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "previous: {previous}");
+        }
+    }
+
+    /// The save before stays within reach when only its plain terminals
+    /// differ, as when only its agents do.
+    #[test]
+    fn a_save_whose_plain_terminals_changed_keeps_the_one_before() {
+        let row = |t: &str| -> Plain {
+            serde_json::from_value(json!({"terminal": t, "policy": "shell", "created_ms": 1}))
+                .unwrap()
+        };
+        let a = Snapshot {
+            plain: vec![row("t1")],
+            ..snap(Vec::new())
+        };
+        let b = Snapshot {
+            plain: vec![row("t2")],
+            ..snap(Vec::new())
+        };
+        assert!(lists_differ(&a, &b));
+        assert!(!lists_differ(
+            &a,
+            &Snapshot {
+                saved_at: 9,
+                ..a.clone()
+            }
+        ));
+        assert!(lists_differ(&a, &snap(vec![entry("t3", None)])));
+    }
+
     /// A file written at second 1000.
     fn snap(terminals: Vec<Entry>) -> Snapshot {
         Snapshot {
             saved_at: 1000,
             terminals,
+            plain: Vec::new(),
         }
     }
 

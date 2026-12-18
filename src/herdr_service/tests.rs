@@ -48,6 +48,7 @@ fn write_save(saved_at: i64, terminals: Vec<Entry>) {
     let snapshot = herdr_saved::Snapshot {
         saved_at,
         terminals,
+        plain: Vec::new(),
     };
     fsx::write_json(&herdr_saved::file(false), &snapshot).unwrap();
 }
@@ -429,7 +430,7 @@ fn a_round_is_dropped_when_herdr_started_again_during_the_wait() {
         id: Some("boot-1:42:900".into()),
     };
     let mut w = watch();
-    restore_due(&mut w, &Settings::load().unwrap(), &old, now, &waiting);
+    restore_due(&mut w, &Settings::load().unwrap(), &old, now, &waiting, &[]);
     let on_disk = claim::read().unwrap().unwrap();
     assert_eq!(on_disk.core_id.as_deref(), Some("boot-1:57:9000"));
     assert_eq!(
@@ -524,4 +525,126 @@ fn the_window_waits_for_a_service_between_two_runs() {
     done.rounds = claim::ROUNDS;
     fsx::write_json(&paths::root().join("herdr-restore.json"), &done).unwrap();
     assert_eq!(window(now + 10_000), Err(By::Service));
+}
+
+/// With no agent waiting after a stop of herdr, the automatic restore
+/// still brings back the plain terminals that do, and writes down which
+/// still wait: here herdr refuses to start one, so it waits on.
+#[test]
+fn the_automatic_restore_brings_back_plain_terminals_alone() {
+    let sb = Sandbox::new();
+    fake_hc(&sb, 60_000);
+    let now = chrono::Utc::now().timestamp();
+    let row: Plain = serde_json::from_value(serde_json::json!({
+        "terminal": "t1", "created_ms": 1, "policy": "shell", "cwd": "/",
+    }))
+    .unwrap();
+    let snapshot = herdr_saved::Snapshot {
+        saved_at: now - 3600,
+        terminals: Vec::new(),
+        plain: vec![row],
+    };
+    fsx::write_json(&herdr_saved::file(false), &snapshot).unwrap();
+    let (_, done) = herdr_saved::restore_locked(&[], how(), Some(By::Window)).unwrap();
+    let Restore::Done(_, agents, plain) = done else {
+        panic!("the window has the claim");
+    };
+    assert!(agents.is_empty());
+    assert_eq!(plain.len(), 1);
+    assert!(matches!(plain[0].did, Did::Failed(_)), "{:?}", plain[0].did);
+    let after = herdr_saved::current().unwrap().unwrap();
+    assert!(after.plain[0].waiting_since.is_some() && after.plain[0].tried_at.is_some());
+    assert_eq!(
+        plain_restore::waiting(&after, now - 60).len(),
+        1,
+        "it waits on"
+    );
+}
+
+fn plain_row(terminal: &str) -> Plain {
+    serde_json::from_value(serde_json::json!({
+        "terminal": terminal, "created_ms": 1, "policy": "shell", "cwd": "/",
+    }))
+    .unwrap()
+}
+
+/// Blocker 2: the save before has rows that may run elsewhere now, or were
+/// closed on purpose. Unnamed, none of them is started; a named one is
+/// tried, and the last save is not written for it.
+#[test]
+fn a_restore_from_the_save_before_starts_only_the_plain_terminals_named() {
+    let sb = Sandbox::new();
+    fake_hc(&sb, 60_000);
+    let now = chrono::Utc::now().timestamp();
+    let last = herdr_saved::Snapshot {
+        saved_at: now,
+        terminals: Vec::new(),
+        plain: vec![plain_row("t9")],
+    };
+    fsx::write_json(&herdr_saved::file(false), &last).unwrap();
+    let before = herdr_saved::Snapshot {
+        saved_at: now - 3600,
+        terminals: Vec::new(),
+        plain: vec![plain_row("t1"), plain_row("t2")],
+    };
+    fsx::write_json(&herdr_saved::file(true), &before).unwrap();
+    let previous = How {
+        previous: true,
+        ..How::default()
+    };
+    let plain_of = |r: Result<(Ctx, Restore)>| match r.unwrap().1 {
+        Restore::Done(_, _, plain) => plain,
+        Restore::GaveWay(_) => panic!("no claim"),
+    };
+    assert!(plain_of(herdr_saved::restore_locked(&[], previous, None)).is_empty());
+    let named = plain_of(herdr_saved::restore_locked(&["t1".into()], previous, None));
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].row.terminal, "t1");
+    assert_eq!(
+        herdr_saved::current().unwrap().unwrap(),
+        last,
+        "the last save is as it was"
+    );
+}
+
+/// `restore --plain` with an agent's name says so, instead of doing
+/// nothing.
+#[test]
+fn restore_plain_refuses_an_agents_name() {
+    let sb = Sandbox::new();
+    fake_hc(&sb, 60_000);
+    write_save(chrono::Utc::now().timestamp(), vec![saved("t1", None)]);
+    let plain = How {
+        plain_only: true,
+        ..How::default()
+    };
+    let err = herdr_saved::restore_locked(&["t1".into()], plain, None)
+        .err()
+        .expect("t1 is an agent");
+    assert!(
+        format!("{err:#}").contains("t1 is not a plain terminal in the save"),
+        "{err:#}"
+    );
+}
+
+/// Finding 5: a try for plain terminals alone keeps the agents' counts the
+/// claim has.
+#[test]
+fn a_try_for_plain_terminals_keeps_the_agents_counts() {
+    let sb = Sandbox::new();
+    fake_hc(&sb, 60_000);
+    let now = chrono::Utc::now().timestamp();
+    let before_stop = herdr_saved::Snapshot {
+        saved_at: now - 3600,
+        terminals: Vec::new(),
+        plain: vec![plain_row("t1")],
+    };
+    fsx::write_json(&herdr_saved::file(false), &before_stop).unwrap();
+    herdr_saved::restore_locked(&[], how(), Some(By::Window)).unwrap();
+    let claimed = claim::read().unwrap().unwrap();
+    herdr_closed::with_state_lock(|| claim::note_try(&claimed, Some((3, 0)), None, now)).unwrap();
+    herdr_saved::restore_locked(&[], how(), Some(By::Window)).unwrap();
+    let after = claim::read().unwrap().unwrap();
+    assert_eq!((after.back, after.not_back), (3, 0));
+    assert!(after.last_try.is_some_and(|at| at >= now));
 }

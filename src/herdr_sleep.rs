@@ -110,11 +110,18 @@ pub(crate) fn sleeper_words(e: &Entry) -> Result<Vec<String>> {
 /// What the sleeper with this command line holds; none when it is not a
 /// sleeper.
 pub(crate) fn sleeper_entry(argv: &[String]) -> Option<Entry> {
-    let program = Path::new(argv.first()?).file_stem()?.to_string_lossy();
-    if program != "cswap" || argv.get(1..3)? != SUBCOMMAND {
+    if !sleeper_argv(argv) {
         return None;
     }
     decode_entry(argv.get(3)?).ok()
+}
+
+/// Is this cswap's sleeper's command line, whatever agent it holds?
+pub(crate) fn sleeper_argv(argv: &[String]) -> bool {
+    argv.first()
+        .and_then(|a| Path::new(a).file_stem())
+        .is_some_and(|p| p == "cswap")
+        && argv.get(1..3).is_some_and(|w| w == SUBCOMMAND)
 }
 
 /// Is a sleeper in front in this terminal?

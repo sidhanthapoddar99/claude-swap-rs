@@ -25,6 +25,7 @@ mod herdr_closed;
 mod herdr_guard;
 mod herdr_machines;
 mod herdr_path;
+mod herdr_plain;
 mod herdr_saved;
 mod herdr_service;
 mod herdr_sleep;
@@ -252,7 +253,8 @@ enum HerdrCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Start the saved agents again, each in its conversation
+    /// Start the saved agents again, each in its conversation, and the plain
+    /// terminals that ended with a stop of herdr, each in its folder
     Restore {
         /// Only these terminals, by their saved address or name
         terminals: Vec<String>,
@@ -269,12 +271,16 @@ enum HerdrCmd {
         /// A pinned one comes back awake while the settings keep those awake
         #[arg(long)]
         asleep: bool,
+        /// Only the plain terminals (not agents) that wait after a stop of
+        /// herdr, or the ones named
+        #[arg(long, conflicts_with = "previous")]
+        plain: bool,
         /// Start nothing: take these out of the save, which keeps an agent
         /// from before a stop of herdr until it is back
         #[arg(
             long,
             requires = "terminals",
-            conflicts_with_all = ["dry_run", "fresh", "previous", "asleep"]
+            conflicts_with_all = ["dry_run", "fresh", "previous", "asleep", "plain"]
         )]
         dismiss: bool,
         /// As the automatic restore after a stop of herdr, by `service` or
@@ -295,7 +301,8 @@ enum HerdrCmd {
         #[arg(long, global = true)]
         json: bool,
     },
-    /// Agents whose terminal ended, which `reopen` brings back
+    /// Agents and plain terminals whose terminal ended, which `reopen`
+    /// brings back
     Closed {
         /// Keep these out of the list from now on, with their sub-agents
         #[arg(long, num_args = 1..)]
@@ -304,9 +311,10 @@ enum HerdrCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Start a closed agent again in its conversation, sub-agents asleep
+    /// Start a closed agent again in its conversation, sub-agents asleep,
+    /// or a closed terminal in its folder
     Reopen {
-        /// Its conversation key, or its old address or name if unique
+        /// Its key, or its old address or name if unique
         key: String,
         /// Print JSON
         #[arg(long)]
@@ -1185,6 +1193,7 @@ fn run() -> Result<ExitCode> {
                 fresh,
                 previous,
                 asleep,
+                plain,
                 dismiss,
                 claim,
                 json,
@@ -1194,6 +1203,7 @@ fn run() -> Result<ExitCode> {
                     fresh,
                     previous,
                     asleep,
+                    plain_only: plain,
                 };
                 if dismiss {
                     herdr_saved::dismiss_cmd(&terminals, json)?
