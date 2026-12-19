@@ -1,0 +1,196 @@
+// What the bottom bar shows of each account's usage, worked out from
+// `cswap list --json` alone. No herdr imports: node tests load it.
+
+// Data read longer ago than this is old: cswap refreshes every 10 minutes by
+// default and every 2 hours at most, so three hours means no refresh ran.
+export const OLD_MS = 3 * 3600 * 1000;
+
+// A ring and the room it takes in the bar, the gap after it included, and
+// the room the `+2` after the last ring needs.
+export const RING_PX = 13;
+export const RING_STEP = RING_PX + 6;
+export const MORE_PX = 26;
+
+// The accounts with a ring: enabled, signed in, and not hidden on cswap's
+// Usage page. An account from a cswap without `enabled` counts as enabled.
+// One without a key is left out, and a key only counts once; a missing name
+// is the key, and a missing list of windows is empty, so drawing never throws.
+export function ringed(list) {
+  const seen = new Set();
+  return (Array.isArray(list) ? list : [])
+    .filter((a) => a && typeof a.key === "string" && !seen.has(a.key) && seen.add(a.key)
+      && a.enabled !== false && a.signed_in && !(Array.isArray(a.hidden_in) && a.hidden_in.includes("usage")))
+    .map((a) => ({
+      ...a,
+      name: typeof a.name === "string" && a.name ? a.name : a.key,
+      agent: typeof a.agent === "string" ? a.agent : "",
+      windows: Array.isArray(a.windows) ? a.windows : [],
+    }));
+}
+
+// The accounts by agent, each agent where its first account is in cswap's
+// list, which follows cswap's own agent order: [{ agent, name, color, accounts }].
+export function byAgent(accounts) {
+  const groups = new Map();
+  for (const a of accounts) {
+    if (!groups.has(a.agent)) groups.set(a.agent, { agent: a.agent, name: a.agent_name || a.agent || "Other", color: a.color ?? null, accounts: [] });
+    groups.get(a.agent).accounts.push(a);
+  }
+  return [...groups.values()];
+}
+
+const hasData = (w) => typeof w?.used_pct === "number" && Number.isFinite(w.used_pct);
+
+// An account's main window: the weekly one, else the first that has data.
+export function mainWindow(windows) {
+  const all = Array.isArray(windows) ? windows : [];
+  return all.find((w) => w.kind === "weekly" && hasData(w)) ?? all.find(hasData) ?? null;
+}
+
+const time = (s) => {
+  const ms = typeof s === "string" ? Date.parse(s) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+};
+
+// When a window resets: the expected time of an announced global reset
+// while it is still ahead of `now` and before the vendor's (an estimate, so
+// shown with `~`), else the vendor's own. A list read before the estimate
+// passed still has it; once it passes, the vendor's time is the one again.
+export function resetOf(w, now) {
+  const vendor = time(w?.resets_at);
+  const expected = time(w?.expected_reset?.at);
+  if (expected != null && expected > now && (vendor == null || expected < vendor)) return { at: expected, expected: true };
+  return { at: vendor, expected: false };
+}
+
+// The time left, as every new place shows it: `3d` from 2 days, `1d 9h`
+// from 1 day, `9h 57m` under a day, `42m` under an hour. Never negative.
+export function timeLeft(ms) {
+  const m = Math.max(0, Math.floor(ms / 60000));
+  const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), min = m % 60;
+  if (d >= 2) return `${d}d`;
+  if (d >= 1) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${String(min).padStart(2, "0")}m`;
+  return `${min}m`;
+}
+
+// "5 min", "3 h", "2 d": how long ago something was read.
+export function ago(ms) {
+  const m = Math.max(0, Math.round(ms / 60000));
+  if (m < 90) return `${m} min`;
+  if (m < 2880) return `${Math.round(m / 60)} h`;
+  return `${Math.floor(m / 1440)} d`;
+}
+
+// One window of one account, as the bar and the popup show it.
+// `pct` is null when the use is not known. `old` is a reason when the number
+// is the last one read but may be far off. `left` is the time to the reset,
+// with `~` when it is an estimate, or null.
+export function reading(account, w, now) {
+  if (!w || !hasData(w)) {
+    return { pct: null, old: null, left: null, why: account?.error ? `no usage: ${account.error}` : "no usage yet" };
+  }
+  const read = time(account?.fetched_at);
+  // cswap puts 0% on a window whose reset passed since its last read: that
+  // number is a guess, not a reading. Only the vendor's reset counts here: an
+  // expected one that passed is a guess that did not come true.
+  const vendor = time(w.resets_at);
+  if (vendor != null && vendor <= now && (read == null || read < vendor)) {
+    return { pct: null, old: null, left: null, why: "reset since the last read" };
+  }
+  const { at, expected } = resetOf(w, now);
+  const left = at != null && at > now ? `${expected ? "~" : ""}${timeLeft(at - now)}` : null;
+  const pct = Math.round(Math.min(100, Math.max(0, w.used_pct)));
+  let old = null;
+  if (account?.state === "stale") old = account.error ? `old: ${account.error}` : "old: the last refresh failed";
+  else if (read == null) old = "old: not known when it was read";
+  else if (now - read > OLD_MS) old = `read ${ago(now - read)} ago`;
+  return { pct, old, left, why: null };
+}
+
+// The ring's hover: the agent and three short facts,
+// `Codex · work-account · 42% · 3d`.
+export function hoverText(account, r) {
+  const facts = r.pct == null ? [r.why] : [`${r.pct}%`, r.left ?? "no reset time", ...(r.old ? [r.old] : [])];
+  return [account.agent_name ?? account.agent, account.name, ...facts].join(" \u00b7 ");
+}
+
+// The popover that is open, after the rings changed under it: kept while its
+// ring is drawn, else moved to `+N` when there is one, else to the first
+// ring, and closed only when no ring is left. `keys` are the drawn ones,
+// "more" for `+N`.
+export function anchorFor(open, keys) {
+  if (open == null || keys.includes(open)) return open;
+  if (!keys.length) return null;
+  return keys.includes("more") ? "more" : keys[0];
+}
+
+// The note under an account in the popup: why any of its lines is old.
+export const oldNote = (lines) => lines.find((l) => l.old)?.old ?? null;
+
+// How many rings the bar has room for, and how many are left over for `+2`.
+export function fitRings(count, width) {
+  if (!(width >= 0) || count * RING_STEP <= width) return { shown: count, more: 0 };
+  const shown = Math.max(0, Math.floor((width - MORE_PX) / RING_STEP));
+  return { shown, more: count - shown };
+}
+
+// `#rrggbb` with an opacity, as `#rrggbbaa`. Any other colour stays as it is.
+export function tint(color, opacity) {
+  if (!/^#[0-9a-fA-F]{6}$/.test(color ?? "")) return color;
+  return color + Math.round(Math.max(0, Math.min(1, opacity)) * 255).toString(16).padStart(2, "0");
+}
+
+// A ring's two colours: the `track` (the whole circle) and the arc over it.
+// Known: the track is the agent's colour at 28%, so even 0% says whose ring
+// it is. Old: the same, fainter (12% and the arc at 40%), so it never looks
+// fresh. Unknown: the neutral track only, no arc. `neutral` is the theme's.
+export const TRACK_OPACITY = 0.28;
+export const OLD_TRACK_OPACITY = 0.12;
+export const OLD_ARC_OPACITY = 0.4;
+export function ringColors(color, r, neutral) {
+  if (r.pct == null || !color) return { track: neutral, arc: r.pct == null ? null : color ?? null };
+  if (r.old) return { track: tint(color, OLD_TRACK_OPACITY), arc: tint(color, OLD_ARC_OPACITY) };
+  return { track: tint(color, TRACK_OPACITY), arc: color };
+}
+
+// Where the ring's arc starts and ends, for `pct` used, in a box `size` wide
+// with a stroke `stroke` wide: it starts at the top and runs clockwise.
+// Past half it goes through `bottom` first: an arc whose two ends nearly meet
+// is drawn as another circle. `full` asks for the whole circle.
+export function ringArc(pct, size, stroke) {
+  const c = size / 2, r = (size - stroke) / 2;
+  const share = Math.min(100, Math.max(0, pct)) / 100;
+  const angle = share * 2 * Math.PI;
+  return {
+    c, r,
+    start: { x: c, y: c - r },
+    bottom: share > 0.5 ? { x: c, y: c + r } : null,
+    end: { x: c + r * Math.sin(angle), y: c - r * Math.cos(angle) },
+    full: share >= 0.999,
+    empty: share <= 0.001,
+  };
+}
+
+// A window's name in the popup: its own label with its period, as cswap's
+// Usage page writes it, else its period.
+const PERIOD = { weekly: "week", session: "5h", daily: "day", monthly: "month", weekly_scoped: "wk", session_scoped: "5h" };
+export function windowName(w) {
+  const period = PERIOD[w?.kind] ?? "";
+  const label = (w?.label ?? "").trim();
+  if (!label) return period || "limit";
+  if (w.kind === "weekly_scoped" || w.kind === "session_scoped") return `${label} ${period}`;
+  return label;
+}
+
+// The popup's rows for one account: its main window first, then each other
+// window that has data, as a thin line.
+export function accountLines(account, now) {
+  const main = mainWindow(account.windows);
+  const lines = [{ name: main ? windowName(main) : null, main: true, ...reading(account, main, now) }];
+  for (const w of account.windows ?? []) {
+    if (w === main || !hasData(w)) continue;
+    lines.push({ name: windowName(w), main: false, ...reading(account, w, now) });
+  }
+  return lines;
+}

@@ -7,8 +7,8 @@ import { PINS, TURN, count, dueToSleep, isBack, movedPins, restored, startupToas
 
 // The sidebar's chrome with more rows in the footer: cswap and fastgate, which
 // open a dashboard in a terminal over the window (dashboards.js), and Spaces
-// and Machines, which ask the agents list for a popup. Closing a dashboard
-// ends it, so nothing keeps fetching usage in the background.
+// and Machines, which ask the agents list for a popup. Closing cswap's
+// dashboard ends it, so nothing keeps fetching usage in the background.
 
 // cswap's herdr settings, from every save reply: { auto_sleep_minutes,
 // keep_pinned_awake, restore_asleep, label, fastgate }. Kept in shared for
@@ -490,12 +490,13 @@ export default class WorkspaceChrome extends View {
       cx.notify();
     });
   }
-  // The bar over a dashboard. Closing ends the terminal, and the dialog with it.
+  // The bar over a dashboard. Closing ends the terminal, and the dialog with
+  // it, unless the dashboard is kept (DASHBOARDS).
   dashboardBar(t) {
     // A bar from before fastgate's has no `of`.
     const { dashboard: terminal, of = "cswap" } = props();
-    const { title, note } = DASHBOARDS[of];
-    const close = () => { run("terminal.kill", { terminal }); closeOverlay(props().overlay); };
+    const { title, note, keep } = DASHBOARDS[of];
+    const close = () => { if (!keep) run("terminal.kill", { terminal }); closeOverlay(props().overlay); };
     return h_flex().size_full().px(12).gap(8).items_center().bg(t.surface).border_b(1).border_color(t.border).text_size(12)
       .child(svg(`mods/cswap-chrome/${of}.svg`).size(14).flex_none().text_color(t.foreground))
       .child(div().font_semibold().text_color(t.foreground).child(title))

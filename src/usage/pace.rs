@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn global_reminders_do_not_change_suggestions_pace_or_cycle_boundaries() {
+    fn global_reminders_change_only_display_pace_and_keep_vendor_selection_and_cycles() {
         use crate::global::{zone::FORMAT, Book};
         let (sb, account, began) = read_by_the_half_hour(|h| if h < 24. { h } else { h - 24. });
         sb.login(&account);
@@ -471,7 +471,7 @@ mod tests {
             let start = Starts::read([&account], now).of(&account, w, now).unwrap();
             let readings = crate::usage::readings(&account, now).unwrap();
             let (id, mut trend) = resets::trends(&readings, &settings).remove(0);
-            trend.announce(account.harness.id(), &Book::load().unwrap().entries);
+            trend.announce(&account, &Book::load().unwrap().entries);
             let boundaries = cycles::cycles(&id, &trend, Some(began))
                 .into_iter()
                 .map(|c| (c.start, c.end, c.ended, c.left_over))
@@ -498,12 +498,29 @@ mod tests {
                 &t.format(FORMAT).to_string(),
                 "UTC",
                 None,
+                crate::global::Audience::All,
             )
             .unwrap();
         }
         let (after, cause) = measure();
         assert_eq!(cause, resets::Cause::Global);
         assert_eq!(before, after);
+        let entries = Book::load().unwrap().entries;
+        let w = weekly(&account);
+        let effective = crate::global::end(&entries, &account, w, now).unwrap();
+        let display = effective.for_pace(w);
+        assert_eq!(effective.expected.unwrap().id, 2);
+        assert!(before.4.unwrap() > 100.);
+        let estimate = before.3.lands(&display, now).unwrap();
+        assert!((77.9..78.1).contains(&estimate), "{estimate}");
+        assert!(crate::view::pace_warning(w, before.3, now, effective).is_none());
+        let elapsed = (now - before.3.at).num_seconds() as f64;
+        let total = (effective.at - before.3.at).num_seconds() as f64;
+        assert!((before.3.even(&display, now).unwrap() - 100. * elapsed / total).abs() < 0.01);
+        let expired = crate::global::end(&entries, &account, w, effective.at).unwrap();
+        assert!(expired.expected.is_none());
+        assert_eq!(Some(expired.at), w.resets_at);
+        assert!(crate::view::pace_warning(w, before.3, now, expired).is_some());
     }
 
     #[test]

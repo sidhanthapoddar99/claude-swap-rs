@@ -412,6 +412,9 @@ fn a_disabled_account_is_refused_moves_the_default_and_comes_back() {
     assert_eq!(work["enabled"], false);
     assert_eq!(work["state"], "disabled");
     assert_eq!(work["starts_here"], false);
+    // herdr's bottom bar draws each account in its agent's own colour.
+    assert_eq!(work["agent_name"], "Claude Code");
+    assert_eq!(work["color"], "#d97757");
     assert_eq!(env.account("claude-2")["starts_here"], true);
     let listed = env.ok(&["list"]);
     assert!(listed.contains("disabled"), "{listed}");
@@ -6991,4 +6994,144 @@ fn global_reset_relabels_only_the_nearest_unscheduled_drop_for_that_agent() {
     assert_eq!(list[1]["state"], "arrived");
     assert!(list[1]["delta_seconds"].as_i64().unwrap() < 0);
     assert!(env.ok(&["resets"]).contains(" early"));
+}
+
+#[test]
+fn last_page_opens_the_dashboard_and_list_keeps_both_deadlines() {
+    use chrono::Duration;
+    let env = Env::new();
+    assert!(env.ok(&["--help"]).contains("cswap --last-page"));
+    assert!(env
+        .fails(&["--last-page"])
+        .contains("dashboard needs a terminal"));
+    env.add_agy();
+    let now = chrono::Utc::now();
+    let due = now + Duration::days(5);
+    read_week(&env, &[(now, 60., due)]);
+    let window = || env.account("agy-1")["windows"][0].clone();
+    assert_eq!(window()["expected_reset"], Value::Null);
+    assert!(window().get("expected_reset").is_some());
+    let add = |agent, days| {
+        let date = (now + Duration::days(days))
+            .format("%d/%m/%Y %H:%M")
+            .to_string();
+        env.ok(&["resets", "global", "add", agent, &date, "UTC"]);
+    };
+    add("codex", 1);
+    add("agy", -1);
+    add("agy", 6);
+    assert_eq!(window()["expected_reset"], Value::Null);
+    add("agy", 4);
+    add("agy", 2);
+    let row = window();
+    assert_eq!(row["resets_at"], serde_json::json!(due));
+    assert_eq!(
+        row["expected_reset"],
+        serde_json::json!({
+            "id":5,"at":(now+Duration::days(2)).format("%Y-%m-%dT%H:%M:00Z").to_string()
+        })
+    );
+}
+
+#[test]
+fn global_account_choices_survive_renames_and_skip_reused_ids() {
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+    let env = Env::new();
+    env.add_agy();
+    let now = Utc::now();
+    let due = now + Duration::days(4);
+    let date = (now + Duration::minutes(90))
+        .format("%d/%m/%Y %H:%M")
+        .to_string();
+    let create = |id, name: &str, created: Time| {
+        let dir = env.account_dir(&format!("agy-{id}"));
+        fs::create_dir_all(&dir).unwrap();
+        let saved = json!({"label":name,"created_at":created,"refresh":{"data":{
+            "fetched_at":now,"windows":[
+                {"kind":"session","label":"5h","used_pct":61,"window_secs":18000,"resets_at":now+Duration::hours(2)},
+                {"kind":"weekly","label":"week","used_pct":32,"window_secs":604800,"resets_at":due}
+            ]
+        }}});
+        fs::write(dir.join("settings.json"), saved.to_string()).unwrap();
+    };
+    create(1, "amber", now);
+    create(2, "indigo", now);
+    create(3, "mint", now);
+    let add = ["resets", "global", "add", "agy", &date, "UTC"];
+    env.fails(&[&add[..], &["--account", "claude-1"]].concat());
+    env.ok(&[&add[..], &["--account", "amber", "--account", "indigo"]].concat());
+    let rows =
+        || serde_json::from_str::<Value>(&env.ok(&["resets", "global", "list", "--json"])).unwrap();
+    assert_eq!(rows()[0]["accounts"], json!(["agy-1", "agy-2"]));
+    let affected = |key| {
+        let a = env.account(key);
+        let w = a["windows"].as_array().unwrap();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0]["resets_at"], json!(due));
+        assert_eq!(w[0]["expected_reset"], w[1]["expected_reset"]);
+        w[0]["expected_reset"]["id"] == 1
+    };
+    assert!(affected("agy-1") && affected("agy-2") && !affected("agy-3"));
+    assert!(env.ok(&["usage", "agy-1"]).contains("in ~1h"));
+    assert!(env.ok(&["list"]).contains("in ~1h"));
+    env.ok(&["rename", "agy-1", "ochre"]);
+    assert!(env.ok(&["resets", "global", "list"]).contains("ochre"));
+    let edit = ["resets", "global", "edit", "1", "agy", &date, "UTC"];
+    env.ok(&edit);
+    assert!(affected("agy-1") && !affected("agy-3"));
+    create(2, "violet", now + Duration::seconds(2));
+    assert!(!affected("agy-2"));
+    assert_eq!(rows()[0]["accounts"], json!(["agy-1"]));
+    env.ok(&[&edit[..], &["--account", "mint"]].concat());
+    assert!(!affected("agy-1") && affected("agy-3"));
+    env.ok(&[&edit[..], &["--all"]].concat());
+    create(4, "blue", now);
+    assert!(rows()[0]["accounts"].is_null());
+    assert!(affected("agy-1") && affected("agy-2") && affected("agy-4"));
+}
+
+#[test]
+fn an_unselected_account_cannot_trigger_global_arrival_or_relabelling() {
+    use chrono::{Duration, Utc};
+    let env = Env::new();
+    env.add_agy();
+    let path = env.account_dir("agy-2");
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("settings.json"), r#"{"label":"second"}"#).unwrap();
+    let now = Utc::now();
+    let deadline = now + Duration::days(2);
+    read_week(
+        &env,
+        &[
+            (now - Duration::hours(1), 80., deadline),
+            (now - Duration::minutes(50), 40., deadline),
+        ],
+    );
+    let date = now.format("%d/%m/%Y %H:%M").to_string();
+    let show = || {
+        let list: Value =
+            serde_json::from_str(&env.ok(&["resets", "global", "list", "--json"])).unwrap();
+        let history: Value =
+            serde_json::from_str(&env.ok(&["usage", "resets", "agy-1", "--json"])).unwrap();
+        (
+            list[0]["state"].clone(),
+            history[0]["resets"][0]["cause"].clone(),
+        )
+    };
+    env.ok(&[
+        "resets",
+        "global",
+        "add",
+        "agy",
+        &date,
+        "UTC",
+        "--account",
+        "second",
+    ]);
+    assert_eq!(show(), ("overdue".into(), "partial".into()));
+    env.ok(&[
+        "resets", "global", "edit", "1", "agy", &date, "UTC", "--all",
+    ]);
+    assert_eq!(show(), ("arrived".into(), "global".into()));
 }

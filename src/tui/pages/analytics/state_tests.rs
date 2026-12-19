@@ -233,6 +233,7 @@ fn what_is_drawn_in_a_column_is_what_its_readout_says() {
         let span = shown(&app).unwrap();
         for w in [40, 66, 100, 170] {
             let plot = Plot {
+                forecast: None,
                 series: &series,
                 from: span.from,
                 to: span.to,

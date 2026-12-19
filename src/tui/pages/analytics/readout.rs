@@ -132,6 +132,7 @@ mod tests {
     /// that goes ten such cells back and nine on.
     fn read(s: &Series, a: i64, b: i64) -> Reading {
         let plot = Plot {
+            forecast: None,
             series: s,
             from: at(a - 10 * (b - a)),
             to: at(a + 10 * (b - a)),
@@ -203,6 +204,7 @@ mod tests {
     fn a_window_without_the_pace_drawn_does_not_read_it() {
         let s = series();
         let plot = |from, to, now| Plot {
+            forecast: None,
             series: &s,
             from: at(from),
             to: at(to),
@@ -226,6 +228,7 @@ mod tests {
     fn a_reading_on_the_edge_of_two_cells_is_in_one() {
         let s = series();
         let plot = Plot {
+            forecast: None,
             series: &s,
             from: at(0),
             to: at(22),

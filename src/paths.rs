@@ -33,6 +33,10 @@ pub fn root() -> PathBuf {
     }
 }
 
+pub fn last_page() -> PathBuf {
+    root().join("last-page.json")
+}
+
 pub fn global_resets() -> PathBuf {
     root().join("global-resets.json")
 }

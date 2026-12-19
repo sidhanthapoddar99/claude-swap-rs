@@ -121,16 +121,6 @@ pub fn limit_label(snap: &Snapshot, w: &Window, width: usize) -> String {
     format!("{}{period}", crate::text::truncate(label, room))
 }
 
-/// The limits in text and JSON listings. Grouped quotas include the short
-/// windows so each group's two limits are visible together.
-pub fn listed_windows(snap: &Snapshot) -> Vec<&Window> {
-    if !snap.quota_groups.is_empty() || snap.first(WindowKind::SessionScoped).is_some() {
-        all_windows(snap)
-    } else {
-        usage_windows(snap)
-    }
-}
-
 /// Every limit of an account: the weekly and other long limits, then the
 /// short windows.
 pub fn all_windows(snap: &Snapshot) -> Vec<&Window> {
@@ -199,15 +189,17 @@ pub fn state(acc: &Account, signed_in: bool, fetching: bool, now: DateTime<Utc>)
 /// A short warning when the limit will be hit before it resets, and nothing
 /// otherwise: the bar and its pace marker already show the rest. `start` is
 /// where the cycle in progress began, and `read_at` when `w` was read.
-pub fn pace_warning(w: &Window, start: CycleStart, read_at: DateTime<Utc>) -> Option<String> {
+pub fn pace_warning(
+    w: &Window,
+    start: CycleStart,
+    read_at: DateTime<Utc>,
+    end: crate::global::End,
+) -> Option<String> {
     if w.used_pct >= 99.5 {
         return None;
     }
-    let runs_out = start.runs_out(w, read_at)?;
-    Some(format!(
-        "runs out {} early",
-        model::until(w.resets_at?, runs_out)
-    ))
+    let runs_out = start.runs_out(&end.for_pace(w), read_at)?;
+    Some(format!("runs out {} early", end.countdown(runs_out)))
 }
 
 fn money(c: &crate::model::Credits, v: f64) -> String {
@@ -252,6 +244,7 @@ pub struct Event {
     pub at: Option<DateTime<Utc>>,
     /// True when only the day is known.
     pub date_only: bool,
+    pub expected: Option<crate::global::Expected>,
     /// What resets: `weekly`, `monthly`, `Fable`. For a renewal, the plan.
     pub what: String,
     /// How many of them the account holds. Only a spare reset has a count.
@@ -270,7 +263,11 @@ impl Event {
         match self.at {
             None => "never".to_string(),
             Some(at) if self.date_only => model::day(at),
-            Some(at) => when(at, now, clock_24h),
+            Some(at) => format!(
+                "{}{}",
+                if self.expected.is_some() { "~" } else { "" },
+                when(at, now, clock_24h)
+            ),
         }
     }
 
@@ -288,8 +285,22 @@ impl Event {
                     d => format!("{d} days"),
                 }
             }
+            Some(at) if self.kind == Kind::Limit => crate::global::End {
+                at,
+                expected: self.expected,
+            }
+            .countdown(now),
             Some(at) => model::until(at, now),
         }
+    }
+}
+
+/// Room for the optional estimate mark, weekday, day, month, separator and clock.
+pub fn date_width(clock_24h: bool) -> usize {
+    if clock_24h {
+        19
+    } else {
+        22
     }
 }
 
@@ -374,6 +385,7 @@ pub fn grants_of(acc: &Account, now: DateTime<Utc>) -> Vec<Event> {
             key: acc.key(),
             at,
             date_only: false,
+            expected: None,
             what: name,
             count: Some(count),
             note: String::new(),
@@ -402,7 +414,12 @@ pub fn grant_count(reg: &Registry, now: DateTime<Utc>) -> u32 {
 /// When each signed-in account's weekly limit goes back to zero, soonest
 /// first. One line per account: the limit the account is judged by, and
 /// none of the per-model limits beside it.
-pub fn limit_resets(reg: &Registry, logged_in: &HashSet<String>, now: DateTime<Utc>) -> Vec<Event> {
+pub fn limit_resets<'a>(
+    reg: &Registry,
+    logged_in: &HashSet<String>,
+    now: DateTime<Utc>,
+    pending: impl Iterator<Item = &'a crate::global::Entry> + Clone,
+) -> Vec<Event> {
     let mut out = Vec::new();
     for acc in reg.profiles() {
         let key = acc.key();
@@ -413,14 +430,16 @@ pub fn limit_resets(reg: &Registry, logged_in: &HashSet<String>, now: DateTime<U
         else {
             continue;
         };
-        let Some(at) = w.resets_at.filter(|t| *t > now) else {
+        let Some(end) = crate::global::end(pending.clone(), acc, w, now).filter(|e| e.at > now)
+        else {
             continue;
         };
         out.push(Event {
             kind: Kind::Limit,
             key,
-            at: Some(at),
+            at: Some(end.at),
             date_only: false,
+            expected: end.expected,
             what: match w.kind {
                 WindowKind::Weekly => "weekly".to_string(),
                 WindowKind::Monthly => "monthly".to_string(),
@@ -453,6 +472,7 @@ pub fn renewals(reg: &Registry) -> Vec<Event> {
             key: acc.key(),
             at: Some(noon(date)),
             date_only: true,
+            expected: None,
             what: acc.meta.plan.clone().unwrap_or_default(),
             count: None,
             // The cycle is named only when it is known.
@@ -538,7 +558,7 @@ mod tests {
         b.meta.refresh.data = Some(week(10.0, 5));
         let mut reg = Registry::from_accounts(vec![a, b]);
         let (logged_in, _) = facts(&mut reg);
-        let events = limit_resets(&reg, &logged_in, now);
+        let events = limit_resets(&reg, &logged_in, now, std::iter::empty());
         // One line per account, soonest first. A model's limit that resets
         // with the week is not named, and neither is the short window.
         let lines: Vec<(&str, &str)> = events
@@ -588,7 +608,7 @@ mod tests {
             .all(|e| e.kind == Kind::Spare && e.what == "weekly" && e.count == Some(1)));
         assert!(spare.iter().all(|e| e.used.map(f64::round) == Some(40.0)));
 
-        let weekly = limit_resets(&reg, &logged_in, now);
+        let weekly = limit_resets(&reg, &logged_in, now, std::iter::empty());
         assert_eq!(weekly.len(), 1);
         assert_eq!(
             (weekly[0].kind, weekly[0].what.as_str()),
@@ -661,6 +681,7 @@ mod tests {
             key: "claude-1".into(),
             at: Some(now + Duration::hours(hours)),
             date_only: false,
+            expected: None,
             what: "weekly".into(),
             count: None,
             note: String::new(),
@@ -771,7 +792,15 @@ mod tests {
                 left_over,
                 reset: None,
             };
-            pace_warning(w, start, now)
+            pace_warning(
+                w,
+                start,
+                now,
+                crate::global::End {
+                    at: w.resets_at?,
+                    expected: None,
+                },
+            )
         };
         // Half the week gone and 40% used: on pace, nothing to say.
         assert_eq!(warning(&win(40.0, 84), 0.0, 84), None);

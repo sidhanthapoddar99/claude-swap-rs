@@ -778,6 +778,7 @@ fn overdue_announcement_stays_on_the_chart_until_arrival_or_expiry() {
         let entry = Entry {
             id: 7,
             agent: "claude".into(),
+            accounts: None,
             expected,
             zone: "UTC".into(),
             note: Some("Check arrival".into()),

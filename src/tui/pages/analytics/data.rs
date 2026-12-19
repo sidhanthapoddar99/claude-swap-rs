@@ -321,7 +321,7 @@ fn quota_history(
         .or_else(|| historical_window(&samples))
         .context("no recorded quota window")?;
     let mut trend = resets::trend(&samples, &window, settings);
-    trend.announce(account.harness.id(), entries);
+    trend.announce(account, entries);
     let live = crate::usage::live_start(account, &window, now);
     let cycles = cycles::cycles(&window, &trend, live);
     let current = snapshot.and_then(|_| current_window(account, now));

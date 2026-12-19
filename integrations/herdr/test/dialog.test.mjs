@@ -448,7 +448,7 @@ test("a click opens fastgate tui in its own terminal, and the cswap row its dash
   click(f.draw(), "cswap");
   await settle();
   assert.deepEqual(H.did.map(([what]) => what), ["hc", "close", "open"]);
-  assert.deepEqual(H.did[0].slice(-4), ["--", "cswap", "dashboard", "usage"]);
+  assert.deepEqual(H.did[0].slice(-3), ["--", "cswap", "--last-page"]);
 
   // Still running: shown again, not started twice.
   H.did.length = 0;
@@ -459,13 +459,17 @@ test("a click opens fastgate tui in its own terminal, and the cswap row its dash
   assert.deepEqual(H.toasts, []);
 });
 
-test("the bar names its program, and closing ends that terminal", () => {
+test("the bar names its program; closing ends cswap's terminal and keeps fastgate's", () => {
   const bar = (props) => { H.props = { overlay: 7, ...props }; return new Footer().render(cx); };
   assert.deepEqual(texts(bar({ dashboard: "t50", of: "fastgate" })).slice(0, 2), ["fastgate", "tests and checks"]);
   assert.deepEqual(texts(bar({ dashboard: "t9", of: "cswap" })).slice(0, 2), ["cswap", "accounts and usage"]);
   assert.equal(texts(bar({ dashboard: "t9" }))[0], "cswap", "a bar from before fastgate's");
+  click(bar({ dashboard: "t9", of: "cswap" }), "cswap-dashboard-close");
+  assert.deepEqual(H.did, [["terminal.kill", { terminal: "t9" }], ["close", 7]]);
+  // fastgate cannot be opened on a page: it stays running, as it was left.
+  H.did.length = 0;
   click(bar({ dashboard: "t50", of: "fastgate" }), "cswap-dashboard-close");
-  assert.deepEqual(H.did, [["terminal.kill", { terminal: "t50" }], ["close", 7]]);
+  assert.deepEqual(H.did, [["close", 7]]);
 });
 
 test("a key that asks for fastgate where it is not installed says so", async () => {

@@ -9,7 +9,7 @@ use ratatui::Frame;
 use super::app::App;
 use super::theme::{Theme, DOT, RING, STAR};
 use super::widgets::{self, fit};
-use crate::model::{self, Window};
+use crate::model::Window;
 use crate::store::Account;
 
 pub mod accounts;
@@ -65,9 +65,13 @@ pub fn status_span(t: &Theme, s: Status) -> Span<'static> {
 /// `● ` in the agent's colour, in front of an account's name. It is a dot
 /// for every account: only the Accounts page marks the default with a star.
 pub fn dot(app: &App, acc: &Account) -> Span<'static> {
+    agent_dot(app, acc.harness)
+}
+
+fn agent_dot(app: &App, agent: crate::harness::Harness) -> Span<'static> {
     Span::styled(
         format!("{DOT} "),
-        Style::default().fg(app.theme.harness(acc.harness)),
+        Style::default().fg(app.theme.harness(agent)),
     )
 }
 
@@ -103,17 +107,21 @@ pub fn paint_row(f: &mut Frame, rect: Rect, style: Style) {
 /// A date made to fit a column of `w` cells. It stays a date: the separator
 /// dot goes first, then the weekday.
 pub fn fit_date(text: String, w: usize) -> String {
+    if let Some(date) = text.strip_prefix('~') {
+        return format!("~{}", fit_date(date.into(), w.saturating_sub(1)));
+    }
     if widgets::width(&text) <= w {
         return text;
     }
-    let text = text.replace(" · ", " ");
-    if widgets::width(&text) <= w {
-        return text;
+    let compact = text.replace(" · ", " ");
+    if widgets::width(&compact) <= w {
+        return compact;
     }
-    // `Fri 13 Nov 12:05 pm` -> `13 Nov 12:05 pm`
+    // If the weekday has to go too, keep the separator when it fits.
     match text.split_once(' ') {
-        Some((_, rest)) => rest.to_string(),
-        None => text,
+        Some((_, rest)) if widgets::width(rest) <= w => rest.to_string(),
+        Some((_, rest)) => rest.replace(" · ", " "),
+        None => compact,
     }
 }
 
@@ -134,18 +142,29 @@ pub fn expiry_color(
 pub const IN_W: usize = 9;
 
 /// How long until a window resets, as short as it can be said.
-pub fn resets_in(w: &Window, now: DateTime<Utc>) -> String {
-    match w.resets_at {
-        Some(at) if at > now => model::until(at, now),
+pub fn resets_in(app: &App, acc: &Account, w: &Window, now: DateTime<Utc>) -> String {
+    match app.window_end(acc, w, now) {
+        Some(end) if end.at > now => end.countdown(now),
         Some(_) => "reset".to_string(),
         None => "–".to_string(),
+    }
+}
+
+/// Keep the approximation mark in seven-cell columns even at ~23h 59m.
+pub fn fit_countdown(text: String, width: usize) -> String {
+    if text.len() > width {
+        text.replace(' ', "")
+    } else {
+        text
     }
 }
 
 /// The mark on the bar of `w`, a limit of `acc`: the use that would reach 100%
 /// just at the reset, from the latest reset of any kind.
 pub fn even_pace(app: &App, acc: &Account, w: &Window, now: DateTime<Utc>) -> Option<f64> {
-    app.cycle_starts.of(acc, w, now)?.even(w, now)
+    let start = app.cycle_starts.of(acc, w, now)?;
+    let end = app.window_end(acc, w, now)?;
+    start.even(&end.for_pace(w), now)
 }
 
 /// The cells of one usage window, the same on every page so the columns line
@@ -164,7 +183,10 @@ pub fn window_cells(
     spans.push(Span::raw(" "));
     spans.push(widgets::pct_span(t, used));
     spans.push(Span::raw("  "));
-    spans.push(Span::styled(fit(&resets_in(w, now), IN_W), t.s_dim()));
+    spans.push(Span::styled(
+        fit(&resets_in(app, acc, w, now), IN_W),
+        t.s_dim(),
+    ));
     spans
 }
 
@@ -200,9 +222,8 @@ impl LimitCols {
             LIMIT_W
         };
         let rest = w.saturating_sub(label + 1 + window_w(0));
-        // `Fri 13 Nov · 13:05`, or `Fri 13 Nov · 12:05 pm`; sixteen cells
-        // hold either once `fit_date` has shortened it.
-        let full = if clock_24h { 18 } else { 21 };
+        // Sixteen cells hold either clock once `fit_date` has shortened it.
+        let full = crate::view::date_width(clock_24h);
         let date = [full, 16]
             .into_iter()
             .find(|d| rest > BAR_MIN + d)
@@ -286,13 +307,22 @@ pub fn limit_lines(
         } else {
             cells.push(widgets::pct_span(t, win.used_now(now)));
             cells.push(Span::raw("  "));
-            cells.push(Span::styled(fit(&resets_in(win, now), IN_W), t.s_dim()));
+            cells.push(Span::styled(
+                fit(&resets_in(app, acc, win, now), IN_W),
+                t.s_dim(),
+            ));
         }
+        let end = app.window_end(acc, win, now);
         if c.date > 0 {
-            let date = match win.resets_at {
-                Some(at) if at > now => {
-                    fit_date(crate::view::when(at, now, app.settings.clock_24h), c.date)
-                }
+            let date = match end {
+                Some(end) if end.at > now => fit_date(
+                    format!(
+                        "{}{}",
+                        end.mark(),
+                        crate::view::when(end.at, now, app.settings.clock_24h)
+                    ),
+                    c.date,
+                ),
                 _ => "–".to_string(),
             };
             cells.push(Span::raw(" "));
@@ -304,7 +334,7 @@ pub fn limit_lines(
         let warning = app
             .cycle_starts
             .of(acc, win, now)
-            .and_then(|start| crate::view::pace_warning(win, start, snap.fetched_at));
+            .and_then(|start| crate::view::pace_warning(win, start, snap.fetched_at, end?));
         if let Some(warning) = warning {
             rows.push(vec![
                 Span::raw(" ".repeat(c.label + 1)),

@@ -102,6 +102,8 @@ pub fn dots(t: &Theme, pct: f64, w: usize, mark: Option<f64>) -> Vec<Span<'stati
 /// What a chart shows, and over what time.
 pub struct Plot<'a> {
     pub series: &'a Series,
+    /// Current announcement and pace, recomputed on draw so they can lapse.
+    pub forecast: Option<(DateTime<Utc>, Option<f64>)>,
     /// The left and right edges. The right edge is past `now` when the
     /// reset is ahead: the projection runs to it.
     pub from: DateTime<Utc>,
@@ -531,11 +533,19 @@ pub fn pace_words(used: f64, goal: f64) -> (String, Tone) {
     }
 }
 
+/// Use the live estimate while it applies. The recorded series keeps the vendor end.
+fn landing(plot: &Plot) -> Option<(DateTime<Utc>, f64)> {
+    match plot.forecast {
+        Some((at, goal)) => Some((at, goal?)),
+        None => Some((plot.series.deadline?, plot.series.projection?)),
+    }
+}
+
 /// Where the pace from the last reading stands at `t`, on the straight line
-/// to the reset, never over 100%: a limit cannot go past full. `None` with
-/// no pace known, before the last reading and after the reset.
-fn pace_at(s: &Series, t: DateTime<Utc>) -> Option<f64> {
-    let (deadline, goal, last) = (s.deadline?, s.projection?, s.points.last()?);
+/// to the reset. A limit cannot go past full.
+fn pace_at(plot: &Plot, t: DateTime<Utc>) -> Option<f64> {
+    let (deadline, goal) = landing(plot)?;
+    let last = plot.series.points.last()?;
     if t < last.t || t > deadline || deadline <= last.t {
         return None;
     }
@@ -547,11 +557,11 @@ fn pace_at(s: &Series, t: DateTime<Utc>) -> Option<f64> {
 /// The pace at `t` as this plot shows it. Only a window that reaches now has
 /// one: an older window is about what was read in it.
 pub fn pace_in(plot: &Plot, t: DateTime<Utc>) -> Option<f64> {
-    let ahead = plot.series.deadline.is_some_and(|d| d > plot.now);
+    let ahead = landing(plot).is_some_and(|(at, _)| at > plot.now);
     if !ahead || plot.to < plot.now || t < plot.from || t > plot.to {
         return None;
     }
-    pace_at(plot.series, t)
+    pace_at(plot, t)
 }
 
 /// The dots from the last reading to the reset, with a `◇` where it lands,
@@ -559,8 +569,7 @@ pub fn pace_in(plot: &Plot, t: DateTime<Utc>) -> Option<f64> {
 /// is at this zoom, the `◇` has a cell of its own after the last reading.
 fn project(c: &mut Canvas, plot: &Plot, t: &Theme) {
     let s = plot.series;
-    let (Some(deadline), Some(goal), Some(last)) = (s.deadline, s.projection, s.points.last())
-    else {
+    let (Some((deadline, goal)), Some(last)) = (landing(plot), s.points.last()) else {
         return;
     };
     let w = c.w as u16;
@@ -967,6 +976,7 @@ mod tests {
         let mut s = series(&[(0, 20.0), (1, 22.0), (2, 24.0), (30, 40.0), (31, 42.0)]);
         let plot = |s: &Series| {
             let p = Plot {
+                forecast: None,
                 series: s,
                 from: at(0),
                 to: at(32),
@@ -1015,6 +1025,7 @@ mod tests {
             .extend(series(&[(20, 60.0), (21, 64.0), (22, 70.0)]).points);
         s.gaps.push((at(3), at(20)));
         let plot = Plot {
+            forecast: None,
             series: &s,
             from: at(0),
             to: at(24),
@@ -1088,6 +1099,7 @@ mod tests {
             unread: Duration::hours(1),
         });
         let plot = Plot {
+            forecast: None,
             series: &s,
             from: at(0),
             to: at(20),
@@ -1113,6 +1125,7 @@ mod tests {
         s.deadline = Some(at(96));
         s.projection = Some(82.0);
         let plot = Plot {
+            forecast: None,
             series: &s,
             from: at(0),
             to: at(96),
@@ -1149,6 +1162,7 @@ mod tests {
         };
         // Read last before the left edge; now is right after it.
         let plot = Plot {
+            forecast: None,
             series: &s,
             from: at(42),
             to: at(66),
@@ -1176,6 +1190,7 @@ mod tests {
         let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
         let s = series(&[]);
         let plot = Plot {
+            forecast: None,
             series: &s,
             from: fmt::midnight(day(1)),
             to: fmt::midnight(day(8)),
@@ -1255,6 +1270,7 @@ mod tests {
             });
         }
         let plot = Plot {
+            forecast: None,
             series: &s,
             from: at(0),
             to: at(100),
@@ -1278,6 +1294,7 @@ mod tests {
     fn the_crosshair_marks_its_column() {
         let s = series(&[(0, 5.0), (48, 50.0)]);
         let plot = Plot {
+            forecast: None,
             series: &s,
             from: at(0),
             to: at(48),
@@ -1304,6 +1321,7 @@ mod tests {
         let s = series(&[(5, 40.0)]);
         for (w, h) in [(1, 1), (4, 1), (10, 3), (40, 12)] {
             let plot = Plot {
+                forecast: None,
                 series: &s,
                 from: at(0),
                 to: at(10),
@@ -1317,6 +1335,7 @@ mod tests {
         }
         let empty = series(&[]);
         let plot = Plot {
+            forecast: None,
             series: &empty,
             from: at(0),
             to: at(10),

@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "cloned_from": {
+    "name": "workspace-status",
+    "version": "0.1.21"
+  },
+  "palette": [
+    {
+      "title": "Usage of each account",
+      "command": "cswap-status.usage",
+      "words": "cswap limits accounts reset"
+    }
+  ]
+}

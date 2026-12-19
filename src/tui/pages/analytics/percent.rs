@@ -164,6 +164,10 @@ fn main_chart(
         .or(state.cursor)
         .map(|x| x.min(p.width.saturating_sub(1)));
     let mut plot = Plot {
+        forecast: selector::window(app, acc, now).and_then(|w| {
+            let expected = app.window_end(acc, w, now)?.expected?;
+            Some((expected.at, selector::projection(app, acc, w, now)))
+        }),
         series,
         from,
         to,
@@ -185,7 +189,7 @@ fn main_chart(
     let mut expected = None;
     let mut marked = None;
     for row in app.globals.iter().flatten().filter(|r| {
-        r.entry.agent == acc.harness.id()
+        r.entry.covers(acc)
             && r.arrived.is_none()
             && r.visible(now)
             && r.entry.expected >= from
@@ -992,6 +996,7 @@ fn overview_row(
     match &b.series {
         Some(series) => {
             let plot = Plot {
+                forecast: None,
                 series,
                 from: span.from,
                 to: span.to,

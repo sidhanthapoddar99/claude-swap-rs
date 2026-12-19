@@ -85,11 +85,13 @@ fn keys() -> Vec<Section> {
         section(
             "Keys · Resets page",
             &[
-                ("g", "add an approximate global reset for one agent. On the chart ~ means expected or overdue"),
+                ("g", "add a global reset here or in the account menu. The tree shows each account’s original vendor deadline"),
+                ("Accounts", "↑ ↓ choose an account, Space ticks it, a selects all. Click a name to toggle it"),
+                ("~", "earlier estimates shorten timers and pace until they pass. Suggestions and automatic account choice use vendor times. The chart keeps overdue marks"),
                 ("e", "choose a reminder to edit, or click its row. Delete edits Note and Zone. In other fields Del then y removes the reminder"),
                 ("Tab  ← →", "move between fields. Type digits, use ↑ ↓ or turn the wheel. Enter saves"),
                 ("zone", "System, UTC, PST (Los Angeles), IST (Kolkata), an IANA name or +05:30. Choose favourites in Settings. Use an offset for a repeated hour"),
-                ("arrival", "nearest unscheduled reset within 24 hours either way, excluding a spent spare. Arrived and overdue reminders leave the page after three days"),
+                ("arrival", "nearest unscheduled reset on a covered account within 24 hours either way, excluding a spent spare. Arrived and overdue reminders leave the page after three days"),
             ],
         ),
         section(
@@ -160,7 +162,7 @@ fn keys() -> Vec<Section> {
                 ),
                 (
                     "ENDED",
-                    "W weekly · M monthly · S scheduled at another deadline · G global across the agent · B banked spare spent · P partial drop · R reset when unclear. Older readings use estimates",
+                    "W weekly · M monthly · S scheduled at another deadline · G global for covered accounts · B banked spare spent · P partial drop · R reset when unclear. Older readings use estimates",
                 ),
                 (
                     "AT RESET  ~",

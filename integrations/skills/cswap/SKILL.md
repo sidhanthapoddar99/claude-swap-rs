@@ -80,7 +80,7 @@ cswap usage resets [account] --json       # observed resets and cycles
 Use DD/MM/YYYY HH:MM with System, UTC, PST/PT/PDT (Los Angeles), IST
 (Kolkata), an IANA name or an offset like +05:30. For a repeated hour
 give the offset. Past times work too. The reminder is local and approximate.
-The nearest unscheduled reset of that agent within 24 hours either way
+The nearest unscheduled reset on a covered account within 24 hours either way
 marks arrival, excluding a spent spare. Arrived and overdue entries leave
 the page after three days. The chart marks expected and overdue entries
 with ~. On Resets press g to add or e to edit or remove. Set favourite
@@ -88,7 +88,16 @@ zones in Settings.
 
 JSON keeps kind and ended for the shape. Read cause for weekly, monthly,
 scheduled, banked (a spare), global, partial or reset (unclear). Old readings
-use estimates. Reminders never change account selection, cycles or pace.
+use estimates. Repeat --account NAME on add or edit for selected accounts.
+Omit it on add for all accounts. Edit keeps the selection unless you pass
+--account or --all. On Resets or in the account menu choose Add a global
+reset. In Accounts use Space to tick or a for all.
+
+In cswap list --json each window keeps resets_at from the vendor.
+expected_reset is null or {id, at}. Show the earlier estimate with ~.
+Timers and displayed pace revert when it passes. Account suggestions and
+automatic choice always use vendor times. History stays unchanged.
+cswap --last-page resumes the last dashboard page and Analytics tab.
 
 ## Which model to start
 

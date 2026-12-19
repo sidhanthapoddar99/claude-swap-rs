@@ -481,8 +481,12 @@ fn analyse(window: &WindowId, observations: &[Observation<'_>], settings: &Setti
 }
 
 impl Trend {
-    pub(crate) fn announce(&mut self, agent: &str, entries: &[crate::global::Entry]) {
-        for entry in entries.iter().filter(|e| e.agent == agent) {
+    pub(crate) fn announce(
+        &mut self,
+        account: &crate::store::Account,
+        entries: &[crate::global::Entry],
+    ) {
+        for entry in entries.iter().filter(|e| e.covers(account)) {
             if let Some(at) = entry.nearest(self.resets.iter()) {
                 for r in self
                     .resets
@@ -593,6 +597,7 @@ mod tests {
         let entry = crate::global::Entry {
             id: 1,
             agent: "codex".into(),
+            accounts: None,
             expected: time(100),
             zone: "UTC".into(),
             note: None,
@@ -604,7 +609,13 @@ mod tests {
                 &a.windows[0].id,
                 &Settings::default(),
             );
-            trend.announce("codex", announced.as_slice());
+            trend.announce(
+                &crate::store::Account {
+                    harness: crate::harness::Harness::Codex,
+                    meta: Default::default(),
+                },
+                announced.as_slice(),
+            );
             assert_eq!(trend.events[0].cause, trend.resets[0].cause);
             trend.resets.remove(0)
         };

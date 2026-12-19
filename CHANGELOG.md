@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-19
+
+### Added
+- A global reset names the accounts it covers: all of an agent's accounts, or the ones you pick. The **Global resets** box on Resets is always there, shows each covered account with its usage and the vendor's own reset time, and has a **+ Add a global reset** button. An account's menu has **Add a global reset** too, and the command line takes `--account`.
+- herdr's bottom bar shows one ring per account after the agent count, filled with how much of its main limit is used, in its agent's colour. An account with no usage, or with old usage, has a dim ring, and its hover says why. A click opens the usage of every account above the bar: each limit's bar, how much is used and left, and the time to its reset, with `~` when an announced global reset comes first. The palette's **Usage of each account** opens it too. The numbers are cswap's last refresh, read about once a minute; the bar never asks a vendor.
+- `cswap --last-page` opens the dashboard on the page and Analytics tab where you last left it.
+- `cswap list --json` has `expected_reset` on each limit, beside the vendor's `resets_at`, and each account's agent name (`agent_name`) and colour (`color`).
+
+### Changed
+- An announced global reset that comes before a limit's own reset now moves its timer, date, pace marker and estimates on every page, marked `~`. Once its time passes, they go back to the vendor's reset. Account suggestions and the automatic choice still use the vendor's time.
+- `cswap usage` and `cswap list --json` include five-hour limits.
+- In herdr, the sidebar's **cswap** row opens the dashboard on the page and Analytics tab where you left it, not always on Usage.
+- In herdr, the ✕ on the **fastgate** dialog closes it and leaves `fastgate tui` running, so it opens again on the page where you left it. `q` in fastgate still quits it.
+
+### Fixed
+- Editing or removing a global reset on Resets no longer loses the selected row.
+
+Released in [#48](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/48).
+
 ## [1.15.0] - 2026-12-19
 
 ### Added
@@ -791,7 +810,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.0...HEAD
+[1.16.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.5...v1.14.0
 [1.13.5]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.4...v1.13.5

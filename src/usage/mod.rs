@@ -174,7 +174,7 @@ pub fn resets_cmd(account: Option<&str>, json: bool, cache_pct: bool) -> anyhow:
             open_cycles: Vec::new(),
         };
         for (window, mut trend) in resets::trends(&readings(account, now)?, &settings) {
-            trend.announce(account.harness.id(), &globals.entries);
+            trend.announce(account, &globals.entries);
             let live = live_start(account, &window, now);
             let (closed, open): (Vec<_>, Vec<_>) = cycles::cycles(&window, &trend, live)
                 .into_iter()

@@ -227,29 +227,16 @@ fn grey_frame() {
 }
 
 #[test]
-#[ignore = "writes global reset pages to /tmp/global-resets-frames"]
+#[ignore = "writes global reset pages to /tmp/ui-116/tui-frames"]
 fn global_reset_frames() {
     use crate::{
         global::{zone::FORMAT, Book},
         harness::Harness,
     };
-    let dir = "/tmp/global-resets-frames";
+    let dir = "/tmp/ui-116/tui-frames";
     std::fs::create_dir_all(dir).unwrap();
     for (w, h) in [(160, 48), (84, 24)] {
         let (_sb, mut app) = demo(false);
-        pick(&mut app, "work");
-        on(&mut app, Tab::Usage);
-        app.analytics.set_view(Choice::Cycle.view());
-        let at = Utc::now() + chrono::Duration::hours(4);
-        Book::save(
-            None,
-            Harness::Claude,
-            &at.format(FORMAT).to_string(),
-            "UTC",
-            Some("Vendor estimate".into()),
-        )
-        .unwrap();
-        crate::tui::global::reload(&mut app);
         let write = |app: &mut App, name: &str, word: &str| {
             let text = screen(app, w, h);
             std::fs::write(format!("{dir}/{name}-{w}x{h}.txt"), &text).unwrap();
@@ -260,6 +247,25 @@ fn global_reset_frames() {
             .unwrap();
             assert!(text.contains(word), "{name} lacks {word}\n{text}");
         };
+        let data = app.analytics.data.clone();
+        app.dispatch(Action::Go(Page::Resets));
+        write(&mut app, "resets-empty", "+ Add a global reset");
+        app.dispatch(Action::Go(Page::Analytics));
+        app.analytics.data = data;
+        pick(&mut app, "work");
+        on(&mut app, Tab::Usage);
+        app.analytics.set_view(Choice::Cycle.view());
+        let at = Utc::now() + chrono::Duration::hours(4);
+        Book::save(
+            None,
+            Harness::Claude,
+            &at.format(FORMAT).to_string(),
+            "UTC",
+            Some("Vendor estimate".into()),
+            crate::global::Audience::All,
+        )
+        .unwrap();
+        crate::tui::global::reload(&mut app);
         write(&mut app, "chart", "~ expected");
         let span = shown(&app).unwrap();
         let columns = app.analytics.grid.get().w;
@@ -267,13 +273,78 @@ fn global_reset_frames() {
         app.analytics.cursor = Some(chart::column(span.from, span.to, columns, time));
         write(&mut app, "chart-readout", "Vendor estimate");
         app.analytics.cursor = None;
+        on(&mut app, Tab::Summary);
+        write(&mut app, "summary", "~");
         app.dispatch(Action::Go(Page::Resets));
         write(&mut app, "resets", "Vendor estimate");
+        Book::save(
+            None,
+            Harness::Codex,
+            &(Utc::now() + chrono::Duration::hours(39))
+                .format(FORMAT)
+                .to_string(),
+            "UTC",
+            Some("Second estimate".into()),
+            crate::global::Audience::All,
+        )
+        .unwrap();
+        crate::tui::global::reload(&mut app);
+        write(&mut app, "resets-two", "● Codex");
+        let date = crate::model::landing(time, app.settings.clock_24h);
+        assert!(screen(&mut app, w, h).contains(&format!("~{date}")));
+        if w < 100 {
+            let extra = Book::save(
+                None,
+                Harness::Claude,
+                &(at + chrono::Duration::days(3)).format(FORMAT).to_string(),
+                "UTC",
+                Some("Later estimate".into()),
+                crate::global::Audience::All,
+            )
+            .unwrap();
+            crate::tui::global::reload(&mut app);
+            for _ in 0..7 {
+                key(&mut app, KeyCode::Down);
+            }
+            write(&mut app, "resets-scrolled", "Later estimate");
+            Book::remove(extra.id).unwrap();
+        }
+        Book::save(
+            Some(2),
+            Harness::Codex,
+            &(Utc::now() - chrono::Duration::minutes(15))
+                .format(FORMAT)
+                .to_string(),
+            "UTC",
+            Some("Still waiting".into()),
+            crate::global::Audience::All,
+        )
+        .unwrap();
+        crate::tui::global::reload(&mut app);
+        key(&mut app, KeyCode::Home);
+        write(&mut app, "overdue", "overdue");
+        app.dispatch(Action::Go(Page::Usage));
+        write(&mut app, "usage", "~");
+        app.dispatch(Action::Go(Page::Overview));
+        write(&mut app, "overview", "~");
+        app.dispatch(Action::Go(Page::Accounts));
+        write(&mut app, "accounts", "Accounts");
+        app.dispatch(Action::AccountMenu("claude-1".into()));
+        write(&mut app, "account-menu", "Add a global reset");
         key(&mut app, KeyCode::Char('g'));
-        key(&mut app, KeyCode::Right);
-        key(&mut app, KeyCode::Up);
-        write(&mut app, "form", "Add global reset");
+        write(&mut app, "form", "[x] work");
+        key(&mut app, KeyCode::BackTab);
+        write(&mut app, "form-accounts", "space tick · a all accounts");
         key(&mut app, KeyCode::Esc);
+        app.dispatch(Action::Go(Page::Help));
+        for row in (0..350).step_by(8) {
+            app.sel[Page::Help.index()] = row;
+            if screen(&mut app, w, h).contains("KEYS · RESETS PAGE") {
+                app.sel[Page::Help.index()] += 7;
+                break;
+            }
+        }
+        write(&mut app, "help", "earlier estimates");
         app.dispatch(Action::Go(Page::Settings));
         let zones = crate::tui::pages::settings::rows(&app)
             .iter()
