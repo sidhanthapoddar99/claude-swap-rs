@@ -154,6 +154,7 @@ pub fn resets_cmd(account: Option<&str>, json: bool, cache_pct: bool) -> anyhow:
 
     let registry = Registry::load()?;
     let settings = Settings::load()?;
+    let globals = crate::global::Book::load()?;
     let accounts = match account {
         Some(account) => vec![registry.find_any(account)?],
         None => registry
@@ -172,7 +173,8 @@ pub fn resets_cmd(account: Option<&str>, json: bool, cache_pct: bool) -> anyhow:
             cycles: Vec::new(),
             open_cycles: Vec::new(),
         };
-        for (window, trend) in resets::trends(&readings(account, now)?, &settings) {
+        for (window, mut trend) in resets::trends(&readings(account, now)?, &settings) {
+            trend.announce(account.harness.id(), &globals.entries);
             let live = live_start(account, &window, now);
             let (closed, open): (Vec<_>, Vec<_>) = cycles::cycles(&window, &trend, live)
                 .into_iter()
@@ -217,7 +219,7 @@ pub fn resets_cmd(account: Option<&str>, json: bool, cache_pct: bool) -> anyhow:
                 window_name(&reset.window),
                 reset.after,
                 reset.by,
-                reset.kind.word(),
+                reset.cause.word(),
                 reset.gap_secs,
             );
         }
@@ -235,7 +237,7 @@ pub fn resets_cmd(account: Option<&str>, json: bool, cache_pct: bool) -> anyhow:
                 cycle.start,
                 cycle.end.map_or_else(|| "now".into(), |t| t.to_string()),
                 cycle
-                    .ended
+                    .cause
                     .map_or_else(String::new, |k| format!("ended {} · ", k.word())),
                 if open { "so far" } else { "at end" },
                 cycle.samples,
@@ -289,6 +291,7 @@ mod tests {
                 start,
                 end,
                 ended: None,
+                cause: None,
                 peak_used: None,
                 used_at_end: None,
                 samples: 0,

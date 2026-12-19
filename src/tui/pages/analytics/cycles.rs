@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::data::{CycleRow, Listed, ResetKind, Sum};
+use super::data::{Cause, CycleRow, Listed, Sum};
 use super::{chart, filter, fmt, Scope};
 use crate::store::Account;
 use crate::tui::app::{Action, App};
@@ -30,8 +30,8 @@ const PCT: usize = 4;
 const PEAK: usize = 4;
 /// Its heading.
 const GAINED: usize = 6;
-/// `restored`.
-const ENDED: usize = 8;
+/// `scheduled`.
+const ENDED: usize = 9;
 const TOK: usize = 6;
 const USD: usize = 7;
 /// `97.4%`, and its heading.
@@ -279,7 +279,7 @@ impl Cols {
     }
 
     pub fn width(&self) -> usize {
-        1 + self.name_w() + self.when_w() + GAP + self.account_w() + GAP + self.computer_w()
+        1 + self.name_w() + self.when_w() + GAP + self.account_w() + 1 + self.computer_w()
     }
 }
 
@@ -287,7 +287,7 @@ fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
     let t = &app.theme;
     let mut top = vec![Span::raw(" ".repeat(1 + c.name_w() + c.when_w() + GAP))];
     top.extend(fmt::group_head(t, &fmt::ACCOUNT_HEAD, c.account_w()));
-    top.push(Span::raw(" ".repeat(GAP)));
+    top.push(Span::raw(" "));
     top.extend(fmt::group_head(t, &fmt::COMPUTER_HEAD, c.computer_w()));
     let mut names = vec![Span::raw(" ")];
     if c.name > 0 {
@@ -309,7 +309,7 @@ fn header(app: &App, c: &Cols) -> [Line<'static>; 2] {
         names.push(head(t, &fit_right("GAINED", GAINED), GAINED));
     }
     names.push(Span::raw(" ".repeat(GAP)));
-    names.push(head(t, "ENDED", ENDED + GAP));
+    names.push(head(t, "ENDED", ENDED + 1));
     names.push(head(t, &fit_right("TOKENS", TOK), TOK));
     if c.value {
         names.push(Span::raw(" "));
@@ -459,7 +459,7 @@ fn line(app: &App, l: &Listed, c: &Cols, picked: bool, chosen: bool) -> Line<'st
     spans.push(Span::raw(" ".repeat(GAP)));
     let (word, style) = ended(app, row);
     spans.push(Span::styled(fit(word, ENDED), style));
-    spans.push(Span::raw(" ".repeat(GAP)));
+    spans.push(Span::raw(" "));
     spans.extend(computer(app, row, c));
     if c.model > 0 {
         spans.push(Span::raw(" ".repeat(GAP)));
@@ -748,12 +748,12 @@ fn one_line(
 /// The reset that ended a cycle, in a word.
 fn ended(app: &App, row: &CycleRow) -> (&'static str, Style) {
     let t = &app.theme;
-    let style = match row.end_kind {
-        None | Some(ResetKind::Restored | ResetKind::Partial | ResetKind::Unclear) => t.s(t.info()),
-        Some(ResetKind::Planned) => t.s_dim(),
-        Some(ResetKind::Early) => t.s(t.warn()).add_modifier(Modifier::BOLD),
+    let style = match row.cause {
+        None | Some(Cause::Banked | Cause::Partial | Cause::Reset) => t.s(t.info()),
+        Some(Cause::Weekly | Cause::Monthly | Cause::Scheduled) => t.s_dim(),
+        Some(Cause::Global) => t.s(t.warn()).add_modifier(Modifier::BOLD),
     };
-    (crate::usage::cycles::ended(row.end_kind), style)
+    (crate::usage::cycles::ended(row.cause), style)
 }
 
 #[cfg(test)]

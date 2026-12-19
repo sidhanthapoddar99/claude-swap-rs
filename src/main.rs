@@ -18,6 +18,7 @@ mod claude_owner;
 mod cli;
 mod extensions;
 mod fsx;
+mod global;
 mod harness;
 mod health;
 mod herdr;
@@ -404,7 +405,14 @@ enum UsageCmd {
         #[arg(long, global = true)]
         json: bool,
     },
-    /// Show observed quota resets and completed cycles
+    /// Show observed quota resets, their causes and cycles
+    #[command(
+        after_help = "Causes: weekly, monthly or scheduled at the vendor's deadline, banked
+when a spare was spent, global for an unexpected vendor reset, partial
+for a smaller drop, reset when unclear. Old readings use estimates.
+JSON keeps kind and ended for the shape and adds cause for the label.
+Use cswap resets global to register an announcement."
+    )]
     Resets {
         /// One account; all of them when left out
         account: Option<String>,
@@ -536,8 +544,12 @@ enum Cmd {
         what: Option<UsageCmd>,
     },
 
-    /// Spare resets and what resets when (view only)
-    Resets,
+    /// Spare resets, deadlines and approximate global resets
+    #[command(after_help=global::HELP)]
+    Resets {
+        #[command(subcommand)]
+        action: Option<global::Command>,
+    },
 
     /// Which models each agent can run, read live, and the newest of each family
     #[command(
@@ -885,7 +897,10 @@ fn help(p: &Paint) -> String {
                     "sample due accounts and import Codex quota logs",
                 ),
                 ("usage service", "manage the background quota sampler"),
-                ("usage resets", "show observed quota resets and cycles"),
+                (
+                    "usage resets",
+                    "observed resets and cycles (--json, --cache-pct)",
+                ),
                 (
                     "usage report",
                     "tokens and API list prices for this computer",
@@ -894,7 +909,15 @@ fn help(p: &Paint) -> String {
                     "usage prices",
                     "each model's API price and its source (--refresh, --all, --json)",
                 ),
-                ("resets", "spare resets and what resets when (view only)"),
+                (
+                    "usage scan",
+                    "rebuild this computer's ledger from the agents' logs",
+                ),
+                ("resets", "spares, deadlines and approximate global resets"),
+                (
+                    "resets global",
+                    "add, list [--json], edit or remove a local announcement",
+                ),
                 (
                     "models [agent]",
                     "models each agent runs, read live (--latest: newest per family)",
@@ -978,6 +1001,31 @@ fn help(p: &Paint) -> String {
                     "remove the usage service, shims, shell lines and skill links",
                 ),
                 (
+                    "herdr ls | info <t>",
+                    "terminals and accounts, or one agent's details (--json)",
+                ),
+                ("herdr menu", "installed agents and accounts as JSON"),
+                (
+                    "herdr trace",
+                    "recent sidebar requests and results (--grep, --lines)",
+                ),
+                ("herdr path", "check whether launches go through cswap"),
+                ("herdr status", "check the layout installation"),
+                ("herdr sleep-policy", "when agents sleep and how they wake"),
+                (
+                    "herdr closed",
+                    "list recently closed agents and plain terminals",
+                ),
+                (
+                    "herdr reopen <key>",
+                    "bring one closed agent or terminal back",
+                ),
+                (
+                    "herdr machine",
+                    "list, disconnect, reconnect or forget a machine",
+                ),
+                ("herdr service", "restore at login (status, on, off)"),
+                (
                     "herdr switch <t> <acct>",
                     "move a herdr terminal's agent to another account",
                 ),
@@ -1009,6 +1057,16 @@ fn help(p: &Paint) -> String {
     }
 
     out.push('\n');
+    out.push_str(&head("RESETS"));
+    out.push_str(
+        "  Weekly, monthly or scheduled at the deadline. Banked uses a spare. Global
+  covers the agent. Partial and reset mean a smaller or unclear drop.
+  Register an estimate in DD/MM/YYYY HH:MM with a zone (System, UTC, PST,
+  IST, an IANA name or an offset). Use cswap resets global -h for examples.
+  Resets page: g adds, e edits or removes. Settings lists your zones.
+
+",
+    );
     out.push_str(&head("ACCOUNT NAMES"));
     out.push_str(&format!(
         "  Every account has a name ({}). It also answers to its aliases, its key\n  ({}), its number within the agent ({}) and its email. {} is the\n  agent's own login.\n",
@@ -1027,6 +1085,7 @@ fn help(p: &Paint) -> String {
     out.push_str("  cswap codex --cswap=auto exec \"fix it\"\n");
     out.push_str("  cswap add claude work\n");
     out.push_str("  cswap start\n");
+    out.push_str("  cswap resets global add codex \"21/12/2026 18:30\" PST\n");
 
     out.push('\n');
     out.push_str(&format!(
@@ -1113,6 +1172,7 @@ fn run() -> Result<ExitCode> {
     let quiet = matches!(
         cmd,
         Cmd::ShellInit { .. }
+            | Cmd::Resets { action: Some(_) }
             | Cmd::AgentInfo
             | Cmd::Start { .. }
             | Cmd::Dashboard { .. }
@@ -1291,7 +1351,10 @@ fn run() -> Result<ExitCode> {
                 }
             }
         },
-        Cmd::Resets => cli::resets()?,
+        Cmd::Resets { action: None } => cli::resets()?,
+        Cmd::Resets {
+            action: Some(action),
+        } => action.run()?,
         Cmd::Models {
             agent,
             latest,

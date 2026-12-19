@@ -8,6 +8,9 @@ use super::samples::{Sample, SampleWindow, WindowId};
 use crate::model::WindowKind;
 use crate::store::Settings;
 
+mod spares;
+use spares::Spare;
+
 pub(crate) const JITTER: Duration = Duration::minutes(2);
 /// The least a percent falls by within a window for it to be a reset. Use only
 /// ever rises there, so any fall is either a reset or noise in the reading.
@@ -43,17 +46,41 @@ pub enum ResetKind {
     Unclear,
 }
 
-impl ResetKind {
+/// What the user sees. Shape alone still controls cycles and pace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cause {
+    Weekly,
+    Monthly,
+    Scheduled,
+    Banked,
+    Global,
+    Partial,
+    Reset,
+}
+
+impl Cause {
     pub fn word(self) -> &'static str {
         match self {
-            ResetKind::Planned => "planned",
-            ResetKind::Early => "early",
-            ResetKind::Restored => "restored",
-            ResetKind::Partial => "partial",
-            ResetKind::Unclear => "reset",
+            Self::Weekly => "weekly",
+            Self::Monthly => "monthly",
+            Self::Scheduled => "scheduled",
+            Self::Banked => "banked",
+            Self::Global => "global",
+            Self::Partial => "partial",
+            Self::Reset => "reset",
         }
     }
+    pub fn scheduled(window: WindowKind) -> Self {
+        match window {
+            WindowKind::Weekly | WindowKind::WeeklyScoped => Self::Weekly,
+            WindowKind::Monthly => Self::Monthly,
+            _ => Self::Scheduled,
+        }
+    }
+}
 
+impl ResetKind {
     /// Does it leave the window, and its deadline, as they were?
     pub fn within_a_window(self) -> bool {
         matches!(
@@ -68,6 +95,7 @@ impl ResetKind {
 pub struct Event {
     pub t: DateTime<Utc>,
     pub kind: ResetKind,
+    pub cause: Cause,
     pub before: f64,
     pub after: f64,
     /// How long nothing was read around it.
@@ -102,6 +130,9 @@ pub struct Reset {
     /// The deadline that stood before it.
     pub expected_reset: Option<DateTime<Utc>>,
     pub kind: ResetKind,
+    pub cause: Cause,
+    #[serde(skip)]
+    spare: Spare,
     pub gap_secs: i64,
     /// What the cycle it ended had used. An entirely missed cycle has no
     /// usage measurements.
@@ -125,6 +156,39 @@ struct Observation<'a> {
     /// Its deadline, or the one that still stood when it gave none.
     resets_at: Option<DateTime<Utc>>,
     weekly_reset: Option<DateTime<Utc>>,
+}
+
+fn classify(kind: ResetKind, window: WindowKind, spare: Spare, announced: bool) -> Cause {
+    match kind {
+        ResetKind::Planned => Cause::scheduled(window),
+        _ if spare == Spare::Used => Cause::Banked,
+        _ if announced => Cause::Global,
+        ResetKind::Early | ResetKind::Restored if spare == Spare::Unknown => Cause::Reset,
+        ResetKind::Early => Cause::Global,
+        ResetKind::Restored if spare == Spare::Intact => Cause::Global,
+        ResetKind::Restored => Cause::Banked,
+        ResetKind::Partial => Cause::Partial,
+        ResetKind::Unclear => Cause::Reset,
+    }
+}
+
+impl Reset {
+    // An old restored shape is a fallback, not evidence of spending a spare.
+    pub(crate) fn candidate(&self) -> bool {
+        self.kind != ResetKind::Planned && self.spare != Spare::Used
+    }
+
+    fn relabel(&mut self, events: &mut [Event], announced: bool) {
+        self.cause = classify(self.kind, self.window.kind, self.spare, announced);
+        let first = events.partition_point(|event| event.t < self.t);
+        if let Some(event) = events[first..]
+            .iter_mut()
+            .take_while(|e| e.t == self.t)
+            .find(|e| e.kind == self.kind)
+        {
+            event.cause = self.cause;
+        }
+    }
 }
 
 /// The quota pool a window belongs to, the same while Antigravity moves its
@@ -292,22 +356,25 @@ fn infer_scheduled(
 
 /// The trend of every window in the samples.
 pub(crate) fn trends(samples: &[Sample], settings: &Settings) -> Vec<(WindowId, Trend)> {
-    series(samples)
+    let mut found: Vec<_> = series(samples)
         .into_iter()
         .map(|(window, observations)| {
             let trend = analyse(&window, &observations, settings);
             (window, trend)
         })
-        .collect()
+        .collect();
+    spares::apply(samples, &mut found);
+    found
 }
 
 pub(crate) fn trend(samples: &[Sample], window: &WindowId, settings: &Settings) -> Trend {
     let window = identity(window);
-    series(samples)
-        .get(&window)
-        .map_or_else(Trend::default, |observations| {
-            analyse(&window, observations, settings)
-        })
+    // Other limits can reveal a second drop between the same balances.
+    trends(samples, settings)
+        .into_iter()
+        .find(|(id, _)| *id == window)
+        .map(|(_, trend)| trend)
+        .unwrap_or_default()
 }
 
 /// The readings without the late ones of another source, which still carry a
@@ -357,9 +424,10 @@ fn analyse(window: &WindowId, observations: &[Observation<'_>], settings: &Setti
             let (before, after) = (a.window.used_pct, b.window.used_pct);
             let kind = restore_kind(before, after, b.t - a.t);
             // It came somewhere between the two readings.
-            trend.reset(window, (a, b), a.resets_at, kind, (b.t, false));
+            let cause = trend.reset(window, (a, b), a.resets_at, kind, (b.t, false));
             trend.events.push(Event {
                 t: b.t,
+                cause,
                 kind,
                 before,
                 after,
@@ -378,7 +446,7 @@ fn analyse(window: &WindowId, observations: &[Observation<'_>], settings: &Setti
                 None if expected > a.t && expected <= b.t => (expected, true),
                 None => (b.t, false),
             };
-            trend.reset(window, (a, b), Some(expected), kind, (t, exact));
+            let cause = trend.reset(window, (a, b), Some(expected), kind, (t, exact));
             if kind == ResetKind::Planned {
                 settled = Some(expected);
             }
@@ -387,17 +455,18 @@ fn analyse(window: &WindowId, observations: &[Observation<'_>], settings: &Setti
                 .last()
                 .and_then(|r| r.used_before)
                 .filter(|_| cutoffs.len() == 1)
-                .map(|before| (t, before, kind, b.t - a.t));
+                .map(|before| (t, before, kind, cause, b.t - a.t));
         }
         // An expired deadline can carry the previous cycle's usage. It
         // locates the rollover but supplies no reading for the next cycle.
         if b.current(settled) {
-            if let Some((t, before, kind, unread)) = pending_drop
+            if let Some((t, before, kind, cause, unread)) = pending_drop
                 .take()
                 .filter(|(_, before, ..)| *before > b.window.used_pct)
             {
                 trend.events.push(Event {
                     t,
+                    cause,
                     kind,
                     before,
                     after: b.window.used_pct,
@@ -412,6 +481,20 @@ fn analyse(window: &WindowId, observations: &[Observation<'_>], settings: &Setti
 }
 
 impl Trend {
+    pub(crate) fn announce(&mut self, agent: &str, entries: &[crate::global::Entry]) {
+        for entry in entries.iter().filter(|e| e.agent == agent) {
+            if let Some(at) = entry.nearest(self.resets.iter()) {
+                for r in self
+                    .resets
+                    .iter_mut()
+                    .filter(|r| r.t == at && r.candidate())
+                {
+                    r.relabel(&mut self.events, true);
+                }
+            }
+        }
+    }
+
     /// A reset between two readings, at `t`, before the next point.
     fn reset(
         &mut self,
@@ -420,9 +503,12 @@ impl Trend {
         expected: Option<DateTime<Utc>>,
         kind: ResetKind,
         (t, exact): (DateTime<Utc>, bool),
-    ) {
+    ) -> Cause {
         let ended = &self.points[self.resets.last().map_or(0, |r| r.point)..];
+        let cause = classify(kind, window.kind, Spare::Missing, false);
         self.resets.push(Reset {
+            spare: Spare::Missing,
+            cause,
             window: window.clone(),
             after: a.t,
             by: b.t,
@@ -435,6 +521,7 @@ impl Trend {
             exact,
             point: self.points.len(),
         });
+        cause
     }
 
     fn point(&mut self, reading: Observation<'_>, settings: &Settings) {
@@ -480,6 +567,9 @@ mod tests {
         Sample {
             t: time(at),
             source: SampleSource::Background,
+            spare_count: None,
+            spare_expiries: vec![],
+            spare_no_expiry: 0,
             also_observed_by: Vec::new(),
             preferred_quota_group: None,
             windows: vec![SampleWindow {
@@ -494,6 +584,347 @@ mod tests {
             }],
             credits: None,
         }
+    }
+
+    #[test]
+    fn vendor_evidence_and_announcements_change_only_the_cause() {
+        let mut a = sample(0, 80., Some(5000));
+        let mut b = sample(100, 0., Some(5000));
+        let entry = crate::global::Entry {
+            id: 1,
+            agent: "codex".into(),
+            expected: time(100),
+            zone: "UTC".into(),
+            note: None,
+            added: time(0),
+        };
+        let classify = |a: &Sample, b: &Sample, announced: Option<crate::global::Entry>| {
+            let mut trend = trend(
+                &[a.clone(), b.clone()],
+                &a.windows[0].id,
+                &Settings::default(),
+            );
+            trend.announce("codex", announced.as_slice());
+            assert_eq!(trend.events[0].cause, trend.resets[0].cause);
+            trend.resets.remove(0)
+        };
+        assert_eq!(classify(&a, &b, None).cause, Cause::Banked);
+        for seconds in [-86400, 86400] {
+            let e = crate::global::Entry {
+                expected: time(100 + seconds),
+                ..entry.clone()
+            };
+            assert_eq!(classify(&a, &b, Some(e)).cause, Cause::Global);
+        }
+        let far = crate::global::Entry {
+            expected: time(86501),
+            ..entry.clone()
+        };
+        assert_eq!(classify(&a, &b, Some(far)).cause, Cause::Banked);
+        a.spare_count = Some(1);
+        b.spare_count = Some(1);
+        a.spare_expiries = vec![(time(200), 1)];
+        b.spare_expiries = a.spare_expiries.clone();
+        assert_eq!(classify(&a, &b, None).cause, Cause::Global);
+        b.spare_count = Some(0);
+        b.spare_expiries.clear();
+        let paid = classify(&a, &b, Some(entry.clone()));
+        assert_eq!(paid.cause, Cause::Banked);
+        assert_eq!(entry.nearest([&paid].into_iter()), None);
+        a.spare_expiries = vec![(time(50), 1)];
+        assert_eq!(classify(&a, &b, None).cause, Cause::Global);
+        b.windows[0].used_pct = 40.;
+        assert_eq!(classify(&a, &b, None).cause, Cause::Partial);
+        a.spare_count = Some(2);
+        a.spare_expiries.push((time(200), 1));
+        assert_eq!(classify(&a, &b, None).cause, Cause::Banked);
+        for (kind, cause) in [
+            (WindowKind::WeeklyScoped, Cause::Weekly),
+            (WindowKind::Monthly, Cause::Monthly),
+            (WindowKind::Daily, Cause::Scheduled),
+        ] {
+            a.windows[0].resets_at = Some(time(50));
+            a.windows[0].id.kind = kind;
+            b.windows[0].id.kind = kind;
+            assert_eq!(classify(&a, &b, Some(entry.clone())).cause, cause);
+        }
+    }
+
+    fn with_spares(mut reading: Sample, expiry_counts: &[(i64, u32)]) -> Sample {
+        reading.spare_count = Some(expiry_counts.iter().map(|(_, n)| u64::from(*n)).sum());
+        reading.spare_expiries = expiry_counts
+            .iter()
+            .map(|(at, n)| (time(*at), *n))
+            .collect();
+        reading
+    }
+
+    #[test]
+    fn complete_expiries_distinguish_spending_replacement_and_expiration() {
+        let a = with_spares(
+            sample(0, 90., Some(5000)),
+            &[(1000, 1), (1000, 1), (100, 1)],
+        );
+        let after = |counts: &[(i64, u32)]| with_spares(sample(100, 0., Some(5000)), counts);
+        // One expired exactly at the reading. A split bucket did not fall.
+        let intact = after(&[(1000, 2)]);
+        let r = &detect(&[a.clone(), intact.clone()])[0];
+        assert_eq!((r.spare, r.cause), (Spare::Intact, Cause::Global));
+        for n in [2, 3] {
+            // Even with an equal or higher total, a live grant disappeared.
+            let replacement = after(&[(1000, 1), (2000, n)]);
+            let r = &detect(&[a.clone(), replacement])[0];
+            assert_eq!((r.spare, r.cause), (Spare::Used, Cause::Banked));
+            assert!(!r.candidate());
+        }
+        for (mut before, mut after) in [
+            (a.clone(), intact.clone()),
+            (a.clone(), after(&[(2000, 5)])),
+        ] {
+            before.spare_expiries.clear();
+            let r = &detect(&[before, after.clone()])[0];
+            assert_eq!((r.spare, r.cause), (Spare::Unknown, Cause::Reset));
+            after.spare_expiries.clear();
+            let r = &detect(&[a.clone(), after])[0];
+            assert_eq!((r.spare, r.cause), (Spare::Unknown, Cause::Reset));
+            assert!(r.candidate());
+        }
+    }
+
+    #[test]
+    fn nearest_reported_balances_span_logs_and_infrequent_grant_reads() {
+        let reading = |at, pct| sample(at, pct, Some(50000));
+        let balance = |at, pct| with_spares(reading(at, pct), &[(60000, 1)]);
+        let mut samples = [
+            with_spares(reading(0, 10.), &[]),
+            balance(100, 20.),
+            reading(10500, 90.),
+            reading(11000, 0.),
+            with_spares(reading(21700, 10.), &[]),
+            balance(21800, 12.),
+        ];
+        samples[2].source = SampleSource::CodexLog;
+        samples[3].source = SampleSource::CodexLog;
+        let history =
+            |samples: &[Sample]| trend(samples, &samples[0].windows[0].id, &Settings::default());
+        let t = history(&samples);
+        let r = &t.resets[0];
+        assert_eq!((r.spare, r.cause), (Spare::Used, Cause::Banked));
+        assert_eq!((r.after, r.by), (time(10500), time(11000)));
+        assert_eq!(t.events[0].cause, r.cause);
+        samples[4] = balance(21700, 10.);
+        let t = history(&samples);
+        assert_eq!(t.resets[0].spare, Spare::Intact);
+        assert_eq!(t.events[0].cause, Cause::Global);
+        // Do not jump over the nearest reported balance if it lacks dates.
+        samples[4].spare_expiries.clear();
+        assert_eq!(history(&samples).resets[0].spare, Spare::Unknown);
+    }
+
+    #[test]
+    fn non_expiring_grants_can_stay_or_be_spent_but_missing_details_are_unknown() {
+        let mut a = sample(0, 90., Some(5000));
+        a.spare_count = Some(1);
+        a.spare_no_expiry = 1;
+        let mut b = sample(100, 0., Some(5000));
+        b.spare_count = Some(1);
+        b.spare_no_expiry = 1;
+        let state = |a: &Sample, b: &Sample| detect(&[a.clone(), b.clone()])[0].spare;
+        assert_eq!(state(&a, &b), Spare::Intact);
+        b.spare_no_expiry = 0;
+        assert_eq!(state(&a, &b), Spare::Unknown);
+        b.spare_count = Some(0);
+        assert_eq!(state(&a, &b), Spare::Used);
+        a.spare_no_expiry = 0;
+        assert_eq!(state(&a, &b), Spare::Unknown);
+    }
+
+    #[test]
+    fn unchanged_balances_rule_out_a_spend_even_with_separate_drops() {
+        for grants in [&[][..], &[(30000, 1)]] {
+            let reading = |at, pct| sample(at, pct, Some(25000));
+            let found = detect(&[
+                with_spares(reading(0, 90.), grants),
+                reading(600, 45.),
+                reading(1200, 80.),
+                with_spares(reading(21600, 0.), grants),
+            ]);
+            assert_eq!(found.len(), 2);
+            assert!(found.iter().all(|r| r.spare == Spare::Intact));
+            assert_eq!(
+                (found[0].cause, found[1].cause),
+                (Cause::Partial, Cause::Global)
+            );
+        }
+    }
+
+    #[test]
+    fn balance_lookups_are_bounded_on_each_side_of_the_drop() {
+        let run = |left, right| {
+            let reading = |at, pct| sample(at, pct, Some(200000));
+            detect(&[
+                with_spares(reading(0, 80.), &[(250000, 1)]),
+                reading(left, 85.),
+                reading(left + 100, 0.),
+                with_spares(reading(left + 100 + right, 1.), &[]),
+            ])
+            .remove(0)
+        };
+        let limit = 12 * 3600;
+        assert_eq!(run(limit, limit).spare, Spare::Used);
+        for r in [run(limit + 1, 60), run(60, limit + 1)] {
+            assert_eq!((r.spare, r.cause), (Spare::Missing, Cause::Banked));
+            assert!(
+                r.candidate(),
+                "shape fallback must still allow an announcement"
+            );
+        }
+    }
+
+    fn shifted_limits(week_anchor: Option<i64>) -> Vec<Reset> {
+        let mut a = with_spares(sample(0, 90., Some(5000)), &[(2000, 1)]);
+        let mut b = with_spares(sample(650, 0., Some(18000 + 300)), &[]);
+        for (s, due) in [
+            (&mut a, 10000),
+            (&mut b, week_anchor.map_or(10000, |t| 604800 + t)),
+        ] {
+            let mut week = s.windows[0].clone();
+            week.id.kind = WindowKind::Weekly;
+            week.window_secs = Some(604800);
+            week.resets_at = Some(time(due));
+            s.windows.push(week);
+        }
+        detect(&[a, b])
+    }
+
+    #[test]
+    fn exact_drops_share_a_spend_only_within_jitter() {
+        for offset in [1, JITTER.num_seconds(), JITTER.num_seconds() + 1] {
+            let drops = shifted_limits(Some(300 + offset));
+            assert_eq!(drops.len(), 2);
+            let expected = if offset <= JITTER.num_seconds() {
+                Spare::Used
+            } else {
+                Spare::Unknown
+            };
+            assert!(drops.iter().all(|r| r.exact && r.spare == expected));
+        }
+    }
+
+    #[test]
+    fn a_shifted_limit_and_a_restore_can_be_one_event() {
+        let drops = shifted_limits(None);
+        assert_eq!(drops.len(), 2);
+        assert_eq!(
+            (drops[0].kind, drops[1].kind),
+            (ResetKind::Early, ResetKind::Restored)
+        );
+        assert!((drops[0].t - drops[1].t).abs() > JITTER);
+        assert!(drops.iter().all(|r| r.spare == Spare::Used));
+    }
+
+    #[test]
+    fn staggered_coverage_only_needs_a_shared_interval() {
+        let mut readings = [
+            with_spares(sample(0, 80., Some(5000)), &[(2000, 1)]),
+            sample(90, 90., Some(5000)),
+            sample(110, 0., Some(5000)),
+            with_spares(sample(180, 1., Some(5000)), &[]),
+        ];
+        for (i, s) in readings.iter_mut().enumerate() {
+            if i == 0 || i == 3 {
+                let mut extra = s.windows[0].clone();
+                extra.id.kind = WindowKind::WeeklyScoped;
+                s.windows.push(extra);
+            } else {
+                s.source = SampleSource::CodexLog;
+            }
+        }
+        let drops = detect(&readings);
+        assert_eq!(drops.len(), 2);
+        assert_ne!(drops[0].by, drops[1].by);
+        assert!(drops.iter().all(|r| r.spare == Spare::Used));
+    }
+
+    #[test]
+    fn one_balance_interval_cannot_pay_for_two_unscheduled_resets() {
+        let reading = |at, pct| sample(at, pct, Some(5000));
+        let mut samples = [
+            with_spares(reading(0, 80.), &[(1000, 1)]),
+            reading(100, 0.),
+            reading(200, 90.),
+            with_spares(reading(300, 1.), &[]),
+        ];
+        let found = detect(&samples);
+        assert_eq!(found.len(), 2);
+        assert!(found
+            .iter()
+            .all(|r| r.spare == Spare::Unknown && r.cause == Cause::Reset));
+        // A balance observed at the first drop starts a fresh bracket.
+        samples[1] = with_spares(reading(100, 0.), &[(1000, 1)]);
+        let found = detect(&samples);
+        assert_eq!(
+            [found[0].spare, found[1].spare],
+            [Spare::Intact, Spare::Used]
+        );
+    }
+
+    #[test]
+    fn simultaneous_drops_of_multiple_limits_share_one_spend() {
+        let mut samples = [
+            with_spares(sample(0, 80., Some(5000)), &[(1000, 1)]),
+            sample(100, 0., Some(5000)),
+            with_spares(sample(200, 1., Some(5000)), &[]),
+        ];
+        for s in &mut samples {
+            let mut week = s.windows[0].clone();
+            week.id.kind = WindowKind::Weekly;
+            s.windows.push(week);
+        }
+        let found = detect(&samples);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|r| r.spare == Spare::Used));
+        samples[1].windows[1].used_pct = 90.;
+        let single = trend(&samples, &samples[0].windows[0].id, &Settings::default());
+        assert_eq!(single.resets[0].spare, Spare::Unknown);
+        assert!(detect(&samples).iter().all(|r| r.spare == Spare::Unknown));
+    }
+
+    #[test]
+    fn unknown_spare_balances_are_distinct_from_zero() {
+        use crate::harness::{claude, codex};
+        use serde_json::json;
+        let balance = |s| Sample::from_snapshot(&s, SampleSource::Refresh).spare_count;
+        assert_eq!(balance(codex::parse(&json!({}))), None);
+        assert_eq!(
+            balance(codex::parse(
+                &json!({"rate_limit_reset_credits":{"available_count":0}})
+            )),
+            Some(0)
+        );
+        assert_eq!(balance(claude::parse(&json!({}), time(0))), None);
+        assert_eq!(
+            balance(claude::parse(
+                &json!({"cedar_ember":{"grants":[]}}),
+                time(0)
+            )),
+            Some(0)
+        );
+        let snap = claude::parse(
+            &json!({"cedar_ember":{"grants":[{"resets_left":2,"ends_at":time(10)}]}}),
+            time(0),
+        );
+        let saved = Sample::from_snapshot(&snap, SampleSource::Refresh);
+        assert_eq!(saved.spare_count, Some(2));
+        assert_eq!(saved.spare_expiries, vec![(time(10), 2)]);
+        let mut carried = snap;
+        carried.spare_count = None;
+        let stale = Sample::from_snapshot(&carried, SampleSource::Dashboard);
+        assert!(stale.spare_expiries.is_empty());
+        assert!(serde_json::to_value(stale)
+            .unwrap()
+            .get("spare_expiries")
+            .is_none());
     }
 
     #[test]
@@ -608,6 +1039,7 @@ mod tests {
             [Event {
                 t: time(1000),
                 kind: ResetKind::Planned,
+                cause: Cause::Scheduled,
                 before: 80.0,
                 after: 2.0,
                 unread: Duration::seconds(110),

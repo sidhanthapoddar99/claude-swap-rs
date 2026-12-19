@@ -3447,3 +3447,80 @@ fn overview_and_resets_say_when_they_leave_every_account_out() {
         );
     }
 }
+
+#[test]
+fn global_reset_mouse_and_keyboard_save_edit_and_confirm_removal() {
+    use super::pages::settings::{self, Id};
+    use crate::global::Book;
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, _) = app();
+    settings::set_text(&mut app, Id::ResetZones, "IST, Europe/Berlin").unwrap();
+    assert!(settings::set_text(&mut app, Id::ResetZones, "CST").is_err());
+    app.reload();
+    assert_eq!(app.settings.reset_zones, ["IST", "Europe/Berlin"]);
+    app.dispatch(Action::Go(Page::Resets));
+    let click = |app: &mut App, label: &str| {
+        let text = screen(app, 84, 24);
+        app.on_mouse(mouse_at(
+            &text,
+            label,
+            MouseEventKind::Down(MouseButton::Left),
+        ));
+    };
+    click(&mut app, "add global");
+    let text = screen(&mut app, 84, 24);
+    assert!(text.contains("System ·") && text.contains("UTC"), "{text}");
+    click(&mut app, "Zone ");
+    let wheel = mouse_at(&screen(&mut app, 84, 24), "Zone ", MouseEventKind::ScrollUp);
+    for _ in 0..3 {
+        app.on_mouse(wheel);
+    }
+    key(&mut app, KeyCode::Tab);
+    for c in "note".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    click(&mut app, "save");
+    let book = Book::load().unwrap();
+    assert_eq!(book.last_zone, "IST");
+    assert_eq!(book.entries[0].note.as_deref(), Some("note"));
+    click(&mut app, "#1 codex");
+    assert!(screen(&mut app, 84, 24).contains("Edit global reset #1"));
+    click(&mut app, "Day ");
+    for c in "18".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(Book::load().unwrap().entries.len(), 1);
+    key(&mut app, KeyCode::Char('e'));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Delete);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(Book::load().unwrap().entries.len(), 1);
+    key(&mut app, KeyCode::Esc);
+    assert!(screen(&mut app, 84, 24).contains("Edit global reset #1"));
+    click(&mut app, "Zone ");
+    key(&mut app, KeyCode::Delete);
+    assert!(screen(&mut app, 84, 24).contains("Zone     IS "));
+    key(&mut app, KeyCode::Char('T'));
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Delete);
+    assert!(screen(&mut app, 84, 24).contains("Note     not "));
+    key(&mut app, KeyCode::Char('!'));
+    click(&mut app, "× remove");
+    key(&mut app, KeyCode::Char('n'));
+    assert!(screen(&mut app, 84, 24).contains("Note     not!"));
+    click(&mut app, "× remove");
+    click(&mut app, "esc cancel");
+    assert!(screen(&mut app, 84, 24).contains("Note     not!"));
+    assert_eq!(
+        Book::load().unwrap().entries[0].note.as_deref(),
+        Some("note")
+    );
+    key(&mut app, KeyCode::Tab);
+    click(&mut app, "Del remove");
+    click(&mut app, "y remove");
+    let book = Book::load().unwrap();
+    assert!(book.entries.is_empty());
+    assert_eq!(book.last_zone, "IST");
+}

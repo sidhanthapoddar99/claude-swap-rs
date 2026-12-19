@@ -87,7 +87,7 @@ impl Page {
             Page::Accounts => "add, sign in, name and remove accounts",
             Page::Root => "each agent's own login, the one it had before cswap",
             Page::Sessions => "the agents running right now",
-            Page::Resets => "what resets when, and the resets you hold · view only",
+            Page::Resets => "spares, deadlines and expected global resets",
             Page::Sync => "what each account shares with the agent's own config dir",
             Page::Instructions => "one instruction file that every agent reads · view only",
             Page::Analytics => "how much of each limit went, and what this computer got from it",
@@ -151,6 +151,12 @@ pub enum Focus {
 /// Everything a key or a click can ask for.
 #[derive(Debug, Clone)]
 pub enum Action {
+    GlobalEdit(Option<u64>),
+    GlobalManage,
+    GlobalField(usize),
+    GlobalSave,
+    GlobalConfirm,
+    GlobalRemove(u64),
     Go(Page),
     /// Select a row of the current page; a second click on it opens it.
     Row(usize),
@@ -334,6 +340,7 @@ pub enum InstrOp {
 
 #[derive(Debug, Clone)]
 pub enum Modal {
+    Global(Box<super::global::Form>),
     Choice {
         title: String,
         hint: String,
@@ -370,6 +377,7 @@ pub enum Modal {
         yes: String,
         danger: bool,
         action: Box<Action>,
+        on_cancel: Option<Box<Modal>>,
     },
     Info {
         title: String,
@@ -563,6 +571,7 @@ pub struct App {
     /// The account the Resets page is narrowed to: every other account's
     /// rows are faded there. Enter or a second click on a row sets it.
     pub spot: Option<String>,
+    pub globals: Result<Vec<crate::global::Status>, String>,
     pub update: UpdateCheck,
     pub update_install: UpdateInstall,
     pub extension_refresh: ExtensionRefresh,
@@ -668,6 +677,7 @@ impl App {
             versions: HashMap::new(),
             versions_asked: false,
             spot: None,
+            globals: Ok(vec![]),
             modal: None,
             toast: None,
             hits: Hits::default(),
@@ -725,6 +735,9 @@ impl App {
         (d.logged_in, d.local) = crate::view::facts(&mut self.all);
         self.reg = Registry::from_accounts(self.all.profiles().cloned().collect());
         self.derive_lists();
+        if matches!(self.page, Page::Resets | Page::Analytics) {
+            super::global::reload(self);
+        }
         self.cycle_starts.refresh(&self.all.accounts, now);
         for h in Harness::ALL {
             // A disabled account is never suggested.
@@ -1518,6 +1531,9 @@ impl App {
 
     fn go(&mut self, page: Page) {
         self.page = page;
+        if matches!(page, Page::Resets | Page::Analytics) {
+            super::global::reload(self);
+        }
         self.spot = None;
         self.analytics.let_go();
         match page {
@@ -1593,6 +1609,10 @@ impl App {
             KeyCode::BackTab => self.move_page(-1),
             KeyCode::Char('r') => self.dispatch(Action::RefreshAll),
             KeyCode::Char('a') => self.dispatch(Action::AddAccount),
+            KeyCode::Char('g') if self.page == Page::Resets => {
+                self.dispatch(Action::GlobalEdit(None))
+            }
+            KeyCode::Char('e') if self.page == Page::Resets => self.dispatch(Action::GlobalManage),
             _ if self.focus == Focus::Nav => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => self.move_page(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.move_page(1),
@@ -1710,6 +1730,10 @@ impl App {
     }
 
     fn scroll(&mut self, delta: i64) {
+        if let Some(Modal::Global(form)) = &mut self.modal {
+            form.step(delta < 0);
+            return;
+        }
         let list = match &mut self.modal {
             Some(Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. }) => {
                 Some((items.len(), sel))
@@ -1736,6 +1760,12 @@ impl App {
     fn modal_key(&mut self, key: KeyEvent) {
         let Some(modal) = &mut self.modal else { return };
         match modal {
+            Modal::Global(form) => match key.code {
+                KeyCode::Esc => self.dispatch(Action::ModalCancel),
+                KeyCode::Enter => self.dispatch(Action::GlobalSave),
+                KeyCode::Delete if !form.editing_text() => self.dispatch(Action::GlobalConfirm),
+                _ => form.input(key),
+            },
             Modal::Info { .. } => self.modal = None,
             Modal::Doc { .. } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.modal = None,
@@ -1758,7 +1788,7 @@ impl App {
             Modal::Confirm { danger, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.dispatch(Action::ModalOk),
                 KeyCode::Enter if !*danger => self.dispatch(Action::ModalOk),
-                KeyCode::Esc | KeyCode::Char('n') => self.modal = None,
+                KeyCode::Esc | KeyCode::Char('n') => self.dispatch(Action::ModalCancel),
                 _ => {}
             },
             Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. } => {
@@ -1845,6 +1875,7 @@ impl App {
             yes: yes.to_string(),
             danger,
             action: Box::new(action),
+            on_cancel: None,
         });
     }
 
@@ -2002,6 +2033,15 @@ impl App {
 
     pub fn dispatch(&mut self, action: Action) {
         match action {
+            Action::GlobalEdit(id) => super::global::open(self, id),
+            Action::GlobalManage => super::global::manage(self),
+            Action::GlobalField(i) => super::global::select(self, i),
+            Action::GlobalSave => super::global::save(self),
+            Action::GlobalConfirm => super::global::confirm(self),
+            Action::GlobalRemove(id) => match crate::global::Book::remove(id) {
+                Ok(()) => super::global::reload(self),
+                Err(e) => self.fail(e),
+            },
             // Escape steps back one level: out of the page to the menu, and
             // from the menu out of cswap.
             Action::Back => match self.focus {
@@ -2429,7 +2469,10 @@ impl App {
                 if matches!(self.modal, Some(Modal::Permissions { .. })) {
                     self.hits.clear();
                 }
-                self.modal = None;
+                self.modal = match self.modal.take() {
+                    Some(Modal::Confirm { on_cancel, .. }) => on_cancel.map(|modal| *modal),
+                    _ => None,
+                };
             }
             Action::ModalPick(i) => {
                 if let Some(Modal::Choice { items, sel, .. } | Modal::Permissions { items, sel, .. }) = &mut self.modal {

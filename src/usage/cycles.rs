@@ -9,7 +9,7 @@ use std::ops::Range;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use super::resets::{Point, Reset, ResetKind, Trend, JITTER};
+use super::resets::{Cause, Point, Reset, ResetKind, Trend, JITTER};
 use super::samples::WindowId;
 
 /// The stretch between two resets, or from the last one to now.
@@ -24,6 +24,8 @@ pub struct Cycle {
     /// `kind`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<ResetKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
     pub peak_used: Option<f64>,
     pub used_at_end: Option<f64>,
     pub samples: usize,
@@ -67,8 +69,8 @@ pub(crate) fn current_cycle_start(cycles: &[Cycle], live: DateTime<Utc>) -> Opti
 }
 
 /// How a cycle ended, in a word.
-pub fn ended(kind: Option<ResetKind>) -> &'static str {
-    kind.map_or("now", ResetKind::word)
+pub fn ended(kind: Option<Cause>) -> &'static str {
+    kind.map_or("now", Cause::word)
 }
 
 /// Where a cycle begins.
@@ -124,6 +126,7 @@ fn cycle(window: &WindowId, trend: &Trend, start: &Start, next: Option<&Start>) 
         window: window.clone(),
         start: start.t,
         end: next.map(|n| n.t),
+        cause: next.and_then(|n| n.reset).map(|r| r.cause),
         ended: next.and_then(|n| n.reset).map(|r| r.kind),
         peak_used: peak(readings),
         used_at_end: readings.last().map(|p| p.used),

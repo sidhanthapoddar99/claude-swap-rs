@@ -46,9 +46,20 @@ pub struct Sample {
     pub also_observed_by: Vec<SampleSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_quota_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spare_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spare_expiries: Vec<(DateTime<Utc>, u32)>,
+    /// Only grants actually listed by the vendor with no expiry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub spare_no_expiry: u64,
     pub windows: Vec<SampleWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<Credits>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl WindowId {
@@ -68,11 +79,24 @@ impl WindowId {
 
 impl Sample {
     pub fn from_snapshot(snap: &Snapshot, source: SampleSource) -> Self {
+        let mut spare_expiries = Vec::new();
+        let mut spare_no_expiry = 0;
+        if snap.spare_count.is_some() && !snap.grant_list_unavailable {
+            for grant in &snap.grants {
+                match grant.expires_at {
+                    Some(at) => spare_expiries.push((at, grant.count)),
+                    None => spare_no_expiry += u64::from(grant.count),
+                }
+            }
+        }
         Self {
             t: snap.fetched_at,
             source,
             also_observed_by: Vec::new(),
             preferred_quota_group: snap.preferred_quota_group().map(str::to_owned),
+            spare_count: snap.spare_count,
+            spare_expiries,
+            spare_no_expiry,
             windows: snap
                 .windows
                 .iter()
@@ -100,6 +124,12 @@ impl Sample {
             }
         }
         if other.source != SampleSource::Legacy {
+            if self.spare_count.is_none() && other.spare_count.is_some() {
+                self.spare_count = other.spare_count;
+                self.spare_expiries = other.spare_expiries;
+                self.spare_no_expiry = other.spare_no_expiry;
+                changed = true;
+            }
             if self.preferred_quota_group.is_none() && other.preferred_quota_group.is_some() {
                 self.preferred_quota_group = other.preferred_quota_group;
                 changed = true;
@@ -360,6 +390,9 @@ fn from_legacy(sample: history::Sample) -> Sample {
     Sample {
         t: sample.t,
         source: SampleSource::Legacy,
+        spare_count: None,
+        spare_expiries: vec![],
+        spare_no_expiry: 0,
         also_observed_by: Vec::new(),
         preferred_quota_group: sample.quota_group,
         windows,

@@ -49,6 +49,8 @@ fn row(cycle: &Cycle, readings: &[Point], now: DateTime<Utc>) -> CycleRow {
     CycleRow {
         start: cycle.start,
         end: cycle.end,
+        cause: cycle.cause,
+        #[cfg(test)]
         end_kind: cycle.ended,
         used_at_end: cycle.used_at_end,
         peak: cycle.peak_used,
@@ -111,6 +113,9 @@ mod tests {
             .map(|&(hour, used_pct, due)| Sample {
                 t: at(hour),
                 source: SampleSource::Background,
+                spare_count: None,
+                spare_expiries: vec![],
+                spare_no_expiry: 0,
                 also_observed_by: Vec::new(),
                 preferred_quota_group: None,
                 windows: vec![SampleWindow {

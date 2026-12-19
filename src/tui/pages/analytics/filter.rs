@@ -545,6 +545,7 @@ mod tests {
             start,
             end,
             end_kind: None,
+            cause: None,
             used_at_end: None,
             peak: None,
             left_over: 0.0,

@@ -306,6 +306,97 @@ mod tests {
     }
 
     #[test]
+    fn codex_log_and_api_series_attribute_only_supported_spends() {
+        use crate::model::WindowKind;
+        use crate::usage::resets::{trends, Cause, ResetKind};
+        use serde_json::json;
+        let at = |s: i64| DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap();
+        let deadlines = |s| {
+            if s < 100 {
+                (6000, 10000)
+            } else {
+                (18100, 604901)
+            }
+        };
+        let api = |s, pct, spares| {
+            let (short, week) = deadlines(s);
+            let window = |secs, due| {
+                json!({
+                    "used_percent": pct, "limit_window_seconds": secs, "reset_at": at(due).timestamp()
+                })
+            };
+            let mut snap = codex::parse(&json!({
+                "rate_limit": {
+                    "primary_window": window(18000, short),
+                    "secondary_window": window(604800, week)
+                },
+                "code_review_rate_limit": {"primary_window": window(604800, 10000)},
+                "rate_limit_reset_credits": {"available_count": spares},
+            }));
+            snap.fetched_at = at(s);
+            if spares == 1 {
+                snap.grants = codex::parse_grants(
+                    &json!({"credits":[{"status":"available","expires_at":null}]}),
+                    at(s),
+                );
+            }
+            Sample::from_snapshot(&snap, SampleSource::Background)
+        };
+        let log = |s, pct| {
+            let (short, week) = deadlines(s);
+            let window = |minutes, due| {
+                json!({
+                    "used_percent": pct, "window_minutes": minutes, "resets_at": at(due).timestamp()
+                })
+            };
+            let record = json!({
+                "timestamp": at(s), "type": "event_msg",
+                "payload": {"type": "token_count", "rate_limits": {
+                    "primary": window(300, short), "secondary": window(10080, week)
+                }}
+            });
+            sample(&serde_json::to_vec(&record).unwrap()).unwrap()
+        };
+        let readings = [
+            // One non-expiring spare cleared two jittered limits and an
+            // API-only code review window with an unchanged deadline.
+            api(0, 80, 1),
+            log(90, 90),
+            log(110, 0),
+            api(180, 1, 0),
+            // Two more resets between confirmed zero balances.
+            log(240, 90),
+            log(300, 0),
+            log(360, 90),
+            log(420, 0),
+            api(500, 1, 0),
+            // The last API balance before this log drop is over 12h old.
+            log(43800, 90),
+            log(43900, 0),
+            api(44000, 1, 0),
+        ];
+        let all = trends(&readings, &Default::default());
+        assert_eq!(all.len(), 3);
+        for (window, t) in all {
+            let first = &t.resets[0];
+            assert_eq!(first.cause, Cause::Banked);
+            assert!(!first.candidate());
+            assert_eq!(t.events[0].cause, Cause::Banked);
+            if window.kind == WindowKind::WeeklyScoped {
+                assert_eq!((first.kind, first.by), (ResetKind::Restored, at(180)));
+            } else {
+                assert_eq!((first.kind, first.by), (ResetKind::Early, at(110)));
+                assert!(t.resets[1..3].iter().all(|r| r.cause == Cause::Global));
+            }
+            if window.kind == WindowKind::Weekly {
+                let last = t.resets.last().unwrap();
+                assert_eq!((last.by, last.cause), (at(43900), Cause::Banked));
+                assert!(last.candidate(), "only the legacy shape suggests banked");
+            }
+        }
+    }
+
+    #[test]
     fn usage_codex_ignores_inactive_zero_credit_events() {
         let mut record: serde_json::Value = serde_json::from_str(&line(Utc::now())).unwrap();
         let limits = &mut record["payload"]["rate_limits"];

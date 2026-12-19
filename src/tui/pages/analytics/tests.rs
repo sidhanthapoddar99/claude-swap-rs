@@ -196,6 +196,9 @@ fn readings(specs: &[Spec], w: &Window) -> Vec<Sample> {
     let sample = |t, used_pct, resets_at| Sample {
         t,
         source: SampleSource::Background,
+        spare_count: None,
+        spare_expiries: vec![],
+        spare_no_expiry: 0,
         also_observed_by: Vec::new(),
         preferred_quota_group: None,
         windows: vec![SampleWindow {
@@ -707,11 +710,11 @@ fn analytics_a_stale_row_keeps_the_columns_of_the_overview() {
         // The resets start in the same column on both rows: the marks of
         // the short form, or the columns' last digit.
         // The pace lands on the marks' column when there is no AT END.
-        let at = |l: &str| match l.chars().position(|c| c == 'P') {
+        let at = |l: &str| match l.chars().position(|c| c == 'W') {
             Some(x) => x,
             None => l.trim_end_matches(['│', ' ']).chars().count(),
         };
-        narrow |= !text.contains("AT END") && work.contains('P');
+        narrow |= !text.contains("AT END") && work.contains('W');
         assert_eq!(at(&work), at(&side), "{w}\n{work}\n{side}");
     }
     assert!(narrow, "a width without the averages");
@@ -966,7 +969,7 @@ fn analytics_a_cycle_says_dash_for_unknown_and_zero_for_none() {
     // Unknown: a dash under each column, never $0.00.
     let past = text
         .lines()
-        .find(|l| l.contains("planned") && l.contains('⁝'))
+        .find(|l| l.contains("weekly") && l.contains('⁝'))
         .unwrap();
     assert!(
         past.contains("     –       –      –         –") && !past.contains("$0.00"),
@@ -1117,9 +1120,9 @@ fn analytics_the_usage_chart_shows_drops_marks_and_the_pace() {
             "100%",
             "50%",
             "0%",
-            "P",
-            "E",
-            "↺",
+            "W",
+            "G",
+            "B",
             "80%",
             "~40% at reset",
             "latest",
@@ -1136,7 +1139,7 @@ fn analytics_the_usage_chart_shows_drops_marks_and_the_pace() {
         .lines()
         .find(|l| {
             l.contains('⁝')
-                && (l.contains(" now ") || l.contains("planned"))
+                && (l.contains(" now ") || l.contains("weekly"))
                 && !l.contains(" work ")
         })
         .unwrap();
@@ -1170,7 +1173,7 @@ fn analytics_every_reset_ends_a_row_of_the_table() {
     key(&mut app, KeyCode::PageDown);
     let text = first + &screen(&mut app, 160, 50);
     show("analytics, the week of five restores", &text);
-    for word in ["planned", "early", "restored", "partial", "reset"] {
+    for word in ["weekly", "global", "banked", "partial", "reset"] {
         assert!(text.contains(&format!("%  {word} ")), "{word}\n{text}");
     }
     assert!(!text.contains(" ↺"), "no counts of restores\n{text}");
@@ -1363,7 +1366,7 @@ fn analytics_a_reset_after_a_long_gap_says_why_its_kind_is_not_known() {
     let found = (0..150).find_map(|column| {
         app.analytics.cursor = Some(column);
         let text = screen(&mut app, 160, 50);
-        text.contains("↺ reset 99% → 58%").then_some(text)
+        text.contains("R reset 99% → 58%").then_some(text)
     });
     let text = found.expect("a column with the reset");
     show("analytics, a reset of a kind that is not known", &text);
@@ -1430,7 +1433,7 @@ fn analytics_the_crosshair_walks_the_chart() {
     // The cycle under the crosshair is marked in the table.
     let picked = text
         .lines()
-        .filter(|l| l.contains("▌") && (l.contains("planned") || l.contains("early")))
+        .filter(|l| l.contains("▌") && (l.contains("weekly") || l.contains("global")))
         .count();
     assert_eq!(picked, 1, "{text}");
     let text = screen(&mut app, 120, 40);
@@ -1512,9 +1515,9 @@ fn analytics_the_usage_overview_puts_every_account_on_one_axis() {
     on(&mut app, Tab::Usage);
     let text = screen(&mut app, 160, 50);
     for word in [
-        "PLANNED",
-        "EARLY",
-        "MID-WEEK",
+        "SCHEDULED",
+        "GLOBAL",
+        "BANKED",
         "AT END",
         "GAINED",
         "cycle average",
@@ -1558,7 +1561,10 @@ fn analytics_the_usage_overview_puts_every_account_on_one_axis() {
     // Narrow: the resets fold into one column of marks.
     app.sel[Page::Analytics.index()] = 0;
     let text = screen(&mut app, 100, 30);
-    assert!(text.contains("RESETS") && text.contains("5↺"), "{text}");
+    assert!(
+        text.contains("RESETS") && text.contains("2B 2P 1R"),
+        "{text}"
+    );
 }
 
 // ------------------------------------------------------- review findings
@@ -1623,6 +1629,7 @@ fn analytics_shows_a_cycle_within_one_day() {
         row.end = Some(local_noon + Duration::hours(2));
         row.used_at_end = Some(30.0);
         row.end_kind = Some(ResetKind::Early);
+        row.cause = Some(super::data::Cause::Global);
         rows.push(row);
     }
     on(&mut app, Tab::Usage);
@@ -1635,7 +1642,7 @@ fn analytics_shows_a_cycle_within_one_day() {
     let text = screen(&mut app, 120, 40);
     assert!(
         text.lines()
-            .any(|line| line.contains("30%") && line.contains("early")),
+            .any(|line| line.contains("30%") && line.contains("global")),
         "{text}"
     );
 }

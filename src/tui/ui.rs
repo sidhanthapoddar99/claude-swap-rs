@@ -599,6 +599,16 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             action: Action::Activate,
         });
     } else if app.page == Page::Resets {
+        chips.push(Chip {
+            key: "g",
+            label: "add global",
+            action: Action::GlobalEdit(None),
+        });
+        chips.push(Chip {
+            key: "e",
+            label: "edit / remove",
+            action: Action::GlobalManage,
+        });
         let row = pages::resets::rows(app)
             .get(app.row())
             .map(|r| r.key.clone());
@@ -869,6 +879,7 @@ fn modal(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits) {
     // Clicks that miss the dialog fall through to nothing, and close it.
     hits.clear();
     match modal {
+        Modal::Global(form) => super::global::draw(f, screen, app, hits, form),
         Modal::Permissions { .. } => permission_picker(f, screen, app, hits),
         Modal::Visibility { .. } => super::visibility::draw(f, screen, app, hits),
         Modal::Choice {

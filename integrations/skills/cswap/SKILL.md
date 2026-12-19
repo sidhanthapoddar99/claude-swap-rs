@@ -66,6 +66,30 @@ An account the user disabled (`"enabled": false` in `cswap list --json`)
 refuses a launch. Pick another account; do not run `cswap enable` unless the
 user asks for it.
 
+## Global resets
+
+```sh
+cswap resets                              # deadlines, spares and estimates
+cswap resets global add codex "21/12/2026 18:30" PST --note "vendor estimate"
+cswap resets global list --json           # all entries with IDs and status
+cswap resets global edit 1 codex "22/12/2026 08:30" IST
+cswap resets global remove 1
+cswap usage resets [account] --json       # observed resets and cycles
+```
+
+Use DD/MM/YYYY HH:MM with System, UTC, PST/PT/PDT (Los Angeles), IST
+(Kolkata), an IANA name or an offset like +05:30. For a repeated hour
+give the offset. Past times work too. The reminder is local and approximate.
+The nearest unscheduled reset of that agent within 24 hours either way
+marks arrival, excluding a spent spare. Arrived and overdue entries leave
+the page after three days. The chart marks expected and overdue entries
+with ~. On Resets press g to add or e to edit or remove. Set favourite
+zones in Settings.
+
+JSON keeps kind and ended for the shape. Read cause for weekly, monthly,
+scheduled, banked (a spare), global, partial or reset (unclear). Old readings
+use estimates. Reminders never change account selection, cycles or pace.
+
 ## Which model to start
 
 Take model names from `cswap models`, never from memory or from a cache file

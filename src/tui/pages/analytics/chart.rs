@@ -21,7 +21,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
-use super::data::{self, Event, Point, ResetKind, Series};
+#[cfg(test)]
+use super::data::ResetKind;
+use super::data::{self, Cause, Event, Point, Series};
 use super::fmt;
 use crate::tui::theme::{Theme, Tone};
 use crate::tui::widgets::width;
@@ -435,7 +437,7 @@ fn trace(c: &mut Canvas, plot: &Plot, look: Look, t: &Theme) {
             // From under its mark down to what was left.
             for y in c.top..=c.dy(e.after.min(e.before)) / 4 {
                 let i = c.at(x, y);
-                c.drop[i] = Some(kind_mark(t, e.kind).1);
+                c.drop[i] = Some(kind_mark(t, e.cause).1);
             }
         } else {
             let x = column(plot.from, plot.to, 2 * c.w as u16, e.t) as usize;
@@ -645,11 +647,15 @@ pub fn draw(buf: &mut Buffer, area: Rect, t: &Theme, plot: &Plot, look: Look) {
 }
 
 /// A reset's letter and its colour, by how it came.
-pub fn kind_mark(t: &Theme, kind: ResetKind) -> (&'static str, Color) {
+pub fn kind_mark(t: &Theme, kind: Cause) -> (&'static str, Color) {
     match kind {
-        ResetKind::Planned => ("P", t.text()),
-        ResetKind::Early => ("E", t.warn()),
-        ResetKind::Restored | ResetKind::Partial | ResetKind::Unclear => ("↺", t.info()),
+        Cause::Weekly => ("W", t.text()),
+        Cause::Monthly => ("M", t.text()),
+        Cause::Scheduled => ("S", t.text()),
+        Cause::Global => ("G", t.warn()),
+        Cause::Banked => ("B", t.info()),
+        Cause::Partial => ("P", t.info()),
+        Cause::Reset => ("R", t.info()),
     }
 }
 
@@ -667,7 +673,7 @@ fn marks(c: &mut Canvas, plot: &Plot, t: &Theme) {
     }
     for (x, here) in &cells {
         let (glyph, color) = match here.as_slice() {
-            [e] => kind_mark(t, e.kind),
+            [e] => kind_mark(t, e.cause),
             _ => ("", t.text()),
         };
         let count = char::from_digit(here.len() as u32, 10).unwrap_or('+');
@@ -1076,6 +1082,7 @@ mod tests {
         s.events.push(data::Event {
             t: at(11),
             kind: ResetKind::Planned,
+            cause: Cause::Weekly,
             before: 95.0,
             after: 2.0,
             unread: Duration::hours(1),
@@ -1096,7 +1103,7 @@ mod tests {
         let full = (1..9).all(|y| rows[y].chars().nth(x) == Some('│'));
         assert!(full, "{text}");
         // Its mark stands over it.
-        assert_eq!(rows[0].chars().nth(x), Some('P'), "{text}");
+        assert_eq!(rows[0].chars().nth(x), Some('W'), "{text}");
         assert!(text.contains("100%") && text.contains("0%"), "{text}");
     }
 
@@ -1237,6 +1244,11 @@ mod tests {
             s.events.push(data::Event {
                 t: at(h),
                 kind,
+                cause: if kind == ResetKind::Planned {
+                    Cause::Weekly
+                } else {
+                    Cause::Banked
+                },
                 before: 60.0,
                 after: 20.0,
                 unread: Duration::hours(1),
@@ -1253,10 +1265,10 @@ mod tests {
         let rows = render(&plot, 55, 10, FULL);
         // One alone says what it gave back; of two side by side only the one
         // with room; two in one cell are counted.
-        assert_eq!(rows[0].matches("↺+40").count(), 2, "{}", rows[0]);
-        assert_eq!(rows[0].matches('↺').count(), 3, "{}", rows[0]);
+        assert_eq!(rows[0].matches("B+40").count(), 2, "{}", rows[0]);
+        assert_eq!(rows[0].matches('B').count(), 3, "{}", rows[0]);
         assert!(
-            rows[0].contains("↺↺+40") && rows[0].contains('2'),
+            rows[0].contains("BB+40") && rows[0].contains('2'),
             "{}",
             rows[0]
         );

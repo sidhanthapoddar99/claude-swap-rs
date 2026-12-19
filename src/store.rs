@@ -32,6 +32,7 @@ pub struct Settings {
     pub refresh_on_open: bool,
     pub mouse: bool,
     pub clock_24h: bool,
+    pub reset_zones: Vec<String>,
     /// Paint cswap's own dark background. Off keeps the terminal's.
     pub paint_background: bool,
     /// The dashboard's colours: a name from `tui::theme::Scheme`.
@@ -88,6 +89,7 @@ impl Default for Settings {
             refresh_on_open: true,
             mouse: true,
             clock_24h: true,
+            reset_zones: crate::global::zone::DEFAULTS.map(String::from).into(),
             paint_background: true,
             theme: "violet".to_string(),
             history_days: 365,

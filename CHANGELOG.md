@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-19
+
+### Added
+- An announced global reset can be noted with its approximate time, and shows a countdown on the Resets page and a mark on the % usage chart. Once it happens, it says how early or late it came. Press `g` on Resets, or run `cswap resets global add codex "21/12/2026 18:30" PST`; `list`, `edit` and `remove` manage them. It never changes the pace or the account suggestions.
+- **Reset time zones** in Settings lists the zones offered when you add a global reset, beside System, UTC and PST.
+- Usage readings record how many spare resets an account holds, so a banked reset can be told from a global one.
+
+### Changed
+- Resets are named by their cause: `weekly`, `monthly` or `scheduled` (was `planned`), `banked` for a spare reset you applied (was `restored`), and `global` for an unplanned reset by the vendor (was `early`). Older resets follow their old name, because their readings have no spare count. The JSON keeps `kind` as it was and adds `cause`.
+- `cswap --help` and `cswap agent-info` list commands they left out, such as `usage scan` and more of `cswap herdr`.
+
+Released in [#47](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/47).
+
 ## [1.14.0] - 2026-12-18
 
 ### Added
@@ -778,7 +791,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.14.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.15.0...HEAD
+[1.15.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.5...v1.14.0
 [1.13.5]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.4...v1.13.5
 [1.13.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.3...v1.13.4

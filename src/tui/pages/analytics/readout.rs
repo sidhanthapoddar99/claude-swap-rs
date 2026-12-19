@@ -118,6 +118,7 @@ mod tests {
             events: vec![Event {
                 t: at(20),
                 kind: ResetKind::Planned,
+                cause: crate::usage::resets::Cause::Weekly,
                 before: 40.0,
                 after: 0.0,
                 unread: Duration::hours(1),
