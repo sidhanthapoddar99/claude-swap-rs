@@ -1,4 +1,4 @@
-//! Resets, in three parts:
+//! Announcements above three account tables:
 //!
 //! 1. Spare resets: what each account still holds, and when each expires.
 //! 2. Weekly resets: when each account's weekly limit goes back to zero.
@@ -13,7 +13,7 @@
 //! account's resets can be read off at a glance. Enter on a row of that
 //! account, or Esc, shows them all again.
 //!
-//! This page only shows. cswap has no way to spend a reset, on purpose.
+//! Only local announcements can be edited. cswap cannot spend a spare.
 
 use chrono::{DateTime, Utc};
 use ratatui::layout::Rect;
@@ -33,10 +33,10 @@ const PARTS: usize = 3;
 
 /// Said under the spare resets, in two shades.
 const VIEW_ONLY: (&str, &str) = (
-    "  cswap only shows resets. ",
+    "  Spare resets are view only. ",
     "Spending one happens in the agent or on the vendor's site, never here.",
 );
-const VIEW_ONLY_SHORT: &str = "  View only. Spend a reset in the agent, never here.";
+const VIEW_ONLY_SHORT: &str = "  Spend a spare reset in the agent, never here.";
 
 /// The three lists, in the order they are drawn.
 pub fn sections(app: &App) -> [Vec<Row>; PARTS] {
@@ -386,9 +386,69 @@ fn table(
     }
 }
 
+fn announcements(
+    f: &mut Frame,
+    mut area: Rect,
+    app: &App,
+    hits: &mut Hits,
+    now: DateTime<Utc>,
+) -> Rect {
+    let t = &app.theme;
+    let lines = match &app.globals {
+        Ok(rows) => rows
+            .iter()
+            .filter(|r| r.visible(now))
+            .map(|r| {
+                (
+                    r.display(now, area.width < 78),
+                    Action::GlobalEdit(Some(r.entry.id)),
+                )
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => vec![(e.clone(), Action::GlobalManage)],
+    };
+    if lines.is_empty() || area.height < 4 {
+        return area;
+    }
+    let n = lines
+        .len()
+        .min(area.height.saturating_sub(14).clamp(1, 6) as usize);
+    let rect = Rect {
+        height: n as u16 + 2,
+        ..area
+    };
+    let title = if n < lines.len() {
+        format!("Global resets · {n} of {} · e all", lines.len())
+    } else {
+        "Global resets · approximate".into()
+    };
+    let inner = card(f, rect, &title, t, None);
+    for (i, (line, action)) in lines.into_iter().take(n).enumerate() {
+        let r = Rect {
+            y: inner.y + i as u16,
+            height: 1,
+            ..inner
+        };
+        let style = if app.globals.is_err() {
+            t.s(t.bad())
+        } else {
+            t.s_accent()
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(fit(&line, inner.width as usize), style)),
+            r,
+        );
+        hits.add(r, action);
+    }
+    area.y += rect.height;
+    area.height -= rect.height;
+    area
+}
+
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let t = &app.theme;
     let now = Utc::now();
+    let area = announcements(f, area, app, hits, now);
     if app.reg.accounts.is_empty() {
         super::no_accounts(f, area, app);
         return;

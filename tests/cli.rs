@@ -1805,6 +1805,8 @@ fn usage_resets_has_the_cycles_of_the_analytics_page() {
         list.iter().map(|c| c[field].clone()).collect()
     };
     assert_eq!(each("cycles", "ended"), ["restored", "partial"]);
+    assert_eq!(each("cycles", "cause"), ["banked", "partial"]);
+    assert_eq!(each("resets", "cause"), ["weekly", "banked", "partial"]);
     assert_eq!(each("cycles", "used_at_end"), [85.0, 80.0]);
     assert_eq!(each("cycles", "peak_used"), [85.0, 80.0]);
     assert_eq!(each("cycles", "samples"), [2, 2]);
@@ -1841,9 +1843,9 @@ fn usage_resets_has_the_cycles_of_the_analytics_page() {
 
     let said = env.ok(&["usage", "resets", "agy-1"]);
     for words in [
-        "· planned · 90.0% used before",
+        "· weekly · 90.0% used before",
         "· partial · 80.0% used before",
-        "· ended restored · 85.0% peak",
+        "· ended banked · 85.0% peak",
         "to now · 55.0% peak · 55.0% so far",
     ] {
         assert!(said.contains(words), "{words}\n{said}");
@@ -6880,4 +6882,113 @@ fn the_herdr_login_service_is_installed_and_removed_with_its_setting() {
     assert!(unit.exists());
     env.ok(&["uninstall", "--yes"]);
     assert!(!unit.exists());
+}
+
+#[test]
+fn global_resets_are_local_estimates_and_bad_files_are_never_replaced() {
+    let env = Env::new();
+    let add = ["resets", "global", "add", "codex", "21/07/2026 18:30"];
+    assert!(env.fails(&add).contains("21/12/2026 18:30"));
+    let with_zone = |zone| [add.as_slice(), &[zone]].concat();
+    assert!(env.fails(&with_zone("CST")).contains("America/Chicago"));
+    let message = env.ok(&[with_zone("PST"), vec!["--note", "test note"]].concat());
+    for word in [
+        "expected ~21/07/2026 18:30 PDT",
+        "System",
+        "22/07/2026 01:30 UTC",
+    ] {
+        assert!(message.contains(word), "{message}");
+    }
+    let list =
+        || serde_json::from_str::<Value>(&env.ok(&["resets", "global", "list", "--json"])).unwrap();
+    let old = list();
+    assert_eq!(old[0]["zone"], "PST");
+    assert_eq!(old[0]["agent"], "codex");
+    assert_eq!(old[0]["expected"], "2026-07-22T01:30:00Z");
+    let message = env.ok(&[
+        "resets",
+        "global",
+        "edit",
+        "1",
+        "claude",
+        "21/12/2090 12:00",
+        "-08:00",
+    ]);
+    assert!(
+        message.contains("21/12/2090 20:00 UTC") && message.contains("in "),
+        "{message}"
+    );
+    env.ok(&[
+        "resets",
+        "global",
+        "add",
+        "agy",
+        "01/01/2001 10:00",
+        "System",
+    ]);
+    let rows = list();
+    assert_eq!(rows[0]["state"], "overdue");
+    assert_eq!(rows[1]["added"], old[0]["added"]);
+    assert_eq!(rows[1]["note"], "test note");
+    assert_eq!(rows[1]["state"], "expected");
+    let text = env.ok(&["resets"]);
+    assert!(
+        text.contains("test note") && !text.contains("overdue"),
+        "{text}"
+    );
+    env.ok(&["resets", "global", "remove", "1"]);
+    assert_eq!(list().as_array().unwrap().len(), 1);
+    env.fails(&["resets", "global", "remove", "1"]);
+    let path = env.cswap_home().join("global-resets.json");
+    for bad in [
+        "{",
+        r#"{"schema":2,"next_id":1,"last_zone":"UTC","entries":[]}"#,
+    ] {
+        fs::write(&path, bad).unwrap();
+        env.fails(&with_zone("UTC"));
+        env.fails(&["resets", "global", "list"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+}
+
+#[test]
+fn global_reset_relabels_only_the_nearest_unscheduled_drop_for_that_agent() {
+    use chrono::Duration;
+    let env = Env::new();
+    env.add_agy();
+    let t = chrono::Utc::now() - Duration::hours(6);
+    let due = t + Duration::days(7);
+    read_week(
+        &env,
+        &[
+            (t - Duration::minutes(5), 90., t),
+            (t, 1., due),
+            (t + Duration::minutes(30), 95., due),
+            (t + Duration::minutes(40), 45., due),
+            (t + Duration::hours(2), 80., due),
+            (t + Duration::minutes(130), 30., due),
+        ],
+    );
+    let date = (t + Duration::minutes(45))
+        .format("%d/%m/%Y %H:%M")
+        .to_string();
+    let add = |agent| env.ok(&["resets", "global", "add", agent, &date, "UTC"]);
+    add("codex");
+    let history =
+        || serde_json::from_str::<Value>(&env.ok(&["usage", "resets", "agy-1", "--json"])).unwrap();
+    let before = history();
+    assert_eq!(before[0]["resets"][1]["cause"], "partial");
+    add("agy");
+    let after = history();
+    assert_eq!(after[0]["resets"][0]["cause"], "weekly");
+    assert_eq!(after[0]["resets"][1]["cause"], "global");
+    assert_eq!(after[0]["resets"][2]["cause"], "partial");
+    assert_eq!(after[0]["cycles"][0]["cause"], "global");
+    assert_eq!(after[0]["cycles"][0]["ended"], "partial");
+    let list: Value =
+        serde_json::from_str(&env.ok(&["resets", "global", "list", "--json"])).unwrap();
+    assert_eq!(list[0]["state"], "overdue");
+    assert_eq!(list[1]["state"], "arrived");
+    assert!(list[1]["delta_seconds"].as_i64().unwrap() < 0);
+    assert!(env.ok(&["resets"]).contains(" early"));
 }

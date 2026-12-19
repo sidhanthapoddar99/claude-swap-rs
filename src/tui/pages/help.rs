@@ -83,6 +83,16 @@ fn keys() -> Vec<Section> {
             ],
         ),
         section(
+            "Keys · Resets page",
+            &[
+                ("g", "add an approximate global reset for one agent. On the chart ~ means expected or overdue"),
+                ("e", "choose a reminder to edit, or click its row. Delete edits Note and Zone. In other fields Del then y removes the reminder"),
+                ("Tab  ← →", "move between fields. Type digits, use ↑ ↓ or turn the wheel. Enter saves"),
+                ("zone", "System, UTC, PST (Los Angeles), IST (Kolkata), an IANA name or +05:30. Choose favourites in Settings. Use an offset for a repeated hour"),
+                ("arrival", "nearest unscheduled reset within 24 hours either way, excluding a spent spare. Arrived and overdue reminders leave the page after three days"),
+            ],
+        ),
+        section(
             "Keys · Analytics page",
             &[
                 (
@@ -150,7 +160,7 @@ fn keys() -> Vec<Section> {
                 ),
                 (
                     "ENDED",
-                    "the reset that ended it: planned, at the time the vendor gave · early, before it, with a new week from there · restored, given back within the week · partial, only a part given back, such as 80% to 40% · reset, when a gap in the readings hides how much was given back (the last three are ↺ on the chart, and MID-WEEK in the table of Overview)",
+                    "W weekly · M monthly · S scheduled at another deadline · G global across the agent · B banked spare spent · P partial drop · R reset when unclear. Older readings use estimates",
                 ),
                 (
                     "AT RESET  ~",

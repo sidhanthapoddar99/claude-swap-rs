@@ -47,7 +47,7 @@ pub(super) fn readout(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let legend = lines
         .iter()
-        .position(|l| l.contains("P planned  "))
+        .position(|l| l.contains("W weekly") && l.contains("G global"))
         .unwrap_or_else(|| panic!("no legend\n{text}"));
     lines[legend - 1].to_string()
 }
@@ -320,7 +320,7 @@ fn the_readout_tells_readings_from_estimates_the_pace_and_resets() {
     let e = s.events.iter().rfind(|e| e.t < last).unwrap().clone();
     let reset = read(&mut app, e.t);
     assert!(
-        reset.contains("planned reset") && reset.contains("→"),
+        reset.contains("weekly reset") && reset.contains("→"),
         "{reset}"
     );
     // A day at 200 cells: less than half an hour a cell, so some have no
@@ -464,7 +464,7 @@ fn the_cycles_are_picked_with_the_keys_on_every_tab() {
 }
 
 /// What the table says of how a cycle ended.
-const ENDED: [&str; 6] = ["now", "planned", "early", "restored", "partial", "reset"];
+const ENDED: [&str; 6] = ["now", "weekly", "global", "banked", "partial", "reset"];
 
 /// The rows of the cycle table on a screen, between its title and its end.
 fn table(text: &str) -> Vec<String> {
@@ -766,4 +766,55 @@ fn w_counts_by_the_week_on_the_tabs_that_count() {
     let text = screen(&mut app, W, H);
     assert_eq!(app.analytics.bars.get(), 1);
     assert!(text.contains("no week to average"), "{text}");
+}
+
+#[test]
+fn overdue_announcement_stays_on_the_chart_until_arrival_or_expiry() {
+    use crate::global::{Entry, Status};
+    let (_sb, mut app) = usage_of_work();
+    let now = Utc::now();
+    let check = |app: &mut App, age: Duration, arrived, shown_marker: bool| {
+        let expected = now - age;
+        let entry = Entry {
+            id: 7,
+            agent: "claude".into(),
+            expected,
+            zone: "UTC".into(),
+            note: Some("Check arrival".into()),
+            added: now,
+        };
+        let status = Status { entry, arrived };
+        assert_eq!(status.visible(now), age <= Duration::days(3));
+        app.globals = Ok(vec![status]);
+        let span = shown(app).unwrap();
+        let grid = app.analytics.grid.get();
+        let x = super::chart::column(span.from, span.to, grid.w, expected);
+        app.analytics.cursor = Some(x);
+        let text = screen(app, W, H);
+        let marker = text
+            .lines()
+            .skip_while(|l| !l.contains("╭ % used"))
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            marker.chars().nth((grid.x + x) as usize) == Some('~'),
+            shown_marker,
+            "{text}"
+        );
+        assert_eq!(text.contains("~ overdue"), shown_marker, "{text}");
+        let line = readout(&text);
+        assert_eq!(
+            line.contains("overdue") && line.contains("Check arrival"),
+            shown_marker,
+            "{line}"
+        );
+    };
+    check(&mut app, Duration::minutes(5), None, true);
+    check(&mut app, Duration::minutes(5), Some(now), false);
+    check(
+        &mut app,
+        Duration::days(3) + Duration::seconds(1),
+        None,
+        false,
+    );
 }

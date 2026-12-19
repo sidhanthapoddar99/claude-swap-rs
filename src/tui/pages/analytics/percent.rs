@@ -19,7 +19,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::chart::{self, Cursor, Plot};
-use super::data::{CycleRow, Data, Event, Point, QuotaHistory, ResetKind, Series};
+use super::data::{Cause, CycleRow, Data, Event, Point, QuotaHistory, Series};
 use super::readout::{reading_in, Reading};
 use super::{cycles, filter, fmt, selector, Grid, Scope};
 use crate::store::Account;
@@ -182,13 +182,44 @@ fn main_chart(
     if latest.is_none() && chart::pace_in(&plot, now).is_none() {
         nothing_read(f.buffer_mut(), p, app, series, span);
     }
+    let mut expected = None;
+    let mut marked = None;
+    for row in app.globals.iter().flatten().filter(|r| {
+        r.entry.agent == acc.harness.id()
+            && r.arrived.is_none()
+            && r.visible(now)
+            && r.entry.expected >= from
+            && r.entry.expected <= to
+    }) {
+        let state = row.state(now);
+        marked = Some(match marked {
+            Some(previous) if previous != state => "expected/overdue",
+            _ => state,
+        });
+        let col = chart::column(from, to, p.width, row.entry.expected);
+        if p.width > 0 && p.height > 0 {
+            let cell = &mut f.buffer_mut()[(p.x + col, p.y)];
+            cell.set_symbol("~")
+                .set_style(t.s(t.warn()).add_modifier(Modifier::BOLD));
+        }
+        if x == Some(col) {
+            expected = Some(row);
+        }
+    }
     let at = x.map(|x| {
         let start = chart::column_start(from, to, p.width, x);
         start + (chart::column_end(from, to, p.width, x) - start) / 2
     });
-    let readout = match (at, &reading) {
-        (Some(at), Some((_, r))) => at_cell(app, history, r, at),
-        _ => at_rest(app, acc, history, span, now),
+    let readout = if let Some(row) = expected {
+        vec![Span::styled(
+            row.display(now, inner.width < 78),
+            t.s(t.warn()),
+        )]
+    } else {
+        match (at, &reading) {
+            (Some(at), Some((_, r))) => at_cell(app, history, r, at),
+            _ => at_rest(app, acc, history, span, now),
+        }
     };
     let w = inner.width.saturating_sub(1) as usize;
     let y = chart_rect.y + chart_rect.height;
@@ -215,7 +246,21 @@ fn main_chart(
     }
     if lines_under > 1 {
         f.render_widget(
-            Paragraph::new(legend(app, w, true)),
+            Paragraph::new({
+                if let Some(state) = marked.filter(|_| w < 80) {
+                    Line::from(vec![
+                        Span::styled(format!("~ {state} global reset"), t.s(t.warn())),
+                        Span::styled("   ▅ read  ╌ gap  ◇ pace", t.s_dim()),
+                    ])
+                } else {
+                    legend(
+                        app,
+                        w,
+                        Some(Cause::scheduled(series.window.kind)),
+                        marked.unwrap_or("expected"),
+                    )
+                }
+            }),
             Rect::new(inner.x + 1, y + 1, w as u16, 1),
         );
     }
@@ -380,19 +425,19 @@ fn resets(app: &App, events: &[Event]) -> Vec<Span<'static>> {
     let clock = app.settings.clock_24h;
     let bold = |color| t.s(color).add_modifier(Modifier::BOLD);
     if let [e] = events {
-        let (glyph, color) = chart::kind_mark(t, e.kind);
-        let word = match e.kind {
-            ResetKind::Planned => "planned reset",
-            ResetKind::Early => "early reset",
-            ResetKind::Restored => "restored",
-            ResetKind::Partial => "partial reset",
-            ResetKind::Unclear => "reset",
+        let (glyph, color) = chart::kind_mark(t, e.cause);
+        let word = if e.cause == Cause::Reset {
+            "reset".to_string()
+        } else {
+            format!("{} reset", e.cause.word())
         };
         let mut out = vec![
             Span::styled(format!("{glyph} {word} "), bold(color)),
             Span::styled(format!("{:.0}% → {:.0}%", e.before, e.after), t.s_text()),
         ];
-        if e.kind == ResetKind::Unclear {
+        if e.cause == Cause::Reset && e.kind != crate::usage::resets::ResetKind::Unclear {
+            out.extend([sep(app), Span::styled("spare use unclear", t.s_dim())]);
+        } else if e.cause == Cause::Reset {
             let unread = format!("no reading for {}", fmt::long(e.unread));
             for text in ["kind not known".to_string(), unread] {
                 out.extend([sep(app), Span::styled(text, t.s_dim())]);
@@ -404,7 +449,7 @@ fn resets(app: &App, events: &[Event]) -> Vec<Span<'static>> {
     let mut out = vec![Span::styled(format!("{} resets", events.len()), t.s_bold())];
     let mut day = None;
     for e in events {
-        let (glyph, color) = chart::kind_mark(t, e.kind);
+        let (glyph, color) = chart::kind_mark(t, e.cause);
         let on = fmt::local_day(e.t);
         let mut at = fmt::clock(e.t, clock);
         if day.replace(on) != Some(on) {
@@ -504,13 +549,10 @@ fn at_rest(
     out
 }
 
-/// Every reset under the one mark of those within the week.
-const EVERY: &str = "restored, partial or reset";
-
 /// What the shapes, the marks and the colours mean, in the longest words
 /// that fit: the shapes first, since they say what was read. The sparklines
 /// of Overview have no marks and no pace, and dot their gaps.
-fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
+fn legend(app: &App, w: usize, schedule: Option<Cause>, reminder: &str) -> Line<'static> {
     let t = &app.theme;
     let item = |glyph: &str, style: Style, text: &str| {
         vec![
@@ -520,17 +562,22 @@ fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
     };
     let sure = |s: Sure, text| item(&s.glyph(), s.style(app), text);
     let brief = |glyph: &str, s: Sure, text| item(glyph, s.style(app), text);
-    let reset = |kind, text| {
-        let (glyph, color) = chart::kind_mark(t, kind);
-        item(glyph, t.s(color), text)
-    };
-    let shapes = |of_readings: [Vec<Span<'static>>; 3], mid_week: &'static str| {
+    let shapes = |of_readings: [Vec<Span<'static>>; 3]| {
         let mut out = Vec::from(of_readings);
-        out.push(reset(ResetKind::Planned, "planned"));
-        out.push(reset(ResetKind::Early, "early"));
-        out.push(reset(ResetKind::Restored, mid_week));
+        for kind in [
+            schedule.unwrap_or(Cause::Scheduled),
+            Cause::Global,
+            Cause::Banked,
+            Cause::Partial,
+            Cause::Reset,
+        ] {
+            let (glyph, color) = chart::kind_mark(t, kind);
+            out.push(item(glyph, t.s(color), kind.word()));
+        }
+        out.push(item("~", t.s(t.warn()), reminder));
         out
     };
+    let big = schedule.is_some();
     // The colours of the scale, which the percents beside the chart name
     // too, come and go together.
     let mut levels = item("━", t.s(t.ok()), "under 50%");
@@ -539,28 +586,22 @@ fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
     levels.push(Span::raw("  "));
     levels.extend(item("━", t.s(t.bad()), "80%+"));
     let mut full = if big {
-        shapes(
-            [
-                sure(Sure::Measured, "measured"),
-                sure(Sure::Inferred, "no readings"),
-                sure(Sure::Pace, "projected pace"),
-            ],
-            EVERY,
-        )
+        shapes([
+            sure(Sure::Measured, "measured"),
+            sure(Sure::Inferred, "no readings"),
+            sure(Sure::Pace, "projected pace"),
+        ])
     } else {
         vec![item("⠒⠒", t.s_faint(), "no readings")]
     };
     let marks = full.clone();
     full.push(levels);
-    let short = |mid_week| {
-        shapes(
-            [
-                brief(chart::READ, Sure::Measured, "read"),
-                brief(chart::NO_READINGS, Sure::Inferred, "gap"),
-                brief(chart::LANDING, Sure::Pace, "pace"),
-            ],
-            mid_week,
-        )
+    let short = || {
+        shapes([
+            brief(chart::READ, Sure::Measured, "read"),
+            brief(chart::NO_READINGS, Sure::Inferred, "gap"),
+            brief(chart::LANDING, Sure::Pace, "pace"),
+        ])
     };
     let join = |items: &[Vec<Span<'static>>], gap: &str| {
         let mut line = Vec::new();
@@ -574,8 +615,7 @@ fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
     };
     let mut forms = vec![join(&full, "   "), join(&marks, "   "), join(&marks, "  ")];
     if big {
-        forms.push(join(&short(EVERY), "  "));
-        let mut short = short("mid-week");
+        let mut short = short();
         forms.push(join(&short, "  "));
         // Closer together before any of them goes.
         forms.push(join(&short, " "));
@@ -593,13 +633,13 @@ fn legend(app: &App, w: usize, big: bool) -> Line<'static> {
 // ------------------------------------------------------------ every account
 
 /// The Overview columns: the name, the sparkline taking the rest, then
-/// the numbers. A narrow table writes the resets as `2P 1E 3↺`.
+/// the numbers. A narrow table writes the resets as `2W 1G 3B 1P 0R`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Wide {
     name: usize,
     spark: usize,
     averages: bool,
-    /// The resets as three columns, else one short one.
+    /// The resets as five columns, else one short one.
     resets: bool,
 }
 
@@ -607,10 +647,9 @@ const LEAD: usize = 3;
 const NOW: usize = 4;
 const AT_END: usize = 6;
 const GAIN: usize = 6;
-const PLANNED: usize = 7;
-const EARLY: usize = 5;
-const MID_WEEK: usize = 8;
-const RESETS_SHORT: usize = 10;
+const HEADS: [&str; 5] = ["SCHEDULED", "GLOBAL", "BANKED", "PARTIAL", "RESET"];
+const RESETS_W: usize = 9 + 6 + 6 + 7 + 5 + 4 * GAP;
+const RESETS_SHORT: usize = 14;
 
 impl Wide {
     fn new(w: usize, longest: usize) -> Wide {
@@ -626,11 +665,7 @@ impl Wide {
                     0
                 }
                 + GAP
-                + if resets {
-                    PLANNED + GAP + EARLY + GAP + MID_WEEK
-                } else {
-                    RESETS_SHORT
-                }
+                + if resets { RESETS_W } else { RESETS_SHORT }
         };
         for (averages, resets) in [(true, true), (true, false), (false, false)] {
             for name in [name, name.min(10)] {
@@ -665,7 +700,7 @@ struct Brief<'a> {
     series: Option<&'a Series>,
     at_end: Option<f64>,
     gained: Option<f64>,
-    resets: [usize; 3],
+    resets: [usize; 5],
 }
 
 fn brief<'a>(d: &'a Data, key: &str, span: &filter::Span) -> Brief<'a> {
@@ -688,15 +723,17 @@ fn brief<'a>(d: &'a Data, key: &str, span: &filter::Span) -> Brief<'a> {
             .map(|c| c.gained)
             .collect(),
     );
-    let mut resets = [0; 3];
+    let mut resets = [0; 5];
     for e in series
         .iter()
         .flat_map(|s| chart::events_in(s, span.from, span.to))
     {
-        resets[match e.kind {
-            ResetKind::Planned => 0,
-            ResetKind::Early => 1,
-            ResetKind::Restored | ResetKind::Partial | ResetKind::Unclear => 2,
+        resets[match e.cause {
+            Cause::Weekly | Cause::Monthly | Cause::Scheduled => 0,
+            Cause::Global => 1,
+            Cause::Banked => 2,
+            Cause::Partial => 3,
+            Cause::Reset => 4,
         }] += 1;
     }
     Brief {
@@ -775,7 +812,7 @@ fn every_account(
             {
                 let lead = " Pick an account above for its chart and crosshair.   ";
                 let mut s = vec![Span::styled(lead, t.s_dim())];
-                s.extend(legend(app, w.saturating_sub(width(lead)), false).spans);
+                s.extend(legend(app, w.saturating_sub(width(lead)), None, "").spans);
                 s
             },
             w,
@@ -820,14 +857,10 @@ fn overview_header(app: &App, c: &Wide) -> [Line<'static>; 2] {
     top.push(Span::raw(" ".repeat(GAP)));
     names.push(Span::raw(" ".repeat(GAP)));
     if c.resets {
-        top.extend(fmt::group_head(
-            t,
-            &["resets in range", "resets"],
-            PLANNED + GAP + EARLY + GAP + MID_WEEK,
-        ));
-        names.push(head(t, &fit_right("PLANNED", PLANNED), PLANNED + GAP));
-        names.push(head(t, &fit_right("EARLY", EARLY), EARLY + GAP));
-        names.push(head(t, &fit_right("MID-WEEK", MID_WEEK), MID_WEEK));
+        top.extend(fmt::group_head(t, &["resets in range", "resets"], RESETS_W));
+        for (i, label) in HEADS.iter().enumerate() {
+            names.push(head(t, label, label.len() + if i == 4 { 0 } else { GAP }));
+        }
     } else {
         names.push(head(t, &fit_right("RESETS", RESETS_SHORT), RESETS_SHORT));
     }
@@ -889,32 +922,39 @@ fn overview_row(
         });
         spans.push(Span::raw(" ".repeat(GAP)));
     }
-    let [planned, early, restored] = b.resets;
-    let count = |n: usize, w: usize, style: Style| {
-        if b.series.is_none() {
-            Span::styled(fit_right("–", w), t.s_faint())
-        } else if n == 0 {
-            Span::styled(fit_right("0", w), t.s_faint())
-        } else {
-            Span::styled(fit_right(&n.to_string(), w), style)
-        }
-    };
+    let schedule = b
+        .series
+        .map_or(Cause::Scheduled, |s| Cause::scheduled(s.window.kind));
+    let parts = [
+        schedule,
+        Cause::Global,
+        Cause::Banked,
+        Cause::Partial,
+        Cause::Reset,
+    ]
+    .into_iter()
+    .zip(b.resets)
+    .map(|(kind, n)| {
+        let (glyph, color) = chart::kind_mark(t, kind);
+        (n, glyph, t.s(color))
+    })
+    .collect::<Vec<_>>();
     if c.resets {
-        spans.push(count(planned, PLANNED, t.s_text()));
-        spans.push(Span::raw(" ".repeat(GAP)));
-        spans.push(count(early, EARLY, t.s(t.warn())));
-        spans.push(Span::raw(" ".repeat(GAP)));
-        spans.push(count(restored, MID_WEEK, t.s(t.info())));
+        for (i, (n, _, style)) in parts.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(" ".repeat(GAP)));
+            }
+            let value = if b.series.is_none() {
+                "–".into()
+            } else {
+                n.to_string()
+            };
+            spans.push(Span::styled(
+                fit_right(&value, HEADS[i].len()),
+                if *n == 0 { t.s_faint() } else { *style },
+            ));
+        }
     } else if b.series.is_some() {
-        let parts = [
-            (planned, ResetKind::Planned),
-            (early, ResetKind::Early),
-            (restored, ResetKind::Restored),
-        ]
-        .map(|(n, kind)| {
-            let (glyph, color) = chart::kind_mark(t, kind);
-            (n, glyph, t.s(color))
-        });
         let text: String = parts
             .iter()
             .map(|(n, g, _)| format!("{n}{g}"))

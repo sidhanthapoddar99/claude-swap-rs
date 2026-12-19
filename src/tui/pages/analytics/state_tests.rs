@@ -393,7 +393,7 @@ fn the_smallest_screen_gives_its_rows_to_the_tab_and_cuts_no_amount() {
     let line = text.lines().find(|l| l.contains("▌● work")).unwrap();
     assert!(line.contains("38% of the week"), "{text}");
     assert!(line.contains("2 of 4"), "{text}");
-    for says in ["c cycles", "100%", "50%", "0%", "▅ read", "↺ mid-week"] {
+    for says in ["c cycles", "100%", "50%", "0%", "▅ read", "B banked"] {
         assert!(text.contains(says), "lacks {says}\n{text}");
     }
     // A taller one has every account again, the values whole.

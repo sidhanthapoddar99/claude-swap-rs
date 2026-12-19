@@ -243,25 +243,15 @@ pub fn fetch(config_dir: &Path) -> Fetch<Fetched> {
     // The usage answer only counts the reset credits. The list, with each
     // one's expiry, is a second read, made only when there is something to
     // list. A failure here must not cost the usage that was just fetched.
-    let available = body
-        .pointer("/rate_limit_reset_credits/available_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let available = snapshot.spare_count.unwrap_or(0);
     if available > 0 {
         let url =
             std::env::var("CSWAP_CODEX_RESETS_URL").unwrap_or_else(|_| RESETS_URL.to_string());
-        snapshot.grants_at = Some(Utc::now());
-        snapshot.grants = match http::get_json(&url, &headers) {
-            Ok(list) => parse_grants(&list, Utc::now()),
-            Err(_) => vec![Grant {
-                scope: "all limits".to_string(),
-                count: available as u32,
-                expires_at: None,
-                note: "expiry unknown: the list could not be read".to_string(),
-                source: Source::Api,
-                usable_now: None,
-            }],
-        };
+        record_grants(
+            &mut snapshot,
+            available,
+            http::get_json(&url, &headers).ok(),
+        );
     }
 
     if let Some(email) = body.get("email").and_then(Value::as_str) {
@@ -351,6 +341,9 @@ pub(crate) fn parse(body: &Value) -> Snapshot {
     });
 
     let mut snapshot = Snapshot::new(windows);
+    snapshot.spare_count = body
+        .pointer("/rate_limit_reset_credits/available_count")
+        .and_then(Value::as_u64);
     snapshot.credits = body.get("credits").and_then(quota_credits);
     snapshot
 }
@@ -374,6 +367,23 @@ pub(crate) fn quota_credits(c: &Value) -> Option<Credits> {
         unit: "credits".to_string(),
         resets_at: None,
     })
+}
+
+fn record_grants(snapshot: &mut Snapshot, available: u64, list: Option<Value>) {
+    let now = Utc::now();
+    snapshot.grants_at = Some(now);
+    snapshot.grant_list_unavailable = list.is_none();
+    snapshot.grants = match list {
+        Some(list) => parse_grants(&list, now),
+        None => vec![Grant {
+            scope: "all limits".to_string(),
+            count: available as u32,
+            expires_at: None,
+            note: "expiry unknown: the list could not be read".to_string(),
+            source: Source::Api,
+            usable_now: None,
+        }],
+    };
 }
 
 /// The available reset credits, grouped by expiry so two grants that run out
@@ -480,6 +490,31 @@ mod tests {
         assert!(parse(&json!({"rate_limit": {"primary_window": {}}}))
             .windows
             .is_empty());
+    }
+
+    #[test]
+    fn no_expiry_and_unavailable_grant_details_stay_distinct_on_disk() {
+        use crate::usage::samples::{Sample, SampleSource};
+        let mut snap = parse(&json!({"rate_limit_reset_credits":{"available_count":1}}));
+        let save = |snap: &Snapshot| {
+            let snap = serde_json::from_value(serde_json::to_value(snap).unwrap()).unwrap();
+            let reading = Sample::from_snapshot(&snap, SampleSource::Background);
+            serde_json::from_value::<Sample>(serde_json::to_value(reading).unwrap()).unwrap()
+        };
+        record_grants(&mut snap, 1, None);
+        let unavailable = save(&snap);
+        assert_eq!(unavailable.spare_count, Some(1));
+        assert_eq!(unavailable.spare_no_expiry, 0);
+        assert!(unavailable.spare_expiries.is_empty());
+        record_grants(
+            &mut snap,
+            1,
+            Some(json!({"credits":[{"status":"available","expires_at":null}]})),
+        );
+        let listed = save(&snap);
+        assert_eq!(listed.spare_count, Some(1));
+        assert_eq!(listed.spare_no_expiry, 1);
+        assert!(listed.spare_expiries.is_empty());
     }
 
     #[test]

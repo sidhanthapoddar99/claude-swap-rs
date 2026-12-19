@@ -459,6 +459,54 @@ mod tests {
     }
 
     #[test]
+    fn global_reminders_do_not_change_suggestions_pace_or_cycle_boundaries() {
+        use crate::global::{zone::FORMAT, Book};
+        let (sb, account, began) = read_by_the_half_hour(|h| if h < 24. { h } else { h - 24. });
+        sb.login(&account);
+        let now = Utc::now();
+        let settings = Settings::default();
+        let measure = || {
+            let picks = crate::suggest::rank(&[&account], &settings, now);
+            let w = weekly(&account);
+            let start = Starts::read([&account], now).of(&account, w, now).unwrap();
+            let readings = crate::usage::readings(&account, now).unwrap();
+            let (id, mut trend) = resets::trends(&readings, &settings).remove(0);
+            trend.announce(account.harness.id(), &Book::load().unwrap().entries);
+            let boundaries = cycles::cycles(&id, &trend, Some(began))
+                .into_iter()
+                .map(|c| (c.start, c.end, c.ended, c.left_over))
+                .collect::<Vec<_>>();
+            (
+                (
+                    picks[0].key.clone(),
+                    picks[0].score,
+                    picks[0].usable,
+                    start,
+                    start.lands(w, now),
+                    boundaries,
+                ),
+                trend.events[0].cause,
+            )
+        };
+        let (before, cause) = measure();
+        assert_eq!(cause, resets::Cause::Banked);
+        assert!(before.4.is_some());
+        for t in [began + Duration::hours(24), now + Duration::hours(30)] {
+            Book::save(
+                None,
+                account.harness,
+                &t.format(FORMAT).to_string(),
+                "UTC",
+                None,
+            )
+            .unwrap();
+        }
+        let (after, cause) = measure();
+        assert_eq!(cause, resets::Cause::Global);
+        assert_eq!(before, after);
+    }
+
+    #[test]
     fn the_start_is_read_from_the_samples_and_again_only_when_they_change() {
         let given_back = |hour: f64| if hour < 24.0 { hour } else { hour - 24.0 };
         let (_sb, mut account, began) = read_by_the_half_hour(given_back);

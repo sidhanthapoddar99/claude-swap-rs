@@ -316,12 +316,14 @@ pub fn fetch(config_dir: &Path, native: bool, prev: Option<&Snapshot>) -> Fetch<
     // Carry the last known grants into a snapshot that did not ask for them.
     let carry = |mut snap: Snapshot| -> Snapshot {
         if let Some(p) = prev {
-            snap.grants = p
-                .grants
-                .iter()
-                .filter(|g| !g.expired(now))
-                .cloned()
-                .collect();
+            if snap.spare_count.is_none() {
+                snap.grants = p
+                    .grants
+                    .iter()
+                    .filter(|g| !g.expired(now))
+                    .cloned()
+                    .collect();
+            }
             snap.grants_at = p.grants_at;
             if snap.renewal_hint.is_none() {
                 snap.renewal_hint = p.renewal_hint.clone();
@@ -563,6 +565,14 @@ pub(crate) fn parse(body: &Value, now: DateTime<Utc>) -> Snapshot {
     let mut snap = Snapshot::new(windows);
     snap.fetched_at = now;
     snap.credits = credits;
+    snap.spare_count = ember
+        .and_then(|c| c.get("grants"))
+        .and_then(Value::as_array)
+        .filter(|rows| {
+            rows.iter()
+                .all(|g| g.get("resets_left").and_then(Value::as_u64).is_some())
+        })
+        .map(|_| grants.iter().map(|g| u64::from(g.count)).sum());
     snap.grants = grants;
     snap.renewal_hint = ember
         .and_then(|c| c.pointer("/event_props/billing_period"))

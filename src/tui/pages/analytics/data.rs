@@ -17,7 +17,9 @@ use crate::usage::{cycles, cycles::Cycle};
 
 use super::rows;
 
-pub use crate::usage::resets::{Event, Point, ResetKind};
+#[cfg(test)]
+pub use crate::usage::resets::ResetKind;
+pub use crate::usage::resets::{Cause, Event, Point};
 use crate::usage::tokens::{ByKind, TokenKind, Tokens};
 
 /// Everything one load read.
@@ -52,6 +54,8 @@ pub struct CycleRow {
     /// `None` for the open one.
     pub end: Option<DateTime<Utc>>,
     /// The reset that ended it, `None` for the open one.
+    pub cause: Option<Cause>,
+    #[cfg(test)]
     pub end_kind: Option<ResetKind>,
     pub used_at_end: Option<f64>,
     pub peak: Option<f64>,
@@ -253,13 +257,17 @@ pub fn load(now: DateTime<Utc>) -> Data {
         Err(e) => return failed(now, format!("{e:#}")),
     };
     let settings = Settings::load().unwrap_or_default();
+    let globals = match crate::global::Book::load() {
+        Ok(book) => book,
+        Err(e) => return failed(now, format!("{e:#}")),
+    };
     let dir = crate::paths::usage_dir();
     let mut unread = HashMap::new();
     let mut read = Vec::new();
     let mut totals = CycleTotals::new(now);
     for acc in &registry.accounts {
         let key = acc.key();
-        match quota_history(acc, &settings, now) {
+        match quota_history(acc, &settings, now, &globals.entries) {
             Ok((series, cycles)) => {
                 rows::track(&mut totals, &key, &cycles);
                 read.push((key, series, cycles));
@@ -303,6 +311,7 @@ fn quota_history(
     account: &Account,
     settings: &Settings,
     now: DateTime<Utc>,
+    entries: &[crate::global::Entry],
 ) -> Result<(Series, Vec<Cycle>)> {
     let samples = crate::usage::readings(account, now)?;
     let snapshot = account.snapshot().filter(|s| s.fetched_at <= now);
@@ -311,7 +320,8 @@ fn quota_history(
         .map(|window| resets::identity(&window))
         .or_else(|| historical_window(&samples))
         .context("no recorded quota window")?;
-    let trend = resets::trend(&samples, &window, settings);
+    let mut trend = resets::trend(&samples, &window, settings);
+    trend.announce(account.harness.id(), entries);
     let live = crate::usage::live_start(account, &window, now);
     let cycles = cycles::cycles(&window, &trend, live);
     let current = snapshot.and_then(|_| current_window(account, now));

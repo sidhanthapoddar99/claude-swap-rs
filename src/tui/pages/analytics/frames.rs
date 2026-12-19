@@ -26,12 +26,17 @@ fn write(app: &mut App, name: &str, (w, h): (u16, u16), says: &[&str]) {
     for word in says {
         assert!(text.contains(word), "{name} {w}x{h} lacks {word}\n{text}");
     }
+    let page = frame_html(app, name, w, h);
+    std::fs::write(format!("{DIR}/{name}-{w}x{h}.html"), page).unwrap();
+}
+
+fn frame_html(app: &mut App, name: &str, w: u16, h: u16) -> String {
     let body = html(app, w, h);
     assert!(body.contains("color:rgb("), "run with COLORTERM=truecolor");
     // Every cell is a box of one size, so a glyph from another font cannot
     // push its row out of line.
     let (cw, ch) = CELL;
-    let page = format!(
+    format!(
         "<!doctype html><meta charset=\"utf-8\"><title>{name} {w}x{h}</title><style>\
          body{{margin:0;background:#13161e}}\
          pre{{margin:0;padding:{PAD}px;width:{}px;color:#d6d8e0;\
@@ -39,8 +44,7 @@ fn write(app: &mut App, name: &str, (w, h): (u16, u16), says: &[&str]) {
          span{{display:inline-block;width:{cw}px;height:{ch}px;vertical-align:top}}\
          </style>{body}",
         w * cw
-    );
-    std::fs::write(format!("{DIR}/{name}-{w}x{h}.html"), page).unwrap();
+    )
 }
 
 /// Draw % usage with the crosshair on the cell `t` falls in.
@@ -220,4 +224,62 @@ fn grey_frame() {
     pick(&mut app, "work");
     on(&mut app, Tab::Usage);
     write(&mut app, "usage-30d-grey", (120, 40), &["% used"]);
+}
+
+#[test]
+#[ignore = "writes global reset pages to /tmp/global-resets-frames"]
+fn global_reset_frames() {
+    use crate::{
+        global::{zone::FORMAT, Book},
+        harness::Harness,
+    };
+    let dir = "/tmp/global-resets-frames";
+    std::fs::create_dir_all(dir).unwrap();
+    for (w, h) in [(160, 48), (84, 24)] {
+        let (_sb, mut app) = demo(false);
+        pick(&mut app, "work");
+        on(&mut app, Tab::Usage);
+        app.analytics.set_view(Choice::Cycle.view());
+        let at = Utc::now() + chrono::Duration::hours(4);
+        Book::save(
+            None,
+            Harness::Claude,
+            &at.format(FORMAT).to_string(),
+            "UTC",
+            Some("Vendor estimate".into()),
+        )
+        .unwrap();
+        crate::tui::global::reload(&mut app);
+        let write = |app: &mut App, name: &str, word: &str| {
+            let text = screen(app, w, h);
+            std::fs::write(format!("{dir}/{name}-{w}x{h}.txt"), &text).unwrap();
+            std::fs::write(
+                format!("{dir}/{name}-{w}x{h}.html"),
+                frame_html(app, name, w, h),
+            )
+            .unwrap();
+            assert!(text.contains(word), "{name} lacks {word}\n{text}");
+        };
+        write(&mut app, "chart", "~ expected");
+        let span = shown(&app).unwrap();
+        let columns = app.analytics.grid.get().w;
+        let time = app.globals.as_ref().unwrap()[0].entry.expected;
+        app.analytics.cursor = Some(chart::column(span.from, span.to, columns, time));
+        write(&mut app, "chart-readout", "Vendor estimate");
+        app.analytics.cursor = None;
+        app.dispatch(Action::Go(Page::Resets));
+        write(&mut app, "resets", "Vendor estimate");
+        key(&mut app, KeyCode::Char('g'));
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Up);
+        write(&mut app, "form", "Add global reset");
+        key(&mut app, KeyCode::Esc);
+        app.dispatch(Action::Go(Page::Settings));
+        let zones = crate::tui::pages::settings::rows(&app)
+            .iter()
+            .position(|r| r.label == "Reset time zones")
+            .unwrap();
+        app.sel[Page::Settings.index()] = zones;
+        write(&mut app, "settings", "Reset time zones");
+    }
 }

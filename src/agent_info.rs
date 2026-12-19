@@ -57,6 +57,44 @@ Everything else on the command line goes to the agent untouched.
 These read what cswap has stored and ask no vendor. `cswap usage -r` and
 `cswap refresh` do ask; do not run them in a loop.
 
+## Global resets
+
+  cswap resets                              deadlines, spares and estimates
+  cswap resets global add codex "21/12/2026 18:30" PST --note "vendor estimate"
+  cswap resets global list --json           all entries with IDs and status
+  cswap resets global edit 1 codex "22/12/2026 08:30" IST
+  cswap resets global remove 1
+  cswap usage resets [account] --json       observed resets and cycles
+
+Use DD/MM/YYYY HH:MM with System, UTC, PST/PT/PDT (Los Angeles), IST
+(Kolkata), an IANA name or an offset like +05:30. For a repeated hour
+give the offset. Past times work too. The reminder is local and approximate.
+The nearest unscheduled reset of that agent within 24 hours either way
+marks arrival, excluding a spent spare. Arrived and overdue entries leave
+the page after three days. The chart marks expected and overdue entries
+with ~. On Resets press g to add or e to edit or remove. Set favourite
+zones in Settings.
+
+JSON keeps kind and ended for the shape. Read cause for weekly, monthly,
+scheduled, banked (a spare), global, partial or reset (unclear). Old readings
+use estimates. Reminders never change account selection, cycles or pace.
+
+## Checking this computer
+
+  cswap root --json               the agents' own logins
+  cswap doctor                    check for problems
+  cswap sync --check              report shared links that need attention
+  cswap instructions              which agents share the main file
+  cswap usage service status      the background sampler and its last run
+  cswap usage report --json       local tokens and API list value
+  cswap usage prices --json       prices and sources
+  cswap extensions --json         installed extensions and their versions
+  cswap install-agent             installed agents and versions
+
+Add --cache-pct to usage resets --json for each cycle's cache share.
+It reads the logs. To rebuild the ledger use cswap usage scan. The commands
+usage sample and usage prices update can make network requests.
+
 ## Choosing a model
 
   cswap models --latest --json   the newest model of each family, read from
@@ -79,6 +117,19 @@ on. Both refuse in the middle of a turn, and while sub-agents of that agent
 are working: a report sent to it meanwhile is lost. Do not pass --force
 unless the user says so. Never switch or restart your own terminal: it stops
 the agent in it, which is you.
+
+## Checking herdr
+
+  cswap herdr menu                installed agents and accounts as JSON
+  cswap herdr status              whether the layout is installed
+  cswap herdr trace --grep t7     recent sidebar requests for a terminal
+  cswap herdr machine ls          machines and their state
+  cswap herdr sleep-policy        when idle agents sleep
+  cswap herdr closed --json       recently closed terminals and their keys
+
+Only on request, use herdr sleep <terminal> or herdr wake <terminal>
+for an idle agent, herdr reopen <key> for a closed terminal, or
+herdr restore --plain for plain terminals after a stop.
 
 ## When herdr skips cswap
 
@@ -109,9 +160,10 @@ number within the agent (2) and its email. `root` is the agent's own login.
 
 ## Leave these to the user
 
-  add, login, remove, rename, alias, use, migrate, update, sync --repair,
+  add, login, remove, rename, alias, use, enable, disable, hide, show,
+  migrate, update, sync --repair, usage service on|off, extensions refresh,
   herdr install, herdr service on|off, shims on, shims off, uninstall, setup,
-  install-agent, skill install, instructions section on|off
+  install-agent <agent>, skill install|remove, instructions changes
       They change the user's logins, defaults, programs or setup. Ask first.
   Files under ~/.cswap/accounts/*/config_dir hold tokens. Do not read, print
   or copy them.

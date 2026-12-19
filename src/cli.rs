@@ -596,6 +596,10 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
 
 pub fn resets() -> Result<()> {
     let c = Ctx::load()?;
+    let globals = crate::global::Book::load()?.statuses(&c.reg, &c.settings, c.now)?;
+    for row in globals.iter().filter(|r| r.visible(c.now)) {
+        println!("  Global reset · {}", row.line(c.now));
+    }
     let p = &c.p;
     if c.reg.profiles().next().is_none() {
         println!("{NO_ACCOUNTS}");

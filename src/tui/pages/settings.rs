@@ -69,6 +69,7 @@ pub enum Id {
     UsageNearResetHours,
     UsageService,
     Clock24h,
+    ResetZones,
     Mouse,
     PaintBackground,
     Theme,
@@ -315,6 +316,7 @@ fn general(app: &App) -> Vec<Row> {
             s.paint_background,
             "Off keeps your terminal's own background, for a transparent or a light terminal.",
         ),
+        value(Id::ResetZones,"Reset time zones", s.reset_zones.join(", "), "Enter to edit the zones offered for global resets. System, UTC and PST are always available."),
         toggle(
             Id::UpdateCheck,
             "Check once a day",
@@ -732,6 +734,17 @@ pub fn change(app: &mut App, dir: i32) {
     let flip_h =
         |h: Harness, f: fn(&mut HarnessSettings)| HarnessSettings::update(h, f).map(|_| ());
     let result: Result<()> = match id {
+        Id::ResetZones => {
+            ask(
+                app,
+                id,
+                "Reset time zones",
+                "Zones",
+                app.settings.reset_zones.join(", "),
+                "Separate with commas, e.g. IST, Europe/Berlin, +05:30",
+            );
+            return;
+        }
         Id::RefreshMinutes if dir == 0 => {
             let current = app.settings.refresh_minutes.to_string();
             ask(
@@ -934,6 +947,16 @@ pub fn change(app: &mut App, dir: i32) {
 pub fn set_text(_app: &mut App, id: Id, text: &str) -> Result<(), String> {
     let text = text.trim();
     let saved = match id {
+        Id::ResetZones => {
+            let mut zones = Vec::new();
+            for name in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                crate::global::zone::Zone::parse(name).map_err(|e| e.to_string())?;
+                if !zones.iter().any(|s: &String| s.eq_ignore_ascii_case(name)) {
+                    zones.push(name.to_string());
+                }
+            }
+            Settings::update(|s| s.reset_zones = zones).map(|_| ())
+        }
         Id::RefreshMinutes => {
             let n: u64 = text
                 .parse()

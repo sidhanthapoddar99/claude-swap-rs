@@ -206,6 +206,12 @@ pub struct Snapshot {
     pub quota_groups: Vec<QuotaGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<Credits>,
+    /// Only the balance in this answer. Grant details may be older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spare_count: Option<u64>,
+    /// A count-only placeholder in grants is not a grant without an expiry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grant_list_unavailable: bool,
     /// Resets the API itself reports as available.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<Grant>,
@@ -224,6 +230,8 @@ impl Snapshot {
             windows,
             quota_groups: Vec::new(),
             credits: None,
+            spare_count: None,
+            grant_list_unavailable: false,
             grants: Vec::new(),
             grants_at: None,
             renewal_hint: None,

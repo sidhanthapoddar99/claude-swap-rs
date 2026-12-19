@@ -3,6 +3,7 @@
 //! ```text
 //! ~/.cswap/
 //!   settings.json                    global settings
+//!   global-resets.json               approximate vendor announcements
 //!   harness/<harness>/settings.json  per-harness settings: default account,
 //!                                    wrapping, sync rules and last sync check
 //!   accounts/<harness>-<id>/
@@ -30,6 +31,10 @@ pub fn root() -> PathBuf {
         Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => home().join(".cswap"),
     }
+}
+
+pub fn global_resets() -> PathBuf {
+    root().join("global-resets.json")
 }
 
 pub fn settings_file() -> PathBuf {
