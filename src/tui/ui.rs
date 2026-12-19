@@ -609,9 +609,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             label: "edit / remove",
             action: Action::GlobalManage,
         });
-        let row = pages::resets::rows(app)
-            .get(app.row())
-            .map(|r| r.key.clone());
+        let row = pages::resets::selected_account(app);
         if row.is_some() {
             chips.push(Chip {
                 key: "⏎",

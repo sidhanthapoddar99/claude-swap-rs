@@ -1183,10 +1183,17 @@ fn analytics_every_reset_ends_a_row_of_the_table() {
 /// `used` percent used again since: it is the fourth day now. The readings are
 /// on disk, as the sampler leaves them.
 pub(super) fn side_given_back(used: f64) -> (crate::testutil::Sandbox, App, Window) {
+    side_with_restore(used, &[(3.0 / 7.0, 85.0, 0.0)])
+}
+
+fn side_with_restore(
+    used: f64,
+    restores: &'static [(f64, f64, f64)],
+) -> (crate::testutil::Sandbox, App, Window) {
     let specs = [
         spec(168, 90.0),
         Spec {
-            restores: &[(3.0 / 7.0, 85.0, 0.0)],
+            restores,
             ..spec(168, used)
         },
     ];
@@ -1354,6 +1361,86 @@ fn every_page_counts_the_pace_from_the_latest_reset_of_any_kind() {
     let row = limits.lines().find(|l| l.contains("40%")).unwrap();
     let (at, cell) = mark(row);
     assert!(at <= even && even < at + cell + 0.1, "{even} {row}");
+}
+
+#[test]
+fn expected_marker_keeps_the_partial_reset_floor() {
+    use crate::global::{zone::FORMAT, Audience, Book};
+    let (_sb, mut app, w) = side_with_restore(60., &[(3. / 7., 90., 50.)]);
+    let now = Utc::now();
+    let entry = Book::save(
+        None,
+        crate::harness::Harness::Claude,
+        &(now + Duration::hours(44)).format(FORMAT).to_string(),
+        "UTC",
+        None,
+        Audience::All,
+    )
+    .unwrap();
+    app.reload();
+    let acc = app.reg.get("claude-2").unwrap();
+    let start = app.cycle_starts.of(acc, &w, now).unwrap();
+    assert_eq!(start.left_over, 50.);
+    let fraction = (now - start.at).as_seconds_f64() / (entry.expected - start.at).as_seconds_f64();
+    let marker = crate::tui::pages::even_pace(&app, acc, &w, now).unwrap();
+    assert!((marker - (50. + 50. * fraction)).abs() < 0.001, "{marker}");
+}
+
+#[test]
+fn selected_announcement_changes_live_pace_on_every_page_and_lapses() {
+    use crate::global::{zone::FORMAT, Audience, Book, Target};
+    let (_sb, mut app, w) = side_given_back(40.);
+    let acc = app.reg.get("claude-2").unwrap().clone();
+    let now = Utc::now();
+    let start = app.cycle_starts.of(&acc, &w, now).unwrap();
+    let original = super::selector::projection(&app, &acc, &w, now).unwrap();
+    assert!(original > 100.);
+    let entry = Book::save(
+        None,
+        acc.harness,
+        &(now + Duration::hours(8)).format(FORMAT).to_string(),
+        "UTC",
+        Some("estimate".into()),
+        Audience::Only(vec![Target::of(&acc)]),
+    )
+    .unwrap();
+    app.reload();
+    assert_eq!(app.cycle_starts.of(&acc, &w, now), Some(start));
+    let goal = super::selector::projection(&app, &acc, &w, now).unwrap();
+    assert!((40.0..60.).contains(&goal), "{goal}");
+    let marker = crate::tui::pages::even_pace(&app, &acc, &w, now).unwrap();
+    let fraction = (now - start.at).as_seconds_f64() / (entry.expected - start.at).as_seconds_f64();
+    assert!((marker - 100. * fraction).abs() < 0.001, "{marker}");
+    let reading = acc.snapshot().unwrap().fetched_at;
+    assert_eq!(
+        super::selector::projection(&app, &acc, &w, entry.expected),
+        start.lands(&w, reading)
+    );
+    for page in [Page::Usage, Page::Resets, Page::Analytics] {
+        app.dispatch(Action::Go(page));
+        if page == Page::Analytics {
+            pick(&mut app, "side");
+            on(&mut app, Tab::Usage);
+            app.analytics.set_view(Choice::Cycle.view());
+        }
+        let text = screen(&mut app, 160, 50);
+        let row = text
+            .lines()
+            .find(|l| l.contains("● side") && l.contains("~7h"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(!row.contains("runs out"));
+        if page == Page::Analytics {
+            assert!(
+                row.contains(&format!("~{goal:.0}%"))
+                    && text.contains(&format!("~{goal:.0}% at reset")),
+                "{text}"
+            );
+        } else {
+            assert_eq!(row.matches('~').count(), 2, "{text}");
+            let date = crate::model::landing(entry.expected, app.settings.clock_24h);
+            assert!(row.contains(&format!("~{date}")), "{row}");
+        }
+    }
 }
 
 #[test]

@@ -1,0 +1,277 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import {
+  MORE_PX, OLD_MS, RING_STEP, accountLines, anchorFor, oldNote, ringColors, tint, ago, byAgent, fitRings, hoverText, mainWindow, reading, resetOf, ringArc, ringed, timeLeft, windowName,
+} from "../mods/cswap-status/usage.js";
+
+const NOW = Date.parse("2026-12-19T12:00:00Z");
+const iso = (ms) => new Date(ms).toISOString();
+const H = 3600 * 1000, D = 24 * H;
+
+// An account as `cswap list --json` writes it, made up.
+const account = (over = {}) => ({
+  key: "codex-1", agent: "codex", agent_name: "Codex", color: "#10a37f", name: "work-account",
+  enabled: true, signed_in: true, hidden_in: [], state: "ready", error: null,
+  fetched_at: iso(NOW - 5 * 60000),
+  windows: [{ kind: "weekly", label: "week", used_pct: 42, resets_at: iso(NOW + 3 * D + 2 * H), expected_reset: null, window_secs: 604800 }],
+  ...over,
+});
+
+test("a ring for each account that is enabled, signed in and on the Usage page", () => {
+  const list = [
+    account({ key: "a" }),
+    account({ key: "off", enabled: false }),
+    account({ key: "out", signed_in: false }),
+    account({ key: "hid", hidden_in: ["usage"] }),
+    account({ key: "elsewhere", hidden_in: ["resets", "analytics"] }),
+    account({ key: "old-cswap", enabled: undefined }),
+  ];
+  assert.deepEqual(ringed(list).map((a) => a.key), ["a", "elsewhere", "old-cswap"]);
+  assert.deepEqual(ringed(null), []);
+  assert.deepEqual(ringed({ error: "x" }), []);
+});
+
+test("accounts go by agent, in the order cswap lists the agents", () => {
+  const groups = byAgent([
+    account({ key: "c1", agent: "claude", agent_name: "Claude Code", color: "#d97757" }),
+    account({ key: "x1" }),
+    account({ key: "c2", agent: "claude", agent_name: "Claude Code", color: "#d97757" }),
+  ]);
+  assert.deepEqual(groups.map((g) => [g.name, g.color, g.accounts.map((a) => a.key)]), [
+    ["Claude Code", "#d97757", ["c1", "c2"]],
+    ["Codex", "#10a37f", ["x1"]],
+  ]);
+  // A cswap without the names still groups, by the agent's id.
+  assert.equal(byAgent([account({ agent_name: undefined, color: undefined })])[0].name, "codex");
+});
+
+test("the main window is the weekly one, else the first that has data", () => {
+  const five = { kind: "session", label: "5h", used_pct: 18 };
+  const week = { kind: "weekly", label: "week", used_pct: 60 };
+  const scoped = { kind: "weekly_scoped", label: "Gemini", used_pct: 73 };
+  assert.equal(mainWindow([five, week]), week);
+  assert.equal(mainWindow([scoped, five]), scoped);
+  assert.equal(mainWindow([{ kind: "weekly", used_pct: null }, five]), five);
+  assert.equal(mainWindow([]), null);
+  assert.equal(mainWindow(undefined), null);
+});
+
+test("time left: 3d, 1d 9h, 9h 57m, 42m, and never below nothing", () => {
+  assert.equal(timeLeft(3 * D + 5 * H), "3d");
+  assert.equal(timeLeft(2 * D), "2d");
+  assert.equal(timeLeft(D + 9 * H + 30 * 60000), "1d 9h");
+  assert.equal(timeLeft(9 * H + 57 * 60000), "9h 57m");
+  assert.equal(timeLeft(3 * H + 7 * 60000), "3h 07m");
+  assert.equal(timeLeft(42 * 60000 + 30000), "42m");
+  assert.equal(timeLeft(-5000), "0m");
+  assert.equal(ago(5 * 60000), "5 min");
+  assert.equal(ago(5 * H), "5 h");
+  assert.equal(ago(3 * D), "3 d");
+});
+
+test("the reset is the expected one when cswap has it, marked with ~", () => {
+  const vendor = iso(NOW + 4 * D), expected = iso(NOW + 30 * H);
+  assert.deepEqual(resetOf({ resets_at: vendor, expected_reset: null }, NOW), { at: NOW + 4 * D, expected: false });
+  assert.deepEqual(resetOf({ resets_at: vendor, expected_reset: { id: 1, at: expected } }, NOW), { at: NOW + 30 * H, expected: true });
+  // A cswap from before the field has no `expected_reset` at all.
+  assert.deepEqual(resetOf({ resets_at: vendor }, NOW), { at: NOW + 4 * D, expected: false });
+  const a = account();
+  a.windows[0].expected_reset = { id: 2, at: expected };
+  const r = reading(a, a.windows[0], NOW);
+  assert.equal(r.left, "~1d 6h");
+  assert.equal(hoverText(a, r), "Codex \u00b7 work-account \u00b7 42% \u00b7 ~1d 6h");
+});
+
+test("an expected reset that passed gives way to the vendor's, and erases nothing", () => {
+  // Read at 11:55 with 75% used; the estimate was 12:00:30, the vendor's is 4 days on.
+  const a = account({
+    fetched_at: iso(NOW - 5 * 60000),
+    windows: [{ kind: "weekly", label: "week", used_pct: 75, resets_at: iso(NOW + 4 * D), expected_reset: { id: 1, at: iso(NOW + 30000) } }],
+  });
+  const w = a.windows[0];
+  assert.deepEqual(resetOf(w, NOW), { at: NOW + 30000, expected: true });
+  // 12:00:31, before cswap is read again: still 75%, now to the vendor's time.
+  const after = NOW + 31000;
+  assert.deepEqual(resetOf(w, after), { at: NOW + 4 * D, expected: false });
+  assert.deepEqual(reading(a, w, after), { pct: 75, old: null, left: "3d", why: null });
+  // An estimate after the vendor's own reset is not used.
+  assert.deepEqual(resetOf({ resets_at: iso(NOW + H), expected_reset: { id: 2, at: iso(NOW + 2 * H) } }, NOW), { at: NOW + H, expected: false });
+});
+
+test("a fresh reading has its % and time; the hover names the agent and three facts", () => {
+  const a = account();
+  const r = reading(a, mainWindow(a.windows), NOW);
+  assert.deepEqual(r, { pct: 42, old: null, left: "3d", why: null });
+  assert.equal(hoverText(a, r), "Codex \u00b7 work-account \u00b7 42% \u00b7 3d");
+});
+
+test("no data is unknown, never 0%", () => {
+  const none = account({ windows: [] });
+  const r = reading(none, mainWindow(none.windows), NOW);
+  assert.equal(r.pct, null);
+  assert.equal(hoverText(none, r), "Codex \u00b7 work-account \u00b7 no usage yet");
+  const failed = account({ windows: [], state: "stale", error: "token expired" });
+  assert.equal(reading(failed, null, NOW).why, "no usage: token expired");
+  // cswap writes 0% for a window whose reset passed after its last read.
+  const rolled = account({ fetched_at: iso(NOW - 2 * D), windows: [{ kind: "weekly", used_pct: 0, resets_at: iso(NOW - D) }] });
+  const rr = reading(rolled, rolled.windows[0], NOW);
+  assert.equal(rr.pct, null);
+  assert.equal(rr.why, "reset since the last read");
+  // Read after the reset passed: that 0% is a reading.
+  const read = account({ fetched_at: iso(NOW - H), windows: [{ kind: "weekly", used_pct: 0, resets_at: iso(NOW - 2 * H) }] });
+  assert.deepEqual(reading(read, read.windows[0], NOW), { pct: 0, old: null, left: null, why: null });
+});
+
+test("old data keeps its number but says it is old", () => {
+  const stale = account({ state: "stale", error: "token expired" });
+  assert.equal(reading(stale, stale.windows[0], NOW).old, "old: token expired");
+  const late = account({ fetched_at: iso(NOW - OLD_MS - 60000) });
+  const r = reading(late, late.windows[0], NOW);
+  assert.equal(r.pct, 42);
+  assert.equal(r.old, "read 3 h ago");
+  assert.equal(hoverText(late, r), "Codex \u00b7 work-account \u00b7 42% \u00b7 3d \u00b7 read 3 h ago");
+  const fresh = account({ fetched_at: iso(NOW - OLD_MS + 60000) });
+  assert.equal(reading(fresh, fresh.windows[0], NOW).old, null);
+  assert.equal(reading(account({ fetched_at: null }), account().windows[0], NOW).old, "old: not known when it was read");
+});
+
+test("the ring's arc starts at the top and runs clockwise, by the share used", () => {
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
+  const quarter = ringArc(25, 14, 2);
+  assert.deepEqual([quarter.c, quarter.r], [7, 6]);
+  assert.deepEqual(quarter.start, { x: 7, y: 1 });
+  near(quarter.end.x, 13); near(quarter.end.y, 7);
+  assert.equal(quarter.bottom, null);
+  const most = ringArc(75, 14, 2);
+  near(most.end.x, 1); near(most.end.y, 7);
+  // Past half, through the bottom: one arc whose ends nearly meet draws wrong.
+  assert.deepEqual(most.bottom, { x: 7, y: 13 });
+  const nearly = ringArc(99, 14, 2);
+  assert.deepEqual(nearly.bottom, { x: 7, y: 13 });
+  assert.equal(nearly.full, false);
+  assert.equal(ringArc(50, 14, 2).bottom, null);
+  assert.equal(ringArc(100, 14, 2).full, true);
+  assert.equal(ringArc(140, 14, 2).full, true);
+  assert.equal(ringArc(0, 14, 2).empty, true);
+  assert.equal(ringArc(-3, 14, 2).empty, true);
+  assert.equal(ringArc(42, 14, 2).empty, false);
+});
+
+test("a known ring's track is its agent's colour; unknown is grey; old is fainter", () => {
+  const a = account();
+  assert.equal(tint("#10a37f", 0.28), "#10a37f47");
+  assert.equal(tint("#10a37f", 1), "#10a37fff");
+  assert.equal(tint("#10a37f", 0), "#10a37f00");
+  assert.equal(tint("graphite", 0.5), "graphite", "only #rrggbb takes an opacity");
+  // 0% still says whose ring it is.
+  const zero = account({ windows: [{ kind: "weekly", used_pct: 0, resets_at: iso(NOW + D) }] });
+  assert.deepEqual(ringColors(a.color, reading(zero, zero.windows[0], NOW), "#333333"), { track: "#10a37f47", arc: "#10a37f" });
+  assert.deepEqual(ringColors(a.color, reading(a, a.windows[0], NOW), "#333333"), { track: "#10a37f47", arc: "#10a37f" });
+  // Unknown: the neutral track, no arc.
+  assert.deepEqual(ringColors(a.color, reading(account({ windows: [] }), null, NOW), "#333333"), { track: "#333333", arc: null });
+  // Old: both fainter than fresh, still the agent's colour.
+  const late = account({ fetched_at: iso(NOW - OLD_MS - 60000) });
+  const old = ringColors(late.color, reading(late, late.windows[0], NOW), "#333333");
+  assert.deepEqual(old, { track: "#10a37f1f", arc: "#10a37f66" });
+  const stale = account({ state: "stale", windows: [{ kind: "weekly", used_pct: 0, resets_at: iso(NOW + D) }] });
+  assert.equal(ringColors(stale.color, reading(stale, stale.windows[0], NOW), "#333333").track, "#10a37f1f");
+  // A cswap without colours: the neutral track and the theme's arc.
+  assert.deepEqual(ringColors(null, reading(a, a.windows[0], NOW), "#333333"), { track: "#333333", arc: null });
+});
+
+test("a narrow bar drops rings from the end and counts them in +N", () => {
+  assert.deepEqual(fitRings(5, 5 * RING_STEP), { shown: 5, more: 0 });
+  assert.deepEqual(fitRings(5, 5 * RING_STEP - 1), { shown: Math.floor((5 * RING_STEP - 1 - MORE_PX) / RING_STEP), more: 5 - Math.floor((5 * RING_STEP - 1 - MORE_PX) / RING_STEP) });
+  assert.deepEqual(fitRings(5, 2 * RING_STEP + MORE_PX), { shown: 2, more: 3 });
+  assert.deepEqual(fitRings(5, 10), { shown: 0, more: 5 });
+  assert.deepEqual(fitRings(0, 0), { shown: 0, more: 0 });
+  // Not measured yet: the first frame draws none, then the right number.
+  assert.deepEqual(fitRings(3, 0), { shown: 0, more: 3 });
+});
+
+test("malformed accounts never throw, and an account without a key is left out", () => {
+  const list = [
+    account({ key: "a", hidden_in: {} }),
+    account({ key: "b", hidden_in: "usage" }),
+    account({ key: undefined }),
+    account({ key: "c", name: undefined, windows: null }),
+    account({ key: "a", name: "twice" }),
+    account({ key: "d", agent: undefined, agent_name: undefined }),
+    null, 7, "x",
+  ];
+  const rings = ringed(list);
+  assert.deepEqual(rings.map((a) => [a.key, a.name]), [["a", "work-account"], ["b", "work-account"], ["c", "c"], ["d", "work-account"]]);
+  assert.deepEqual(rings[2].windows, []);
+  assert.equal(reading(rings[2], mainWindow(rings[2].windows), NOW).why, "no usage yet");
+  assert.deepEqual(byAgent(rings).map((g) => g.name), ["Codex", "Other"]);
+});
+
+test("an open popup whose ring went away moves to +N or the first ring", () => {
+  assert.equal(anchorFor("b", ["a", "b"]), "b");
+  assert.equal(anchorFor(null, ["a"]), null);
+  // Pushed into +N by a narrower bar, or gone from cswap's list.
+  assert.equal(anchorFor("c", ["a", "b", "more"]), "more");
+  // +N gone on a wider bar.
+  assert.equal(anchorFor("more", ["a", "b"]), "a");
+  // No ring left: closed.
+  assert.equal(anchorFor("a", []), null);
+});
+
+test("an account's note says why any of its lines is old, not only the first", () => {
+  const a = account({
+    fetched_at: iso(NOW - 5 * H),
+    windows: [
+      { kind: "weekly", label: "week", used_pct: 0, resets_at: iso(NOW - H) },
+      { kind: "session", label: "5h", used_pct: 40, resets_at: iso(NOW + 2 * H) },
+    ],
+  });
+  const lines = accountLines(a, NOW);
+  assert.equal(lines[0].why, "reset since the last read");
+  assert.equal(lines[1].old, "read 5 h ago");
+  assert.equal(oldNote(lines), "read 5 h ago");
+  assert.equal(oldNote(accountLines(account(), NOW)), null);
+});
+
+test("the popup: the main window first, then a thin line for each other one", () => {
+  const a = account({
+    windows: [
+      { kind: "weekly_scoped", label: "Gemini", used_pct: 73, resets_at: iso(NOW + 9 * H + 57 * 60000) },
+      { kind: "weekly_scoped", label: "Claude & GPT", used_pct: null, resets_at: null },
+      { kind: "session_scoped", label: "Gemini", used_pct: 18, resets_at: iso(NOW + 3 * H + 37 * 60000), expected_reset: { id: 4, at: iso(NOW + 2 * H) } },
+    ],
+  });
+  const lines = accountLines(a, NOW);
+  assert.deepEqual(lines.map((l) => [l.name, l.main, l.pct, l.left]), [
+    ["Gemini wk", true, 73, "9h 57m"],
+    ["Gemini 5h", false, 18, "~2h 00m"],
+  ]);
+  assert.deepEqual(accountLines(account({ windows: [] }), NOW).map((l) => [l.main, l.pct, l.why]), [[true, null, "no usage yet"]]);
+  assert.equal(windowName({ kind: "weekly", label: "week" }), "week");
+  assert.equal(windowName({ kind: "session", label: "" }), "5h");
+  assert.equal(windowName({ kind: "other" }), "limit");
+});
+
+// ---- the mod's source --------------------------------------------------------
+
+const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+
+test("the bottom bar is cswap-status, and it ships with the layout", () => {
+  const layout = JSON.parse(read("../layouts/cswap.json"));
+  const find = (n, id) => n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean);
+  assert.deepEqual(find(layout, "status").content, { mod: "cswap-status" });
+  const files = JSON.parse(read("../manifest.json")).files;
+  for (const f of ["main.js", "mod.json", "usage.js"]) assert.ok(files.includes(`mods/cswap-status/${f}`), f);
+});
+
+test("the bar only reads cswap's own files: one list --json, never a refresh", () => {
+  const main = read("../mods/cswap-status/main.js");
+  const calls = [...main.matchAll(/exec\(\s*[^,]+,\s*(\[[^\]]*\])/g)].map((m) => m[1]);
+  assert.deepEqual(calls, ['["--version"]', '["list", "--json"]']);
+  assert.doesNotMatch(main, /\["refresh"|\["usage"|\bhc\(/);
+  // Off the render path: the read starts in init, a timer and a popup opening.
+  const render = main.slice(main.indexOf("  render() {"), main.indexOf("  // The rings take"));
+  assert.doesNotMatch(render, /read\(|exec\(/);
+  assert.match(main, /cx\.timer\.every\(READ_MS/);
+  assert.match(main, /const READ_MS = 60000;/);
+});

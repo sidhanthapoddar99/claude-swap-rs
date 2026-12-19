@@ -124,14 +124,18 @@ fn tiles(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits, now: DateTime<Ut
         .filter(|x| app.derived.logged_in.contains(&x.key()))
         .filter_map(|x| {
             let w = main_window(x.snapshot()?)?;
-            Some((w.resets_at.filter(|at| *at > now)?, x, w.used_now(now)))
+            Some((
+                app.window_end(x, w, now).filter(|end| end.at > now)?,
+                x,
+                w.used_now(now),
+            ))
         })
-        .min_by_key(|(at, _, _)| *at);
+        .min_by_key(|(end, _, _)| end.at);
     let (value, caption, short) = match soonest {
-        Some((at, acc, used)) => (
-            Span::styled(format!("in {}", model::until(at, now)), big(t.text())),
+        Some((end, acc, used)) => (
+            Span::styled(format!("in {}", end.countdown(now)), big(t.text())),
             format!("{} · {:.0}% used", acc.title(), used),
-            (model::until(at, now), acc.title()),
+            (end.countdown(now), acc.title()),
         ),
         None => (
             Span::styled("unknown", big(t.dim())),

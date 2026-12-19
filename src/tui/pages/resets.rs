@@ -29,6 +29,7 @@ use crate::view::{self, main_window};
 
 pub use crate::view::{Event as Row, Kind};
 
+mod tree;
 const PARTS: usize = 3;
 
 /// Said under the spare resets, in two shades.
@@ -44,14 +45,30 @@ pub fn sections(app: &App) -> [Vec<Row>; PARTS] {
     let reg = app.on(Page::Resets);
     [
         view::grants(reg, now),
-        view::limit_resets(reg, &app.derived.logged_in, now),
+        view::limit_resets(reg, &app.derived.logged_in, now, app.pending()),
         view::renewals(reg),
     ]
 }
 
-/// Every row of the page, top to bottom. The selection walks this.
-pub fn rows(app: &App) -> Vec<Row> {
-    sections(app).into_iter().flatten().collect()
+pub fn len(app: &App) -> usize {
+    tree::len(app) + sections(app).iter().map(Vec::len).sum::<usize>()
+}
+
+pub fn selected_account(app: &App) -> Option<String> {
+    let index = app.row().checked_sub(tree::len(app))?;
+    sections(app)
+        .into_iter()
+        .flatten()
+        .nth(index)
+        .map(|r| r.key)
+}
+
+pub fn activate(app: &mut App) {
+    if let Some(action) = tree::selected(app) {
+        app.dispatch(action);
+    } else {
+        app.spot = selected_account(app).filter(|key| app.spot.as_ref() != Some(key));
+    }
 }
 
 /// How tall each card is. Each gets what it needs when there is room. When
@@ -61,7 +78,7 @@ fn heights(wants: [u16; PARTS], avail: u16, first: usize) -> [u16; PARTS] {
     if wants.iter().sum::<u16>() <= avail {
         return wants;
     }
-    let mut out = wants.map(|w| w.min(4));
+    let mut out = wants.map(|w| w.min(if avail < 12 { 3 } else { 4 }));
     let mut left = avail.saturating_sub(out.iter().sum());
     while left > 0 {
         let mut gave = false;
@@ -100,22 +117,22 @@ struct Cols {
 }
 
 impl Cols {
-    fn new(w: usize, clock_24h: bool) -> Cols {
+    fn new(w: usize, clock_24h: bool, has_count: bool) -> Cols {
         let wide = w >= 92;
         let (count, gap) = if wide { (5, 2) } else { (2, 1) };
         let what = if wide { 12 } else { 7 };
         let in_ = if wide { 9 } else { 7 };
-        // `Fri 13 Nov · 13:05`, or `Fri 13 Nov · 12:05 pm`. A narrow screen
-        // has 16 cells for it, and `date_text` shortens what does not fit.
-        let date = match (wide, clock_24h) {
-            (true, true) => 18,
-            (true, false) => 21,
-            (false, _) => 16,
+        // Only shorten the date if the name or percentage would be squeezed.
+        let fixed = 1 + 1 + count + gap + what + 1 + in_ + 1 + 1;
+        let full = view::date_width(clock_24h);
+        let date = full.min(w.saturating_sub(fixed + 11 + 4));
+        let room = w.saturating_sub(fixed + date);
+        // Borrow the blank count column only when the full date would not fit.
+        let (count, gap, date) = if !has_count && date < full {
+            (0, 0, date + count + gap)
+        } else {
+            (count, gap, date)
         };
-        // The name and the last column share what the others leave. The
-        // percent always keeps its four cells.
-        let others = 1 + 1 + count + gap + what + 1 + in_ + 1 + date + 1;
-        let room = w.saturating_sub(others);
         let acc = (w / 4)
             .clamp(if wide { 14 } else { 11 }, 22)
             .min(room.saturating_sub(4));
@@ -244,7 +261,7 @@ fn line(app: &App, row: &Row, now: DateTime<Utc>, c: &Cols) -> Vec<Span<'static>
     ));
     spans.push(Span::raw(" "));
     spans.push(Span::styled(
-        fit(&when, c.in_),
+        fit(&super::fit_countdown(when, c.in_), c.in_),
         Style::default().fg(urgency(app, row, now)),
     ));
     spans.push(Span::raw(" "));
@@ -265,7 +282,7 @@ fn count_head(section: &Section, c: &Cols) -> &'static str {
 
 struct Section<'a> {
     title: &'a str,
-    /// Do the rows have a count? The column keeps its place either way.
+    /// Do the rows have a count?
     count: bool,
     /// The header of every column after the count.
     heads: [&'a str; 4],
@@ -318,7 +335,7 @@ fn table(
         );
         return;
     }
-    let c = Cols::new(w, app.settings.clock_24h);
+    let c = Cols::new(w, app.settings.clock_24h, section.count);
     // The header gives way when the card has room for one line only.
     let header = inner.height >= 2;
     if header {
@@ -386,69 +403,10 @@ fn table(
     }
 }
 
-fn announcements(
-    f: &mut Frame,
-    mut area: Rect,
-    app: &App,
-    hits: &mut Hits,
-    now: DateTime<Utc>,
-) -> Rect {
-    let t = &app.theme;
-    let lines = match &app.globals {
-        Ok(rows) => rows
-            .iter()
-            .filter(|r| r.visible(now))
-            .map(|r| {
-                (
-                    r.display(now, area.width < 78),
-                    Action::GlobalEdit(Some(r.entry.id)),
-                )
-            })
-            .collect::<Vec<_>>(),
-        Err(e) => vec![(e.clone(), Action::GlobalManage)],
-    };
-    if lines.is_empty() || area.height < 4 {
-        return area;
-    }
-    let n = lines
-        .len()
-        .min(area.height.saturating_sub(14).clamp(1, 6) as usize);
-    let rect = Rect {
-        height: n as u16 + 2,
-        ..area
-    };
-    let title = if n < lines.len() {
-        format!("Global resets · {n} of {} · e all", lines.len())
-    } else {
-        "Global resets · approximate".into()
-    };
-    let inner = card(f, rect, &title, t, None);
-    for (i, (line, action)) in lines.into_iter().take(n).enumerate() {
-        let r = Rect {
-            y: inner.y + i as u16,
-            height: 1,
-            ..inner
-        };
-        let style = if app.globals.is_err() {
-            t.s(t.bad())
-        } else {
-            t.s_accent()
-        };
-        f.render_widget(
-            Paragraph::new(Span::styled(fit(&line, inner.width as usize), style)),
-            r,
-        );
-        hits.add(r, action);
-    }
-    area.y += rect.height;
-    area.height -= rect.height;
-    area
-}
-
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let t = &app.theme;
     let now = Utc::now();
-    let area = announcements(f, area, app, hits, now);
+    let (area, above) = tree::draw(f, area, app, hits, now);
     if app.reg.accounts.is_empty() {
         super::no_accounts(f, area, app);
         return;
@@ -459,10 +417,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
     let parts = sections(app);
     let total: usize = parts.iter().map(Vec::len).sum();
-    let sel = (app.focus == Focus::Main && total > 0).then(|| app.row().min(total - 1));
+    let sel = (app.focus == Focus::Main && app.row() >= above && app.row() < above + total)
+        .then(|| app.row());
 
     // Which card holds the selection: it gets spare lines first.
-    let mut offsets = [0; PARTS];
+    let mut offsets = [above; PARTS];
     for i in 1..PARTS {
         offsets[i] = offsets[i - 1] + parts[i - 1].len();
     }
@@ -576,7 +535,7 @@ mod tests {
     fn the_columns_fit_and_a_bar_joins_the_percent_when_there_is_room() {
         for clock_24h in [true, false] {
             for w in 53..200 {
-                let c = Cols::new(w, clock_24h);
+                let c = Cols::new(w, clock_24h, true);
                 let used =
                     1 + c.acc + 1 + c.count + c.gap + c.what + 1 + c.in_ + 1 + c.date + 1 + c.last;
                 assert!(used <= w, "{w}: {used}");
@@ -586,8 +545,27 @@ mod tests {
                 assert!(c.bar == 0 || c.bar + 5 <= c.last, "{w}");
                 assert!(c.bar <= BAR_MAX, "{w}");
             }
-            assert_eq!(Cols::new(53, clock_24h).bar, 0);
-            assert_eq!(Cols::new(101, clock_24h).bar, BAR_MAX);
+            assert_eq!(Cols::new(53, clock_24h, true).bar, 0);
+            assert_eq!(Cols::new(101, clock_24h, true).bar, BAR_MAX);
+        }
+    }
+
+    #[test]
+    fn an_estimate_keeps_the_same_date_separator_in_both_clocks() {
+        use crate::tui::pages::{fit_date, LimitCols};
+        let narrow = Cols::new(53, true, false);
+        assert_eq!(narrow.date, 19);
+        assert_eq!(narrow.count + narrow.gap, 0);
+        for (clock, date) in [
+            (true, "~Fri 13 Nov · 13:05"),
+            (false, "~Fri 13 Nov · 12:05 pm"),
+        ] {
+            for width in [
+                Cols::new(110, clock, false).date,
+                LimitCols::new(90, 20, clock, false).date,
+            ] {
+                assert_eq!(fit_date(date.into(), width), date);
+            }
         }
     }
 

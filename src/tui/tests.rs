@@ -2386,10 +2386,10 @@ fn enter_or_a_second_click_fades_every_other_accounts_resets() {
     const SELECTED: (bool, bool) = (true, false);
     const FADED: (bool, bool) = (false, true);
 
-    // The rows, top to bottom: work's spare reset, the weekly resets of work
+    // After the Add button, top to bottom: work's spare reset, the weekly resets of work
     // and side, then the renewals of side and work. Selecting one marks that
     // row and nothing else.
-    app.sel[Page::Resets.index()] = 0;
+    app.sel[Page::Resets.index()] = 1;
     assert_eq!(look(&mut app, "work"), [SELECTED, PLAIN, PLAIN]);
     assert_eq!(look(&mut app, "side"), [PLAIN, PLAIN]);
     assert!(screen(&mut app, 132, 40).contains("⏎ only this account"));
@@ -2406,7 +2406,7 @@ fn enter_or_a_second_click_fades_every_other_accounts_resets() {
     );
 
     // The selection still moves anywhere; a faded row keeps its marker.
-    app.sel[Page::Resets.index()] = 2;
+    app.sel[Page::Resets.index()] = 3;
     assert_eq!(look(&mut app, "side"), [(true, true), FADED]);
     // Enter there narrows to that account instead.
     key(&mut app, KeyCode::Enter);
@@ -2433,7 +2433,7 @@ fn enter_or_a_second_click_fades_every_other_accounts_resets() {
         modifiers: KeyModifiers::NONE,
     };
     app.on_mouse(click);
-    assert_eq!((app.row(), app.spot.is_none()), (1, true));
+    assert_eq!((app.row(), app.spot.is_none()), (2, true));
     assert_eq!(look(&mut app, "side"), [PLAIN, PLAIN]);
     app.on_mouse(click);
     assert_eq!(look(&mut app, "work"), [PLAIN, SELECTED, PLAIN]);
@@ -3484,7 +3484,7 @@ fn global_reset_mouse_and_keyboard_save_edit_and_confirm_removal() {
     let book = Book::load().unwrap();
     assert_eq!(book.last_zone, "IST");
     assert_eq!(book.entries[0].note.as_deref(), Some("note"));
-    click(&mut app, "#1 codex");
+    click(&mut app, "#1 ● Codex");
     assert!(screen(&mut app, 84, 24).contains("Edit global reset #1"));
     click(&mut app, "Day ");
     for c in "18".chars() {
@@ -3523,4 +3523,130 @@ fn global_reset_mouse_and_keyboard_save_edit_and_confirm_removal() {
     let book = Book::load().unwrap();
     assert!(book.entries.is_empty());
     assert_eq!(book.last_zone, "IST");
+}
+
+#[test]
+fn reset_tree_and_account_picker_follow_arrows_clicks_and_visibility() {
+    use crate::global::Book;
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, _) = app();
+    let click = |app: &mut App, label: &str| {
+        let text = screen(app, 128, 40);
+        app.on_mouse(mouse_at(
+            &text,
+            label,
+            MouseEventKind::Down(MouseButton::Left),
+        ));
+    };
+    app.dispatch(Action::Go(Page::Resets));
+    let empty = screen(&mut app, 84, 22);
+    assert!(
+        empty.contains("None announced") && empty.contains("+ Add a global reset"),
+        "{empty}"
+    );
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app, 84, 22).contains("Add global reset"));
+    key(&mut app, KeyCode::Esc);
+    click(&mut app, "+ Add a global reset");
+    assert!(screen(&mut app, 84, 22).contains("[x] All accounts"));
+    key(&mut app, KeyCode::Esc);
+    app.dispatch(Action::AccountMenu("claude-1".into()));
+    click(&mut app, "Add a global reset");
+    let form = screen(&mut app, 84, 22);
+    assert!(
+        form.contains("[x] work") && form.contains("[ ] side"),
+        "{form}"
+    );
+    click(&mut app, "[ ] side");
+    assert!(screen(&mut app, 84, 22).contains("[x] side"));
+    key(&mut app, KeyCode::Char('a'));
+    assert!(screen(&mut app, 84, 22).contains("[x] All accounts"));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Enter);
+    let entry = Book::load().unwrap().entries.remove(0);
+    assert_eq!(entry.agent, "claude");
+    assert!(entry.covers(app.reg.get("claude-1").unwrap()));
+    assert!(!entry.covers(app.reg.get("claude-2").unwrap()));
+    let page = screen(&mut app, 128, 40);
+    assert!(
+        page.contains("└─ ● work") && !page.contains("└─ ● side"),
+        "{page}"
+    );
+    click(&mut app, "└─ ● work");
+    click(&mut app, "[ ] All accounts");
+    key(&mut app, KeyCode::Enter);
+    let page = screen(&mut app, 128, 40);
+    assert!(
+        page.contains("├─ ● work") && page.contains("└─ ● side"),
+        "{page}"
+    );
+    key(&mut app, KeyCode::Home);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Down);
+    }
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app, 84, 22).contains("Add global reset"));
+    key(&mut app, KeyCode::Esc);
+    let mut side = app.reg.get("claude-2").unwrap().clone();
+    side.update(|m| {
+        m.hidden_in.insert(crate::access::Tab::Resets);
+    })
+    .unwrap();
+    app.reload();
+    let page = screen(&mut app, 128, 40);
+    assert!(
+        page.contains("└─ ● work") && !page.contains("● side"),
+        "{page}"
+    );
+}
+
+#[test]
+fn shrinking_or_removing_a_reset_keeps_the_last_row_selected() {
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, _) = app();
+    app.dispatch(Action::Go(Page::Resets));
+    app.dispatch(Action::GlobalEdit(None));
+    key(&mut app, KeyCode::Char('c'));
+    app.dispatch(Action::GlobalSave);
+    let last = app.rows_len() - 1;
+    app.sel[Page::Resets.index()] = last;
+    app.dispatch(Action::GlobalEdit(Some(1)));
+    app.dispatch(Action::GlobalToggle(1));
+    app.dispatch(Action::GlobalSave);
+    assert_eq!(app.rows_len(), last);
+    assert_eq!(app.row(), last - 1);
+    app.dispatch(Action::GlobalRemove(1));
+    assert_eq!(app.row(), app.rows_len() - 1);
+    assert!(super::pages::resets::selected_account(&app).is_some());
+}
+
+#[test]
+fn a_scrolled_account_picker_stays_under_the_mouse() {
+    let sb = Sandbox::new();
+    sb.native(Harness::Codex);
+    for i in 1..=8 {
+        crate::manage::create(Harness::Codex, &format!("blue{i}")).unwrap();
+    }
+    let (mut app, _) = app();
+    app.dispatch(Action::GlobalEdit(None));
+    key(&mut app, KeyCode::BackTab);
+    key(&mut app, KeyCode::Up);
+    let text = screen(&mut app, 84, 24);
+    assert!(text.contains("4–8 of 8"), "{text}");
+    let click = |name| mouse_at(&text, name, MouseEventKind::Down(MouseButton::Left));
+    app.on_mouse(click("blue4"));
+    let next = screen(&mut app, 84, 24);
+    assert!(next.contains("4–8 of 8"), "{next}");
+    app.on_mouse(click("blue5"));
+    let both = screen(&mut app, 84, 24);
+    assert!(
+        both.contains("[x] blue4") && both.contains("[x] blue5"),
+        "{both}"
+    );
+    assert!(both.contains("space tick · a all accounts"));
 }

@@ -241,11 +241,17 @@ enum Pace {
     Unknown,
 }
 
+pub(super) fn projection(app: &App, acc: &Account, w: &Window, now: DateTime<Utc>) -> Option<f64> {
+    let start = app.cycle_starts.of(acc, w, now)?;
+    start.lands(
+        &app.window_end(acc, w, now)?.for_pace(w),
+        acc.snapshot()?.fetched_at,
+    )
+}
+
 /// The projection from the last reading, as of when it was taken.
 fn pace(app: &App, acc: &Account, w: &Window, now: DateTime<Utc>) -> Pace {
-    let read_at = acc.snapshot().map_or(now, |s| s.fetched_at);
-    let start = app.cycle_starts.of(acc, w, now);
-    let lands = start.and_then(|start| start.lands(w, read_at));
+    let lands = projection(app, acc, w, now);
     match lands {
         _ if w.used_now(now) >= 99.5 => Pace::UsedUp,
         Some(p) if p > 100.0 => Pace::RunsOut,
@@ -308,7 +314,13 @@ fn row(app: &App, acc: &Account, c: &Cols, selected: bool, now: DateTime<Utc>) -
             }
             spans.push(Span::raw(" ".repeat(GAP)));
             spans.push(Span::styled(
-                fit(&crate::tui::pages::resets_in(w, now), IN),
+                fit(
+                    &crate::tui::pages::fit_countdown(
+                        crate::tui::pages::resets_in(app, acc, w, now),
+                        IN,
+                    ),
+                    IN,
+                ),
                 t.s_dim(),
             ));
             spans.push(Span::raw(" ".repeat(GAP)));
@@ -532,7 +544,7 @@ fn one_line(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
                         Span::styled(format!("{used:.0}%"), style),
                         Span::styled(format!(" of the {}", period_word(w)), t.s_dim()),
                     ]);
-                    let left = crate::tui::pages::resets_in(w, now);
+                    let left = crate::tui::pages::resets_in(app, acc, w, now);
                     facts.push(vec![Span::styled(format!("resets {left}"), t.s_dim())]);
                 }
                 None if stale(app, acc, now) => {

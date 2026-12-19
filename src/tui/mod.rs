@@ -15,6 +15,7 @@ use std::time::Duration;
 
 pub mod app;
 mod global;
+mod location;
 mod markdown;
 mod pages;
 mod theme;
@@ -25,13 +26,13 @@ mod widgets;
 #[cfg(test)]
 mod tests;
 
-use app::{Action, App, Exit, Msg, Page, Suspend};
+use app::{App, Exit, Msg, Page, Suspend};
 
 use crate::manage;
 use crate::store::Registry;
 
 /// Open the dashboard. Returns what to do once it has closed, if anything.
-pub fn run(page: Option<Page>) -> Result<Option<Exit>> {
+pub fn run(page: Option<Page>, last_page: bool) -> Result<Option<Exit>> {
     if !stdout().is_terminal() || !std::io::stdin().is_terminal() {
         anyhow::bail!(
             "the dashboard needs a terminal. For text output use `cswap list`, `cswap usage` or `cswap -h`."
@@ -39,10 +40,7 @@ pub fn run(page: Option<Page>) -> Result<Option<Exit>> {
     }
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(tx)?;
-    // Asked for by name: open there, with the keys on the page.
-    if let Some(page) = page {
-        app.dispatch(Action::Go(page));
-    }
+    location::Location::open(&mut app, page, last_page);
 
     // A panic must not leave the terminal reporting mouse movement. ratatui's
     // own hook, added by `init`, puts the rest back.
@@ -69,7 +67,9 @@ fn main_loop(
     rx: &Receiver<Msg>,
     mouse: &mut bool,
 ) -> Result<()> {
+    let mut previous = None;
     loop {
+        location::Location::remember(app, &mut previous);
         // Mouse reporting follows the setting, also when it changes.
         if app.settings.mouse != *mouse {
             if app.settings.mouse {
@@ -99,6 +99,7 @@ fn main_loop(
                     }
                     _ => {}
                 }
+                location::Location::remember(app, &mut previous);
                 if app.quit || app.suspend.is_some() || !event::poll(Duration::ZERO)? {
                     break;
                 }

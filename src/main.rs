@@ -65,8 +65,16 @@ use harness::Harness;
 use text::Paint;
 
 #[derive(Parser)]
-#[command(name = "cswap", version, disable_help_subcommand = true)]
+#[command(
+    name = "cswap",
+    version,
+    disable_help_subcommand = true,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    /// Open the last dashboard page and Analytics tab
+    #[arg(long)]
+    last_page: bool,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -522,7 +530,12 @@ enum Cmd {
     },
 
     /// Every account and its state
-    #[command(visible_alias = "ls")]
+    #[command(
+        visible_alias = "ls",
+        after_help = "Windows keep the vendor’s resets_at. An earlier global estimate appears
+in expected_reset as {id, at}, otherwise null. Display it with ~.
+Suggestions and automatic account choice use vendor deadlines."
+    )]
     List {
         /// Print JSON
         #[arg(long)]
@@ -532,7 +545,9 @@ enum Cmd {
     /// Limits, pace, resets and this computer's token use
     #[command(
         subcommand_precedence_over_arg = true,
-        args_conflicts_with_subcommands = true
+        args_conflicts_with_subcommands = true,
+        after_help = "An earlier announced reset shortens timers and displayed pace, marked ~.
+Suggestions and automatic account choice use the vendor deadline."
     )]
     Usage {
         /// One account; all of them when left out
@@ -854,6 +869,10 @@ fn help(p: &Paint) -> String {
     out.push_str(&head("USAGE"));
     out.push_str(&row("cswap", "open the dashboard"));
     out.push_str(&row(
+        "cswap --last-page",
+        "return to the last dashboard page and Analytics tab",
+    ));
+    out.push_str(&row(
         "cswap dashboard [page]",
         "open it on a page: usage, resets, …",
     ));
@@ -1060,10 +1079,12 @@ fn help(p: &Paint) -> String {
     out.push_str(&head("RESETS"));
     out.push_str(
         "  Weekly, monthly or scheduled at the deadline. Banked uses a spare. Global
-  covers the agent. Partial and reset mean a smaller or unclear drop.
+  covers all or selected accounts. Partial and reset mean a smaller or unclear drop.
   Register an estimate in DD/MM/YYYY HH:MM with a zone (System, UTC, PST,
   IST, an IANA name or an offset). Use cswap resets global -h for examples.
-  Resets page: g adds, e edits or removes. Settings lists your zones.
+  Press g on Resets to add or e to edit. Use --account NAME or --all in the CLI.
+  Earlier estimates (~) change displayed pace until they pass.
+  Suggestions and automatic account choice always use vendor deadlines.
 
 ",
     );
@@ -1099,13 +1120,13 @@ fn help(p: &Paint) -> String {
     out
 }
 
-fn dashboard(page: Option<tui::app::Page>) -> Result<()> {
+fn dashboard(page: Option<tui::app::Page>, last_page: bool) -> Result<()> {
     // The check runs beside the dashboard and is read from its cache there.
     let settings = store::Settings::load()?;
     if update::enabled(&settings) {
         std::thread::spawn(update::check_if_due);
     }
-    match tui::run(page)? {
+    match tui::run(page, last_page)? {
         Some(tui::app::Exit::Launch { key }) => {
             let (h, _) =
                 store::parse_key(&key).ok_or_else(|| anyhow::anyhow!("bad account key {key}"))?;
@@ -1157,14 +1178,14 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if args.is_empty() {
-        dashboard(None)?;
+        dashboard(None, false)?;
         return Ok(ExitCode::SUCCESS);
     }
 
     let command = Cli::command().override_help(help(&Paint::stdout()));
     let cli = Cli::from_arg_matches(&command.get_matches())?;
     let Some(cmd) = cli.command else {
-        dashboard(None)?;
+        dashboard(None, cli.last_page)?;
         return Ok(ExitCode::SUCCESS);
     };
     // Commands whose output is read by a program, or that start an agent,
@@ -1200,7 +1221,7 @@ fn run() -> Result<ExitCode> {
                 })?),
                 None => None,
             };
-            dashboard(page)?
+            dashboard(page, false)?
         }
         Cmd::Start {
             default,

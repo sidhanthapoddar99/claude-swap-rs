@@ -4,7 +4,7 @@ use super::widgets::{self, card, Chip, Hits};
 use crate::global::{
     countdown,
     zone::{Zone, DEFAULTS},
-    Book, Entry,
+    Audience, Book, Entry, Target,
 };
 use crate::harness::Harness;
 use anyhow::{Context, Result};
@@ -16,7 +16,9 @@ use ratatui::{
     widgets::Paragraph,
     Frame,
 };
+use std::cell::Cell;
 
+const ACCOUNTS: usize = 8;
 const AGENT: usize = 0;
 const ZONE: usize = 6;
 const NOTE: usize = 7;
@@ -28,6 +30,10 @@ const LABELS: [&str; 8] = [
 pub struct Form {
     id: Option<u64>,
     fields: [String; 8],
+    choices: Vec<(Harness, Target, String)>,
+    targets: Option<Vec<Target>>,
+    cursor: usize,
+    scroll: Cell<usize>,
     zones: Vec<String>,
     focus: usize,
     typing: bool,
@@ -58,6 +64,10 @@ impl Form {
         let mut form = Self {
             id: entry.as_ref().map(|e| e.id),
             fields: Default::default(),
+            choices: Vec::new(),
+            targets: None,
+            cursor: 0,
+            scroll: Cell::new(0),
             zones,
             focus: 0,
             typing: false,
@@ -67,6 +77,7 @@ impl Form {
         form.fields[AGENT] = "codex".into();
         form.fields[ZONE] = last;
         if let Some(e) = entry {
+            form.targets = e.accounts;
             form.fields[AGENT] = e.agent;
             form.fields[ZONE] = e.zone;
             form.fields[NOTE] = e.note.unwrap_or_default();
@@ -109,8 +120,40 @@ impl Form {
             &self.date(),
             &self.fields[ZONE],
             Some(self.fields[NOTE].clone()),
+            self.targets.clone().map_or(Audience::All, Audience::Only),
         )
     }
+    fn choose_agent(&mut self, h: Harness) {
+        if self.fields[AGENT] != h.id() {
+            self.fields[AGENT] = h.id().into();
+            self.targets = None;
+            self.cursor = 0;
+            self.scroll.set(0);
+        }
+    }
+    fn options(&self) -> impl Iterator<Item = &(Harness, Target, String)> {
+        self.choices
+            .iter()
+            .filter(|(h, ..)| h.id() == self.fields[AGENT])
+    }
+    fn toggle(&mut self, index: usize) {
+        self.select(ACCOUNTS);
+        self.cursor = index;
+        if index == 0 {
+            self.targets = None;
+            return;
+        }
+        let target = self.options().nth(index - 1).map(|(_, id, _)| id.clone());
+        if let Some(target) = target {
+            let selected = self.targets.get_or_insert_default();
+            if selected.contains(&target) {
+                selected.retain(|id| id != &target);
+            } else {
+                selected.push(target);
+            }
+        }
+    }
+
     fn select(&mut self, i: usize) {
         self.focus = i;
         self.typing = false;
@@ -150,7 +193,7 @@ impl Form {
         match self.focus {
             AGENT => {
                 let index = Harness::from_id(&self.fields[AGENT]).unwrap().order();
-                self.fields[AGENT] = Harness::ALL[next(index, Harness::ALL.len())].id().into();
+                self.choose_agent(Harness::ALL[next(index, Harness::ALL.len())]);
             }
             ZONE => {
                 let index = self
@@ -160,6 +203,14 @@ impl Form {
                     .map_or(0, |i| next(i, self.zones.len()));
                 self.fields[ZONE] = self.zones[index].clone();
                 let _ = self.sync_zone();
+            }
+            ACCOUNTS => {
+                let n = self.options().count() + 1;
+                self.cursor = if up {
+                    (self.cursor + n - 1) % n
+                } else {
+                    (self.cursor + 1) % n
+                };
             }
             NOTE => {}
             2 | 3 => {
@@ -194,13 +245,16 @@ impl Form {
         let i = self.focus;
         self.error = None;
         match key.code {
-            KeyCode::Left | KeyCode::BackTab => self.select((i + 7) % 8),
-            KeyCode::Right | KeyCode::Tab => self.select((i + 1) % 8),
+            KeyCode::Left | KeyCode::BackTab => self.select((i + ACCOUNTS) % (ACCOUNTS + 1)),
+            KeyCode::Right | KeyCode::Tab => self.select((i + 1) % (ACCOUNTS + 1)),
             KeyCode::Up => self.step(true),
             KeyCode::Down => self.step(false),
+            KeyCode::Char(' ') if i == ACCOUNTS => self.toggle(self.cursor),
+            KeyCode::Char('a') if i == ACCOUNTS => self.toggle(0),
+            _ if i == ACCOUNTS => {}
             KeyCode::Char(c) if i == AGENT => {
                 if let Some(h) = Harness::ALL.iter().find(|h| h.id().starts_with(c)) {
-                    self.fields[i] = h.id().into();
+                    self.choose_agent(*h);
                 }
             }
             KeyCode::Char(c) if i < ZONE && c.is_ascii_digit() => {
@@ -251,6 +305,7 @@ pub fn reload(app: &mut App) {
     if let Err(why) = &app.globals {
         app.say(Tone::Bad, why.clone());
     }
+    app.clamp();
 }
 
 pub fn manage(app: &mut App) {
@@ -279,7 +334,7 @@ pub fn manage(app: &mut App) {
     });
 }
 
-pub fn open(app: &mut App, id: Option<u64>) {
+pub fn open(app: &mut App, id: Option<u64>, key: Option<&str>) {
     let read = || -> Result<Form> {
         let book = Book::load()?;
         let entry = id
@@ -290,7 +345,35 @@ pub fn open(app: &mut App, id: Option<u64>) {
                     .context("announcement no longer exists")
             })
             .transpose()?;
-        Form::new(entry, book.last_zone, &app.settings.reset_zones, Utc::now())
+        let mut form = Form::new(entry, book.last_zone, &app.settings.reset_zones, Utc::now())?;
+        if let Some(key) = key {
+            let acc = app.reg.get(key).context("account no longer exists")?;
+            form.choose_agent(acc.harness);
+            form.targets = Some(vec![Target::of(acc)]);
+        }
+        // Keep explicitly selected accounts editable even if one has
+        // since been disabled. Do not offer other disabled accounts.
+        form.choices = app
+            .all
+            .accounts
+            .iter()
+            .filter(|a| {
+                (!a.is_native() && crate::access::enabled(a))
+                    || form
+                        .targets
+                        .as_ref()
+                        .is_some_and(|ids| ids.iter().any(|t| t.matches(a)))
+            })
+            .map(|a| (a.harness, Target::of(a), a.title()))
+            .collect();
+        if let Some(ids) = &form.targets {
+            let first = form.options().position(|(_, id, _)| ids.contains(id));
+            form.cursor = first.map_or(0, |i| i + 1);
+        }
+        if let Some(ids) = &mut form.targets {
+            ids.retain(|id| form.choices.iter().any(|(_, t, _)| t == id));
+        }
+        Ok(form)
     };
     match read() {
         Ok(form) => app.modal = Some(Modal::Global(Box::new(form))),
@@ -301,6 +384,12 @@ pub fn open(app: &mut App, id: Option<u64>) {
 pub fn select(app: &mut App, i: usize) {
     if let Some(Modal::Global(form)) = &mut app.modal {
         form.select(i);
+    }
+}
+
+pub fn toggle(app: &mut App, i: usize) {
+    if let Some(Modal::Global(form)) = &mut app.modal {
+        form.toggle(i);
     }
 }
 
@@ -345,12 +434,12 @@ pub fn confirm(app: &mut App) {
 
 pub fn draw(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits, form: &Form) {
     let t = &app.theme;
-    let rect = super::ui::dialog(f, screen, 78, 17);
+    let rect = super::ui::dialog(f, screen, 78, 21);
     let title = form.id.map_or("Add global reset".into(), |id| {
         format!("Edit global reset #{id}")
     });
     let inner = card(f, rect, &title, t, Some(t.accent()));
-    if inner.height < 12 || inner.width < 20 {
+    if inner.height < 15 || inner.width < 20 {
         f.render_widget(Paragraph::new("Enlarge the terminal to edit"), inner);
         return;
     }
@@ -390,7 +479,50 @@ pub fn draw(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits, form: &Form
         (_, Err(e)) => (e.to_string(), t.s(t.bad())),
         (_, Ok(s)) => (s, t.s_accent()),
     };
-    let y = if inner.height >= 14 { 9 } else { 8 };
+    let room = (inner.height - 14) as usize;
+    let n = form.options().count();
+    // All accounts is pinned. Keep visible names still under the pointer.
+    let mut start = form.scroll.get().min(n.saturating_sub(room));
+    if form.cursor > 0 {
+        start = start.clamp(form.cursor.saturating_sub(room), form.cursor - 1);
+    }
+    form.scroll.set(start);
+    let all = if n > room {
+        format!("All accounts · {}–{} of {n}", start + 1, start + room)
+    } else {
+        "All accounts".into()
+    };
+    let choices = std::iter::once((0, form.targets.is_none(), all.as_str())).chain(
+        form.options()
+            .enumerate()
+            .skip(start)
+            .take(room)
+            .map(|(i, (_, id, name))| {
+                (
+                    i + 1,
+                    form.targets.as_ref().is_some_and(|v| v.contains(id)),
+                    name.as_str(),
+                )
+            }),
+    );
+    for (y, (index, on, name)) in choices.enumerate() {
+        let r = row(8 + y as u16);
+        let label = if index == 0 { "Accounts" } else { "" };
+        let style = if form.focus == ACCOUNTS && index == form.cursor {
+            t.s(t.on_accent()).bg(t.accent())
+        } else if on {
+            t.s_accent()
+        } else {
+            t.s_text()
+        };
+        let line = widgets::fit(
+            &format!(" {label:<8} [{}] {name}", if on { "x" } else { " " }),
+            r.width as usize,
+        );
+        f.render_widget(Paragraph::new(Span::styled(line, style)), r);
+        hits.add(r, Action::GlobalToggle(index));
+    }
+    let y = inner.height - 5;
     f.render_widget(
         Paragraph::new(Span::styled(line, style)).wrap(ratatui::widgets::Wrap { trim: true }),
         Rect {
@@ -398,13 +530,18 @@ pub fn draw(f: &mut Frame, screen: Rect, app: &App, hits: &mut Hits, form: &Form
             ..row(y)
         },
     );
-    if inner.height >= 14 {
-        let hint = if form.focus == ZONE {
+    {
+        let hint = if form.focus == ACCOUNTS {
+            "↑↓ account · space tick · a all accounts · Enter save"
+        } else if form.focus == ZONE {
             "↑↓ zones or type e.g. Europe/Berlin or +05:30"
         } else {
             "Tab ←→ field   ↑↓ wheel change   type digits or text"
         };
-        f.render_widget(Paragraph::new(Span::styled(hint, t.s_dim())), row(11));
+        f.render_widget(
+            Paragraph::new(Span::styled(hint, t.s_dim())),
+            row(inner.height - 3),
+        );
     }
     let mut chips = vec![
         Chip {

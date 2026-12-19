@@ -24,6 +24,7 @@ use std::path::Path;
 
 /// Everything a command needs, read once.
 pub struct Ctx {
+    upcoming: Vec<crate::global::Entry>,
     pub reg: Registry,
     pub settings: Settings,
     pub hs: HashMap<Harness, HarnessSettings>,
@@ -47,6 +48,7 @@ impl Ctx {
             hs.insert(h, s);
         }
         Ok(Ctx {
+            upcoming: Vec::new(),
             live: sessions::scan(&reg),
             settings: Settings::load()?,
             hs,
@@ -56,6 +58,12 @@ impl Ctx {
             now: Utc::now(),
             p: Paint::stdout(),
         })
+    }
+
+    fn with_resets() -> Result<Self> {
+        let mut c = Self::load()?;
+        c.upcoming = crate::global::Book::load()?.upcoming(&c.reg, &c.settings, c.now)?;
+        Ok(c)
     }
 
     pub fn signed_in(&self, acc: &Account) -> bool {
@@ -153,9 +161,15 @@ fn id_text(acc: &Account) -> String {
 
 pub fn account_json(c: &Ctx, acc: &Account) -> serde_json::Value {
     let snap = acc.snapshot();
+    let (r, g, b) = acc.harness.spec().rgb;
+    let color = format!("#{r:02x}{g:02x}{b:02x}");
     json!({
         "key": acc.key(),
         "agent": acc.harness.id(),
+        // The agent's name and colour, as cswap's own screens show them, for
+        // a reader with its own picture: herdr's bottom bar.
+        "agent_name": acc.harness.name(),
+        "color": color,
         "id": acc.meta.id,
         "name": acc.title(),
         "aliases": acc.meta.aliases,
@@ -167,11 +181,12 @@ pub fn account_json(c: &Ctx, acc: &Account) -> serde_json::Value {
         "enabled": crate::access::enabled(acc),
         "hidden_in": crate::access::hidden_tabs(acc).iter().map(|t| t.id()).collect::<Vec<_>>(),
         "fetched_at": snap.map(|s| s.fetched_at),
-        "windows": snap.map(|s| view::listed_windows(s).into_iter().map(|w| json!({
+        "windows": snap.map(|s| view::all_windows(s).into_iter().map(|w| json!({
             "kind": w.kind,
             "label": w.label,
             "used_pct": w.used_now(c.now),
             "resets_at": w.resets_at,
+            "expected_reset": crate::global::end(&c.upcoming,acc,w,c.now).and_then(|end|end.expected),
             "window_secs": w.window_secs,
         })).collect::<Vec<_>>()).unwrap_or_default(),
         "spare_resets": acc.grants(c.now).iter().map(|g| json!({
@@ -185,6 +200,14 @@ pub fn account_json(c: &Ctx, acc: &Account) -> serde_json::Value {
     })
 }
 
+fn reset_text(end: Option<crate::global::End>, now: DateTime<Utc>) -> String {
+    match end {
+        Some(end) if end.at > now => format!("in {}", end.countdown(now)),
+        Some(_) => "has reset".into(),
+        None => String::new(),
+    }
+}
+
 /// The usage of one account in a single cell: bar, percent and countdown.
 fn usage_cell(c: &Ctx, acc: &Account) -> String {
     let p = &c.p;
@@ -195,11 +218,7 @@ fn usage_cell(c: &Ctx, acc: &Account) -> String {
     {
         Some(w) => {
             let used = w.used_now(c.now);
-            let reset = match w.resets_at {
-                Some(at) if at > c.now => format!("in {}", model::until(at, c.now)),
-                Some(_) => "has reset".to_string(),
-                None => String::new(),
-            };
+            let reset = reset_text(crate::global::end(&c.upcoming, acc, w, c.now), c.now);
             format!(
                 "{} {}  {}",
                 p.bar(used, 12),
@@ -236,7 +255,7 @@ const NO_ACCOUNTS: &str = "No accounts yet. Add one with: cswap add <agent> <nam
      Your agents' own logins are listed by: cswap defaults";
 
 pub fn list(as_json: bool) -> Result<()> {
-    let c = Ctx::load()?;
+    let c = Ctx::with_resets()?;
     if as_json {
         let all: Vec<_> = c.reg.profiles().map(|a| account_json(&c, a)).collect();
         println!("{}", serde_json::to_string_pretty(&all)?);
@@ -285,7 +304,7 @@ pub fn list(as_json: bool) -> Result<()> {
 
 /// `cswap defaults`: each agent's own login.
 pub fn root(as_json: bool) -> Result<()> {
-    let c = Ctx::load()?;
+    let c = Ctx::with_resets()?;
     if as_json {
         let all: Vec<_> = c
             .reg
@@ -492,7 +511,7 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
             crate::usage::samples::SampleSource::Refresh,
         );
     }
-    let c = Ctx::load()?;
+    let c = Ctx::with_resets()?;
     let p = &c.p;
     let accounts: Vec<&Account> = match account {
         Some(sel) => vec![c.reg.find_any(sel)?],
@@ -551,23 +570,20 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
         } else {
             view::GROUP_LABEL_W
         };
-        for w in view::listed_windows(snap) {
+        for w in view::all_windows(snap) {
             let used = w.used_now(c.now);
-            let reset = match w.resets_at {
-                Some(at) if at > c.now => format!("in {}", model::until(at, c.now)),
-                Some(_) => "has reset".to_string(),
-                None => String::new(),
-            };
+            let end = crate::global::end(&c.upcoming, acc, w, c.now);
+            let reset = reset_text(end, c.now);
             let warning = starts
                 .of(acc, w, c.now)
-                .and_then(|start| view::pace_warning(w, start, snap.fetched_at))
+                .and_then(|start| view::pace_warning(w, start, snap.fetched_at, end?))
                 .unwrap_or_default();
             println!(
                 "  {} {} {}  {} {}",
                 fit(&view::limit_label(snap, w, label_w), label_w),
                 p.bar(used, 24),
                 p.severity(used, &format!("{used:>3.0}%")),
-                fit(&reset, 10),
+                fit(&reset, 11),
                 p.warn(&warning)
             );
         }
@@ -614,7 +630,7 @@ pub fn resets() -> Result<()> {
 
     // One table shape for all three parts, so the columns line up. A
     // 12-hour clock needs three more cells for the date.
-    let date_w = if c.settings.clock_24h { 18 } else { 21 };
+    let date_w = view::date_width(c.settings.clock_24h);
     // Only a spare reset has a count; the column keeps its place in all three.
     let table = |title: &str, count: bool, heads: [&str; 4], rows: &[view::Event], empty: &str| {
         println!("{}", p.bold(title));
@@ -674,7 +690,7 @@ pub fn resets() -> Result<()> {
 
     // A disabled account is listed by `cswap list` only.
     let on = c.enabled();
-    let limits = view::limit_resets(&on, &c.logged_in, c.now);
+    let limits = view::limit_resets(&on, &c.logged_in, c.now, crate::global::pending(&globals));
     table(
         "Spare resets",
         true,

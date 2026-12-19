@@ -192,7 +192,8 @@ Good to know:
 ## Five-minute tour
 
 ```bash
-cswap                     # open the dashboard
+cswap                     # open the dashboard on Overview
+cswap --last-page         # resume the last page and Analytics tab
 cswap add claude work     # add a Claude account named "work", then sign in
 claude --cswap=work       # start Claude Code on it
 claude                    # start it on its root login, as before
@@ -392,7 +393,7 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | --- | --- |
 | **Overview** | What to use next for each agent, and every account on one line. |
 | **Usage** | Every limit of every account, in one box per agent: the plan under the name, then a line per limit with a bar and its pace marker (the use that would just last to the reset, counted from the latest reset of any kind), the percent used, how long until it resets and the date. The short windows of a few hours are listed here too. |
-| **Resets** | Upcoming global resets (`g` to add, `e` to edit or remove), followed by three parts: the spare resets you hold with how many and when they expire, when each account's weekly limit resets, and when each plan renews. Every row gives the account, the reset, how long until then, the date, and how much of the account's week is used. Enter on a row, or a second click on it, fades every other account's rows in all three parts, so one account's resets stand out; Enter on it again or Esc shows them all. |
+| **Resets** | Global resets show each affected account, its usage and its original vendor deadline. Press `g` to add or `e` to edit or remove. Below the tree are the spare resets you hold with how many and when they expire, when each account's weekly limit resets, and when each plan renews. Every row gives the account, the reset, how long until then, the date, and how much of the account's week is used. Enter on a row, or a second click on it, fades every other account's rows in all three parts, so one account's resets stand out; Enter on it again or Esc shows them all. |
 | **Accounts** | Add, sign in, rename, set aliases, remove. The accounts are listed in a box per agent. For the selected account: its facts a line each, then every limit it has with its credits, then the spare resets it holds, then the details that explain them. Enter opens its actions in groups; `d` makes it the default of its agent. |
 | **Root** | Each agent's own login and its usage, which account holds the same login, `c` to make an account from it, and `d` to make it the default again. |
 | **Sync** | Per account: what is linked, what is private, what is shadowed, and when it was last synced. Enter syncs the selected account, `s` syncs all, and `R` repairs shadowed files: it moves them to `~/.cswap/parked/` and relinks. |
@@ -404,11 +405,11 @@ The pages are numbered in the order of the menu, so `1` is Overview; `I` is Inst
 | **Settings** | Use `t` and `T` to move between four tabs. General covers theme, refresh and updates. Harness lists account options by agent. Permissions holds folder trust, start mode and sandbox options. Shell shows which agents each shell wraps and lets you change them. |
 | **Help** | How to start an agent on an account with every flag, what cswap's words mean, and every key. |
 
-Every bar, percent and countdown sits in the same column on every page. A countdown shows days and hours, such as `2d 14h`, when it is a day or more off, hours and minutes such as `4h 25m` within a day, and minutes alone within an hour. The exact date is on the Usage and Resets pages, always as a date such as `Sat 14 Nov`, with the time of day when it is within two days.
+Every bar, percent and countdown sits in the same column on every page. Limit and global reset timers show days and hours (`3d 9h`), then hours and minutes (`4h 25m`) within a day. Under an hour they show minutes alone. The exact date is on the Usage and Resets pages, always as a date such as `Sat 14 Nov`, with the time of day when it is within two days.
 
 The colour of the dot in front of an account's name tells its agent, so the agent is not written again beside the name. The dot stays a dot on every page: the default account of an agent is marked with a ★ on the Accounts page only, and in the Overview's DEFAULT column. The `grey` theme has no colours, so there the agent's command follows the name, except on the Usage page, where each agent has its own box.
 
-The weekly and monthly limits are what every page works with. The Usage page and each account's Usage card also show short limits. Antigravity lists each model group's week and five-hour limit in both places and in `cswap usage`. A window that has yet to start shows zero usage with no reset time. Press `m` on Accounts or Usage to see all the models in each group.
+The weekly and monthly limits are what every page works with. The Usage page, each account’s Usage card, `cswap usage` and `cswap list --json` also show short limits. Antigravity lists each model group's week and five-hour limit in both places and in `cswap usage`. A window that has yet to start shows zero usage with no reset time. Press `m` on Accounts or Usage to see all the models in each group.
 
 Usage is fetched when the dashboard opens and then in one round every 10 minutes while it stays open (change it in Settings). Each login is asked once per round: a root login that an account also holds takes that account's answer. Two dashboards open at once share the rounds instead of each asking. After a rate limit an account is left alone for half an hour. Nothing is fetched in the background when the dashboard is closed, and starting an agent never fetches.
 
@@ -418,24 +419,31 @@ Usage is fetched when the dashboard opens and then in one round every 10 minutes
 
 Settings → General → Theme steps through six: `violet` (the one in the picture), `blue`, `green`, `dark` (true black), `grey` (no colour at all: how full a bar is shows as brightness) and `terminal`, which uses your terminal's own 16 colours and so follows the theme you already have. The choice is kept in `~/.cswap/settings.json` as `theme`.
 
+`cswap --last-page` reads the last page and Analytics tab from `~/.cswap/last-page.json`. Navigation saves them immediately. If several dashboards are open, the last one you close saves its page again. Plain `cswap` starts on Overview.
+
 ### Spare and global resets
 
 cswap shows the resets an account holds and when they expire. It cannot spend one, and it never calls a vendor route that does. Spend a reset in the agent or on the vendor's site.
 
-When a vendor announces an approximate reset for everyone, record it once for the agent. Use the **Resets** page or the CLI.
+Each window in `cswap list --json` keeps its vendor deadline in `resets_at`. An earlier upcoming announcement adds `"expected_reset": {"id": 1, "at": "2026-12-20T00:00:00Z"}`. Otherwise `expected_reset` is `null`.
+
+An announcement covers every account of the agent by default, including accounts added later. To choose individual accounts, repeat `--account` on add or edit. Edit keeps the existing selection if you omit it. Use `--all` to return to every account. Renaming an account keeps its selection. Removed accounts disappear from the list.
 
 ```sh
 cswap resets global add codex "21/12/2026 18:30" PST --note "Vendor estimate"
 cswap resets global list --json
-cswap resets global edit 1 codex "22/12/2026 08:30" IST
+cswap resets global edit 1 codex "22/12/2026 08:30" IST --account work --account side
+cswap resets global edit 1 codex "22/12/2026 08:30" IST --all
 cswap resets global remove 1
 ```
 
 Use **DD/MM/YYYY HH:MM** and a zone. System follows the computer. PST, PDT and PT follow Los Angeles, including summer time. IST means Kolkata. UTC, IANA names such as Europe/Berlin and offsets from −12:00 to +14:00 such as +05:30 also work. For an ambiguous abbreviation give the city. Choose another time for a skipped hour or give the offset for a repeated one. Past announcements work too. Edit keeps the note unless you pass `--note`, with `--note ""` to clear it.
 
-Press **g** or click **add global**. The form starts at the current time in the last zone used, initially System. Tab and ← → move between fields. Use ↑ ↓ or the wheel to change a value, type digits or type a zone directly. **Settings → General → Reset time zones** takes a comma-separated list. Check the system and UTC times, then press Enter. Click a reminder or press **e** to edit one. In Note and Zone, Delete erases the last character. In other fields, Del then **y** removes the reminder. Cancelling removal returns to the draft.
+On Resets, press **g**, click **+ Add a global reset** or select it with the arrows and Enter. The same action in an account’s Usage menu starts with that account selected. In **Accounts**, move with ↑ ↓ and tick a name with Space, or click it. Press **a** or click **All accounts** for every account. The form starts at the current time in the last zone used, initially System. Tab and ← → move between fields. Use ↑ ↓ or the wheel to change a value, type digits or type a zone directly. **Settings → General → Reset time zones** takes a comma-separated list. Check the system and UTC times, then press Enter. Click a reminder or press **e** to edit one. In Note and Zone, Delete erases the last character. In other fields, Del then **y** removes the reminder. Cancelling removal returns to the draft.
 
-`cswap resets` and the page show approximate times, soonest first. The % usage chart marks expected and overdue reminders with **~**. The nearest unscheduled reset for that agent within 24 hours either side counts as an arrival, unless a spare was spent. The difference uses the first reading after the drop when its exact time is unknown. Without a match the entry becomes overdue. Arrived and overdue entries leave the page after three days. `list` keeps them all. Its JSON includes `state`, `arrived` and `delta_seconds` (negative means early). Arrival depends on the readings still available. The local file `~/.cswap/global-resets.json` holds reminders only. They never change the suggested account, pace or cycle boundaries.
+`cswap resets` and the page show approximate times, soonest first. The % usage chart marks expected and overdue reminders with **~**. The nearest unscheduled reset on a covered account within 24 hours either side counts as an arrival, unless a spare was spent. The difference uses the first reading after the drop when its exact time is unknown. Without a match the entry becomes overdue. Arrived and overdue entries leave the page after three days. `list` keeps them all. Its JSON includes `state`, `arrived` and `delta_seconds` (negative means early). Arrival depends on the readings still available. The local file `~/.cswap/global-resets.json` holds reminders only. In `resets global list --json`, `accounts` holds the selected account keys or `null` for all. `account_names` lists current names.
+
+For each covered limit, the earliest upcoming announcement before the vendor deadline moves the displayed end to that estimate, marked **~**. The start stays put. Bars, warnings and Analytics projections use this shorter time, including on five-hour limits. When the estimate passes, the next eligible announcement or the original deadline applies. Past cycles and stored readings stay unchanged. Suggestions and automatic account choice always use the vendor deadline.
 
 ### Background usage and reset history
 
@@ -490,9 +498,11 @@ cswap herdr status             whether it is installed and current
 
 Or open the dashboard's **Integrations** page (`i`) and press Enter. An install writes only `layouts/cswap.*` and `mods/cswap-*`. Your own layout and mods stay as they are, and you switch back in herdr's settings or with `ctrl-shift-l`. A file of yours that is in the way is kept beside the new one as `<file>.mine`, never overwritten. To remove it, switch to another layout and delete those files.
 
-The footer of the layout's sidebar has rows for herdr's settings, cswap, fastgate, the spaces and the machines. **cswap** opens the dashboard over the window, and **fastgate** opens `fastgate tui` the same way: the tests and checks that run on this machine. The fastgate row shows only where fastgate is installed, and **Show fastgate in the sidebar** on the Settings page, in the Integrations tab, turns it off.
+The footer of the layout's sidebar has rows for herdr's settings, cswap, fastgate, the spaces and the machines. **cswap** opens the dashboard over the window, on the page where you left it, and **fastgate** opens `fastgate tui` the same way: the tests and checks that run on this machine. The ✕ of the cswap dashboard ends it; the ✕ of fastgate's only closes it, so it opens again where it was. The fastgate row shows only where fastgate is installed, and **Show fastgate in the sidebar** on the Settings page, in the Integrations tab, turns it off.
 
-Four keys you can bind in herdr's `keys.json`: `cswap-chrome.dashboard` opens the dashboard popup, `cswap-chrome.fastgate` opens fastgate's, `cswap-chrome.restore` opens the restore dialog, and `cswap-agents.accounts` flips the accounts view.
+The bottom bar has a ring for each account that is enabled, signed in and shown on the Usage page: how much of its main limit is used (the weekly one, else the first with data), in its agent's colour. A dim ring has no usage or old usage; its hover says which. A click on a ring opens every account's limits above the bar, with the time to each reset. The numbers are cswap's last refresh, read about once a minute with `cswap list --json`, which asks no vendor. When the bar is too narrow, the last rings give way to `+2`.
+
+Five keys you can bind in herdr's `keys.json`: `cswap-chrome.dashboard` opens the dashboard popup, `cswap-chrome.fastgate` opens fastgate's, `cswap-chrome.restore` opens the restore dialog, `cswap-agents.accounts` flips the accounts view, and `cswap-status.usage` opens or closes the usage popup.
 
 ### After a reboot, with or without a window
 
@@ -622,6 +632,7 @@ The records live in `~/.cswap/herdr-machines-off.json` on the computer that turn
 
 ```
 cswap                      open the dashboard
+cswap --last-page          return to the last page and Analytics tab
 cswap dashboard [page]     open it on a page: usage, resets, accounts, …
 cswap <agent> [args…]      run an agent on the account it starts on
 cswap start [--default]    pick an agent and an account, then run it

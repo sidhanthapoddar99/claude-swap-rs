@@ -63,7 +63,8 @@ pub use filter::{Choice, Filter, Per, View};
 pub use selector::account as picked_account;
 pub use spaces::folders_len;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tab {
     #[default]
     Summary,
@@ -387,7 +388,12 @@ fn context(app: &App, now: DateTime<Utc>) -> filter::Ctx<'_> {
             _ => d.first_day(|e| scope.keeps(e)),
         }),
         cycles: cycle_rows(app),
-        deadline: history.and_then(|h| h.series.deadline),
+        deadline: history.and_then(|h| {
+            let acc = scope.acc?;
+            let expected =
+                selector::window(app, acc, now).and_then(|w| app.window_end(acc, w, now)?.expected);
+            expected.map(|e| e.at).or(h.series.deadline)
+        }),
         account: scope.key,
     }
 }

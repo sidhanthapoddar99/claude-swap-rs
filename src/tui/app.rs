@@ -27,7 +27,8 @@ use crate::suggest::{self, Pick};
 use crate::sync::{self, Report};
 use crate::{extensions, manage, paths, refresh, store, update};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Page {
     Overview,
     Usage,
@@ -152,6 +153,8 @@ pub enum Focus {
 #[derive(Debug, Clone)]
 pub enum Action {
     GlobalEdit(Option<u64>),
+    GlobalAccount(String),
+    GlobalToggle(usize),
     GlobalManage,
     GlobalField(usize),
     GlobalSave,
@@ -735,9 +738,6 @@ impl App {
         (d.logged_in, d.local) = crate::view::facts(&mut self.all);
         self.reg = Registry::from_accounts(self.all.profiles().cloned().collect());
         self.derive_lists();
-        if matches!(self.page, Page::Resets | Page::Analytics) {
-            super::global::reload(self);
-        }
         self.cycle_starts.refresh(&self.all.accounts, now);
         for h in Harness::ALL {
             // A disabled account is never suggested.
@@ -768,7 +768,7 @@ impl App {
         self.look_for_fastgate();
         self.last_reload = Instant::now();
         self.last_scan = Instant::now();
-        self.clamp();
+        super::global::reload(self);
     }
 
     /// Work out the lists the pages show from `reg`: the enabled accounts,
@@ -900,6 +900,19 @@ impl App {
 
     // ---------------------------------------------------------------- rows
 
+    pub fn pending(&self) -> impl Iterator<Item = &crate::global::Entry> + Clone {
+        crate::global::pending(self.globals.as_deref().unwrap_or_default())
+    }
+
+    pub fn window_end(
+        &self,
+        acc: &Account,
+        w: &crate::model::Window,
+        now: DateTime<Utc>,
+    ) -> Option<crate::global::End> {
+        crate::global::end(self.pending(), acc, w, now)
+    }
+
     /// The accounts `page` lists: on a page that follows "Show in tabs",
     /// the enabled ones shown there; on the Accounts page, every one.
     pub fn on(&self, page: Page) -> &Registry {
@@ -945,7 +958,7 @@ impl App {
             Page::Sessions => self.sessions.len(),
             Page::Sync => self.sync_keys().len(),
             Page::Instructions => pages::instructions::rows(self).len(),
-            Page::Resets => pages::resets::rows(self).len(),
+            Page::Resets => pages::resets::len(self),
             Page::Health => self.derived.checks.len(),
             Page::Integrations => crate::integration::ALL.len(),
             Page::Settings => pages::settings::rows(self).len(),
@@ -962,7 +975,7 @@ impl App {
         self.sel[self.page.index()]
     }
 
-    fn clamp(&mut self) {
+    pub(super) fn clamp(&mut self) {
         let len = self.rows_len();
         let i = self.page.index();
         self.sel[i] = self.sel[i].min(len.saturating_sub(1));
@@ -2033,7 +2046,9 @@ impl App {
 
     pub fn dispatch(&mut self, action: Action) {
         match action {
-            Action::GlobalEdit(id) => super::global::open(self, id),
+            Action::GlobalEdit(id) => super::global::open(self, id, None),
+            Action::GlobalAccount(key) => super::global::open(self, None, Some(&key)),
+            Action::GlobalToggle(i) => super::global::toggle(self, i),
             Action::GlobalManage => super::global::manage(self),
             Action::GlobalField(i) => super::global::select(self, i),
             Action::GlobalSave => super::global::save(self),
@@ -2123,13 +2138,7 @@ impl App {
                     }
                 }
                 Page::Integrations => self.dispatch(Action::IntegrationMenu),
-                // Narrow the page to the row's account, or show all again.
-                Page::Resets => {
-                    let key = pages::resets::rows(self)
-                        .get(self.row())
-                        .map(|r| r.key.clone());
-                    self.spot = key.filter(|k| self.spot.as_ref() != Some(k));
-                }
+                Page::Resets => pages::resets::activate(self),
                 Page::Sessions | Page::Help => {}
             },
             Action::IntegrationMenu => self.integration_menu(),
@@ -3352,6 +3361,13 @@ impl App {
                 'n',
                 true,
                 Action::AddGrant(k.clone()),
+            ),
+            item(
+                "Add a global reset",
+                "for this account or others",
+                'g',
+                true,
+                Action::GlobalAccount(k.clone()),
             ),
         ];
         if acc
