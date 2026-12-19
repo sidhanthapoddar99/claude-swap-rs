@@ -3660,7 +3660,7 @@ impl App {
                     // One account per login. The agent's own default is the
                     // one place the same login may also sit.
                     Some(other) if created => {
-                        let _ = manage::remove(acc, &Live::new());
+                        let _ = manage::take_back(acc);
                         self.reload();
                         self.say(
                             Tone::Bad,
@@ -3687,7 +3687,7 @@ impl App {
             }
             Ok(false) if created => {
                 if let Some(acc) = self.all.get(key) {
-                    let _ = manage::remove(acc, &Live::new());
+                    let _ = manage::take_back(acc);
                 }
                 self.reload();
                 self.say(Tone::Warn, "Sign-in was not completed. Nothing was added.");
@@ -3699,7 +3699,7 @@ impl App {
             Err(e) => {
                 if created {
                     if let Some(acc) = self.all.get(key) {
-                        let _ = manage::remove(acc, &Live::new());
+                        let _ = manage::take_back(acc);
                     }
                     self.reload();
                 }

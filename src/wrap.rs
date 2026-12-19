@@ -546,7 +546,7 @@ fn launch(
     manage::apply_env(&mut cmd, &acc);
     cmd.env(crate::shim::GUARD, format!("{}:{now}", depth + 1));
     crate::harness::launch::apply(&mut cmd, &acc, hs, args)?;
-    sessions::register(&acc.key());
+    sessions::register(&acc, &cmd);
     platform::become_program(cmd)
 }
 

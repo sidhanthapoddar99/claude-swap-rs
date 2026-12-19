@@ -191,7 +191,7 @@ impl Plain {
 /// background. One that herdr removes when it exits (`--rm`) counts too: a
 /// to-do view in a pane is started so.
 pub(crate) fn row_of(term: &Terminal) -> Option<Plain> {
-    if !term.live || term.utility || term.address.contains('/') {
+    if !term.live || term.utility || !herdr::here(&term.address) {
         return None;
     }
     let shown = term.where_label.is_some() || term.space.is_some();
@@ -247,7 +247,7 @@ pub(crate) fn rows(c: &Ctx, agents: &HashSet<String>) -> Result<(Vec<Plain>, Has
     let mut out = Vec::new();
     let mut idle = HashSet::new();
     for address in herdr::live_addresses()? {
-        if agents.contains(&address) || address.contains('/') {
+        if agents.contains(&address) || !herdr::here(&address) {
             continue;
         }
         // One that ended since the list was read is passed over.
@@ -272,7 +272,7 @@ pub(crate) fn rows(c: &Ctx, agents: &HashSet<String>) -> Result<(Vec<Plain>, Has
 /// so a stop before the window gets to it does not bring one back.
 pub(crate) fn kept_but_unwanted(rows: &[Plain]) -> Vec<&str> {
     rows.iter()
-        .filter(|r| r.keep && r.chosen && r.policy == Policy::None && !r.terminal.contains('/'))
+        .filter(|r| r.keep && r.chosen && r.policy == Policy::None && herdr::here(&r.terminal))
         .map(|r| r.terminal.as_str())
         .collect()
 }

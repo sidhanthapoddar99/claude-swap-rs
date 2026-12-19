@@ -1516,6 +1516,36 @@ fn a_codex_login_is_unique_to_a_person_and_workspace() {
     assert!(text(&out.stdout).contains("work holds the same login"));
 }
 
+/// An agent that hides its account stops `remove`, but not an add that has to
+/// take its new account back.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_add_that_fails_leaves_nothing_while_an_agent_hides_its_account() {
+    use std::os::unix::fs::MetadataExt;
+    let env = Env::new();
+    let add = |name| codex_sign_in(&env, &["add", "codex", name], Some("person-a"), "space-a");
+    assert!(add("work").status.success());
+    let proc = env.home().join("proc/42");
+    fs::create_dir_all(proc.join("environ")).unwrap();
+    fs::write(proc.join("comm"), "codex\n").unwrap();
+    let uid = fs::metadata(&proc).unwrap().uid();
+    let status = format!("State:\tS (sleeping)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+    fs::write(proc.join("status"), status).unwrap();
+
+    let err = env.fails(&["remove", "work", "--yes"]);
+    assert!(err.contains("pid 42"), "{err}");
+    let out = add("duplicate");
+    assert!(text(&out.stderr).contains("was not added"));
+    assert!(!env.account_dir("codex-2").exists());
+    let out = env
+        .cmd(&["add", "codex", "team"])
+        .env("CSWAP_FAKE_FAIL", "1")
+        .output()
+        .unwrap();
+    assert!(text(&out.stderr).contains("nothing was added"));
+    assert!(!env.account_dir("codex-2").exists());
+}
+
 #[test]
 fn codex_checks_a_legacy_profile_using_the_current_login_when_available() {
     let env = Env::new();

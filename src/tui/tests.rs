@@ -705,6 +705,32 @@ fn a_root_login_becomes_an_account_by_naming_it_and_signing_in_again() {
     assert_eq!(app.selected_key().as_deref(), Some(new_key.as_str()));
 }
 
+/// An agent that hides its account stops a removal, but never the taking
+/// back of an account whose sign-in did not work out, whichever way.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_account_is_taken_back_while_an_agent_hides_its_account() {
+    let sb = Sandbox::new();
+    sb.demo();
+    sb.fake_agents();
+    let (mut app, _rx) = app();
+    account_from_root(&mut app);
+    sb.hidden_agent(42, "claude");
+    let root = Registry::load().unwrap();
+    assert_eq!(crate::sessions::untold(&root, Harness::Claude), [42]);
+    for (name, how) in [("twin", 0), ("left", 1), ("broken", 2)] {
+        let mut acc = crate::manage::create(Harness::Claude, name).unwrap();
+        let key = acc.key();
+        let done = match how {
+            0 => crate::manage::sign_in(&mut acc),
+            1 => Ok(false),
+            _ => Err(anyhow::anyhow!("no such program")),
+        };
+        app.after_login(&key, true, done);
+        assert!(!acc.dir().exists(), "{name} was kept");
+    }
+}
+
 #[test]
 fn a_login_can_be_held_by_one_account_only() {
     let sb = Sandbox::new();

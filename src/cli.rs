@@ -946,7 +946,7 @@ pub fn add(agent: &str, name: Option<&str>) -> Result<()> {
     let mut acc = manage::create(h, &name)?;
     eprintln!("{}", manage::sign_in_banner(&acc));
     let undo = |acc: &Account| {
-        let _ = manage::remove(acc, &Live::new());
+        let _ = manage::take_back(acc);
     };
     match manage::sign_in(&mut acc) {
         Ok(true) => {
