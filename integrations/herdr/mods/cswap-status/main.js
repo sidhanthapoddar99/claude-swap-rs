@@ -1,16 +1,23 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, exec, home, checking, nextCommand } from "herdr";
-import { RING_PX, accountLines, anchorFor, byAgent, fitRings, hoverText, mainWindow, oldNote, reading, ringArc, ringColors, ringed } from "./usage.js";
+import { spaces, agents, theme, run, window, keys, exec, home, checking, nextCommand, shared, setShared } from "herdr";
+import { REFRESH_KEY, RING_PX, accountLines, anchorFor, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, reading, refreshBusy, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
 
 // herdr's bottom bar (a clone of `workspace-status`), with one ring per
 // account after the agent count: how much of its main limit is used, in its
 // agent's colour. A click on a ring opens every account's usage above it.
 // The numbers are cswap's last refresh (`cswap list --json` reads only its
-// own files); nothing here asks a vendor, so nothing here costs a request.
+// own files). Only the popup's refresh button and its palette command ask
+// the vendors, through `cswap refresh`; opening, hovering and the minute's
+// read never do.
 
 // How often cswap is asked. The time left counts down between two reads.
 const READ_MS = 60000;
+// How long a refresh may take: each vendor gets 26 s a request and agy 30 s,
+// and cswap asks every account at once.
+const REFRESH_MS = 90000;
+// How often the open popup's "3m ago" is checked, to count it up.
+const TICK_MS = 10000;
 const RING_STROKE = 2.4;
 
 function formatShortcut(keys, mac) {
@@ -69,6 +76,10 @@ async function cswapPath() {
   return null;
 }
 
+// The last line of a program's message, for a short note, without cswap's
+// "Error: " in front.
+const lastLine = (text) => ((text ?? "").trim().split("\n").pop() ?? "").trim().replace(/^Error:\s*/, "");
+
 // A colour for a severity of use, as cswap's own pages grade it.
 const levelColor = (t, pct) => (pct >= 90 ? t.blocked : pct >= 75 ? (t.ansi3 ?? t.foreground) : t.foreground);
 
@@ -77,6 +88,10 @@ export default class CswapStatus extends View {
     this.list = null;
     this.room = null;
     this.open = null;
+    this.refreshing = false;
+    this.note = null;
+    // Each new list counts one up, so a read begun before it is dropped.
+    this.gen = 0;
     if (checking()) return;
     this.read(cx);
     cx.timer.every(READ_MS, (cx) => {
@@ -84,13 +99,27 @@ export default class CswapStatus extends View {
       if (window()?.visible === false) return;
       this.read(cx);
     });
-    // A key or the palette ("cswap-status.usage") opens the popup over the
-    // first ring, and closes it again.
+    cx.timer.every(TICK_MS, (cx) => {
+      // Another copy's refresh ended: its numbers are in cswap now.
+      if (this.otherBusy && !this.busy()) { this.otherBusy = false; this.read(cx); }
+      // The open popup's "3m ago" counts up between reads, and a refresh
+      // that ran out its time stops spinning.
+      if (this.open && (this.since() !== this.shownSince || this.busy() !== this.shownBusy)) cx.notify();
+    });
+    // A key or the palette: "cswap-status.usage" opens the popup over the
+    // first ring and closes it again; "cswap-status.refresh" opens it and
+    // presses its refresh button, for those who would rather not click.
     cx.spawn(async (cx) => {
       for (;;) {
-        if ((await nextCommand()) !== "usage") continue;
-        this.open = this.open ? null : this.first;
-        if (this.open) this.read(cx);
+        const command = await nextCommand();
+        if (command === "usage") {
+          this.open = this.open ? null : this.first;
+          if (this.open) this.read(cx);
+          else if (!this.refreshing) this.note = null;
+        } else if (command === "refresh") {
+          this.open ??= this.first ?? null;
+          this.refresh(cx);
+        }
         cx.notify();
       }
     });
@@ -101,21 +130,89 @@ export default class CswapStatus extends View {
   read(cx) {
     if (this.reading) return;
     this.reading = true;
+    const gen = this.gen;
     cx.spawn(async (cx) => {
       try {
-        this.bin ??= await cswapPath();
-        if (!this.bin) return;
-        const r = await exec(this.bin, ["list", "--json"], { timeout: 20000 });
-        // Anything but a list of accounts keeps the last good one.
-        if (r.code === 0) {
-          const list = JSON.parse(r.stdout);
-          if (Array.isArray(list)) this.list = list;
-        }
-      } catch { /* the last read stays */ } finally {
+        const list = await this.ask();
+        // A refresh that ended meanwhile brought a newer list.
+        if (list && gen === this.gen) this.take(list);
+      } finally {
         this.reading = false;
         cx.notify();
       }
     });
+  }
+
+  // cswap's accounts, or null: anything but a list of them keeps the last.
+  async ask() {
+    try {
+      this.bin ??= await cswapPath();
+      if (!this.bin) return null;
+      const r = await exec(this.bin, ["list", "--json"], { timeout: 20000 });
+      if (r.code !== 0) return null;
+      const list = JSON.parse(r.stdout);
+      return Array.isArray(list) ? list : null;
+    } catch {
+      return null;
+    }
+  }
+
+  take(list) {
+    this.list = list;
+    this.gen += 1;
+  }
+
+  // The refresh button or "cswap-status.refresh", and nothing else: cswap
+  // fetches every enabled, signed-in account from its vendor once, then the
+  // list is read again. One at a time; the popup keeps the last numbers
+  // meanwhile, and keeps them for every account the refresh did not fetch,
+  // with a line that says so.
+  refresh(cx) {
+    const since = Date.now();
+    if (this.busy(since)) return;
+    // Every copy of the bar sees this claim; only this run may end it.
+    const id = `${since}-${Math.random().toString(36).slice(2)}`;
+    setShared(REFRESH_KEY, { id, until: since + REFRESH_MS + 5000 });
+    this.refreshing = true;
+    this.note = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        let failed = null;
+        let out = "";
+        try {
+          this.bin ??= await cswapPath();
+          if (!this.bin) failed = "cswap was not found";
+          else {
+            const r = await exec(this.bin, ["refresh"], { timeout: REFRESH_MS });
+            out = r.stdout;
+            if (r.code !== 0) failed = lastLine(r.stderr) || `cswap refresh ended with code ${r.code}`;
+          }
+        } catch (e) {
+          failed = Date.now() - since >= REFRESH_MS - 1000 ? `no answer in ${REFRESH_MS / 1000} s` : lastLine(String(e?.message ?? e)) || "cswap refresh did not run";
+        }
+        // Read again even after a failure: cswap kept what it did fetch.
+        const list = this.bin ? await this.ask() : null;
+        if (list) this.take(list);
+        const note = refreshNote(failed, list, since, refreshedKeys(out));
+        this.note = note && { ...note, made: Date.now() };
+      } finally {
+        if (shared(REFRESH_KEY)?.id === id) setShared(REFRESH_KEY, null);
+        this.refreshing = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // Is a refresh running here or in another copy of the bar?
+  busy(now = Date.now()) {
+    return this.refreshing || refreshBusy(shared(REFRESH_KEY), now);
+  }
+
+  // "3m ago" for the newest fetch, or null when nothing was fetched yet.
+  since() {
+    const at = lastFetched(this.list);
+    return at == null ? null : sinceText(Date.now() - at);
   }
 
   // The palette key as actually bound, not a hardcoded one; without a
@@ -196,7 +293,7 @@ export default class CswapStatus extends View {
     return Popover.new(`cswap-usage-${key}`).anchor("bottom_left")
       .open(this.open === key)
       .on_open_change((open, cx) => {
-        if (open) { this.open = key; this.read(cx); } else if (this.open === key) this.open = null;
+        if (open) { this.open = key; this.read(cx); } else if (this.open === key) { this.open = null; if (!this.refreshing) this.note = null; }
         cx.notify();
       })
       .trigger(trigger)
@@ -208,14 +305,36 @@ export default class CswapStatus extends View {
   popup(t) {
     const now = Date.now();
     const groups = byAgent(ringed(this.list));
+    // A later fetch, by the dashboard or the sampler, answers the line.
+    const note = this.note && !(lastFetched(this.list) > this.note.made) ? this.note : null;
     const high = Math.max(160, Math.min(520, (globalThis.window?.viewport_size?.()?.height ?? 600) - 80));
     return v_flex().id("cswap-usage-popup").w(380).max_h(high).mb(6).p(10).gap(10).rounded(8).border_1().border_color(t.border).bg(t.popover ?? t.surface).shadow_lg()
       .text_size(12).text_color(t.foreground)
-      .child(h_flex().gap(8).items_center()
-        .child(div().font_semibold().child("Usage"))
-        .child(div().text_color(t.dim).truncate().child("from cswap's last refresh")))
+      .child(this.header(t))
+      .when(Boolean(note), (el) => el.child(div().id("cswap-usage-note").text_size(11).text_color(t.ansi3 ?? t.dim)
+        .when(Boolean(note?.detail), (s) => s.tooltip(note.detail)).child(note?.text ?? "")))
       .child(v_flex().id("cswap-usage-list").min_h(0).flex_1().overflow_y_scrollbar().gap(10)
         .children(groups.map((g) => this.section(t, g, now))));
+  }
+
+  // `Usage`, and on the right when the numbers were fetched and the refresh
+  // button, a spinner while a refresh runs.
+  header(t) {
+    const busy = this.busy();
+    this.shownBusy = busy;
+    if (busy && !this.refreshing) this.otherBusy = true;
+    this.shownSince = this.since();
+    const button = div().id("cswap-usage-refresh").size(20).flex_none().flex().items_center().justify_center().rounded(4)
+      .tooltip(busy ? "Refreshing usage\u2026" : "Refresh usage")
+      .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.refresh(cx)))
+      .child(busy
+        ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900)
+        : svg("mods/cswap-status/refresh.svg").size(12).text_color(t.muted));
+    return h_flex().gap(8).items_center()
+      .child(div().font_semibold().child("Usage"))
+      .child(div().flex_1())
+      .child(div().text_color(t.dim).text_size(11).child(this.shownSince ?? "never fetched"))
+      .child(button);
   }
 
   section(t, g, now) {

@@ -9,6 +9,11 @@
       "title": "Usage of each account",
       "command": "cswap-status.usage",
       "words": "cswap limits accounts reset"
+    },
+    {
+      "title": "Refresh usage",
+      "command": "cswap-status.refresh",
+      "words": "cswap usage limits fetch vendor"
     }
   ]
 }

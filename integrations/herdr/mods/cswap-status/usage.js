@@ -194,3 +194,72 @@ export function accountLines(account, now) {
   }
   return lines;
 }
+
+// When usage was last fetched, as cswap's dashboard says "updated 3m ago":
+// the newest `fetched_at` of the enabled accounts, or null when none has one.
+export function lastFetched(list) {
+  let last = null;
+  for (const a of Array.isArray(list) ? list : []) {
+    if (!a || typeof a !== "object" || a.enabled === false) continue;
+    const at = time(a.fetched_at);
+    if (at != null && (last == null || at > last)) last = at;
+  }
+  return last;
+}
+
+// cswap's own "ago" (the dashboard's header): `just now` under 45 seconds,
+// then `3m ago` to the nearest minute, `5h ago`, `2d ago`.
+export function sinceText(ms) {
+  const s = Math.max(0, Math.trunc(ms / 1000));
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.trunc((s + 30) / 60)}m ago`;
+  if (s < 86400) return `${Math.trunc(s / 3600)}h ago`;
+  return `${Math.trunc(s / 86400)}d ago`;
+}
+
+// The keys `cswap refresh` says it fetched. It prints one line per account,
+// `✓ <key> <name> <usage>` or `✗ <key> <name> <error>`, plain when not on a
+// terminal (src/cli.rs refresh_cmd; tests/cli.rs
+// refresh_prints_a_mark_and_the_key_first keeps that shape). A key cut to fit
+// (`…`) confirms nothing.
+export function refreshedKeys(stdout) {
+  const keys = new Set();
+  for (const line of String(stdout ?? "").replace(/\x1b\[[0-9;]*m/g, "").split("\n")) {
+    const m = /^\u2713 (\S+)/.exec(line);
+    if (m && !m[1].endsWith("\u2026")) keys.add(m[1]);
+  }
+  return keys;
+}
+
+// The accounts with a ring that a refresh begun at `since` did not fetch:
+// cswap kept an error for them, or it neither said it fetched them
+// (`confirmed`, from refreshedKeys) nor has a fetch from after the click.
+// Claude Code's own answer of the last minutes counts as a fetch, and keeps
+// its older `fetched_at`; the `✓` tells.
+export function missedRefresh(list, since, confirmed = new Set()) {
+  return ringed(list).filter((a) => a.error || !(confirmed.has(a.key) || time(a.fetched_at) >= since - 1000));
+}
+
+// The line under the popup's header after a refresh, or null when every
+// account with a ring was fetched. `failed` is why cswap's refresh did not
+// run or finish; `list` is cswap's answer after it, or null when that read
+// failed. The numbers on screen are always cswap's last ones, so the line
+// says which of them are not new. `detail` is the hover: each account and why.
+export function refreshNote(failed, list, since, confirmed = new Set()) {
+  const keep = "showing the last numbers";
+  if (failed) return { text: `Not refreshed: ${failed}; ${keep}`, detail: failed };
+  if (list == null) return { text: `Refreshed, but cswap could not be read; ${keep}`, detail: null };
+  const missed = missedRefresh(list, since, confirmed);
+  if (!missed.length) return null;
+  const detail = missed.map((a) => `${a.name}: ${a.error ?? "not fetched"}`).join("\n");
+  const all = ringed(list).length;
+  if (missed.length === all) return { text: `Not refreshed: ${missed[0].error ?? "no account was fetched"}; ${keep}`, detail };
+  return { text: `${missed.length} of ${all} accounts not refreshed; they show their last numbers`, detail };
+}
+
+// A refresh in flight in any copy of the bar, kept in herdr's shared values
+// so a reloaded bar or a second window sees it: `{ id, until }`. A claim
+// past its deadline is free, so a bar that went away mid-refresh never
+// wedges it.
+export const REFRESH_KEY = "cswap-status.refresh";
+export const refreshBusy = (claim, now) => typeof claim?.until === "number" && claim.until > now;

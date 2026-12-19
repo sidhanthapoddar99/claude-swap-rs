@@ -1941,6 +1941,39 @@ fn bare_refresh_fetches_usage() {
     assert!(env.ok(&["usage", "agy-1"]).contains("Gemini wk"));
 }
 
+/// herdr's bottom bar (integrations/herdr/mods/cswap-status/usage.js
+/// refreshedKeys) reads `cswap refresh`: each line starts with `✓` or `✗`,
+/// one space, the key and a space, with no colour when piped. Its node test
+/// holds the same lines.
+#[test]
+fn refresh_prints_a_mark_and_the_key_first() {
+    let env = Env::new();
+    env.add_agy();
+    let usage_file = env.home().join("usage.json");
+    fs::write(&usage_file, include_str!("fixtures/agy-usage.json")).unwrap();
+    let out = env
+        .cmd(&["refresh"])
+        .env("CSWAP_FAKE_AGY_USAGE", &usage_file)
+        .output()
+        .unwrap();
+    let lines = text(&out.stdout);
+    assert!(!lines.contains('\x1b'), "{lines:?}");
+    // One line per account fetched, each `<mark> <key> `.
+    let starts: Vec<(&str, &str)> = lines
+        .lines()
+        .map(|l| {
+            let mut words = l.splitn(3, ' ');
+            (words.next().unwrap_or(""), words.next().unwrap_or(""))
+        })
+        .collect();
+    for (mark, _) in &starts {
+        assert!(*mark == "\u{2713}" || *mark == "\u{2717}", "{lines:?}");
+    }
+    // agy-1 answers from the fake file; the Claude root, offline, fails.
+    assert!(starts.contains(&("\u{2713}", "agy-1")), "{lines:?}");
+    assert!(starts.contains(&("\u{2717}", "claude-0")), "{lines:?}");
+}
+
 #[test]
 fn agy_wraps_and_lists_both_windows_of_each_group() {
     let env = Env::new();

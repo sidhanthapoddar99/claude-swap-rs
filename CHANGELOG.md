@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-19
+
+### Added
+- The usage popup above herdr's bottom bar says when cswap last fetched the numbers (`3m ago`), and has a refresh button beside it. A click runs `cswap refresh` once for every enabled, signed-in account, then shows the new numbers. The palette's **Refresh usage** does the same. While it runs, the button spins in every herdr window and more clicks do nothing. If it fails, or fails for some accounts, the popup keeps their last numbers and says so in a line under the header.
+
+### Changed
+- herdr's bottom bar asks a vendor only when you click that refresh button or pick **Refresh usage**. Opening the popup, hovering and the read once a minute still only read cswap's files.
+
+Released in [#49](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/49).
+
 ## [1.16.0] - 2026-12-19
 
 ### Added
@@ -810,7 +820,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.1...HEAD
+[1.16.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.13.5...v1.14.0
