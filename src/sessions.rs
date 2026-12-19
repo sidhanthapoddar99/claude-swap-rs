@@ -2,7 +2,9 @@
 //!
 //! Linux reads `/proc`: a process counts when its name is one of the harness's
 //! binaries, and its environment says which config dir it was started on. That
-//! finds every session, however it was started.
+//! finds every session, however it was started. An agent can hide both, as
+//! Codex does; then what its launch left behind says it (`launched`), or the
+//! locks it holds (`locks`).
 //!
 //! Other systems cannot read another process's environment, so there cswap
 //! notes each launch it makes in `~/.cswap/run/<pid>` and reports the ones
@@ -14,11 +16,21 @@ use std::collections::HashMap;
 #[cfg(not(target_os = "linux"))]
 use crate::store::Registry;
 
+/// What cswap and herdr tell an agent in its environment: the account it runs
+/// on, and the terminal it runs in.
+#[cfg(target_os = "linux")]
+const ACCOUNT: &str = "CSWAP_ACCOUNT";
+const TERMINAL: &str = "HC_TERMINAL_ID";
+
 /// Account key -> pids of the agents running on it.
 pub type Live = HashMap<String, Vec<u32>>;
 
 #[cfg(target_os = "linux")]
+mod launched;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod locks;
 mod title;
 
 pub use title::title;
@@ -26,7 +38,14 @@ pub use title::title;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::launched_conversations;
 #[cfg(target_os = "linux")]
-pub use linux::{account_of, scan};
+pub use linux::{account_of, scan, untold};
+
+/// The agents of `h` whose account cannot be told. Only Linux sees an agent
+/// cswap did not start.
+#[cfg(not(target_os = "linux"))]
+pub fn untold(_reg: &Registry, _h: crate::harness::Harness) -> Vec<u32> {
+    Vec::new()
+}
 
 #[cfg(not(target_os = "linux"))]
 pub fn scan(reg: &Registry) -> Live {
@@ -66,24 +85,22 @@ pub fn account_of(reg: &Registry, pid: u32) -> Option<String> {
         .map(|(key, _)| key)
 }
 
-#[cfg(not(target_os = "linux"))]
 fn run_dir() -> std::path::PathBuf {
     crate::paths::root().join("run")
 }
 
-/// Note that this process is about to become an agent on `key`. Does nothing
-/// on Linux, where `/proc` already tells. Best effort: a launch never fails
-/// because the note could not be written.
-pub fn register(key: &str) {
+/// Note that this process is about to become `cmd`, an agent on `acc`. On
+/// Linux the note is read only for an agent that hides its process. Best
+/// effort: a launch never fails because the note could not be written.
+pub fn register(acc: &crate::store::Account, cmd: &std::process::Command) {
     #[cfg(not(target_os = "linux"))]
     {
         let path = run_dir().join(std::process::id().to_string());
-        let _ = crate::fsx::write_private(&path, key.as_bytes());
+        let _ = crate::fsx::write_private(&path, acc.key().as_bytes());
+        let _ = cmd;
     }
     #[cfg(target_os = "linux")]
-    {
-        let _ = key;
-    }
+    launched::write_note(acc.harness, cmd);
 }
 
 /// What can be said about one running agent: where it runs and since when.
@@ -96,9 +113,11 @@ pub struct Details {
 pub fn details(pid: u32) -> Details {
     #[cfg(target_os = "linux")]
     {
-        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let dir = proc_dir().join(pid.to_string());
         Details {
-            cwd: std::fs::read_link(dir.join("cwd")).ok(),
+            cwd: std::fs::read_link(dir.join("cwd"))
+                .ok()
+                .or_else(|| launched::noted_cwd(pid)),
             // The directory appears when the process does.
             started: std::fs::metadata(&dir)
                 .and_then(|m| m.modified())
@@ -181,10 +200,68 @@ pub fn command_line(pid: u32) -> Vec<String> {
 }
 
 /// One variable of a process's environment, where the system lets cswap
-/// read it.
+/// read it, or the process's launch left it behind.
 pub fn env_of(pid: u32, name: &str) -> Option<String> {
-    let environ = std::fs::read(proc_dir().join(pid.to_string()).join("environ")).ok()?;
-    env_value(&environ, name).map(|value| String::from_utf8_lossy(value).into_owned())
+    #[cfg(target_os = "linux")]
+    let environ = launched::environ(pid)?;
+    #[cfg(target_os = "linux")]
+    let environ = environ.raw();
+    #[cfg(not(target_os = "linux"))]
+    let environ = &std::fs::read(proc_dir().join(pid.to_string()).join("environ")).ok()?;
+    env_value(environ, name).map(|value| String::from_utf8_lossy(value).into_owned())
+}
+
+/// The herdr terminal the agent `pid` runs in. For an agent that hides its
+/// environment, the program that leads its session also tells: herdr gives
+/// each terminal a session of its own.
+pub fn terminal_of(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let environ = launched::environ(pid)?;
+        if let Some(terminal) = env_var(environ.raw(), TERMINAL) {
+            return Some(terminal.to_owned());
+        }
+        if matches!(environ, launched::Environ::Own(_)) {
+            return None;
+        }
+        let leader = u32::try_from(proc_stat(pid)?.session).ok()?;
+        (leader != pid).then(|| env_of(leader, TERMINAL))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    env_of(pid, TERMINAL)
+}
+
+/// Is `pid` a process of this user that has not ended? Anyone may read the
+/// answer, also of a process that hides the rest.
+#[cfg(unix)]
+pub(crate) fn ours(pid: u32) -> bool {
+    let file = proc_dir().join(pid.to_string()).join("status");
+    let Ok(status) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    let field = |name: &str, at: usize| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .split_whitespace()
+            .nth(at)
+    };
+    // `Uid:` has the real, the effective, the saved and the file system's.
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    field("Uid:", 1).and_then(|uid| uid.parse().ok()) == Some(me)
+        && field("State:", 0).is_some_and(|state| !matches!(state, "Z" | "X" | "x"))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ours(_pid: u32) -> bool {
+    false
+}
+
+/// The name of the program a process runs.
+pub(crate) fn program(pid: u32) -> Option<String> {
+    let name = std::fs::read_to_string(proc_dir().join(pid.to_string()).join("comm")).ok()?;
+    Some(name.trim().to_owned())
 }
 
 fn env_value<'a>(environ: &'a [u8], name: &str) -> Option<&'a [u8]> {
@@ -208,6 +285,25 @@ fn stat(pid: u32) -> Option<String> {
 /// field 22), where the system lets cswap read it.
 pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
     stat(pid)?.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// A process, once for all time: the boot, its pid, and when it started
+/// in the kernel's clock, which neither a suspend nor a set clock moves.
+/// None where /proc cannot say.
+pub(crate) fn process_id(pid: u32) -> Option<String> {
+    Some(format!("{}:{pid}:{}", boot_id()?, start_ticks(pid)?))
+}
+
+fn boot_id() -> Option<String> {
+    let boot = std::fs::read_to_string(
+        proc_dir()
+            .join("sys")
+            .join("kernel")
+            .join("random")
+            .join("boot_id"),
+    )
+    .ok()?;
+    Some(boot.trim().to_owned())
 }
 
 /// The parent of a process, where the system lets cswap read it.
@@ -270,7 +366,7 @@ pub fn talk(h: crate::harness::Harness, pid: u32, config_dir: &std::path::Path) 
     use crate::harness::Harness;
     match h {
         Harness::Claude => claude_talk(pid, config_dir),
-        Harness::Codex => codex_talk(pid),
+        Harness::Codex => codex_talk(pid, config_dir),
         Harness::Grok => grok_talk(pid, config_dir),
         Harness::Agy => agy_talk(pid),
     }
@@ -341,10 +437,19 @@ fn codex_open_sessions(
     Some(found)
 }
 
-fn codex_talk(pid: u32) -> Talk {
-    let Some(found) = open_files(pid).and_then(codex_open_sessions) else {
+fn codex_talk(pid: u32, config_dir: &std::path::Path) -> Talk {
+    let files = open_files(pid);
+    let hidden = files.is_none();
+    #[cfg(target_os = "linux")]
+    let files = files.or_else(|| locks::codex_rollouts(pid, config_dir));
+    #[cfg(not(target_os = "linux"))]
+    let _ = config_dir;
+    let Some(found) = files.and_then(codex_open_sessions) else {
         return Talk::Unknown;
     };
+    if hidden && found.is_empty() {
+        return Talk::Unknown;
+    }
     let newest = found
         .into_iter()
         .map(|(path, id)| {

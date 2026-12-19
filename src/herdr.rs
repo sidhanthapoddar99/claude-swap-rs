@@ -67,6 +67,11 @@ pub(crate) enum Kind {
     Plain,
 }
 
+/// Is this terminal on this machine? Another machine's is `devbox/t7`.
+pub(crate) fn here(address: &str) -> bool {
+    !address.contains('/')
+}
+
 /// Statuses in which an agent is in the middle of a turn.
 const BUSY: [&str; 2] = ["working", "blocked"];
 
@@ -355,7 +360,23 @@ impl Terminal {
         };
         let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
         let program = name(v["argv"][0].as_str().unwrap_or_default());
-        let front = name(v["foreground"]["name"].as_str().unwrap_or_default());
+        let pid_of = |v: &Value| v.as_u64().and_then(|p| u32::try_from(p).ok());
+        let pid = pid_of(&v["pid"]);
+        // herdr leaves out a program that hides its process, as Codex does.
+        // The kernel still says who is in front. Another user's program, such
+        // as the shell of `sudo -i`, stays left out.
+        let address = v["address"].as_str().unwrap_or(t).to_string();
+        let hidden = pid
+            .filter(|_| v["state"] == "live" && v["foreground"].is_null())
+            .filter(|_| here(&address) && here(t))
+            .and_then(sessions::foreground_of)
+            .filter(|&pid| sessions::ours(pid))
+            .and_then(|pid| Some((pid, sessions::program(pid)?)));
+        let front = match &hidden {
+            Some((_, program)) => program.clone(),
+            None => name(v["foreground"]["name"].as_str().unwrap_or_default()),
+        };
+        let hidden = hidden.map(|(pid, _)| pid);
         let words = |v: &Value| -> Vec<String> {
             v.as_array()
                 .map(|a| {
@@ -376,13 +397,11 @@ impl Terminal {
             .unwrap_or_default();
         inner_working.sort();
         Terminal {
-            address: v["address"].as_str().unwrap_or(t).to_string(),
+            address,
             live: v["state"] == "live",
             status: v["status"]["state"].as_str().map(str::to_string),
-            pid: v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()),
-            front: v["foreground"]["pid"]
-                .as_u64()
-                .and_then(|p| u32::try_from(p).ok()),
+            pid,
+            front: hidden.or_else(|| pid_of(&v["foreground"]["pid"])),
             front_shell: SHELLS.contains(&front.as_str()),
             shell: SHELLS.contains(&program.as_str()),
             keep: v["keep"] == true,
@@ -391,7 +410,17 @@ impl Terminal {
             parent: text(&v["parent"]),
             outlive: v["die_with_parent"] == false,
             notify: v["notify"] != false,
-            front_argv: words(&v["foreground"]["argv"]),
+            front_argv: hidden.map_or_else(
+                || words(&v["foreground"]["argv"]),
+                |pid| {
+                    let mut argv = sessions::command_line(pid);
+                    // Each word ends in a NUL, so the last split is empty.
+                    if argv.last().is_some_and(String::is_empty) {
+                        argv.pop();
+                    }
+                    argv
+                },
+            ),
             inner_working,
             asleep_label: v["labels"][crate::herdr_sleep::LABEL].is_string(),
             pinned: text(&v["labels"][crate::herdr_sleep::PIN_LABEL]).is_some()
@@ -432,9 +461,12 @@ impl Terminal {
     /// The program in front as the kernel has it: the leader of the
     /// terminal's foreground process group. The kernel tells at once; herdr
     /// sees a new program in front a few hundred ms later. None where the
-    /// kernel cannot be read.
+    /// kernel cannot be read, and for a terminal on another machine, whose
+    /// pids mean nothing here.
     pub(crate) fn kernel_front(&self) -> Option<u32> {
-        self.pid.and_then(sessions::foreground_of)
+        self.pid
+            .filter(|_| here(&self.address))
+            .and_then(sessions::foreground_of)
     }
 
     /// The programs a launch may be seen running as: the kernel's program in
@@ -1267,7 +1299,7 @@ pub(crate) fn in_terminals(c: &Ctx) -> Vec<(String, u32, &Account)> {
     let mut found: Vec<(String, u32, &Account)> = Vec::new();
     for acc in &c.reg.accounts {
         for pid in c.live.get(&acc.key()).into_iter().flatten() {
-            if let Some(terminal) = sessions::env_of(*pid, "HC_TERMINAL_ID") {
+            if let Some(terminal) = sessions::terminal_of(*pid) {
                 found.push((terminal, *pid, acc));
             }
         }
@@ -1799,6 +1831,59 @@ mod tests {
         assert_eq!(term(None, 80, "claude").keys_to(), Some(80));
         // herdr's shell never counts, whatever the kernel says.
         assert_eq!(term(None, 70, "zsh").keys_to(), None);
+    }
+
+    /// herdr names no program in front when that one hides its process. The
+    /// kernel's is taken then, and only then.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_herdr_cannot_see_is_the_one_the_kernel_has_in_front() {
+        use crate::testutil::proc_status;
+        let _sb = crate::testutil::Sandbox::new();
+        let proc = sessions::proc_dir();
+        for (pid, name) in [(70, "zsh"), (80, "codex")] {
+            let dir = proc.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let line = format!("{pid} ({name}) S 1 {pid} 70 34816 80 0");
+            std::fs::write(dir.join("stat"), line).unwrap();
+            std::fs::write(dir.join("comm"), format!("{name}\n")).unwrap();
+            std::fs::write(dir.join("cmdline"), format!("{name}\0--model\0x\0")).unwrap();
+            proc_status(&dir, "S", 0);
+        }
+        let term = |v: Value| Terminal::from_json(&v, "t5");
+        let unseen = |address: &str| json!({"address": address, "state": "live", "pid": 70, "argv": ["zsh"]});
+        let hidden = term(unseen("t5"));
+        assert_eq!(hidden.front, Some(80));
+        assert_eq!(hidden.front_argv, ["codex", "--model", "x"]);
+        assert!(!hidden.front_shell && hidden.shell);
+        assert_eq!(hidden.keys_to(), Some(80));
+        assert_eq!(hidden.kind(|pid| pid == 80), Kind::Agent);
+
+        let seen = term(json!({"address": "t5", "state": "live", "pid": 70,
+            "foreground": {"pid": 70, "name": "zsh", "argv": ["zsh"]}}));
+        assert_eq!(seen.front, Some(70));
+        assert!(seen.front_shell);
+        let ended = term(json!({"address": "t5", "state": "finished", "pid": 70}));
+        assert_eq!(ended.front, None);
+
+        // Another machine's pids say nothing about this one's programs.
+        let remote = term(unseen("devbox/t5"));
+        assert_eq!((remote.front, remote.kernel_front()), (None, None));
+        assert!(remote.front_argv.is_empty());
+        let asked = Terminal::from_json(&unseen("t5"), "devbox/t5");
+        assert_eq!(asked.front, None);
+        // Another user's shell, as `sudo -i` starts one, is no idle prompt.
+        let front = proc.join("80");
+        std::fs::write(front.join("comm"), "zsh\n").unwrap();
+        assert!(term(unseen("t5")).front_shell);
+        proc_status(&front, "S", 1);
+        let root = term(unseen("t5"));
+        assert!(root.front.is_none() && !root.front_shell);
+        // One that ended before its name was read.
+        proc_status(&front, "S", 0);
+        std::fs::remove_file(front.join("comm")).unwrap();
+        let gone = term(unseen("t5"));
+        assert!(gone.front.is_none() && gone.front_argv.is_empty());
     }
 
     /// herdr types a launch at once and then waits for an agent turn a

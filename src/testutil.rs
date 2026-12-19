@@ -398,3 +398,26 @@ fn demo_home() {
     let root = sb.keep();
     println!("DEMO_ROOT={}", root.display());
 }
+
+/// What `/proc/<pid>/status` tells everyone: the process's state, and a user
+/// `off` from the one who runs the tests.
+#[cfg(unix)]
+pub fn proc_status(dir: &Path, state: &str, off: u32) {
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    let uid = unsafe { libc::geteuid() } + off;
+    let status = format!("Name:\tx\nState:\t{state} (x)\nUid:\t7\t{uid}\t7\t7\n");
+    fs::write(dir.join("status"), status).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+impl Sandbox {
+    /// A running `program` of this user that hides everything else.
+    pub fn hidden_agent(&self, pid: u32, program: &str) -> PathBuf {
+        let dir = self.root().join("proc").join(pid.to_string());
+        // A directory cannot be read as a file, not even by root.
+        fs::create_dir_all(dir.join("environ")).unwrap();
+        fs::write(dir.join("comm"), format!("{program}\n")).unwrap();
+        proc_status(&dir, "S", 0);
+        dir
+    }
+}

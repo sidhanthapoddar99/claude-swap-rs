@@ -309,16 +309,22 @@ fn claude_id(name: &str) -> Option<String> {
 /// The rollout of Codex conversation `id`, in the `sessions` or
 /// `archived_sessions` folder of `acc` or another Codex account.
 fn codex_rollout(reg: &Registry, acc: &Account, id: &str) -> Option<PathBuf> {
-    let suffix = format!("-{id}.jsonl");
-    let wanted = |name: &str| name.starts_with("rollout-") && name.ends_with(&suffix);
     let roots = ["sessions", "archived_sessions"]
         .into_iter()
         .flat_map(|sub| reg.shared_dirs(Harness::Codex, sub, Some(acc)));
     crate::fsx::newest(
         roots
-            .filter_map(|root| find_file(&root, 3, &wanted))
+            .filter_map(|root| rollout_in(&root, id))
             .collect::<Vec<_>>(),
     )
+}
+
+/// The rollout of Codex conversation `id` in one such folder.
+pub(crate) fn rollout_in(root: &Path, id: &str) -> Option<PathBuf> {
+    let suffix = format!("-{id}.jsonl");
+    find_file(root, 3, &|name: &str| {
+        name.starts_with("rollout-") && name.ends_with(&suffix)
+    })
 }
 
 /// A file in `dir` or up to `depth` folders below it whose name is

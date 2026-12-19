@@ -256,16 +256,10 @@ pub fn same_login(a: &Account, b: &Account) -> bool {
     }
 }
 
-/// Forget an account: its directory, credentials included. The links inside
-/// are removed without being followed, so the native dir is untouched.
+/// Remove an account the user asked to remove. Refused while an agent runs on
+/// it, or may run on it.
 pub fn remove(acc: &Account, live: &Live) -> Result<()> {
-    if acc.is_native() {
-        bail!(
-            "account 0 is {}'s own login in {}; cswap does not own it and cannot remove it",
-            acc.harness.name(),
-            paths::tilde(&acc.harness.native_dir())
-        );
-    }
+    may_forget(acc)?;
     if let Some(pids) = live.get(&acc.key()).filter(|p| !p.is_empty()) {
         bail!(
             "{} has {} running session(s) (pid {}). Close them first",
@@ -277,6 +271,37 @@ pub fn remove(acc: &Account, live: &Live) -> Result<()> {
                 .join(", ")
         );
     }
+    let untold = crate::sessions::untold(&Registry::load()?, acc.harness);
+    if let Some(pid) = untold.first() {
+        bail!(
+            "{} is running (pid {pid}), and cswap cannot tell on which account. Close it first",
+            acc.harness.name()
+        );
+    }
+    forget(acc)
+}
+
+/// Take back an account that was made a moment ago, when its sign-in did not
+/// work out. No agent can run on it yet, so whatever runs does not matter.
+pub fn take_back(acc: &Account) -> Result<()> {
+    may_forget(acc)?;
+    forget(acc)
+}
+
+fn may_forget(acc: &Account) -> Result<()> {
+    if acc.is_native() {
+        bail!(
+            "account 0 is {}'s own login in {}; cswap does not own it and cannot remove it",
+            acc.harness.name(),
+            paths::tilde(&acc.harness.native_dir())
+        );
+    }
+    Ok(())
+}
+
+/// Forget an account: its directory, credentials included. The links inside
+/// are removed without being followed, so the native dir is untouched.
+fn forget(acc: &Account) -> Result<()> {
     let key = acc.key();
     fsx::with_lock(&paths::accounts_dir(), || {
         crate::usage::forget_account(&key)?;
@@ -700,6 +725,36 @@ mod tests {
             .is_err());
         assert!(!a.dir().exists());
         assert!(Registry::load().unwrap().get(&a.key()).is_none());
+    }
+
+    /// A running agent that hides its account may be on this one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_refuses_while_an_agent_hides_its_account() {
+        let sb = Sandbox::new();
+        sb.native(Harness::Codex);
+        sb.native(Harness::Claude);
+        let codex = create(Harness::Codex, "work").unwrap();
+        let claude = create(Harness::Claude, "work").unwrap();
+        let proc = sb.hidden_agent(42, "codex");
+        let refused = remove(&codex, &Live::new()).unwrap_err().to_string();
+        assert!(refused.contains("pid 42"), "{refused}");
+        assert!(codex.dir().exists());
+        remove(&claude, &Live::new()).unwrap();
+        // One made a moment ago is taken back whatever runs.
+        let fresh = create(Harness::Codex, "fresh").unwrap();
+        take_back(&fresh).unwrap();
+        assert!(!fresh.dir().exists());
+        let root = Registry::load().unwrap();
+        assert!(take_back(root.get("codex-0").unwrap()).is_err());
+        // Another user's agent is in nobody's way.
+        crate::testutil::proc_status(&proc, "S", 1);
+        let other = create(Harness::Codex, "other").unwrap();
+        remove(&other, &Live::new()).unwrap();
+        crate::testutil::proc_status(&proc, "S", 0);
+        assert!(remove(&codex, &Live::new()).is_err());
+        fs::remove_dir_all(&proc).unwrap();
+        remove(&codex, &Live::new()).unwrap();
     }
 
     #[test]

@@ -27,6 +27,17 @@ pub fn private_dir(path: &Path) -> Result<()> {
 /// Write `contents` to `path` with mode 0600, by writing a sibling and
 /// renaming it over the target. A reader never sees half a file.
 pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+    replace_private(path, contents, true)
+}
+
+/// `write_private` for a file that means nothing after a crash: it does not
+/// wait for the disk.
+#[cfg(target_os = "linux")]
+pub fn write_private_unsynced(path: &Path, contents: &[u8]) -> Result<()> {
+    replace_private(path, contents, false)
+}
+
+fn replace_private(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
     let parent = path.parent().context("path has no parent")?;
     if !parent.exists() {
         private_dir(parent)?;
@@ -40,7 +51,9 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
             .open(&tmp)
             .with_context(|| format!("cannot write {}", tmp.display()))?;
         f.write_all(contents)?;
-        f.sync_all().ok();
+        if sync {
+            f.sync_all().ok();
+        }
     }
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);

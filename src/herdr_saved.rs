@@ -176,27 +176,11 @@ pub(crate) fn core(now: i64) -> Result<Core> {
     let id = v["pid"]
         .as_u64()
         .and_then(|pid| u32::try_from(pid).ok())
-        .and_then(process_id);
+        .and_then(sessions::process_id);
     Ok(Core {
         started: now - up / 1000,
         id,
     })
-}
-
-/// A process, once for all time: the boot, its pid, and when it started
-/// in the kernel's clock, which neither a suspend nor a set clock moves.
-/// None where /proc cannot say.
-fn process_id(pid: u32) -> Option<String> {
-    let boot = std::fs::read_to_string(
-        sessions::proc_dir()
-            .join("sys")
-            .join("kernel")
-            .join("random")
-            .join("boot_id"),
-    )
-    .ok()?;
-    let ticks = sessions::start_ticks(pid)?;
-    Some(format!("{}:{pid}:{ticks}", boot.trim()))
 }
 
 /// What a save came to.

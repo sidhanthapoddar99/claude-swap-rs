@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.16.2] - 2026-12-20
+
+### Fixed
+- Codex agents show their account again, in herdr's sidebar and everywhere else cswap lists running agents. Recent Codex versions hide how their process was started, which is where cswap read it. cswap now keeps a private note of each launch, and for a Codex that was already running it reads what that Codex's own helper and file locks say. Switching, restarting, sleeping and restoring a Codex agent, and the check that stops you from removing an account in use, work with them again.
+- When an agent hides its account and nothing proves it, cswap shows none and does not guess. `cswap remove` then asks you to close that agent first.
+
+Released in [#50](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/50).
+
 ## [1.16.1] - 2026-12-19
 
 ### Added
@@ -820,7 +828,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.1...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.2...HEAD
+[1.16.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.1...v1.16.2
 [1.16.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.14.0...v1.15.0
