@@ -1,6 +1,6 @@
 {
   "name": "herdr",
-  "version": "1.16.0",
+  "version": "1.16.1",
   "layout": "cswap",
   "files": [
     "layouts/cswap.json",
@@ -38,6 +38,7 @@
     "mods/cswap-tabs/mod.json",
     "mods/cswap-status/main.js",
     "mods/cswap-status/mod.json",
+    "mods/cswap-status/refresh.svg",
     "mods/cswap-status/usage.js"
   ]
 }

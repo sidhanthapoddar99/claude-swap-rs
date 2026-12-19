@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   MORE_PX, OLD_MS, RING_STEP, accountLines, anchorFor, oldNote, ringColors, tint, ago, byAgent, fitRings, hoverText, mainWindow, reading, resetOf, ringArc, ringed, timeLeft, windowName,
+  lastFetched, missedRefresh, refreshNote, sinceText, refreshedKeys, refreshBusy,
 } from "../mods/cswap-status/usage.js";
 
 const NOW = Date.parse("2026-12-19T12:00:00Z");
@@ -252,6 +253,101 @@ test("the popup: the main window first, then a thin line for each other one", ()
   assert.equal(windowName({ kind: "other" }), "limit");
 });
 
+// ---- the refresh button --------------------------------------------------------
+
+test("the time since the last fetch reads like cswap's dashboard", () => {
+  const S = 1000;
+  assert.equal(sinceText(0), "just now");
+  assert.equal(sinceText(44 * S), "just now");
+  assert.equal(sinceText(45 * S), "1m ago");
+  assert.equal(sinceText(89 * S), "1m ago");
+  assert.equal(sinceText(90 * S), "2m ago");
+  assert.equal(sinceText(3 * 60 * S), "3m ago");
+  assert.equal(sinceText(3599 * S), "60m ago");
+  assert.equal(sinceText(3600 * S), "1h ago");
+  assert.equal(sinceText(5 * H + 59 * 60 * S), "5h ago");
+  assert.equal(sinceText(2 * D + 3 * H), "2d ago");
+  assert.equal(sinceText(-5 * S), "just now", "a clock a little ahead");
+});
+
+test("the last fetch is the newest of the enabled accounts", () => {
+  const list = [
+    account({ key: "a", fetched_at: iso(NOW - 9 * 60000) }),
+    account({ key: "b", fetched_at: iso(NOW - 3 * 60000) }),
+    account({ key: "c", fetched_at: iso(NOW - 60000), enabled: false }),
+    account({ key: "d", fetched_at: null }),
+    null,
+  ];
+  assert.equal(lastFetched(list), NOW - 3 * 60000);
+  assert.equal(lastFetched([]), null);
+  assert.equal(lastFetched({ not: "a list" }), null);
+});
+
+test("a refresh that fetched every account has no note", () => {
+  const since = NOW - 20000;
+  const fresh = (key) => account({ key, fetched_at: iso(NOW - 5000) });
+  assert.equal(refreshNote(null, [fresh("a"), fresh("b")], since), null);
+  // Accounts without a ring do not count: disabled, signed out, hidden.
+  const others = [account({ key: "x", enabled: false, fetched_at: iso(NOW - D) }), account({ key: "y", signed_in: false, fetched_at: null })];
+  assert.equal(refreshNote(null, [fresh("a"), ...others], since), null);
+});
+
+test("a refresh that failed says so and never claims new numbers", () => {
+  const since = NOW - 20000;
+  const fresh = account({ key: "a", name: "work", fetched_at: iso(NOW - 5000) });
+  const failedOne = account({ key: "b", name: "home", fetched_at: iso(NOW - 2 * H), error: "rate limited", state: "stale" });
+  const silent = account({ key: "c", name: "side", fetched_at: iso(NOW - 2 * H) });
+  // Some accounts.
+  const some = refreshNote(null, [fresh, failedOne, silent], since);
+  assert.equal(some.text, "2 of 3 accounts not refreshed; they show their last numbers");
+  assert.equal(some.detail, "home: rate limited\nside: not fetched");
+  assert.deepEqual(missedRefresh([fresh, failedOne, silent], since).map((a) => a.key), ["b", "c"]);
+  // Every account.
+  assert.equal(refreshNote(null, [failedOne, silent], since).text, "Not refreshed: rate limited; showing the last numbers");
+  assert.equal(refreshNote(null, [silent], since).text, "Not refreshed: no account was fetched; showing the last numbers");
+  // cswap itself failed, or could not be read after.
+  assert.equal(refreshNote("no answer in 90 s", [fresh], since).text, "Not refreshed: no answer in 90 s; showing the last numbers");
+  assert.equal(refreshNote(null, null, since).text, "Refreshed, but cswap could not be read; showing the last numbers");
+});
+
+// What `cswap refresh` printed, piped, in tests/cli.rs
+// refresh_prints_a_mark_and_the_key_first: that test holds the same shape.
+const REFRESH_OUT =
+  "\u2717 claude-0   root               offline (CSWAP_OFFLINE is set)\n" +
+  "\u2717 codex-0    root               offline (CSWAP_OFFLINE is set)\n" +
+  "\u2713 agy-0      root               \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500   0%  has reset   \n" +
+  "\u2713 agy-1      agy-work           \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500   0%  has reset   \n";
+
+test("the keys cswap refresh says it fetched, from its real output", () => {
+  assert.deepEqual([...refreshedKeys(REFRESH_OUT)], ["agy-0", "agy-1"]);
+  // In colour, as on a terminal, it reads the same.
+  const coloured = REFRESH_OUT.replace(/^(\u2713|\u2717)/gm, "\x1b[32m$1\x1b[0m");
+  assert.deepEqual([...refreshedKeys(coloured)], ["agy-0", "agy-1"]);
+  // A key cut to fit says nothing about which account it was.
+  assert.deepEqual([...refreshedKeys("\u2713 claude-10\u2026 long-name  42%\n")], []);
+  assert.deepEqual([...refreshedKeys(""), ...refreshedKeys(null), ...refreshedKeys("No signed-in account to refresh.\n")], []);
+});
+
+test("an account cswap fetched from Claude Code's own fresh answer is not missed", () => {
+  const since = NOW - 20000;
+  // Claude Code asked 3 minutes ago; cswap used that answer and its time.
+  const claude = account({ key: "claude-1", agent: "claude", name: "cc-work", fetched_at: iso(NOW - 3 * 60000) });
+  const fresh = account({ key: "codex-1", fetched_at: iso(NOW - 5000) });
+  assert.equal(refreshNote(null, [claude, fresh], since, new Set(["claude-1", "codex-1"])), null);
+  // Without its ✓ it is still missed: nothing says it was fetched.
+  assert.equal(refreshNote(null, [claude, fresh], since, new Set(["codex-1"])).text, "1 of 2 accounts not refreshed; they show their last numbers");
+  // A ✓ never hides an error cswap kept.
+  const failed = { ...claude, error: "rate limited" };
+  assert.deepEqual(missedRefresh([failed], since, new Set(["claude-1"])).map((a) => a.key), ["claude-1"]);
+});
+
+test("a refresh claim is busy until its deadline", () => {
+  assert.equal(refreshBusy(null, NOW), false);
+  assert.equal(refreshBusy({ id: "x", until: NOW + 1 }, NOW), true);
+  assert.equal(refreshBusy({ id: "x", until: NOW }, NOW), false);
+  assert.equal(refreshBusy({ id: "x" }, NOW), false);
+});
+
 // ---- the mod's source --------------------------------------------------------
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -261,17 +357,24 @@ test("the bottom bar is cswap-status, and it ships with the layout", () => {
   const find = (n, id) => n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean);
   assert.deepEqual(find(layout, "status").content, { mod: "cswap-status" });
   const files = JSON.parse(read("../manifest.json")).files;
-  for (const f of ["main.js", "mod.json", "usage.js"]) assert.ok(files.includes(`mods/cswap-status/${f}`), f);
+  for (const f of ["main.js", "mod.json", "usage.js", "refresh.svg"]) assert.ok(files.includes(`mods/cswap-status/${f}`), f);
 });
 
-test("the bar only reads cswap's own files: one list --json, never a refresh", () => {
+test("only the refresh button and its command ask a vendor; everything else reads cswap's files", () => {
   const main = read("../mods/cswap-status/main.js");
   const calls = [...main.matchAll(/exec\(\s*[^,]+,\s*(\[[^\]]*\])/g)].map((m) => m[1]);
-  assert.deepEqual(calls, ['["--version"]', '["list", "--json"]']);
-  assert.doesNotMatch(main, /\["refresh"|\["usage"|\bhc\(/);
+  assert.deepEqual(calls, ['["--version"]', '["list", "--json"]', '["refresh"]']);
+  assert.doesNotMatch(main, /\["usage"|\bhc\(/);
+  // The refresh runs in refresh(), called from the button's click and the
+  // "cswap-status.refresh" command only.
+  const refreshBody = main.slice(main.indexOf("  refresh(cx) {"), main.indexOf("  // \"3m ago\""));
+  assert.match(refreshBody, /\["refresh"\]/);
+  assert.equal([...main.matchAll(/this\.refresh\(/g)].length, 2);
+  assert.match(main, /on_click\(\(_e, cx\) => this\.refresh\(cx\)\)/);
+  assert.match(main, /command === "refresh"\) \{\n\s+this\.open \?\?= this\.first \?\? null;\n\s+this\.refresh\(cx\);/);
   // Off the render path: the read starts in init, a timer and a popup opening.
   const render = main.slice(main.indexOf("  render() {"), main.indexOf("  // The rings take"));
-  assert.doesNotMatch(render, /read\(|exec\(/);
+  assert.doesNotMatch(render, /read\(|exec\(|refresh\(/);
   assert.match(main, /cx\.timer\.every\(READ_MS/);
   assert.match(main, /const READ_MS = 60000;/);
 });

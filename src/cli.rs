@@ -485,6 +485,10 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
     let c = Ctx::load()?;
     let p = &c.p;
     let mut failed = 0;
+    // herdr's bottom bar reads these lines to learn which accounts were
+    // fetched (integrations/herdr/mods/cswap-status/usage.js refreshedKeys):
+    // `✓` or `✗`, one space, the key, a space. Keep that start, or change
+    // both; tests/cli.rs refresh_prints_a_mark_and_the_key_first holds it.
     for (key, error) in results {
         let Some(acc) = c.reg.get(&key) else { continue };
         let name = format!("{} {}", fit(&key, 10), fit(&acc.title(), 18));
