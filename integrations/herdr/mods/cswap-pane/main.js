@@ -11,23 +11,18 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, terminals, props, shared, run, theme, home, layout, notify } from "herdr";
+import { panes, terminals, spaces, props, shared, run, theme, home, layout, notify } from "herdr";
 import { paneFrame, viewport, noteRect, noteSize, forgetRect, modeOf, leaveSplit, requestPark, requestSidePeek, isSidePeekPane, onlyPane, isWaking, ASLEEP, statePill, paneState } from "./views.js";
 import { hidesOnClose } from "./kind.js";
 import { initDrop, renderDrop } from "./drop.js";
 import { renderBar } from "./bar.js";
+import { NAMES, agentName, tellingTitle } from "./names.js";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
 
-function tellingTitle(raw, prog) {
-  const live = (raw ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-  if (!live || live === prog?.name) return null;
-  if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
-  return live;
-}
 
 function folder(cwd) {
   if (!cwd) return "";
@@ -108,8 +103,13 @@ export default class Pane extends View {
     const k = p.terminal ? all.find((x) => x.address === p.terminal) : null;
     const asleep = Boolean(k?.labels?.[ASLEEP]);
     const waking = isWaking(p.terminal);
-    // This computer's own name for it, else the name its owner put on it.
-    const name = p.name || (p.terminal ? shared("cswap.names")?.[p.terminal] || k?.labels?.["cswap.name"]?.trim() : null) || tellingTitle(p.title, p.program) || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
+    // A terminal's name is the one the agents list shows (names.js
+    // agentName: saved, its tab when alone in it, the pane's, then what it
+    // says of itself); a mod's pane goes by its own. Then the program's.
+    const tab = p.terminal ? spaces().flatMap((s) => s.tabs).find((tb) => tb.id === p.tab) ?? null : null;
+    const alone = ps.filter((x) => x.tab === p.tab).length === 1;
+    const given = p.terminal ? agentName({ address: p.terminal, k, p, tab, alone, names: shared(NAMES) }) : p.name?.trim() || tellingTitle(p.title, p.program);
+    const name = given || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
     const pic = icon(p.program, 14, t.dim);
     const st = paneState(p, k);
     const pane = p.pane;

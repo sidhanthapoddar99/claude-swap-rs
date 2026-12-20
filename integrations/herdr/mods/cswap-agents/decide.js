@@ -9,14 +9,17 @@
 // labels. It cannot read this computer's files or ask its cswap. So what a
 // row needs from here travels as a terminal label, and every viewer reads it.
 
+// An agent's name and its parts are names.js's, shared with the pane header
+// and the tab bar. NAME is the label the agents list puts a name in.
+import { NAME, givenName, savedName, tabName, tellingTitle } from "./names.js";
+export { NAME, savedName, tabName, tellingTitle };
+
 // Labels on a terminal. Set on the terminal's own computer, read everywhere.
 // When it fell asleep, in seconds since 1970. cswap's sleeper sets and clears it.
 export const ASLEEP = "cswap.asleep";
 // The agent a cswap terminal holds: "claude", "codex", "agy" or "grok". The
 // sleeper sets it; the list on the terminal's own computer adds it to older sleepers.
 export const AGENT = "cswap.agent";
-// The name an agents list gave the agent (Rename, or kept when it left its tab).
-export const NAME = "cswap.name";
 // Herdr's own pin. Herdr's phone app and its own lists read it, so this list
 // never writes or clears it: it only takes it over once (inheritedPins).
 export const HERDR_PIN = "herdr.pinned";
@@ -332,37 +335,8 @@ export function heldProgram(kind, progs = null) {
 
 // ------------------------------------------------------------------- names
 
-// A title that names the work: not the program's own name, a path, a
-// user@host prompt, or the sleeper's command line.
-export function tellingTitle(raw, prog) {
-  const live = (raw ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-  if (!live || live === prog?.name) return null;
-  if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
-  if (/^cswap herdr sleeper\b/.test(live)) return null;
-  return live;
-}
-
-// A tab's name when it names the agent alone in it: someone named the tab,
-// and not after the agent's program. `programs`: the names that don't count
-// (for a sleeper, the agent it holds, never cswap, which runs it).
-export function tabName(tab, alone, programs = []) {
-  const name = tab?.named && alone ? tab.name?.trim() : "";
-  return name && !programs.includes(name) ? name : null;
-}
-
-// The name a list keeps for an agent: one just given on this computer (until
-// its label comes back; "" when cleared), else the one on its terminal, which
-// any computer's list may have set, else this computer's own record.
-export function savedName(address, k, names = null, pending = null) {
-  if (pending?.has(address)) return pending.get(address) || null;
-  // This computer's own record first: on the terminal's owner it matches the
-  // label (the owner writes both); on a viewer it is the viewer's own name for
-  // it, which only the viewer sees. Then the owner's label.
-  const own = names?.[address];
-  if (typeof own === "string" && own.trim()) return own.trim();
-  const label = k?.labels?.[NAME];
-  return typeof label === "string" && label.trim() ? label.trim() : null;
-}
+// tellingTitle, tabName and savedName live in names.js, with the rule for an
+// agent's name; they are exported from here too.
 
 // How long a name given here wins over its terminal's label: until the label
 // says the same, the terminal ends, or this long has passed.
@@ -380,11 +354,12 @@ export function sleeperTitle(k, prog, local = null) {
   return tellingTitle(k?.title, prog) || tellingTitle(local, prog);
 }
 
-// A sleeping agent's row name. Its named tab, the name a list keeps, its
-// pane's or terminal's name, its conversation's title (sleeperTitle), then
-// the agent's kind; the address only when nothing names it.
+// A sleeping agent's row name. The name someone gave it, in the order every
+// place uses (givenName: saved, its named tab, its pane's), its terminal's
+// name, its conversation's title (sleeperTitle), then the agent's kind; the
+// address only when nothing names it.
 export function sleeperName({ address, tab = null, saved = null, pane = null, terminal = null, title = null, held = null }) {
-  return tab || saved || pane?.trim() || terminal?.trim() || title || held || address;
+  return givenName({ saved, tab, pane }) || terminal?.trim() || title || held || address;
 }
 
 // --------------------------------------------------------------------- pins
