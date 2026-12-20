@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-21
+
+### Changed
+- herdr's bottom bar follows the machine of the space you select, as its left label already did. On another machine, its rings and usage popup show that machine's accounts, and the popup's title names it (`Usage · vps`). The refresh button runs `cswap refresh` there. The agent count counts only that machine's agents. Each machine keeps its last numbers, so switching back shows them at once, then reads again.
+- The **cswap** and **fastgate** rows in herdr's sidebar open their dashboard on the selected space's machine, inside your window. The fastgate row shows when fastgate is installed on that machine.
+- When the selected machine is off, cannot be reached, has no cswap, or has a cswap too old for the bar, its rings are grey and the popup says why in one line.
+- The usage popup and the ring's hover show days and hours from one day up, such as `4d 3h`. Under a day they stay as before, such as `9h 57m`.
+- These parts of the bar run on the computer where the herdr app runs. Update cswap there too (`cswap update`), and keep cswap 1.16 or newer on the other machine.
+
+Released in [#52](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/52).
+
 ## [1.17.0] - 2026-12-20
 
 ### Added
@@ -844,7 +855,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.17.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.0...HEAD
+[1.18.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.17.0...v1.18.0
 [1.17.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.2...v1.17.0
 [1.16.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.1...v1.16.2
 [1.16.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.0...v1.16.1
