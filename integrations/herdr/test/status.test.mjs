@@ -523,3 +523,109 @@ test("a refresh runs on the shown machine, with that machine's own claim and lin
   assert.equal(view.note, null);
   done();
 });
+
+// ---- review fixes ---------------------------------------------------------------
+
+test("another window's refresh seen on one machine is that machine's to follow", async () => {
+  const { view, calls, timers, cx, show } = await twoMachines({ here: () => ok([account("a")]), vps: () => far() });
+  await show(VPS);
+  // Another window refreshes vps; this one sees it in the popup.
+  H.store.set("cswap-status.refresh@vps", { id: "other", until: Date.now() + 60000 });
+  openPopup(view, "far");
+  await show(HERE);
+  H.store.set("cswap-status.refresh@vps", null);
+  const before = calls.length;
+  // The 10 s tick (the first timer is the minute's read).
+  timers[1](cx);
+  await settle();
+  // Not this computer's refresh: it is not read for it.
+  assert.deepEqual(calls.slice(before), []);
+  // Back on vps, at once, though its last read was a moment ago.
+  await show(VPS);
+  assert.deepEqual(calls.slice(before), ["vps: list --json"]);
+  done();
+});
+
+test("a refresh that never ran does not wait for a read too, and its claim outlasts both", async () => {
+  const { view, calls, cx, show } = await twoMachines({
+    here: () => ok([account("a")]),
+    vps: (args) => (args[0] === "refresh" ? Promise.reject(new Error("connection reset")) : far()),
+  });
+  await show(VPS);
+  let claim = null;
+  const set = H.store.set.bind(H.store);
+  H.store.set = (k, v) => { if (k === "cswap-status.refresh@vps" && v) claim = v; return set(k, v); };
+  const before = calls.length;
+  const since = Date.now();
+  view.refresh(cx);
+  await settle();
+  assert.deepEqual(calls.slice(before), ["vps: refresh"]);
+  assert.equal(view.away(), "vps cannot be reached: connection reset");
+  // Lookup, refresh and the read after it, plus room: 10 + 90 + 20 + 5 s.
+  assert.ok(claim.until - since >= 125000 - 50, String(claim.until - since));
+  done();
+});
+
+test("a partial refresh's line stays when the other machine's clock runs ahead", async () => {
+  const ahead = Date.now() + 120000;
+  let n = 0;
+  const { view, cx, show } = await twoMachines({
+    here: () => ok([account("a")]),
+    vps: (args) => {
+      if (args[0] === "refresh") return ok("");
+      n += 1;
+      return ok([
+        account("one", { fetched_at: iso(n > 1 ? ahead : NOW - 3600000) }),
+        account("two", { fetched_at: iso(NOW - 3600000), error: "rate limited", state: "stale" }),
+      ]);
+    },
+  });
+  await show(VPS);
+  view.refresh(cx);
+  await settle();
+  const drawn = openPopup(view, "one");
+  assert.ok(texts(drawn).includes("1 of 2 accounts not refreshed; they show their last numbers"));
+  // A later fetch there still answers it.
+  view.slot("vps").list = [account("one", { fetched_at: iso(ahead + 1000) }), account("two")];
+  assert.ok(!texts(openPopup(view, "one")).some((x) => /not refreshed/.test(x)));
+  done();
+});
+
+test("a read begun before a machine was found lost never clears why", async () => {
+  let slow;
+  let first = true;
+  const { view, cx, show } = await twoMachines({
+    here: () => ok([account("a")]),
+    vps: (args) => {
+      if (args[0] === "refresh") return Promise.reject(new Error("connection reset"));
+      if (first) { first = false; return new Promise((r) => { slow = r; }); }
+      return far();
+    },
+  });
+  await show(VPS);
+  view.slot("vps").list = JSON.parse(far().stdout);
+  view.refresh(cx);
+  await settle();
+  assert.equal(view.away(), "vps cannot be reached: connection reset");
+  slow(far());
+  await settle();
+  assert.equal(view.away(), "vps cannot be reached: connection reset");
+  done();
+});
+
+test("with no numbers for a machine, the header shows no fetch time either", async () => {
+  let reach = true;
+  const { view, cx, show } = await twoMachines({
+    here: () => ok([account("a")]),
+    vps: () => (reach ? ok([account("far", { fetched_at: iso(Date.now() - 5 * 60000) })]) : Promise.reject(new Error("refused"))),
+  });
+  await show(VPS);
+  assert.ok(texts(openPopup(view, "far")).includes("5m ago"));
+  reach = false;
+  view.read(cx);
+  await settle();
+  const drawn = openPopup(view, "far");
+  assert.ok(texts(drawn).includes("vps cannot be reached: refused"));
+  assert.ok(!texts(drawn).some((x) => /ago$|never fetched/.test(x)), texts(drawn).join(" | "));
+  done();
+});

@@ -31,3 +31,32 @@ export function footerHeight(now, row) {
   const ours = now === FOOTER_PX || now === FOOTER_PX + ROW_PX;
   return ours && now !== want ? want : null;
 }
+
+// How long `hc run` may take to start a dashboard, here or on another
+// machine. herdr's `hc()` takes no time limit, so the footer races it.
+export const HC_MS = 20000;
+
+// One plain line for a failed `hc run --json`: its JSON error's message
+// (`{ "error": { "kind", "message", "hint" } }` on stderr), else the last
+// line it wrote. `offline(machine)` is true when herdr knows the machine is off.
+export function hcError(stderr, machine = null, offline = () => false) {
+  if (machine != null && offline(machine)) return `${machine} is off or out of reach`;
+  const text = String(stderr ?? "").trim();
+  let said = text;
+  try {
+    // JSON is never shown as it is: its message, else its kind, else nothing.
+    const e = JSON.parse(text)?.error;
+    said = typeof e === "string" ? e : typeof e?.message === "string" ? e.message : typeof e?.kind === "string" ? e.kind.replace(/_/g, " ") : "";
+  } catch { /* not JSON */ }
+  const line = (said.trim().split("\n").pop() ?? "").trim().replace(/^Error:\s*/, "");
+  return line || null;
+}
+
+// The address `hc run --json` gave, with the machine in front on another
+// machine (`vps/t7`), or null when its answer has none.
+export function addressOf(stdout, machine = null) {
+  let address;
+  try { address = JSON.parse(stdout)?.address; } catch { return null; }
+  if (typeof address !== "string" || !address.trim()) return null;
+  return machine != null && !address.includes("/") ? `${machine}/${address}` : address;
+}

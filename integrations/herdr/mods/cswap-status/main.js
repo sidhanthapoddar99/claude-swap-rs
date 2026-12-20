@@ -2,7 +2,7 @@ import { View, div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
 import { spaces, agents, machines, theme, run, window, keys, exec, home, checking, nextCommand, shared, setShared } from "herdr";
 import { RING_PX, accountLines, anchorFor, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, readList, reading, refreshBusy, refreshKey, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
-import { Cswaps, lastLine, machineOnScreen, onMachine } from "./machine.js";
+import { Cswaps, FIND_MS, lastLine, machineOnScreen, onMachine } from "./machine.js";
 
 // herdr's bottom bar (a clone of `workspace-status`), with one ring per
 // account after the agent count: how much of its main limit is used, in its
@@ -23,6 +23,9 @@ const READ_MS = 60000;
 const REFRESH_MS = 90000;
 // How long `cswap list --json` may take, here or on another machine.
 const LIST_MS = 20000;
+// How long a refresh may hold its claim: finding cswap, the refresh and the
+// read after it, with room to spare, so no other copy starts one meanwhile.
+const CLAIM_MS = FIND_MS + REFRESH_MS + LIST_MS + 5000;
 // A machine switched to is read again, unless its last read began this recently.
 const FRESH_MS = 15000;
 // How often the open popup's "3m ago" is checked, to count it up.
@@ -93,8 +96,16 @@ export default class CswapStatus extends View {
       this.read(cx);
     });
     cx.timer.every(TICK_MS, (cx) => {
-      // Another copy's refresh ended: its numbers are in cswap now.
-      if (this.otherBusy && !this.busy()) { this.otherBusy = false; this.read(cx); }
+      // Another copy's refresh ended on a machine this one saw busy: its
+      // numbers are in that machine's cswap now. The machine on screen is
+      // read at once; another one at its next switch, however recent its read.
+      for (const [key, s] of this.slots ?? []) {
+        const machine = key || null;
+        if (!s.otherBusy || this.busy(Date.now(), machine)) continue;
+        s.otherBusy = false;
+        if (machine === this.machine) this.read(cx, machine);
+        else s.readAt = 0;
+      }
       // The open popup's "3m ago" counts up between reads, and a refresh
       // that ran out its time stops spinning.
       if (this.open && (this.since() !== this.shownSince || this.busy() !== this.shownBusy)) cx.notify();
@@ -120,12 +131,13 @@ export default class CswapStatus extends View {
 
   // What the bar knows of one machine (null: this computer): its last list,
   // why there is none now (`problem`, other machines only), the read and the
-  // refresh in flight, and the line a refresh left. `gen` counts each new
-  // list, so a read begun before it is dropped.
+  // refresh in flight, whether another copy's refresh was seen there
+  // (`otherBusy`), and the line a refresh left. `gen` counts each new list
+  // or problem, so a read begun before it is dropped.
   slot(machine = this.machine) {
     this.slots ??= new Map();
     const key = machine ?? "";
-    if (!this.slots.has(key)) this.slots.set(key, { list: null, problem: null, gen: 0, reading: false, readAt: 0, refreshing: false, note: null });
+    if (!this.slots.has(key)) this.slots.set(key, { list: null, problem: null, gen: 0, reading: false, readAt: 0, refreshing: false, otherBusy: false, note: null });
     return this.slots.get(key);
   }
   // The machine on screen's.
@@ -176,6 +188,7 @@ export default class CswapStatus extends View {
       s.gen += 1;
     } else if (machine != null) {
       s.problem = got?.problem ?? "cswap did not answer";
+      s.gen += 1;
     }
   }
 
@@ -192,7 +205,7 @@ export default class CswapStatus extends View {
     if (this.busy(since, machine)) return;
     // Every copy of the bar sees this claim; only this run may end it.
     const id = `${since}-${Math.random().toString(36).slice(2)}`;
-    setShared(key, { id, until: since + REFRESH_MS + 5000 });
+    setShared(key, { id, until: since + CLAIM_MS });
     s.refreshing = true;
     s.note = null;
     cx.notify();
@@ -200,18 +213,22 @@ export default class CswapStatus extends View {
       try {
         let failed = null;
         let out = "";
+        let ran = true;
         try {
           const r = await this.cswap.run(machine, ["refresh"], REFRESH_MS);
           out = r.stdout;
           if (r.code !== 0) failed = lastLine(r.stderr) || `cswap refresh ended with code ${r.code}`;
         } catch (e) {
+          // cswap did not run or did not answer: asking it again would only wait again.
+          ran = false;
           failed = String(e?.message ?? e) || "cswap refresh did not run";
         }
-        // Read again even after a failure: cswap kept what it did fetch.
-        const got = await this.ask(machine);
+        // Read again after cswap ran, even when it failed: it kept what it did fetch.
+        const got = ran ? await this.ask(machine) : { problem: failed };
         this.take(machine, got);
         const note = refreshNote(failed, got.list ?? null, since, refreshedKeys(out));
-        s.note = note && { ...note, made: Date.now() };
+        // Timed by that machine's own clock, as the fetches that answer it are.
+        s.note = note && { ...note, made: lastFetched(s.list) ?? 0 };
       } finally {
         if (shared(key)?.id === id) setShared(key, null);
         s.refreshing = false;
@@ -366,10 +383,12 @@ export default class CswapStatus extends View {
 
   // `Usage` (`Usage · vps` on another machine), and on the right when the
   // numbers were fetched and the refresh button, a spinner while a refresh runs.
+  // While the bar has no numbers for this machine (`away`), no time either.
   header(t) {
     const busy = this.busy();
+    const away = this.away();
     this.shownBusy = busy;
-    if (busy && !this.refreshing) this.otherBusy = true;
+    if (busy && !this.refreshing) this.slot().otherBusy = true;
     this.shownSince = this.since();
     const button = div().id("cswap-usage-refresh").size(20).flex_none().flex().items_center().justify_center().rounded(4)
       .tooltip(busy ? "Refreshing usage\u2026" : "Refresh usage")
@@ -380,7 +399,7 @@ export default class CswapStatus extends View {
     return h_flex().gap(8).items_center()
       .child(div().font_semibold().child(this.machine ? `Usage \u00b7 ${this.machine}` : "Usage"))
       .child(div().flex_1())
-      .child(div().text_color(t.dim).text_size(11).child(this.shownSince ?? "never fetched"))
+      .when(!away, (el) => el.child(div().text_color(t.dim).text_size(11).child(this.shownSince ?? "never fetched")))
       .child(button);
   }
 

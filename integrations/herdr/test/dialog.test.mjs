@@ -3,6 +3,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { addressOf, hcError } from "../mods/cswap-chrome/dashboards.js";
 
 // ---------------------------------------------------------------- stand-ins
 // An element takes every style call and keeps what a test looks at.
@@ -477,7 +478,7 @@ test("a key that asks for fastgate where it is not installed says so", async () 
   f.view.openDashboard(cx, "fastgate");
   await settle();
   assert.deepEqual(H.toasts, [{ title: "Could not open fastgate", body: "fastgate is not installed", level: "error" }]);
-  assert.equal(f.view.busy().has("dashboard"), false);
+  assert.equal(f.view.busy().has("dashboard:"), false);
 });
 
 // ---- the shown space's machine ------------------------------------------------
@@ -566,6 +567,144 @@ test("a machine that cannot be reached: the dashboard says why, and nothing hang
   f.view.openDashboard(cx, "cswap");
   await settle();
   assert.deepEqual(H.toasts, [{ title: "Could not open cswap", body: "vps is off or out of reach", level: "error" }]);
-  assert.equal(f.view.busy().has("dashboard"), false);
+  assert.equal(f.view.busy().has("dashboard:vps"), false);
   assert.ok(!rowsOf(f.draw()).includes("fastgate"));
+});
+
+// ---- a stalled or switched machine never gets in the way ----------------------
+
+const HERE_ONLY = [{ id: "s1", active: true, machine: null, tabs: [] }, { id: "vps/s2", active: false, machine: "vps", tabs: [] }];
+// A footer on vps whose cswap was found there before (`Cswaps.bins`).
+function cachedOnVps() {
+  H.spaces = VPS;
+  H.exec = async () => { throw new Error("exec should not be needed"); };
+  const f = footer();
+  f.view.cswaps().bins.set("vps", "/srv/far/.local/bin/cswap");
+  return f;
+}
+const release = () => { for (const r of late.splice(0)) r(); };
+
+test("hc's errors are one plain line, never its JSON", () => {
+  const json = JSON.stringify({ error: { hint: "hc machine login vps", kind: "machine_unreachable", message: "vps: ssh: connect to host vps port 22: Connection timed out" } });
+  assert.equal(hcError(json, "vps"), "vps: ssh: connect to host vps port 22: Connection timed out");
+  assert.equal(hcError(JSON.stringify({ error: { kind: "machine_unknown" } }), "vps"), "machine unknown");
+  assert.equal(hcError(JSON.stringify({ error: {} }), "vps"), null);
+  assert.equal(hcError("warning: x\nError: no such program\n"), "no such program");
+  assert.equal(hcError(json, "vps", (m) => m === "vps"), "vps is off or out of reach");
+  assert.equal(addressOf(JSON.stringify({ address: "t9" }), "vps"), "vps/t9");
+  assert.equal(addressOf(JSON.stringify({ address: "vps/t9" }), "vps"), "vps/t9");
+  assert.equal(addressOf(JSON.stringify({ address: "t9" })), "t9");
+  for (const bad of ["{}", "null", "not json", JSON.stringify({ address: "" }), JSON.stringify({ address: 7 })]) assert.equal(addressOf(bad, "vps"), null, bad);
+});
+
+test("a failed hc run on another machine says why in one line", async () => {
+  const f = cachedOnVps();
+  H.hc = async () => ({ code: 4, stdout: "", stderr: JSON.stringify({ error: { kind: "machine_unreachable", message: "vps: connection refused", hint: "check it" } }) });
+  f.view.openDashboard(cx, "cswap");
+  await settle();
+  assert.deepEqual(H.toasts, [{ title: "Could not open cswap", body: "vps: connection refused", level: "error" }]);
+  assert.equal(f.view.busy().has("dashboard:vps"), false);
+});
+
+test("an hc run that answers with no address opens nothing", async () => {
+  const f = cachedOnVps();
+  H.hc = async () => ok({});
+  f.view.openDashboard(cx, "cswap");
+  await settle();
+  assert.deepEqual(H.toasts.map((n) => n.body), ["could not start cswap"]);
+  assert.ok(!H.did.some(([what]) => what === "open"));
+});
+
+test("a stalled hc run on another machine ends in time, and never blocks this computer's dashboards", async () => {
+  const f = cachedOnVps();
+  let answer;
+  H.hc = (args) => (args.includes("--on") ? new Promise((r) => { answer = r; }) : Promise.resolve(ok({ address: "t50" })));
+  f.view.openDashboard(cx, "cswap");
+  await settle();
+  assert.equal(f.view.busy().has("dashboard:vps"), true);
+  // Meanwhile, on this computer: its dashboard opens.
+  H.spaces = HERE_ONLY;
+  f.view.bin = "cswap";
+  f.view.openDashboard(cx, "cswap");
+  await settle();
+  assert.equal(H.did.filter(([what]) => what === "open").length, 1);
+  assert.equal(H.did.find(([what]) => what === "open")[1].layout.children[1].content.terminal, "t50");
+  // vps runs out its time: one plain line, and its lock is free.
+  release();
+  await settle();
+  assert.deepEqual(H.toasts.map((n) => n.body), ["no answer from vps in 20 s"]);
+  assert.equal(f.view.busy().has("dashboard:vps"), false);
+  // It answers after all: what it started is ended, not left running.
+  H.did.length = 0;
+  answer(ok({ address: "t9" }));
+  await settle();
+  assert.deepEqual(H.did, [["terminal.kill", { terminal: "vps/t9" }]]);
+});
+
+test("a switch while a dashboard opens: nothing opens over the new space, and what it started is ended", async () => {
+  // Switched while cswap was looked for on vps: nothing is started.
+  H.spaces = VPS;
+  let found;
+  H.exec = (bin) => (bin === "sh" ? new Promise((r) => { found = r; }) : Promise.resolve(ok({})));
+  let f = footer();
+  H.hc = async () => ok({ address: "t9" });
+  f.view.openDashboard(cx, "cswap");
+  await settle();
+  H.spaces = HERE_ONLY;
+  found({ code: 0, stdout: "/srv/far/.local/bin/cswap\n", stderr: "" });
+  await settle();
+  assert.deepEqual(H.did.map(([what]) => what), []);
+  assert.deepEqual(H.toasts, []);
+  // Switched while hc started it: it is ended, and no dialog opens.
+  f = cachedOnVps();
+  let started;
+  H.hc = () => new Promise((r) => { started = r; });
+  f.view.openDashboard(cx, "cswap");
+  await settle();
+  H.spaces = HERE_ONLY;
+  started(ok({ address: "t9" }));
+  await settle();
+  assert.deepEqual(H.did.filter(([what]) => what !== "hc"), [["terminal.kill", { terminal: "vps/t9" }]]);
+  assert.deepEqual(H.toasts, []);
+});
+
+test("a key for fastgate before vps's settings were read waits for them", async () => {
+  H.spaces = VPS;
+  const calls = onVps({ ...POLICY, fastgate: { show: true, path: "/srv/far/.local/bin/fastgate" } });
+  const f = footer(FASTGATE);
+  H.hc = async () => ok({ address: "vps/t4" });
+  f.view.openDashboard(cx, "fastgate");
+  await settle();
+  assert.deepEqual(H.toasts, []);
+  const [, ...hc] = H.did.find(([what]) => what === "hc");
+  assert.deepEqual(hc.slice(-3), ["--", "/srv/far/.local/bin/fastgate", "tui"]);
+  // One read of vps's settings, shared with the row's own.
+  f.draw();
+  await settle();
+  assert.equal(calls.filter(([, what]) => what === "herdr sleep-policy --json").length, 1);
+  // Never read, and vps cannot be reached: it says that, not "not installed".
+  H.toasts.length = 0;
+  H.exec = async () => { throw new Error("connection refused"); };
+  const g = footer(FASTGATE);
+  g.view.openDashboard(cx, "fastgate");
+  await settle();
+  assert.deepEqual(H.toasts.map((n) => n.body), ["vps cannot be reached: connection refused"]);
+});
+
+test("quick switches back to a machine do not ask its settings again", async () => {
+  H.spaces = VPS;
+  const calls = onVps({ ...POLICY });
+  const f = footer();
+  for (const sp of [VPS, HERE_ONLY, VPS, HERE_ONLY, VPS]) {
+    H.spaces = sp;
+    f.draw();
+    await settle();
+  }
+  assert.equal(calls.filter(([, what]) => what === "herdr sleep-policy --json").length, 1);
+  // Later than FRESH_MS: asked again.
+  f.view.policyAt.set("vps", Date.now() - 16000);
+  H.spaces = HERE_ONLY; f.draw();
+  H.spaces = VPS; f.draw();
+  await settle();
+  assert.equal(calls.filter(([, what]) => what === "herdr sleep-policy --json").length, 2);
 });
