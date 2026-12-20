@@ -804,6 +804,7 @@ fn overdue_announcement_stays_on_the_chart_until_arrival_or_expiry() {
         let side = app.reg.get("claude-2").unwrap();
         let status = Status {
             entry,
+            no_data: vec![],
             waiting: vec![Member {
                 target: Target::of(side),
                 name: side.title(),

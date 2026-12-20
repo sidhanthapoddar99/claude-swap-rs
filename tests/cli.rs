@@ -7313,3 +7313,30 @@ fn global_history_names_a_standalone_root_and_distinguishes_an_expired_login() {
         "{text}"
     );
 }
+
+#[test]
+fn global_reset_reports_no_data_without_waiting_for_the_unread_profile() {
+    let env = Env::new();
+    env.add_agy();
+    let date = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .format("%d/%m/%Y %H:%M")
+        .to_string();
+    env.ok(&[
+        "resets",
+        "global",
+        "add",
+        "agy",
+        &date,
+        "UTC",
+        "--account",
+        "agy-work",
+    ]);
+    let output = env.ok(&["resets", "global", "list"]);
+    assert!(output.contains("agy-work · no data"), "{output}");
+    assert!(env.ok(&["resets"]).contains("agy-work · no data"));
+    let rows: Value =
+        serde_json::from_str(&env.ok(&["resets", "global", "list", "--json"])).unwrap();
+    assert_eq!(rows[0]["waiting"], serde_json::json!([]));
+    assert_eq!(rows[0]["account_names"], serde_json::json!(["agy-work"]));
+    assert_eq!(rows[0]["no_data"][0]["key"], "agy-1");
+}

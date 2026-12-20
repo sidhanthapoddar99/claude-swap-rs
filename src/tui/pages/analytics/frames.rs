@@ -400,6 +400,7 @@ fn global_history_frames() {
                 missed: None,
             },
             waiting: vec![a.clone(), b.clone()],
+            no_data: vec![],
         };
         let arrival = |member, at| Arrival {
             member,

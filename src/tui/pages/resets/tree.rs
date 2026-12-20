@@ -142,7 +142,10 @@ pub(super) fn draw(
             Item::Branch(status, acc, last) => {
                 let label = if status.entry.unseen.iter().any(|m| m.target.matches(acc)) {
                     "unseen"
-                } else if status.entry.arrivals.is_empty() {
+                } else if status.entry.arrivals.is_empty()
+                    && status.entry.unseen.is_empty()
+                    && status.no_data.is_empty()
+                {
                     ""
                 } else if status.entry.arrival(acc).is_some() {
                     "arrived"

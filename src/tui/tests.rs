@@ -3800,3 +3800,46 @@ fn standalone_root_is_in_the_tree_and_partial_without_note_has_no_separator() {
         );
     }
 }
+
+#[test]
+fn global_tree_lines_up_unseen_waiting_and_no_data_branches() {
+    let sb = Sandbox::new();
+    sb.demo();
+    let mut fresh = crate::manage::create(Harness::Claude, "fresh").unwrap();
+    sb.login(&fresh);
+    fresh.update(|m| m.refresh.data = None).unwrap();
+    let (mut app, _) = app();
+    app.all.get_mut("claude-1").unwrap().meta.refresh.needs_user = true;
+    let at = chrono::Utc::now() + chrono::Duration::hours(1);
+    crate::global::Book::save(
+        None,
+        Harness::Claude,
+        &at.format(crate::global::zone::FORMAT).to_string(),
+        "UTC",
+        None,
+        crate::global::Audience::All,
+    )
+    .unwrap();
+    app.dispatch(Action::Go(Page::Resets));
+    for width in [80, 200] {
+        let text = screen(&mut app, width, 36);
+        let branches: Vec<_> = text.lines().filter(|s| s.contains("─ ● ")).collect();
+        let pos = |line: &str| line.chars().position(|c| c == '●').unwrap();
+        assert!(
+            branches.iter().all(|line| pos(line) == pos(branches[0])),
+            "{text}"
+        );
+        for (name, state) in [
+            ("work", "unseen"),
+            ("side", "waiting"),
+            ("fresh", "no data"),
+        ] {
+            assert!(
+                branches
+                    .iter()
+                    .any(|l| l.contains(name) && l.contains(state)),
+                "{text}"
+            );
+        }
+    }
+}

@@ -625,7 +625,8 @@ pub fn resets() -> Result<()> {
         crate::global::Book::load()?.statuses(&c.reg, &c.logged_in, &c.settings, c.now)?;
     for row in globals.iter().filter(|r| r.visible(c.now)) {
         println!("  Global reset · {}", row.line(c.now));
-        if !row.entry.arrivals.is_empty() || !row.entry.unseen.is_empty() {
+        if !row.entry.arrivals.is_empty() || !row.entry.unseen.is_empty() || !row.no_data.is_empty()
+        {
             for line in row.account_lines(c.now) {
                 println!("    {line}");
             }

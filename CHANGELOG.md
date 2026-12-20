@@ -13,13 +13,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - A global reset leaves the Resets page as soon as it came on every account cswap can read, instead of three days later. While it came on some accounts only, the page says which ones still wait, and only those use the expected time. One that never came leaves 24 hours after the promised time.
-- cswap saves when a reset came on each account, so the history stays after readings or accounts are removed. Removing a global reset removes its history too, and the dashboard says so first.
+- cswap saves when a reset came on each account, so the history stays after readings or accounts are removed. Removing a global reset removes its history too, and the dashboard says so first. An older cswap reads the file, but drops the saved arrivals when it changes it.
 - An account whose login needs renewing does not hold up a global reset. The history shows it as not seen.
 
 ### Fixed
-- One reset no longer counts for two global resets announced within a day of each other.
+- One reset no longer counts for two global resets announced within a day of each other. It goes to the one promised nearest to it.
 - A root login that is the same as one of your accounts is not counted twice.
-- Edit your global resets with this version or a newer one: an older cswap reads the file, but drops the saved arrivals when it changes it.
 
 Released in [#51](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/51).
 

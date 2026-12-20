@@ -275,7 +275,7 @@ pub(crate) fn carrier_if<'a>(
     })
 }
 
-fn same_usage(a: &Account, b: &Account) -> bool {
+pub(crate) fn same_usage(a: &Account, b: &Account) -> bool {
     manage::same_login(a, b)
         && (matches!(a.harness, Harness::Claude | Harness::Codex)
             || match (&a.meta.identity.org, &b.meta.identity.org) {
