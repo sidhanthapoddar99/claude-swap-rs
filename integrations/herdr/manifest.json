@@ -1,6 +1,6 @@
 {
   "name": "herdr",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "layout": "cswap",
   "files": [
     "layouts/cswap.json",
@@ -19,6 +19,7 @@
     "mods/cswap-chrome/cswap.svg",
     "mods/cswap-chrome/dashboards.js",
     "mods/cswap-chrome/fastgate.svg",
+    "mods/cswap-chrome/machine.js",
     "mods/cswap-chrome/main.js",
     "mods/cswap-chrome/mod.json",
     "mods/cswap-chrome/runs.js",
@@ -36,6 +37,7 @@
     "mods/cswap-pane/kind.js",
     "mods/cswap-tabs/main.js",
     "mods/cswap-tabs/mod.json",
+    "mods/cswap-status/machine.js",
     "mods/cswap-status/main.js",
     "mods/cswap-status/mod.json",
     "mods/cswap-status/refresh.svg",

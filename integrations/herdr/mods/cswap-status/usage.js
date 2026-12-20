@@ -63,12 +63,11 @@ export function resetOf(w, now) {
   return { at: vendor, expected: false };
 }
 
-// The time left, as every new place shows it: `3d` from 2 days, `1d 9h`
-// from 1 day, `9h 57m` under a day, `42m` under an hour. Never negative.
+// The time left: days and hours from one day up (`4d 3h`, `1d 9h`, `2d 0h`),
+// `9h 57m` under a day, `42m` under an hour. Never negative.
 export function timeLeft(ms) {
   const m = Math.max(0, Math.floor(ms / 60000));
   const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), min = m % 60;
-  if (d >= 2) return `${d}d`;
   if (d >= 1) return `${d}d ${h}h`;
   if (h > 0) return `${h}h ${String(min).padStart(2, "0")}m`;
   return `${min}m`;
@@ -109,7 +108,7 @@ export function reading(account, w, now) {
 }
 
 // The ring's hover: the agent and three short facts,
-// `Codex · work-account · 42% · 3d`.
+// `Codex · work-account · 42% · 3d 5h`.
 export function hoverText(account, r) {
   const facts = r.pct == null ? [r.why] : [`${r.pct}%`, r.left ?? "no reset time", ...(r.old ? [r.old] : [])];
   return [account.agent_name ?? account.agent, account.name, ...facts].join(" \u00b7 ");
@@ -261,5 +260,27 @@ export function refreshNote(failed, list, since, confirmed = new Set()) {
 // so a reloaded bar or a second window sees it: `{ id, until }`. A claim
 // past its deadline is free, so a bar that went away mid-refresh never
 // wedges it.
+// Each machine has its own: this computer's keeps the old key.
 export const REFRESH_KEY = "cswap-status.refresh";
+export const refreshKey = (machine) => (machine ? `${REFRESH_KEY}@${machine}` : REFRESH_KEY);
 export const refreshBusy = (claim, now) => typeof claim?.until === "number" && claim.until > now;
+
+// What a `cswap list --json` answer ({ code, stdout, stderr }) gives the bar:
+// `{ list }`, or `{ problem }`, one line on why there is no list. A cswap
+// that does not know `--json`, answers with something other than a list,
+// or lists accounts none of which has `windows`, is too old for the bar. A
+// stray bad row is left to `ringed`. `machine` names where it ran, null for this computer.
+export function readList(r, machine = null) {
+  const where = machine ? ` on ${machine}` : "";
+  const old = { problem: `cswap${where} is too old for the bar: update it there` };
+  if (r?.code !== 0) {
+    const err = String(r?.stderr ?? "");
+    if (/unexpected argument|unrecognized|wasn't expected|unknown (option|flag)/i.test(err)) return old;
+    const line = (err.trim().split("\n").pop() ?? "").trim().replace(/^Error:\s*/, "");
+    return { problem: `cswap${where} failed: ${line || `code ${r?.code}`}` };
+  }
+  let list;
+  try { list = JSON.parse(r.stdout); } catch { return old; }
+  if (!Array.isArray(list) || (list.length && list.every((a) => !a || typeof a !== "object" || !("windows" in a)))) return old;
+  return { list };
+}

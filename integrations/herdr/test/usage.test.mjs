@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   MORE_PX, OLD_MS, RING_STEP, accountLines, anchorFor, oldNote, ringColors, tint, ago, byAgent, fitRings, hoverText, mainWindow, reading, resetOf, ringArc, ringed, timeLeft, windowName,
-  lastFetched, missedRefresh, refreshNote, sinceText, refreshedKeys, refreshBusy,
+  lastFetched, missedRefresh, refreshNote, sinceText, refreshedKeys, refreshBusy, refreshKey, readList, REFRESH_KEY,
 } from "../mods/cswap-status/usage.js";
 
 const NOW = Date.parse("2026-12-19T12:00:00Z");
@@ -58,10 +58,13 @@ test("the main window is the weekly one, else the first that has data", () => {
   assert.equal(mainWindow(undefined), null);
 });
 
-test("time left: 3d, 1d 9h, 9h 57m, 42m, and never below nothing", () => {
-  assert.equal(timeLeft(3 * D + 5 * H), "3d");
-  assert.equal(timeLeft(2 * D), "2d");
+test("time left: days and hours from a day up, then 9h 57m, 42m, and never below nothing", () => {
+  assert.equal(timeLeft(4 * D + 3 * H + 59 * 60000), "4d 3h");
+  assert.equal(timeLeft(3 * D + 5 * H), "3d 5h");
+  assert.equal(timeLeft(2 * D), "2d 0h");
   assert.equal(timeLeft(D + 9 * H + 30 * 60000), "1d 9h");
+  assert.equal(timeLeft(D), "1d 0h");
+  assert.equal(timeLeft(D - 60000), "23h 59m");
   assert.equal(timeLeft(9 * H + 57 * 60000), "9h 57m");
   assert.equal(timeLeft(3 * H + 7 * 60000), "3h 07m");
   assert.equal(timeLeft(42 * 60000 + 30000), "42m");
@@ -95,7 +98,7 @@ test("an expected reset that passed gives way to the vendor's, and erases nothin
   // 12:00:31, before cswap is read again: still 75%, now to the vendor's time.
   const after = NOW + 31000;
   assert.deepEqual(resetOf(w, after), { at: NOW + 4 * D, expected: false });
-  assert.deepEqual(reading(a, w, after), { pct: 75, old: null, left: "3d", why: null });
+  assert.deepEqual(reading(a, w, after), { pct: 75, old: null, left: "3d 23h", why: null });
   // An estimate after the vendor's own reset is not used.
   assert.deepEqual(resetOf({ resets_at: iso(NOW + H), expected_reset: { id: 2, at: iso(NOW + 2 * H) } }, NOW), { at: NOW + H, expected: false });
 });
@@ -103,8 +106,8 @@ test("an expected reset that passed gives way to the vendor's, and erases nothin
 test("a fresh reading has its % and time; the hover names the agent and three facts", () => {
   const a = account();
   const r = reading(a, mainWindow(a.windows), NOW);
-  assert.deepEqual(r, { pct: 42, old: null, left: "3d", why: null });
-  assert.equal(hoverText(a, r), "Codex \u00b7 work-account \u00b7 42% \u00b7 3d");
+  assert.deepEqual(r, { pct: 42, old: null, left: "3d 2h", why: null });
+  assert.equal(hoverText(a, r), "Codex \u00b7 work-account \u00b7 42% \u00b7 3d 2h");
 });
 
 test("no data is unknown, never 0%", () => {
@@ -131,7 +134,7 @@ test("old data keeps its number but says it is old", () => {
   const r = reading(late, late.windows[0], NOW);
   assert.equal(r.pct, 42);
   assert.equal(r.old, "read 3 h ago");
-  assert.equal(hoverText(late, r), "Codex \u00b7 work-account \u00b7 42% \u00b7 3d \u00b7 read 3 h ago");
+  assert.equal(hoverText(late, r), "Codex \u00b7 work-account \u00b7 42% \u00b7 3d 2h \u00b7 read 3 h ago");
   const fresh = account({ fetched_at: iso(NOW - OLD_MS + 60000) });
   assert.equal(reading(fresh, fresh.windows[0], NOW).old, null);
   assert.equal(reading(account({ fetched_at: null }), account().windows[0], NOW).old, "old: not known when it was read");
@@ -348,6 +351,31 @@ test("a refresh claim is busy until its deadline", () => {
   assert.equal(refreshBusy({ id: "x" }, NOW), false);
 });
 
+test("each machine has its own refresh claim; this computer keeps the old key", () => {
+  assert.equal(refreshKey(null), REFRESH_KEY);
+  assert.equal(refreshKey(null), "cswap-status.refresh");
+  assert.equal(refreshKey("vps"), "cswap-status.refresh@vps");
+  assert.notEqual(refreshKey("vps"), refreshKey("lab"));
+});
+
+test("a list answer gives the accounts, or one line on why not", () => {
+  const rows = [{ key: "a", windows: [] }];
+  assert.deepEqual(readList({ code: 0, stdout: JSON.stringify(rows), stderr: "" }, "vps"), { list: rows });
+  assert.deepEqual(readList({ code: 0, stdout: "[]", stderr: "" }, "vps"), { list: [] });
+  // A stray bad row is ringed()'s to leave out, not a reason to drop the list.
+  assert.deepEqual(readList({ code: 0, stdout: JSON.stringify([...rows, { key: 1 }]), stderr: "" }).list.length, 2);
+  // Too old: no --json, not a list, or accounts without windows.
+  const old = { problem: "cswap on vps is too old for the bar: update it there" };
+  assert.deepEqual(readList({ code: 2, stdout: "", stderr: "error: unexpected argument '--json' found\n\nUsage: cswap list" }, "vps"), old);
+  assert.deepEqual(readList({ code: 0, stdout: "work  claude  ready", stderr: "" }, "vps"), old);
+  assert.deepEqual(readList({ code: 0, stdout: "{}", stderr: "" }, "vps"), old);
+  assert.deepEqual(readList({ code: 0, stdout: JSON.stringify([{ key: "a", name: "a" }]), stderr: "" }, "vps"), old);
+  // Any other failure: its last line, never a stack.
+  assert.deepEqual(readList({ code: 1, stdout: "", stderr: "thread 'main' panicked\nError: the registry is locked\n" }, "vps"),
+    { problem: "cswap on vps failed: the registry is locked" });
+  assert.deepEqual(readList({ code: 3, stdout: "", stderr: "" }), { problem: "cswap failed: code 3" });
+});
+
 // ---- the mod's source --------------------------------------------------------
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -357,14 +385,19 @@ test("the bottom bar is cswap-status, and it ships with the layout", () => {
   const find = (n, id) => n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean);
   assert.deepEqual(find(layout, "status").content, { mod: "cswap-status" });
   const files = JSON.parse(read("../manifest.json")).files;
-  for (const f of ["main.js", "mod.json", "usage.js", "refresh.svg"]) assert.ok(files.includes(`mods/cswap-status/${f}`), f);
+  for (const f of ["main.js", "mod.json", "usage.js", "machine.js", "refresh.svg"]) assert.ok(files.includes(`mods/cswap-status/${f}`), f);
+  assert.ok(files.includes("mods/cswap-chrome/machine.js"));
 });
 
 test("only the refresh button and its command ask a vendor; everything else reads cswap's files", () => {
   const main = read("../mods/cswap-status/main.js");
-  const calls = [...main.matchAll(/exec\(\s*[^,]+,\s*(\[[^\]]*\])/g)].map((m) => m[1]);
-  assert.deepEqual(calls, ['["--version"]', '["list", "--json"]', '["refresh"]']);
-  assert.doesNotMatch(main, /\["usage"|\bhc\(/);
+  // Every program runs through machine.js, here or on the shown machine.
+  assert.doesNotMatch(main, /\bexec\(|\bhc\(|\["usage"/);
+  const calls = [...main.matchAll(/\.run\(\s*[^,]+,\s*(\[[^\]]*\])/g)].map((m) => m[1]);
+  assert.deepEqual(calls, ['["list", "--json"]', '["refresh"]']);
+  const machine = read("../mods/cswap-status/machine.js");
+  const execs = [...machine.matchAll(/exec\(\s*[^,]+,\s*(\[[^\]]*\]|args)/g)].map((m) => m[1]);
+  assert.deepEqual(execs, ['["--version"]', '["-c", FIND]', "args"]);
   // The refresh runs in refresh(), called from the button's click and the
   // "cswap-status.refresh" command only.
   const refreshBody = main.slice(main.indexOf("  refresh(cx) {"), main.indexOf("  // \"3m ago\""));
@@ -372,9 +405,13 @@ test("only the refresh button and its command ask a vendor; everything else read
   assert.equal([...main.matchAll(/this\.refresh\(/g)].length, 2);
   assert.match(main, /on_click\(\(_e, cx\) => this\.refresh\(cx\)\)/);
   assert.match(main, /command === "refresh"\) \{\n\s+this\.open \?\?= this\.first \?\? null;\n\s+this\.refresh\(cx\);/);
-  // Off the render path: the read starts in init, a timer and a popup opening.
-  const render = main.slice(main.indexOf("  render() {"), main.indexOf("  // The rings take"));
+  // Off the render path: the read starts in init, a timer, a popup opening,
+  // and after a draw that found another machine shown (follow).
+  const render = main.slice(main.indexOf("  render(cx) {"), main.indexOf("  // The rings take"));
+  assert.ok(render.length > 100);
   assert.doesNotMatch(render, /read\(|exec\(|refresh\(/);
+  const follow = main.slice(main.indexOf("  follow(cx) {"), main.indexOf("  // Why this machine's rings"));
+  assert.match(follow, /await cx\.sleep\(1\);[\s\S]*this\.read\(cx, machine\)/);
   assert.match(main, /cx\.timer\.every\(READ_MS/);
   assert.match(main, /const READ_MS = 60000;/);
 });

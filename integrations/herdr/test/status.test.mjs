@@ -31,7 +31,7 @@ const exportsOf = (all) => `const H = globalThis.statusStandIn;\n${Object.entrie
 const el = "() => H.element()";
 const sources = {
   herdr: exportsOf({
-    spaces: "() => []", agents: "() => []", keys: "() => []", run: "() => null", window: "() => ({ visible: true })",
+    spaces: "() => H.spaces ?? []", agents: "() => H.agents ?? []", machines: "() => H.machines ?? []", keys: "() => []", run: "() => null", window: "() => ({ visible: true })",
     theme: "() => new Proxy({}, { get: () => '#101010' })", exec: "(...a) => H.exec(...a)", home: "() => '/home/me'",
     checking: "() => false", shared: "(k) => H.store.get(k)", setShared: "(k, v) => { H.store.set(k, v); return null; }", nextCommand: "() => (H.commands?.length ? Promise.resolve(H.commands.shift()) : new Promise((r) => { H.wake = r; }))",
   }),
@@ -44,7 +44,7 @@ registerHooks({
 });
 const { default: Status } = await import("../mods/cswap-status/main.js");
 
-const cx = { spawn: (f) => { f(cx); }, notify() {}, timer: { every: () => ({ cancel() {} }) } };
+const cx = { spawn: (f) => { f(cx); }, sleep: () => Promise.resolve(), notify() {}, timer: { every: () => ({ cancel() {} }) } };
 const settle = async () => { for (let i = 0; i < 8; i++) await new Promise(setImmediate); };
 const NOW = Date.now();
 const iso = (ms) => new Date(ms).toISOString();
@@ -139,7 +139,7 @@ async function scripted(answer) {
     return args[0] === "--version" ? { code: 0, stdout: "cswap 1", stderr: "" } : answer(args);
   };
   const timers = [];
-  const tcx = { spawn: (f) => { Promise.resolve(f(tcx)).catch(() => {}); }, notify() {}, timer: { every: (_ms, f) => { timers.push(f); return { cancel() {} }; } } };
+  const tcx = { spawn: (f) => { Promise.resolve(f(tcx)).catch(() => {}); }, sleep: () => Promise.resolve(), notify() {}, timer: { every: (_ms, f) => { timers.push(f); return { cancel() {} }; } } };
   const view = new Status();
   view.init({}, tcx);
   await settle();
@@ -336,4 +336,190 @@ test("closing the popup with its command drops the refresh note", async () => {
   await settle();
   assert.equal(view.open, null);
   assert.equal(view.note, null);
+});
+
+// ---- the shown space's machine ------------------------------------------------
+
+const HERE = [{ id: "s1", active: true, machine: null }];
+const VPS = [{ id: "s1", active: false, machine: null, tabs: [] }, { id: "vps/s2", active: true, machine: "vps", tabs: [] }];
+
+// A bar over this computer and "vps": `answers.here(args)` and
+// `answers.vps(args)` are what cswap does on each, `answers.find` what the
+// lookup on vps does. Every call is kept as "here: list --json", "vps: find".
+async function twoMachines(answers, spaces = HERE) {
+  H.store = new Map();
+  H.spaces = spaces;
+  H.agents = [];
+  H.machines = [];
+  const calls = [];
+  H.exec = async (bin, args, opts) => {
+    const where = opts?.on ?? "here";
+    if (args[0] === "--version") return { code: 0, stdout: "cswap 1", stderr: "" };
+    if (bin === "sh") { calls.push(`${where}: find`); return answers.find ? answers.find() : { code: 0, stdout: "/opt/cswap/bin/cswap\n", stderr: "" }; }
+    calls.push(`${where}: ${args.join(" ")}`);
+    return answers[where](args);
+  };
+  const timers = [];
+  const tcx = { spawn: (f) => { Promise.resolve(f(tcx)).catch(() => {}); }, sleep: () => Promise.resolve(), notify() {}, timer: { every: (_ms, f) => { timers.push(f); return { cancel() {} }; } } };
+  const view = new Status();
+  view.init({}, tcx);
+  await settle();
+  view.room = 500;
+  const show = async (sp) => { H.spaces = sp; const drawn = view.render(tcx); await settle(); return drawn; };
+  return { view, calls, timers, cx: tcx, show };
+}
+const rings = (drawn) => popovers(drawn).map((p) => p.key.replace("cswap-usage-", ""));
+const far = (pct = 70) => ok([account("far", { windows: [{ kind: "weekly", label: "week", used_pct: pct, resets_at: iso(NOW + 2 * 86400000) }] })]);
+const done = () => { H.spaces = undefined; H.agents = undefined; H.machines = undefined; H.store = new Map(); };
+
+test("on another machine the bar shows that machine's accounts, title and agents", async () => {
+  const { view, calls, show } = await twoMachines({ here: () => ok([account("a")]), vps: () => far() });
+  H.agents = [{ address: "t1", status: "idle" }, { address: "vps/t7", status: "blocked" }, { address: "vps/t8", status: "idle" }];
+  let drawn = view.render();
+  assert.deepEqual(rings(drawn), ["a"]);
+  assert.ok(texts(drawn).includes("1 agent"));
+  assert.ok(!texts(drawn).some((x) => /need/.test(x)), "vps's blocked agent is not this computer's");
+  await show(VPS);
+  assert.deepEqual(calls, ["here: list --json", "vps: find", "vps: list --json"]);
+  drawn = view.render();
+  assert.deepEqual(rings(drawn), ["far"]);
+  assert.ok(texts(drawn).includes("2 agents"));
+  assert.ok(texts(drawn).includes("\u00b7 1 needs you"));
+  drawn = openPopup(view, "far");
+  assert.ok(texts(drawn).includes("Usage \u00b7 vps"));
+  assert.ok(texts(drawn).includes("70%"));
+  // This computer's popup has no machine in its title.
+  await show(HERE);
+  assert.ok(texts(openPopup(view)).includes("Usage"));
+  done();
+});
+
+test("a switch shows the machine's last numbers at once, then reads it again", async () => {
+  let pct = 70;
+  const { view, calls, cx, show } = await twoMachines({ here: () => ok([account("a")]), vps: () => far(pct) });
+  await show(VPS);
+  await show(HERE);
+  // Back on vps a minute later: its last numbers are drawn before any answer.
+  pct = 90;
+  view.slot("vps").readAt = 0;
+  H.spaces = VPS;
+  const drawn = view.render(cx);
+  assert.deepEqual(rings(drawn), ["far"]);
+  assert.equal(view.list[0].windows[0].used_pct, 70);
+  await settle();
+  assert.equal(view.list[0].windows[0].used_pct, 90);
+  // A machine read a moment ago is not read again on a quick switch back.
+  const before = calls.length;
+  await show(HERE);
+  await show(VPS);
+  assert.deepEqual(calls.slice(before), []);
+  done();
+});
+
+test("an answer that comes back after a switch never shows on the other machine", async () => {
+  let slow;
+  const { view, show } = await twoMachines({ here: () => ok([account("a")]), vps: () => new Promise((r) => { slow = r; }) });
+  await show(VPS);
+  // The first read there is under way: a grey ring says so, with no spinner.
+  const reading = view.render();
+  assert.deepEqual(rings(reading), ["away"]);
+  assert.equal(find(reading, "cswap-usage-ring-away").tip, "Reading usage on vps\u2026");
+  assert.ok(![...all(reading)].some((n) => typeof n.spinning === "number"));
+  await show(HERE);
+  slow(far());
+  await settle();
+  assert.deepEqual(view.list.map((a) => a.key), ["a"]);
+  assert.deepEqual(rings(view.render()), ["a"]);
+  // It was vps's: kept there, for the next switch.
+  assert.deepEqual(view.slot("vps").list.map((a) => a.key), ["far"]);
+
+  // The other way: this computer's late answer while vps is shown.
+  let late;
+  view.slot(null).list = [account("a")];
+  const s = await twoMachines({ here: () => new Promise((r) => { late = r; }), vps: () => far() });
+  await s.show(VPS);
+  late(ok([account("other")]));
+  await settle();
+  assert.deepEqual(rings(s.view.render()), ["far"]);
+  done();
+});
+
+test("a machine that cannot be read: grey rings and one line on why, never 0%", async () => {
+  let reach = true;
+  const { view, cx, show } = await twoMachines({
+    here: () => ok([account("a")]),
+    vps: () => (reach ? far(0) : Promise.reject(new Error("Error: ssh: connect to host: Connection refused"))),
+  });
+  // Never read: one grey ring that says why.
+  reach = false;
+  await show(VPS);
+  let drawn = view.render();
+  assert.deepEqual(rings(drawn), ["away"]);
+  const why = "vps cannot be reached: ssh: connect to host: Connection refused";
+  assert.equal(find(drawn, "cswap-usage-ring-away").tip, why);
+  drawn = openPopup(view, "away");
+  assert.ok(texts(drawn).includes(why));
+  assert.ok(!texts(drawn).some((x) => /%/.test(x)), "no percentage at all");
+  // Read once, then lost: its accounts stay as grey rings, with no numbers.
+  reach = true;
+  view.read(cx);
+  await settle();
+  assert.ok(texts(openPopup(view, "far")).includes("0%"), "a real 0% reading shows");
+  reach = false;
+  view.read(cx);
+  await settle();
+  drawn = openPopup(view, "far");
+  assert.deepEqual(rings(drawn), ["far"]);
+  assert.match(find(drawn, "cswap-usage-ring-far").tip, /Connection refused/);
+  assert.ok(texts(drawn).includes(why));
+  assert.ok(!texts(drawn).some((x) => /%/.test(x)));
+  done();
+});
+
+test("off, no cswap, a cswap too old and no answer each say why", async (t) => {
+  const said = async (answers, before = () => {}) => {
+    const { view, show } = await twoMachines({ here: () => ok([account("a")]), ...answers });
+    before();
+    await show(VPS);
+    const line = view.away();
+    done();
+    return line;
+  };
+  assert.equal(await said({ find: () => ({ code: 127, stdout: "", stderr: "" }), vps: () => far() }), "cswap is not installed on vps");
+  assert.equal(await said({ vps: () => ({ code: 2, stdout: "", stderr: "error: unexpected argument '--json' found" }) }), "cswap on vps is too old for the bar: update it there");
+  assert.equal(await said({ find: () => Promise.reject(new Error("unreachable")), vps: () => far() }, () => { H.machines = [{ name: null, layout: "ready" }, { name: "vps", layout: "unavailable" }]; }), "vps is off or out of reach");
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  assert.equal(await said({ vps: () => { now += 20000; return Promise.reject(new Error("timed out")); } }), "no answer from vps in 20 s");
+});
+
+test("a refresh runs on the shown machine, with that machine's own claim and line", async () => {
+  let finish;
+  const { view, calls, cx, show } = await twoMachines({
+    here: (args) => (args[0] === "refresh" ? { code: 1, stdout: "", stderr: "Error: locked here" } : ok([account("a")])),
+    vps: (args) => (args[0] === "refresh" ? new Promise((r) => { finish = r; }) : far()),
+  });
+  await show(VPS);
+  view.refresh(cx);
+  await settle();
+  assert.ok(calls.includes("vps: refresh"));
+  assert.equal(H.store.get("cswap-status.refresh@vps")?.until > Date.now(), true);
+  assert.equal(H.store.get("cswap-status.refresh"), undefined);
+  assert.ok([...all(find(openPopup(view, "far"), "cswap-usage-refresh"))].some((n) => n.spinning));
+  // This computer is not busy: its refresh runs, and its line stays its own.
+  await show(HERE);
+  assert.equal(view.busy(), false);
+  view.refresh(cx);
+  await settle();
+  assert.ok(calls.includes("here: refresh"));
+  assert.match(view.note.text, /locked here/);
+  await show(VPS);
+  assert.equal(view.note, null);
+  assert.equal(view.busy(), true);
+  finish({ code: 0, stdout: "\u2713 far        far\n", stderr: "" });
+  await settle();
+  assert.equal(view.busy(), false);
+  assert.equal(H.store.get("cswap-status.refresh@vps"), null);
+  assert.equal(view.note, null);
+  done();
 });

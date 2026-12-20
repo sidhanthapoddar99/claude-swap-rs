@@ -1,7 +1,8 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, exec, home, checking, nextCommand, shared, setShared } from "herdr";
-import { REFRESH_KEY, RING_PX, accountLines, anchorFor, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, reading, refreshBusy, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
+import { spaces, agents, machines, theme, run, window, keys, exec, home, checking, nextCommand, shared, setShared } from "herdr";
+import { RING_PX, accountLines, anchorFor, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, readList, reading, refreshBusy, refreshKey, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
+import { Cswaps, lastLine, machineOnScreen, onMachine } from "./machine.js";
 
 // herdr's bottom bar (a clone of `workspace-status`), with one ring per
 // account after the agent count: how much of its main limit is used, in its
@@ -10,12 +11,20 @@ import { REFRESH_KEY, RING_PX, accountLines, anchorFor, byAgent, fitRings, hover
 // own files). Only the popup's refresh button and its palette command ask
 // the vendors, through `cswap refresh`; opening, hovering and the minute's
 // read never do.
+// It follows the shown space's machine, as its left label does: on another
+// machine the rings, the popup, the refresh and the agent count are that
+// machine's, read by running its cswap there (machine.js). Each machine keeps
+// its last answer, so a switch back shows numbers at once and then reads.
 
 // How often cswap is asked. The time left counts down between two reads.
 const READ_MS = 60000;
 // How long a refresh may take: each vendor gets 26 s a request and agy 30 s,
 // and cswap asks every account at once.
 const REFRESH_MS = 90000;
+// How long `cswap list --json` may take, here or on another machine.
+const LIST_MS = 20000;
+// A machine switched to is read again, unless its last read began this recently.
+const FRESH_MS = 15000;
 // How often the open popup's "3m ago" is checked, to count it up.
 const TICK_MS = 10000;
 const RING_STROKE = 2.4;
@@ -67,31 +76,15 @@ function formatShortcut(keys, mac) {
   }).join(", ");
 }
 
-// cswap by name, then where its installers put it: the app's PATH may lack
-// them. The same lookup as cswap-chrome's, which a mod cannot import.
-async function cswapPath() {
-  for (const bin of ["cswap", `${home()}/.local/bin/cswap`, `${home()}/.cargo/bin/cswap`]) {
-    try { if ((await exec(bin, ["--version"], { timeout: 10000 })).code === 0) return bin; } catch { /* try the next */ }
-  }
-  return null;
-}
-
-// The last line of a program's message, for a short note, without cswap's
-// "Error: " in front.
-const lastLine = (text) => ((text ?? "").trim().split("\n").pop() ?? "").trim().replace(/^Error:\s*/, "");
-
 // A colour for a severity of use, as cswap's own pages grade it.
 const levelColor = (t, pct) => (pct >= 90 ? t.blocked : pct >= 75 ? (t.ansi3 ?? t.foreground) : t.foreground);
 
 export default class CswapStatus extends View {
   init(_props, cx) {
-    this.list = null;
     this.room = null;
     this.open = null;
-    this.refreshing = false;
-    this.note = null;
-    // Each new list counts one up, so a read begun before it is dropped.
-    this.gen = 0;
+    this.machine = machineOnScreen(spaces());
+    this.cswap = new Cswaps(exec, home(), (m) => (Array.isArray(machines()) ? machines() : []).some((x) => x?.name === m && x.layout === "unavailable"));
     if (checking()) return;
     this.read(cx);
     cx.timer.every(READ_MS, (cx) => {
@@ -125,88 +118,130 @@ export default class CswapStatus extends View {
     });
   }
 
-  // Ask cswap for every account, once at a time. A failed read keeps the
-  // last good one: its own read times say how old it is.
-  read(cx) {
-    if (this.reading) return;
-    this.reading = true;
-    const gen = this.gen;
+  // What the bar knows of one machine (null: this computer): its last list,
+  // why there is none now (`problem`, other machines only), the read and the
+  // refresh in flight, and the line a refresh left. `gen` counts each new
+  // list, so a read begun before it is dropped.
+  slot(machine = this.machine) {
+    this.slots ??= new Map();
+    const key = machine ?? "";
+    if (!this.slots.has(key)) this.slots.set(key, { list: null, problem: null, gen: 0, reading: false, readAt: 0, refreshing: false, note: null });
+    return this.slots.get(key);
+  }
+  // The machine on screen's.
+  get list() { return this.slot().list; }
+  set list(v) { this.slot().list = v; }
+  get note() { return this.slot().note; }
+  set note(v) { this.slot().note = v; }
+  get refreshing() { return this.slot().refreshing; }
+
+  // Ask one machine's cswap for every account, once at a time. Its answer
+  // goes to that machine's own slot, so one that comes back after a switch
+  // never shows on another machine. A failed read here keeps the last good
+  // one: its own read times say how old it is.
+  read(cx, machine = this.machine) {
+    const s = this.slot(machine);
+    if (s.reading) return;
+    s.reading = true;
+    s.readAt = Date.now();
+    const gen = s.gen;
     cx.spawn(async (cx) => {
       try {
-        const list = await this.ask();
+        const got = await this.ask(machine);
         // A refresh that ended meanwhile brought a newer list.
-        if (list && gen === this.gen) this.take(list);
+        if (gen === s.gen) this.take(machine, got);
       } finally {
-        this.reading = false;
+        s.reading = false;
         cx.notify();
       }
     });
   }
 
-  // cswap's accounts, or null: anything but a list of them keeps the last.
-  async ask() {
+  // cswap's accounts there, `{ list }`, or `{ problem }` (readList).
+  async ask(machine) {
     try {
-      this.bin ??= await cswapPath();
-      if (!this.bin) return null;
-      const r = await exec(this.bin, ["list", "--json"], { timeout: 20000 });
-      if (r.code !== 0) return null;
-      const list = JSON.parse(r.stdout);
-      return Array.isArray(list) ? list : null;
-    } catch {
-      return null;
+      return readList(await this.cswap.run(machine, ["list", "--json"], LIST_MS), machine);
+    } catch (e) {
+      return { problem: String(e?.message ?? e) };
     }
   }
 
-  take(list) {
-    this.list = list;
-    this.gen += 1;
+  // This computer keeps its last list through a failed read, as it always
+  // did. Another machine shows why instead of numbers that may be its last.
+  take(machine, got) {
+    const s = this.slot(machine);
+    if (got?.list) {
+      s.list = got.list;
+      s.problem = null;
+      s.gen += 1;
+    } else if (machine != null) {
+      s.problem = got?.problem ?? "cswap did not answer";
+    }
   }
 
   // The refresh button or "cswap-status.refresh", and nothing else: cswap
   // fetches every enabled, signed-in account from its vendor once, then the
-  // list is read again. One at a time; the popup keeps the last numbers
-  // meanwhile, and keeps them for every account the refresh did not fetch,
-  // with a line that says so.
+  // list is read again. One at a time on each machine; the popup keeps the
+  // last numbers meanwhile, and keeps them for every account the refresh did
+  // not fetch, with a line that says so.
   refresh(cx) {
+    const machine = machineOnScreen(spaces());
+    const s = this.slot(machine);
+    const key = refreshKey(machine);
     const since = Date.now();
-    if (this.busy(since)) return;
+    if (this.busy(since, machine)) return;
     // Every copy of the bar sees this claim; only this run may end it.
     const id = `${since}-${Math.random().toString(36).slice(2)}`;
-    setShared(REFRESH_KEY, { id, until: since + REFRESH_MS + 5000 });
-    this.refreshing = true;
-    this.note = null;
+    setShared(key, { id, until: since + REFRESH_MS + 5000 });
+    s.refreshing = true;
+    s.note = null;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         let failed = null;
         let out = "";
         try {
-          this.bin ??= await cswapPath();
-          if (!this.bin) failed = "cswap was not found";
-          else {
-            const r = await exec(this.bin, ["refresh"], { timeout: REFRESH_MS });
-            out = r.stdout;
-            if (r.code !== 0) failed = lastLine(r.stderr) || `cswap refresh ended with code ${r.code}`;
-          }
+          const r = await this.cswap.run(machine, ["refresh"], REFRESH_MS);
+          out = r.stdout;
+          if (r.code !== 0) failed = lastLine(r.stderr) || `cswap refresh ended with code ${r.code}`;
         } catch (e) {
-          failed = Date.now() - since >= REFRESH_MS - 1000 ? `no answer in ${REFRESH_MS / 1000} s` : lastLine(String(e?.message ?? e)) || "cswap refresh did not run";
+          failed = String(e?.message ?? e) || "cswap refresh did not run";
         }
         // Read again even after a failure: cswap kept what it did fetch.
-        const list = this.bin ? await this.ask() : null;
-        if (list) this.take(list);
-        const note = refreshNote(failed, list, since, refreshedKeys(out));
-        this.note = note && { ...note, made: Date.now() };
+        const got = await this.ask(machine);
+        this.take(machine, got);
+        const note = refreshNote(failed, got.list ?? null, since, refreshedKeys(out));
+        s.note = note && { ...note, made: Date.now() };
       } finally {
-        if (shared(REFRESH_KEY)?.id === id) setShared(REFRESH_KEY, null);
-        this.refreshing = false;
+        if (shared(key)?.id === id) setShared(key, null);
+        s.refreshing = false;
         cx.notify();
       }
     });
   }
 
-  // Is a refresh running here or in another copy of the bar?
-  busy(now = Date.now()) {
-    return this.refreshing || refreshBusy(shared(REFRESH_KEY), now);
+  // Is a refresh running on that machine, here or in another copy of the bar?
+  busy(now = Date.now(), machine = this.machine) {
+    return this.slot(machine).refreshing || refreshBusy(shared(refreshKey(machine)), now);
+  }
+
+  // The shown space went to another machine: its last numbers show at once,
+  // and it is read again, out of the draw, unless it was read a moment ago.
+  follow(cx) {
+    if (checking() || !cx) return;
+    const machine = this.machine;
+    cx.spawn(async (cx) => {
+      await cx.sleep(1);
+      if (machine === this.machine && Date.now() - this.slot(machine).readAt >= FRESH_MS) this.read(cx, machine);
+    });
+  }
+
+  // Why this machine's rings are grey: another machine whose cswap could not
+  // be read, or that is read for the first time. Null when there are numbers.
+  away() {
+    if (this.machine == null) return null;
+    const s = this.slot();
+    return s.problem ?? (s.list == null ? `Reading usage on ${this.machine}\u2026` : null);
   }
 
   // "3m ago" for the newest fetch, or null when nothing was fetched yet.
@@ -223,10 +258,16 @@ export default class CswapStatus extends View {
     return key ? `${key}  commands` : "commands";
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     const space = spaces().find(s => s.active);
-    const list = agents();
+    const machine = machineOnScreen(spaces());
+    if (machine !== this.machine) {
+      this.machine = machine;
+      this.follow(cx);
+    }
+    // agents() lists every machine's; the count is the shown machine's.
+    const list = onMachine(agents(), machine);
     const needs = list.filter(a => a.status === "blocked").length;
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
@@ -240,9 +281,13 @@ export default class CswapStatus extends View {
 
   // The rings take the room between the agent count and the palette hint,
   // and no more: those that do not fit become `+2`.
+  // On another machine with no numbers now, the rings are grey: one for each
+  // account it last listed, or a single one, and the hover says why.
   rings(t) {
     const now = Date.now();
-    const accounts = byAgent(ringed(this.list)).flatMap((g) => g.accounts);
+    const away = this.away();
+    const known = byAgent(ringed(this.list)).flatMap((g) => g.accounts);
+    const accounts = away && !known.length ? [{ key: "away", name: this.machine, windows: [] }] : known;
     const { shown, more } = fitRings(accounts.length, this.room ?? 0);
     this.first = shown ? accounts[0].key : more ? "more" : null;
     // A refresh or a resize can take away the ring the popup hangs on. It
@@ -255,18 +300,18 @@ export default class CswapStatus extends View {
         this.room = size.width;
         cx.notify();
       })
-      .children(accounts.slice(0, shown).map((a) => this.popover(t, a.key, this.ring(t, a, now))))
+      .children(accounts.slice(0, shown).map((a) => this.popover(t, a.key, this.ring(t, a, now, away))))
       .when(more > 0, (el) => el.child(this.popover(t, "more",
         div().id("cswap-usage-more").flex_none().px(3).rounded(4).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(accounts.slice(shown).map((a) => hoverText(a, reading(a, mainWindow(a.windows), now))).join("\n"))
+          .tooltip(away ?? accounts.slice(shown).map((a) => hoverText(a, reading(a, mainWindow(a.windows), now))).join("\n"))
           .child(`+${more}`))));
   }
 
   // One account's ring: its main window's use in its agent's colour over a
   // track of that colour, or a grey empty ring when that is not known. Old
   // numbers are drawn faded (ringColors).
-  ring(t, a, now) {
-    const r = reading(a, mainWindow(a.windows), now);
+  ring(t, a, now, away = null) {
+    const r = away ? { pct: null, old: null, left: null, why: away } : reading(a, mainWindow(a.windows), now);
     const geo = ringArc(r.pct ?? 0, RING_PX, RING_STROKE);
     const circle = (b) => b
       .move_to(geo.start.x, geo.start.y)
@@ -282,7 +327,7 @@ export default class CswapStatus extends View {
       : geo.full ? circle(PathBuilder.stroke(RING_STROKE)).build()
       : arc(PathBuilder.stroke(RING_STROKE).move_to(geo.start.x, geo.start.y)).arc_to(geo.r, geo.r, 0, false, true, geo.end.x, geo.end.y).build();
     return div().id(`cswap-usage-ring-${a.key}`).flex_none().relative().size(RING_PX).rounded_full().cursor_pointer()
-      .tooltip(hoverText(a, r))
+      .tooltip(a.key === "away" ? away : hoverText(a, r))
       .child(paint(track, colors.track))
       .when(Boolean(fill), (el) => el.child(paint(fill, color)));
   }
@@ -302,11 +347,13 @@ export default class CswapStatus extends View {
 
   // Every account with a ring, by agent: its name, a bar for each window,
   // how much is used and left, and the time to the reset.
+  // On another machine with no numbers now, only the one line on why.
   popup(t) {
     const now = Date.now();
-    const groups = byAgent(ringed(this.list));
+    const away = this.away();
+    const groups = away ? [] : byAgent(ringed(this.list));
     // A later fetch, by the dashboard or the sampler, answers the line.
-    const note = this.note && !(lastFetched(this.list) > this.note.made) ? this.note : null;
+    const note = away ? { text: away, detail: null } : this.note && !(lastFetched(this.list) > this.note.made) ? this.note : null;
     const high = Math.max(160, Math.min(520, (globalThis.window?.viewport_size?.()?.height ?? 600) - 80));
     return v_flex().id("cswap-usage-popup").w(380).max_h(high).mb(6).p(10).gap(10).rounded(8).border_1().border_color(t.border).bg(t.popover ?? t.surface).shadow_lg()
       .text_size(12).text_color(t.foreground)
@@ -317,8 +364,8 @@ export default class CswapStatus extends View {
         .children(groups.map((g) => this.section(t, g, now))));
   }
 
-  // `Usage`, and on the right when the numbers were fetched and the refresh
-  // button, a spinner while a refresh runs.
+  // `Usage` (`Usage · vps` on another machine), and on the right when the
+  // numbers were fetched and the refresh button, a spinner while a refresh runs.
   header(t) {
     const busy = this.busy();
     this.shownBusy = busy;
@@ -331,7 +378,7 @@ export default class CswapStatus extends View {
         ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900)
         : svg("mods/cswap-status/refresh.svg").size(12).text_color(t.muted));
     return h_flex().gap(8).items_center()
-      .child(div().font_semibold().child("Usage"))
+      .child(div().font_semibold().child(this.machine ? `Usage \u00b7 ${this.machine}` : "Usage"))
       .child(div().flex_1())
       .child(div().text_color(t.dim).text_size(11).child(this.shownSince ?? "never fetched"))
       .child(button);

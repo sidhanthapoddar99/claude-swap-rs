@@ -1,7 +1,8 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, run, props, window, shared, setShared, updates, layout, terminals, agents, panes, spaces, focused, checking, hc, exec, home, openOverlay, closeOverlay, notify, nextCommand } from "herdr";
+import { theme, run, props, window, shared, setShared, updates, layout, terminals, agents, panes, spaces, machines, focused, checking, hc, exec, home, openOverlay, closeOverlay, notify, nextCommand } from "herdr";
 import { DASHBOARDS, fastgateRow, footerHeight } from "./dashboards.js";
+import { Cswaps, machineOf, machineOnScreen } from "./machine.js";
 import { ownCall, Busy, countTries, dueRows, elsewhere, plainDue, plainToast, restoreWithRetries, triedOut } from "./runs.js";
 import { PINS, TURN, count, dueToSleep, isBack, movedPins, restored, startupToast } from "./sleep.js";
 
@@ -9,6 +10,9 @@ import { PINS, TURN, count, dueToSleep, isBack, movedPins, restored, startupToas
 // open a dashboard in a terminal over the window (dashboards.js), and Spaces
 // and Machines, which ask the agents list for a popup. Closing cswap's
 // dashboard ends it, so nothing keeps fetching usage in the background.
+// The dashboards follow the shown space's machine, as the bottom bar does:
+// on another machine they run there, and fastgate's row shows when that
+// machine's cswap says fastgate is installed there.
 
 // cswap's herdr settings, from every save reply: { auto_sleep_minutes,
 // keep_pinned_awake, restore_asleep, label, fastgate }. Kept in shared for
@@ -18,14 +22,8 @@ const POLICY = "cswap.sleep.policy";
 // shows it while agents are left to restore, and clears it after that.
 const STARTUP_ERROR = "cswap.restore.error";
 
-// cswap by name, then where its installers put it: the app's PATH may lack
-// them. `start(f)` starts each lookup (see starter).
-async function cswapPath(start) {
-  for (const bin of ["cswap", `${home()}/.local/bin/cswap`, `${home()}/.cargo/bin/cswap`]) {
-    try { if ((await start(() => exec(bin, ["--version"]))).code === 0) return bin; } catch { /* try the next */ }
-  }
-  return null;
-}
+// How long another machine's `cswap herdr sleep-policy --json` may take.
+const POLICY_MS = 20000;
 
 // How a program starts: in a call of cx's copy (ownCall), owned by the view
 // `owner`, when there is a cx; here and now otherwise.
@@ -37,7 +35,7 @@ function readTries() {
   try { return JSON.parse(localStorage.getItem("restoreTries") ?? "{}") ?? {}; } catch { return {}; }
 }
 
-// Room for finding cswap (three places, 10 s each) and for an answer that
+// Room for finding cswap (three places, 10 s each, FIND_MS) and for an answer that
 // is late rather than lost, on top of a command's own timeout.
 const PROBE_MS = 30000;
 const MARGIN_MS = 15000;
@@ -88,6 +86,7 @@ export default class WorkspaceChrome extends View {
       if (window()?.visible === false && ++this.hiddenMinutes % 10) return;
       if (window()?.visible !== false) this.hiddenMinutes = 0;
       this.checkSave(cx, false);
+      if (window()?.visible !== false) this.readPolicy(cx, machineOnScreen(spaces()));
     });
     this.startPathTimer(cx);
     cx.spawn(async cx => {
@@ -110,13 +109,39 @@ export default class WorkspaceChrome extends View {
       this.checkPath(cx);
     });
   }
-  // A cswap command. The footer passes its own cx, so its commands never
-  // belong to the restore dialog's calls.
+  // cswap on each machine (machine.js): found once, every call time-limited.
+  cswaps() {
+    return (this.found ??= new Cswaps(exec, home(), (m) => (Array.isArray(machines()) ? machines() : []).some((x) => x?.name === m && x.layout === "unavailable")));
+  }
+  // A cswap command on this computer. The footer passes its own cx, so its
+  // commands never belong to the restore dialog's calls.
   async cswap(args, timeout = 30000, cx = null) {
     const start = starter(cx, this);
-    this.bin ??= await cswapPath(start);
-    if (!this.bin) throw new Error("cswap is not installed");
+    this.bin ??= await this.cswaps().bin(null, start);
     return start(() => exec(this.bin, args, { timeout }));
+  }
+  // Another machine's cswap settings for herdr (as POLICY is here), for its
+  // fastgate row: read when it is shown, then once a minute while it is. A
+  // failed read keeps the last; a cswap that says nothing of fastgate gets no row.
+  readPolicy(cx, machine) {
+    if (machine == null || checking()) return;
+    this.policies ??= new Map();
+    this.policyReads ??= new Set();
+    if (this.policyReads.has(machine)) return;
+    this.policyReads.add(machine);
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.cswaps().run(machine, ["herdr", "sleep-policy", "--json"], POLICY_MS, starter(cx, this));
+        let policy = null;
+        try { policy = r.code === 0 ? JSON.parse(r.stdout) : null; } catch { /* too old: no row */ }
+        this.policies.set(machine, policy);
+      } catch {
+        // Not reachable, or no cswap there: the row stays as it was.
+      } finally {
+        this.policyReads.delete(machine);
+      }
+      cx.notify();
+    });
   }
   // The footer's work in flight: the PATH check, a save, auto-sleep, the
   // dashboard opening.
@@ -447,30 +472,35 @@ export default class WorkspaceChrome extends View {
       .child(button("cswap-save-now", this.busy().has("save") ? "\u2026" : "Save", (_e, cx) => this.checkSave(cx, true)))
       .child(button("cswap-restore", "Restore", () => this.openRestore()));
   }
-  // Where a dashboard's program is: cswap found once, as the save and PATH
-  // checks find it, and fastgate where cswap found it.
-  async program(of, cx) {
-    if (of === "cswap") return (this.bin ??= await cswapPath(starter(cx, this)));
-    return shared(POLICY)?.fastgate?.path ?? null;
+  // Where a dashboard's program is on `machine` (null: here): cswap found
+  // once, as the save and PATH checks find it, and fastgate where that
+  // machine's cswap found it.
+  async program(of, machine, cx) {
+    if (of === "cswap") return machine == null ? (this.bin ??= await this.cswaps().bin(null, starter(cx, this))) : this.cswaps().bin(machine, starter(cx, this));
+    return (machine == null ? shared(POLICY) : this.policies?.get(machine))?.fastgate?.path ?? null;
   }
   // A dashboard in a hidden terminal of its own, labelled as cswap's own so
   // the agents list leaves it out (`UTILITY` in mods/cswap-agents/decide.js),
   // shown as a dialog: a bar with
   // a close button over the terminal. One that is still running is shown again
-  // instead of starting a second, and only one is open at a time.
+  // instead of starting a second, and only one is open at a time. It runs on
+  // the shown space's machine: there, its address is `machine/t7`.
   openDashboard(cx, of) {
     const { name, title, args } = DASHBOARDS[of];
+    const machine = machineOnScreen(spaces());
     const run = this.busy().start("dashboard", PROBE_MS + 30000 + MARGIN_MS);
     if (!run) return;
     cx.spawn(async cx => {
       try {
-        let terminal = terminals().find(t => t.name === name && t.state === "live")?.address;
+        let terminal = terminals().find(t => t.name === name && t.state === "live" && machineOf(t.address) === machine)?.address;
         if (!terminal) {
-          const bin = await this.program(of, cx);
-          if (!bin) throw new Error(`${title} is not installed`);
-          const r = await ownCall(cx, () => hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", name, "--label", "cswap.utility=1", "--cwd", home(), "--", bin, ...args]), this);
+          const bin = await this.program(of, machine, cx);
+          if (!bin) throw new Error(machine == null ? `${title} is not installed` : `${title} is not installed on ${machine}`);
+          const where = machine == null ? ["--cwd", home()] : [];
+          const r = await ownCall(cx, () => hc(["run", ...(machine == null ? [] : ["--on", machine]), "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", name, "--label", "cswap.utility=1", ...where, "--", bin, ...args]), this);
           if (r.code !== 0) throw new Error(r.stderr || `could not start ${title}`);
           terminal = JSON.parse(r.stdout).address;
+          if (machine != null && machineOf(terminal) == null) terminal = `${machine}/${terminal}`;
         }
         // A key can ask for one while one is open. Its terminal stays, as it
         // was left, for the next time it is asked for.
@@ -478,7 +508,7 @@ export default class WorkspaceChrome extends View {
         this.dialog = openOverlay({
           kind: "dialog", modal: true, width: 0.86, height: 0.88,
           layout: { id: name, type: "column", children: [
-            { id: `${name}-bar`, type: "block", content: { mod: "cswap-chrome", props: { dashboard: terminal, of } }, size: { px: 34 } },
+            { id: `${name}-bar`, type: "block", content: { mod: "cswap-chrome", props: { dashboard: terminal, of, ...(machine == null ? {} : { machine }) } }, size: { px: 34 } },
             { id: `${name}-terminal`, type: "block", content: { terminal } },
           ] },
         });
@@ -494,13 +524,13 @@ export default class WorkspaceChrome extends View {
   // it, unless the dashboard is kept (DASHBOARDS).
   dashboardBar(t) {
     // A bar from before fastgate's has no `of`.
-    const { dashboard: terminal, of = "cswap" } = props();
+    const { dashboard: terminal, of = "cswap", machine = null } = props();
     const { title, note, keep } = DASHBOARDS[of];
     const close = () => { if (!keep) run("terminal.kill", { terminal }); closeOverlay(props().overlay); };
     return h_flex().size_full().px(12).gap(8).items_center().bg(t.surface).border_b(1).border_color(t.border).text_size(12)
       .child(svg(`mods/cswap-chrome/${of}.svg`).size(14).flex_none().text_color(t.foreground))
       .child(div().font_semibold().text_color(t.foreground).child(title))
-      .child(div().truncate().text_color(t.dim).child(note))
+      .child(div().truncate().text_color(t.dim).child(machine ? `${note} on ${machine}` : note))
       .child(div().flex_1())
       .child(div().text_color(t.dim).child("esc steps back"))
       .child(div().id("cswap-dashboard-close").px(8).py(2).rounded(5).text_color(t.muted).cursor_pointer()
@@ -529,7 +559,13 @@ export default class WorkspaceChrome extends View {
     if (props()?.footer) {
       this.noteActivity();
       this.startPathTimer(cx);
-      const fastgate = fastgateRow(shared(POLICY));
+      // The dashboards are the shown machine's; one newly shown is asked at once.
+      const machine = machineOnScreen(spaces());
+      if (machine !== this.footMachine) {
+        this.footMachine = machine;
+        if (machine != null && cx) cx.spawn(async (cx) => { await cx.sleep(1); this.readPolicy(cx, machine); });
+      }
+      const fastgate = fastgateRow(machine == null ? shared(POLICY) : this.policies?.get(machine));
       this.fitFooter(cx, fastgate);
       const row = (id, icon, label, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(8)
         .when(collapsed, el => el.relative().w(32).px(0).justify_center().tooltip(label))
@@ -544,7 +580,7 @@ export default class WorkspaceChrome extends View {
         .child(row("settings", "settings", "Settings", false, () => run("app.settings"))
           .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))
         .child(row("cswap", "cswap", "cswap", false, (_e, cx) => this.openDashboard(cx, "cswap")))
-        // What fastgate tests and checks on this machine: when it is installed, and cswap's setting shows it.
+        // What fastgate tests and checks on the shown machine: when it is installed there, and cswap's setting shows it.
         .when(fastgate, el => el.child(row("fastgate", "fastgate", "fastgate", false, (_e, cx) => this.openDashboard(cx, "fastgate"))))
         // Every space, by machine; the agents list draws the popup and jumps to the one picked.
         .child(row("spaces", "layers", "Spaces", false, () => run("cswap-agents.spaces")))
