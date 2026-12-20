@@ -21,7 +21,7 @@ const NAV_W: u16 = 25;
 /// pages about accounts, then the ones about what runs and how it is set up,
 /// then the app itself.
 const NAV_SPLITS: [usize; 2] = [5, 9];
-pub const MIN_W: u16 = 84;
+pub const MIN_W: u16 = 80;
 pub const MIN_H: u16 = 22;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -55,8 +55,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Constraint::Length(2),
     ])
     .areas(area);
+    let nav_width = NAV_W.min(area.width - 59);
     let [nav, main] =
-        Layout::horizontal([Constraint::Length(NAV_W), Constraint::Min(0)]).areas(body);
+        Layout::horizontal([Constraint::Length(nav_width), Constraint::Min(0)]).areas(body);
 
     // What the Help page's card holds: the page less its title, its margin,
     // and the card's border and padding. The keys scroll by it.
@@ -291,8 +292,11 @@ fn page(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
         Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(area);
     // A page that leaves accounts out of its list and its totals says so
     // beside its title, so its numbers are never partial without a word.
+    let history =
+        app.page == Page::Analytics && app.analytics.tab == pages::analytics::Tab::GlobalResets;
     let left_out = app
         .left_out(app.page)
+        .filter(|_| !history)
         .map(|n| format!("  · {n}"))
         .unwrap_or_default();
     let line = Line::from(vec![
@@ -306,7 +310,11 @@ fn page(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
             format!(
                 "   {}",
                 widgets::truncate(
-                    app.page.blurb(),
+                    if history {
+                        "global resets · all announcements"
+                    } else {
+                        app.page.blurb()
+                    },
                     (area.width as usize)
                         .saturating_sub(width(app.page.title()) + width(&left_out) + 6)
                 )
@@ -355,6 +363,14 @@ fn analytics_chips(app: &App, tab: pages::analytics::Tab, chips: &mut Vec<Chip<'
         return;
     }
     add("⇥", "tab", Action::AnalyticsTab(tab.step(1).index()));
+    if tab == Tab::GlobalResets {
+        if app.globals.as_ref().is_ok_and(|rows| !rows.is_empty()) {
+            add("↑↓", "reset", stay);
+            add("⏎", "accounts", Action::GlobalDetail(state.global_row));
+        }
+        add("g", "add reset", Action::GlobalEdit(None));
+        return;
+    }
     add("↑↓", "account", stay.clone());
     add("r", "filter", Action::AnalyticsNextFilter);
     add("←→", "earlier/later", stay.clone());
@@ -373,7 +389,7 @@ fn analytics_chips(app: &App, tab: pages::analytics::Tab, chips: &mut Vec<Chip<'
             add("g", "group", Action::AnalyticsGroup(next));
         }
         Tab::Spaces => add("PgDn", "folders", stay),
-        Tab::Summary | Tab::Activity => {}
+        Tab::Summary | Tab::Activity | Tab::GlobalResets => {}
     }
     if tab != Tab::Usage {
         let next = Action::AnalyticsPer(state.per.next().index());

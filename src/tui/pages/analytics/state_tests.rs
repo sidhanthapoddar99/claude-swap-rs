@@ -370,7 +370,7 @@ fn the_filters_stay_on_the_bar_beside_a_cycle_on_every_tab() {
         back: 9,
         ..Choice::Month.view()
     };
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         for w in [84, 100, 120] {
             app.analytics.set_view(cycle.clone());

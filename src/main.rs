@@ -1083,7 +1083,8 @@ fn help(p: &Paint) -> String {
   Register an estimate in DD/MM/YYYY HH:MM with a zone (System, UTC, PST,
   IST, an IANA name or an offset). Use cswap resets global -h for examples.
   Press g on Resets to add or e to edit. Use --account NAME or --all in the CLI.
-  Earlier estimates (~) change displayed pace until they pass.
+  Earlier estimates (~) apply until that account receives the reset or time
+  runs out. Press H in Analytics for history or use cswap resets global list.
   Suggestions and automatic account choice always use vendor deadlines.
 
 ",

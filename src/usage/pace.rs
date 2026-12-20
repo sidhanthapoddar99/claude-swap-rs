@@ -505,7 +505,12 @@ mod tests {
         let (after, cause) = measure();
         assert_eq!(cause, resets::Cause::Global);
         assert_eq!(before, after);
-        let entries = Book::load().unwrap().entries;
+        let entries: Vec<_> = Book::load()
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(crate::global::Status::new)
+            .collect();
         let w = weekly(&account);
         let effective = crate::global::end(&entries, &account, w, now).unwrap();
         let display = effective.for_pace(w);

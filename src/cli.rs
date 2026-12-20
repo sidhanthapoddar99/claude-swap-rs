@@ -24,7 +24,7 @@ use std::path::Path;
 
 /// Everything a command needs, read once.
 pub struct Ctx {
-    upcoming: Vec<crate::global::Entry>,
+    upcoming: Vec<crate::global::Status>,
     pub reg: Registry,
     pub settings: Settings,
     pub hs: HashMap<Harness, HarnessSettings>,
@@ -62,7 +62,12 @@ impl Ctx {
 
     fn with_resets() -> Result<Self> {
         let mut c = Self::load()?;
-        c.upcoming = crate::global::Book::load()?.upcoming(&c.reg, &c.settings, c.now)?;
+        let rows =
+            crate::global::Book::load()?.statuses(&c.reg, &c.logged_in, &c.settings, c.now)?;
+        c.upcoming = crate::global::pending(&rows)
+            .filter(|r| r.entry.expected > c.now)
+            .cloned()
+            .collect();
         Ok(c)
     }
 
@@ -482,7 +487,7 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let results = refresh::fetch_many(&keys, None, crate::usage::samples::SampleSource::Refresh);
-    let c = Ctx::load()?;
+    let c = Ctx::with_resets()?;
     let p = &c.p;
     let mut failed = 0;
     // herdr's bottom bar reads these lines to learn which accounts were
@@ -616,9 +621,16 @@ pub fn usage(account: Option<&str>, refresh_first: bool) -> Result<()> {
 
 pub fn resets() -> Result<()> {
     let c = Ctx::load()?;
-    let globals = crate::global::Book::load()?.statuses(&c.reg, &c.settings, c.now)?;
+    let globals =
+        crate::global::Book::load()?.statuses(&c.reg, &c.logged_in, &c.settings, c.now)?;
     for row in globals.iter().filter(|r| r.visible(c.now)) {
         println!("  Global reset · {}", row.line(c.now));
+        if !row.entry.arrivals.is_empty() || !row.entry.unseen.is_empty() || !row.no_data.is_empty()
+        {
+            for line in row.account_lines(c.now) {
+                println!("    {line}");
+            }
+        }
     }
     let p = &c.p;
     if c.reg.profiles().next().is_none() {

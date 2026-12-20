@@ -791,7 +791,7 @@ fn analytics_names_the_models_priced_by_models_dev() {
             e.totals.models_dev_models = vec!["gpt-6.3-astra".into()];
         }
     }
-    for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Usage) {
+    for tab in Tab::usage_tabs().filter(|tab| *tab != Tab::Usage) {
         on(&mut app, tab);
         let text = screen(&mut app, 160, 50);
         show(&format!("analytics {tab:?} models.dev"), &text);
@@ -805,7 +805,7 @@ fn analytics_names_the_models_priced_by_models_dev() {
 #[test]
 fn analytics_never_guesses_a_dollar_figure() {
     let (_sb, mut app) = demo(true);
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         let text = screen(&mut app, 120, 40);
         show(&format!("analytics {tab:?} unpriced"), &text);
@@ -981,7 +981,7 @@ fn analytics_a_cycle_says_dash_for_unknown_and_zero_for_none() {
 fn analytics_says_what_to_do_when_there_is_nothing_yet() {
     let (_sb, mut app) = demo(false);
     app.analytics.data = Some(data(Vec::new()));
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         for (w, h) in SIZES {
             let text = screen(&mut app, w, h);
@@ -1024,9 +1024,11 @@ fn analytics_keys_pick_on_every_tab_and_tab_switches_tabs() {
     assert_eq!(app.analytics.tab, Tab::Usage);
     key(&mut app, KeyCode::BackTab);
     key(&mut app, KeyCode::BackTab);
+    assert_eq!(app.analytics.tab, Tab::GlobalResets);
+    key(&mut app, KeyCode::BackTab);
     assert_eq!(app.analytics.tab, Tab::Activity);
     // ↑↓ move the pick on every tab, and the tab follows it.
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         key(&mut app, KeyCode::Down);
         assert_eq!(app.selected_key().as_deref(), Some("claude-1"), "{tab:?}");

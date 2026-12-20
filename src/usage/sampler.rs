@@ -79,7 +79,7 @@ pub fn run() -> Result<Round> {
         }
         // Discover a root login that matches a profile before choosing which
         // account to ask, including on the first run after setup.
-        crate::view::facts(&mut registry);
+        let (signed_in, _) = crate::view::facts(&mut registry);
         let now = Utc::now();
         match codex_logs::import(&registry, now, settings.history_days) {
             Ok(import) => {
@@ -97,6 +97,18 @@ pub fn run() -> Result<Round> {
                 Ok(false) => {}
                 Err(e) => result.errors.push(format!("{key}: {e}")),
             }
+        }
+        if let Err(e) = crate::global::Book::load().and_then(|book| {
+            // A fetch may just have marked a login as needing renewal.
+            if !due.is_empty() && book.entries.iter().any(|e| e.missed.is_none()) {
+                let mut fresh = Registry::load()?;
+                let (signed_in, _) = crate::view::facts(&mut fresh);
+                book.statuses(&fresh, &signed_in, &settings, Utc::now())
+            } else {
+                book.statuses(&registry, &signed_in, &settings, Utc::now())
+            }
+        }) {
+            result.errors.push(format!("Global resets: {e:#}"));
         }
         Ok(result)
     })

@@ -253,6 +253,15 @@ fn eligible(acc: &Account, schedule: Schedule<'_>, now: DateTime<Utc>, joining: 
 /// account that holds the same login, signed in and working. One login has
 /// one usage, so asking twice only doubles the requests against it.
 pub fn carrier<'a>(all: &'a [Account], root: &Account) -> Option<&'a Account> {
+    carrier_if(all, root, Account::signed_in)
+}
+
+/// Allow callers with an existing login snapshot to avoid reopening each login.
+pub(crate) fn carrier_if<'a>(
+    all: &'a [Account],
+    root: &Account,
+    signed_in: impl Fn(&Account) -> bool,
+) -> Option<&'a Account> {
     if !root.is_native() {
         return None;
     }
@@ -262,11 +271,11 @@ pub fn carrier<'a>(all: &'a [Account], root: &Account) -> Option<&'a Account> {
             && same_usage(root, o)
             && !o.meta.refresh.needs_user
             && crate::access::may_refresh_unasked(o)
-            && o.harness.logged_in(&o.config_dir())
+            && signed_in(o)
     })
 }
 
-fn same_usage(a: &Account, b: &Account) -> bool {
+pub(crate) fn same_usage(a: &Account, b: &Account) -> bool {
     manage::same_login(a, b)
         && (matches!(a.harness, Harness::Claude | Harness::Codex)
             || match (&a.meta.identity.org, &b.meta.identity.org) {

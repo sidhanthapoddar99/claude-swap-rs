@@ -65,7 +65,7 @@ pub(super) fn usage_of_work() -> (crate::testutil::Sandbox, App) {
 fn a_filter_set_on_one_tab_holds_on_every_tab() {
     let (_sb, mut app) = demo(false);
     pick(&mut app, "work");
-    for (from, choice) in Tab::ALL.into_iter().cycle().zip(Choice::ALL) {
+    for (from, choice) in Tab::usage_tabs().cycle().zip(Choice::ALL) {
         on(&mut app, from);
         screen(&mut app, W, H);
         let i = choice.index();
@@ -76,7 +76,7 @@ fn a_filter_set_on_one_tab_holds_on_every_tab() {
             (s.first, s.last)
         };
         let want = days(&app);
-        for tab in Tab::ALL {
+        for tab in Tab::usage_tabs() {
             on(&mut app, tab);
             assert_eq!(app.analytics.view, choice.view(), "{choice:?} {tab:?}");
             // "All" is all the tab has: the readings start later than the logs.
@@ -375,7 +375,7 @@ fn a_double_click_on_a_cycle_filters_every_tab_to_it() {
         format!(" all  cycle · {dates} "),
         format!(" all  cycle · {} ", dates.replace(" – ", "–")),
     ];
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         let span = shown(&app).unwrap();
         assert_eq!((span.first, span.last), days, "{tab:?}");
@@ -418,7 +418,7 @@ fn a_double_click_on_a_cycle_filters_every_tab_to_it() {
 #[test]
 fn the_cycles_are_picked_with_the_keys_on_every_tab() {
     let (_sb, mut app) = usage_of_work();
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         app.analytics.set_view(Choice::Month.view());
         screen(&mut app, W, H);
@@ -497,7 +497,7 @@ fn the_filters_and_then_the_table_stand_over_every_tab() {
         assert!(len > 5);
         for (w, h) in [(120, 40), (160, 50), (200, 60), (84, 40)] {
             let mut places = Vec::new();
-            for tab in Tab::ALL {
+            for tab in Tab::usage_tabs() {
                 on(&mut app, tab);
                 let text = screen(&mut app, w, h);
                 show(&format!("{tab:?} of {name:?} {w}x{h}"), &text);
@@ -530,7 +530,7 @@ fn the_table_shrinks_before_the_tab_and_never_goes() {
         if let Some(name) = name {
             pick(&mut app, name);
         }
-        for tab in Tab::ALL {
+        for tab in Tab::usage_tabs() {
             on(&mut app, tab);
             let mut before = 0;
             for h in 22..=46 {
@@ -558,7 +558,7 @@ fn the_table_shrinks_before_the_tab_and_never_goes() {
 #[test]
 fn the_smallest_screen_has_the_table_on_one_line() {
     let (_sb, mut app) = usage_of_work();
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         app.analytics.set_view(Choice::Month.view());
         app.analytics.picked();
@@ -645,7 +645,7 @@ fn overview_has_every_accounts_cycles_and_keeps_them_all_in_view() {
     assert_eq!(start(&app), picked);
     assert_eq!(app.row(), 0, "still every account");
     let chip = format!("cycle · side {}", fmt::days(days.0, days.1));
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         let s = shown(&app).unwrap();
         assert_eq!((s.first, s.last), days, "{tab:?}");
@@ -700,10 +700,7 @@ fn another_account_falls_back_to_its_own_cycle_or_to_the_dates() {
         &Choice::Week.view()
     );
     assert_eq!(shown(&app).unwrap().days(), 7);
-    for (tab, (w, h)) in Tab::ALL
-        .into_iter()
-        .zip([(W, H), (84, 22)].into_iter().cycle())
-    {
+    for (tab, (w, h)) in Tab::usage_tabs().zip([(W, H), (84, 22)].into_iter().cycle()) {
         on(&mut app, tab);
         let text = screen(&mut app, w, h);
         show(&format!("no cycles, {tab:?} {w}x{h}"), &text);
@@ -730,7 +727,7 @@ fn a_cycle_gone_from_the_history_is_said_not_guessed() {
     key(&mut app, KeyCode::Enter);
     let data = app.analytics.data.as_mut().unwrap();
     data.history.get_mut("claude-1").unwrap().cycles.truncate(1);
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(&mut app, tab);
         let text = screen(&mut app, W, H);
         assert!(text.contains("no longer in the history"), "{tab:?}\n{text}");
@@ -770,10 +767,13 @@ fn w_counts_by_the_week_on_the_tabs_that_count() {
 
 #[test]
 fn overdue_announcement_stays_on_the_chart_until_arrival_or_expiry() {
-    use crate::global::{Entry, Status};
+    use crate::global::{Arrival, Entry, Member, Status, Target};
     let (_sb, mut app) = usage_of_work();
     let now = Utc::now();
-    let check = |app: &mut App, age: Duration, arrived, shown_marker: bool| {
+    let check = |app: &mut App,
+                 age: Duration,
+                 arrived: Option<chrono::DateTime<Utc>>,
+                 shown_marker: bool| {
         let expected = now - age;
         let entry = Entry {
             id: 7,
@@ -783,9 +783,35 @@ fn overdue_announcement_stays_on_the_chart_until_arrival_or_expiry() {
             zone: "UTC".into(),
             note: Some("Check arrival".into()),
             added: now,
+            unseen: vec![],
+            missed: None,
+            arrivals: arrived
+                .into_iter()
+                .map(|at| Arrival {
+                    member: Member {
+                        target: Target::of(app.reg.get("claude-1").unwrap()),
+                        name: "work".into(),
+                    },
+                    at,
+                    after: at - Duration::minutes(5),
+                    by: at,
+                    exact: false,
+                })
+                .collect(),
         };
-        let status = Status { entry, arrived };
-        assert_eq!(status.visible(now), age <= Duration::days(3));
+        // The other account is still waiting, even when this chart's
+        // account has received the reset and must lose its marker.
+        let side = app.reg.get("claude-2").unwrap();
+        let status = Status {
+            entry,
+            no_data: vec![],
+            waiting: vec![Member {
+                target: Target::of(side),
+                name: side.title(),
+            }],
+        };
+        assert_eq!(status.visible(now), age < Duration::hours(24));
+        assert!(status.pending_for(side));
         app.globals = Ok(vec![status]);
         let span = shown(app).unwrap();
         let grid = app.analytics.grid.get();
@@ -812,10 +838,5 @@ fn overdue_announcement_stays_on_the_chart_until_arrival_or_expiry() {
     };
     check(&mut app, Duration::minutes(5), None, true);
     check(&mut app, Duration::minutes(5), Some(now), false);
-    check(
-        &mut app,
-        Duration::days(3) + Duration::seconds(1),
-        None,
-        false,
-    );
+    check(&mut app, Duration::hours(24), None, false);
 }

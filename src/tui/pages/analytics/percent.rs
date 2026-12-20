@@ -189,13 +189,13 @@ fn main_chart(
     let mut expected = None;
     let mut marked = None;
     for row in app.globals.iter().flatten().filter(|r| {
-        r.entry.covers(acc)
-            && r.arrived.is_none()
-            && r.visible(now)
-            && r.entry.expected >= from
-            && r.entry.expected <= to
+        r.pending_for(acc) && r.visible(now) && r.entry.expected >= from && r.entry.expected <= to
     }) {
-        let state = row.state(now);
+        let state = if row.entry.expected < now {
+            "overdue"
+        } else {
+            "expected"
+        };
         marked = Some(match marked {
             Some(previous) if previous != state => "expected/overdue",
             _ => state,

@@ -12,9 +12,11 @@
 //! 4. Spaces: herdr spaces and project folders by value.
 //! 5. Activity: a year of days as a heatmap, with streaks.
 //!
-//! One time filter holds for all of them (see `filter`), set from the bar
+//! 6. Global resets: the complete announcement history, independent of usage.
+//!
+//! One time filter holds for the five usage tabs (see `filter`), set from the bar
 //! under the tabs (see `bar`) or from the cycle table under that (see
-//! `cycles`). Both are there on every tab.
+//! `cycles`). Both are there on the usage tabs.
 //!
 //! The percentages are the account's, from every computer that uses it. The
 //! tokens and dollars are this computer's, read from the agents' own logs.
@@ -42,6 +44,7 @@ mod filter;
 mod fmt;
 #[cfg(test)]
 mod frames;
+mod global_history;
 mod input;
 mod kinds;
 mod percent;
@@ -72,16 +75,25 @@ pub enum Tab {
     Tokens,
     Spaces,
     Activity,
+    GlobalResets,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Summary,
         Tab::Usage,
         Tab::Tokens,
         Tab::Spaces,
         Tab::Activity,
+        Tab::GlobalResets,
     ];
+
+    #[cfg(test)]
+    fn usage_tabs() -> impl Iterator<Item = Self> + Clone {
+        Self::ALL
+            .into_iter()
+            .filter(|tab| *tab != Self::GlobalResets)
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -90,6 +102,7 @@ impl Tab {
             Tab::Tokens => "Tokens",
             Tab::Spaces => "Spaces",
             Tab::Activity => "Activity",
+            Tab::GlobalResets => "Global resets",
         }
     }
 
@@ -125,10 +138,11 @@ impl Grid {
 #[derive(Debug, Default)]
 pub struct State {
     pub tab: Tab,
+    pub global_row: usize,
     /// The last load, kept on screen while the next one runs.
     pub data: Option<data::Data>,
     pub loading: bool,
-    /// The one time filter, read by every tab through [`State::view_for`].
+    /// The one time filter, read by every usage tab through [`State::view_for`].
     view: View,
     /// The last filter by dates: what it goes back to when a cycle is left,
     /// or the pick has none.
@@ -196,7 +210,7 @@ impl State {
         self.view_for(account).is_cycle()
     }
 
-    /// Filter every tab to `view`.
+    /// Filter every usage tab to `view`.
     pub fn set_view(&mut self, view: View) {
         self.pan_to(view);
         self.cursor = None;
@@ -411,12 +425,22 @@ pub(super) fn no_span(f: &mut Frame, area: Rect, app: &App, why: &str) {
 }
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
-    if app.reg.accounts.is_empty() {
-        super::no_accounts(f, area, app);
-        return;
-    }
-    if listed(app).is_empty() {
-        super::all_left_out(f, area, app);
+    let history = app.analytics.tab == Tab::GlobalResets;
+    if history || listed(app).is_empty() {
+        strip(f, Rect::new(area.x, area.y, area.width, 1), app, hits);
+        let body = Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        );
+        if history {
+            global_history::draw(f, body, app, hits);
+        } else if app.reg.accounts.is_empty() {
+            super::no_accounts(f, body, app);
+        } else {
+            super::all_left_out(f, body, app);
+        }
         return;
     }
     if area.height < 8 {
@@ -483,6 +507,7 @@ fn tab(
         }
     };
     match app.analytics.tab {
+        Tab::GlobalResets => return None,
         Tab::Summary => summary::draw(f, body, app, scope, &span),
         Tab::Tokens => tokens::draw(f, body, app, hits, scope, &span),
         Tab::Spaces => spaces::draw(f, body, app, scope, &span),
@@ -530,7 +555,11 @@ fn strip(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     let end = area.x + area.width;
     let mut x = area.x + 1;
     for tab in Tab::ALL {
-        let label = format!(" {} ", tab.title());
+        let label = if area.width < 67 {
+            tab.title().to_string()
+        } else {
+            format!(" {} ", tab.title())
+        };
         let w = width(&label) as u16;
         if x + w > end {
             break;
@@ -550,7 +579,9 @@ fn strip(f: &mut Frame, area: Rect, app: &App, hits: &mut Hits) {
     }
     // How fresh the numbers are, at the right; the keys if there is room.
     let now = Utc::now();
-    let status = if state.loading {
+    let status = if state.tab == Tab::GlobalResets {
+        Span::raw("")
+    } else if state.loading {
         Span::styled("reading the agents' logs…", t.s(t.info()))
     } else if let Some(d) = &state.data {
         Span::styled(

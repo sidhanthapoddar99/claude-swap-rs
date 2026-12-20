@@ -1779,13 +1779,17 @@ type Time = chrono::DateTime<chrono::Utc>;
 /// Give `agy-1` readings of its week on disk, each with its time, the percent
 /// and the deadline. The last one is what its last fetch read.
 fn read_week(env: &Env, readings: &[(Time, f64, Time)]) {
+    read_week_for(env, "agy-1", readings);
+}
+
+fn read_week_for(env: &Env, key: &str, readings: &[(Time, f64, Time)]) {
     let window = |used: f64, due: Time| {
         serde_json::json!([{
             "kind": "weekly", "label": "week", "quota_group": null,
             "used_pct": used, "resets_at": due, "window_secs": 604_800
         }])
     };
-    let samples = env.cswap_home().join("usage/samples/agy-1");
+    let samples = env.cswap_home().join("usage/samples").join(key);
     fs::create_dir_all(&samples).unwrap();
     for &(t, used, due) in readings {
         use std::io::Write;
@@ -1801,7 +1805,7 @@ fn read_week(env: &Env, readings: &[(Time, f64, Time)]) {
         writeln!(file, "{sample}").unwrap();
     }
     let &(read_at, used, due) = readings.last().unwrap();
-    let settings = env.account_dir("agy-1").join("settings.json");
+    let settings = env.account_dir(key).join("settings.json");
     let mut saved: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
     saved["refresh"] = serde_json::json!({ "data": {
         "fetched_at": read_at, "windows": window(used, due)
@@ -6993,7 +6997,7 @@ fn global_resets_are_local_estimates_and_bad_files_are_never_replaced() {
         "System",
     ]);
     let rows = list();
-    assert_eq!(rows[0]["state"], "overdue");
+    assert_eq!(rows[0]["state"], "missed");
     assert_eq!(rows[1]["added"], old[0]["added"]);
     assert_eq!(rows[1]["note"], "test note");
     assert_eq!(rows[1]["state"], "expected");
@@ -7056,7 +7060,8 @@ fn global_reset_relabels_only_the_nearest_unscheduled_drop_for_that_agent() {
     assert_eq!(list[0]["state"], "overdue");
     assert_eq!(list[1]["state"], "arrived");
     assert!(list[1]["delta_seconds"].as_i64().unwrap() < 0);
-    assert!(env.ok(&["resets"]).contains(" early"));
+    assert!(!env.ok(&["resets"]).contains(" early"));
+    assert!(env.ok(&["resets", "global", "list"]).contains(" early"));
 }
 
 #[test]
@@ -7197,4 +7202,141 @@ fn an_unselected_account_cannot_trigger_global_arrival_or_relabelling() {
         "resets", "global", "edit", "1", "agy", &date, "UTC", "--all",
     ]);
     assert_eq!(show(), ("arrived".into(), "global".into()));
+}
+
+#[test]
+fn global_history_lists_the_arrivals_and_only_waiting_accounts_keep_the_timer() {
+    use chrono::{Duration, Utc};
+    let env = Env::new();
+    env.add_claude("amber", "amber@example.com");
+    env.add_claude("violet", "violet@example.com");
+    let now = Utc::now();
+    let deadline = now + Duration::days(3);
+    let date = (now + Duration::hours(2))
+        .format("%d/%m/%Y %H:%M")
+        .to_string();
+    let before = now - Duration::hours(4);
+    let after = now - Duration::hours(1);
+    for (key, used) in [("claude-1", 5.), ("claude-2", 85.)] {
+        read_week_for(
+            &env,
+            key,
+            &[(before, 80., deadline), (after, used, deadline)],
+        );
+    }
+    env.ok(&[
+        "resets",
+        "global",
+        "add",
+        "claude",
+        &date,
+        "UTC",
+        "--account",
+        "amber",
+        "--account",
+        "violet",
+    ]);
+    let read = || {
+        serde_json::from_str::<Value>(&env.ok(&["resets", "global", "list", "--json"])).unwrap()[0]
+            .clone()
+    };
+    let window = |key| env.account(key)["windows"][0]["expected_reset"].clone();
+    let partial = read();
+    assert_eq!(partial["state"], "partial");
+    assert_eq!(partial["waiting"][0]["name"], "violet");
+    let first = &partial["arrivals"][0];
+    assert_eq!(first["name"], "amber");
+    assert_eq!(first["after"], serde_json::json!(before));
+    assert_eq!(first["by"], serde_json::json!(after));
+    assert_eq!(first["exact"], false);
+    assert!(first["delta_seconds"].as_i64().unwrap() < 0);
+    assert!(window("claude-1").is_null());
+    assert_eq!(window("claude-2")["id"], 1);
+    let text = env.ok(&["resets", "global", "list"]);
+    assert!(
+        text.contains("amber · ~") && text.contains("Between") && text.contains("violet · waiting"),
+        "{text}"
+    );
+    env.ok(&["rename", "claude-1", "ochre"]);
+    read_week_for(&env, "claude-2", &[(now, 5., deadline)]);
+    let done = read();
+    assert_eq!(done["state"], "arrived");
+    assert_eq!(done["arrivals"][0]["name"], "amber");
+    assert_eq!(done["arrivals"][1]["name"], "violet");
+    assert!(window("claude-2").is_null());
+    assert!(!env.ok(&["resets"]).contains("Global reset ·"));
+    let removed = env.ok(&["resets", "global", "remove", "1"]);
+    assert!(removed.contains("history"));
+    assert_eq!(env.ok(&["resets", "global", "list", "--json"]).trim(), "[]");
+}
+
+#[test]
+fn global_history_names_a_standalone_root_and_distinguishes_an_expired_login() {
+    use chrono::{Duration, Utc};
+    let env = Env::new();
+    env.add_agy();
+    let now = Utc::now();
+    let deadline = now + Duration::days(3);
+    let root = env.account_dir("agy-0");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("settings.json"), "{}").unwrap();
+    read_week_for(
+        &env,
+        "agy-0",
+        &[
+            (now - Duration::hours(2), 88., deadline),
+            (now, 3., deadline),
+        ],
+    );
+    read_week(&env, &[(now - Duration::days(3), 64., deadline)]);
+    let file = env.account_dir("agy-1").join("settings.json");
+    let mut settings: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    settings["refresh"]["needs_user"] = true.into();
+    fs::write(file, settings.to_string()).unwrap();
+    let date = (now + Duration::hours(1))
+        .format("%d/%m/%Y %H:%M")
+        .to_string();
+    env.ok(&["resets", "global", "add", "agy", &date, "UTC"]);
+    let list: Value =
+        serde_json::from_str(&env.ok(&["resets", "global", "list", "--json"])).unwrap();
+    assert_eq!(
+        list[0]["account_names"],
+        serde_json::json!(["root", "agy-work"])
+    );
+    assert_eq!(list[0]["state"], "arrived");
+    assert_eq!(list[0]["arrivals"][0]["name"], "root");
+    assert_eq!(list[0]["unseen"][0]["name"], "agy-work");
+    let text = env.ok(&["resets", "global", "list"]);
+    assert!(
+        text.contains("agy-work · not seen · its login needs renewing")
+            && !text.contains("never came"),
+        "{text}"
+    );
+}
+
+#[test]
+fn global_reset_reports_no_data_without_waiting_for_the_unread_profile() {
+    let env = Env::new();
+    env.add_agy();
+    let date = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .format("%d/%m/%Y %H:%M")
+        .to_string();
+    env.ok(&[
+        "resets",
+        "global",
+        "add",
+        "agy",
+        &date,
+        "UTC",
+        "--account",
+        "agy-work",
+    ]);
+    let output = env.ok(&["resets", "global", "list"]);
+    assert!(output.contains("agy-work · no data"), "{output}");
+    assert!(env.ok(&["resets"]).contains("agy-work · no data"));
+    let rows: Value =
+        serde_json::from_str(&env.ok(&["resets", "global", "list", "--json"])).unwrap();
+    assert_eq!(rows[0]["waiting"], serde_json::json!([]));
+    assert_eq!(rows[0]["account_names"], serde_json::json!(["agy-work"]));
+    assert_eq!(rows[0]["no_data"][0]["key"], "agy-1");
 }

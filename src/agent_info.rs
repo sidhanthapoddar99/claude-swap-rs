@@ -70,9 +70,13 @@ Use DD/MM/YYYY HH:MM with System, UTC, PST/PT/PDT (Los Angeles), IST
 (Kolkata), an IANA name or an offset like +05:30. For a repeated hour
 give the offset. Past times work too. The reminder is local and approximate.
 The nearest unscheduled reset on a covered account within 24 hours either way
-marks arrival, excluding a spent spare. Arrived and overdue entries leave
-the page after three days. The chart marks expected and overdue entries
-with ~. On Resets press g to add or e to edit or remove. Set favourite
+marks its arrival, excluding a spent spare. A drop counts once per account.
+A shared root login counts once. A login needing renewal is marked not seen.
+Entries clear after delivery to all eligible accounts or after 24 hours.
+In Analytics press H for Global resets and Enter for accounts.
+The local history keeps each arrival, name and reading interval. A ~ marks
+an estimate. Removing the announcement removes its history too.
+On Resets press g to add or e to edit or remove. Set favourite
 zones in Settings.
 
 JSON keeps kind and ended for the shape. Read cause for weekly, monthly,

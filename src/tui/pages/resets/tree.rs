@@ -19,10 +19,9 @@ fn items(app: &App, now: DateTime<Utc>) -> Vec<Item<'_>> {
     let mut lines = Vec::new();
     for row in app.globals.iter().flatten().filter(|r| r.visible(now)) {
         lines.push(Item::Header(row));
-        let mut accounts = app
-            .on(Page::Resets)
-            .profiles()
-            .filter(|a| row.entry.covers(a))
+        let mut accounts = row
+            .accounts(&app.all)
+            .filter(|a| a.is_native() || app.on(Page::Resets).get(&a.key()).is_some())
             .peekable();
         while let Some(acc) = accounts.next() {
             lines.push(Item::Branch(row, acc, accounts.peek().is_none()));
@@ -116,13 +115,9 @@ pub(super) fn draw(
         ..inner
     };
     let selected = |i| app.focus == Focus::Main && app.row() == i;
-    if lines.is_empty() {
-        let (text, style) = match &app.globals {
-            Ok(_) => ("None announced", t.s_dim()),
-            Err(e) => (e.as_str(), t.s(t.bad())),
-        };
+    if let Err(text) = &app.globals {
         f.render_widget(
-            Paragraph::new(Span::styled(format!(" {text}"), style)),
+            Paragraph::new(Span::styled(format!(" {text}"), t.s(t.bad()))),
             row(0),
         );
     }
@@ -144,7 +139,38 @@ pub(super) fn draw(
                 let text = format!("{} {}", agent.name(), status.details(now, width < 76));
                 spans.push(Span::styled(fit(&text, room), t.s_accent()));
             }
-            Item::Branch(_, acc, last) => spans.extend(branch(app, acc, *last, width, now)),
+            Item::Branch(status, acc, last) => {
+                let label = if status.entry.unseen.iter().any(|m| m.target.matches(acc)) {
+                    "unseen"
+                } else if status.entry.arrivals.is_empty()
+                    && status.entry.unseen.is_empty()
+                    && status.no_data.is_empty()
+                {
+                    ""
+                } else if status.entry.arrival(acc).is_some() {
+                    "arrived"
+                } else if status.waiting.iter().any(|m| m.target.matches(acc)) {
+                    "waiting"
+                } else {
+                    "no data"
+                };
+                if !label.is_empty() {
+                    spans.push(Span::styled(
+                        format!("{label:7} "),
+                        if label == "arrived" {
+                            t.s(t.ok())
+                        } else {
+                            t.s_dim()
+                        },
+                    ));
+                }
+                let room = if label.is_empty() {
+                    width
+                } else {
+                    width.saturating_sub(8)
+                };
+                spans.extend(branch(app, acc, *last, room, now));
+            }
         }
         f.render_widget(Paragraph::new(Line::from(spans)), r);
         hits.add(r, Action::GlobalEdit(Some(item.id())));

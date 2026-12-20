@@ -25,7 +25,7 @@ const DROP: f64 = 5.0;
 const EMPTY: f64 = 10.0;
 /// How far apart two readings may be for the second to show what a reset
 /// between them left. Further apart, it can hold use from since.
-const CLOSE: Duration = Duration::minutes(30);
+pub(crate) const CLOSE: Duration = Duration::minutes(30);
 
 /// How a reset came.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -487,7 +487,15 @@ impl Trend {
         entries: &[crate::global::Entry],
     ) {
         for entry in entries.iter().filter(|e| e.covers(account)) {
-            if let Some(at) = entry.nearest(self.resets.iter()) {
+            let matched = if let Some(a) = entry.arrival(account) {
+                self.resets
+                    .iter()
+                    .filter(|r| r.candidate() && a.matches(r))
+                    .min_by_key(|r| ((r.t - a.at).abs(), r.t))
+            } else {
+                entry.nearest(self.resets.iter())
+            };
+            if let Some(at) = matched.map(|r| r.t) {
                 for r in self
                     .resets
                     .iter_mut()
@@ -591,6 +599,68 @@ mod tests {
     }
 
     #[test]
+    fn saved_arrival_labels_the_other_window_and_only_its_nearest_overlapping_drop() {
+        use crate::global::{Arrival, Entry, Member, Target};
+        let account = crate::store::Account {
+            harness: crate::harness::Harness::Codex,
+            meta: Default::default(),
+        };
+        let entry = Entry {
+            id: 1,
+            agent: "codex".into(),
+            accounts: None,
+            expected: time(-3300),
+            zone: "UTC".into(),
+            note: None,
+            added: time(-4000),
+            unseen: vec![],
+            missed: Some(vec![]),
+            arrivals: vec![Arrival {
+                member: Member {
+                    target: Target::of(&account),
+                    name: "amber".into(),
+                },
+                at: time(300),
+                after: time(0),
+                by: time(650),
+                exact: true,
+            }],
+        };
+        // The shifted short limit gives the exact time. The weekly limit
+        // reports its drop only at the next reading, then gets a finer sample.
+        for times in [
+            vec![(0, 90.), (650, 2.)],
+            vec![(0, 90.), (120, 30.), (150, 90.), (340, 10.), (650, 20.)],
+        ] {
+            let readings: Vec<_> = times
+                .iter()
+                .map(|&(t, used)| {
+                    let mut s = sample(t, used, Some(10000));
+                    s.windows[0].id.kind = WindowKind::Weekly;
+                    s.windows[0].window_secs = Some(604800);
+                    s
+                })
+                .collect();
+            let mut trend = trend(&readings, &readings[0].windows[0].id, &Settings::default());
+            trend.announce(&account, std::slice::from_ref(&entry));
+            let globals: Vec<_> = trend
+                .resets
+                .iter()
+                .filter(|r| r.cause == Cause::Global)
+                .map(|r| r.t)
+                .collect();
+            assert_eq!(
+                globals,
+                [if times.len() == 2 {
+                    time(650)
+                } else {
+                    time(340)
+                }]
+            );
+        }
+    }
+
+    #[test]
     fn vendor_evidence_and_announcements_change_only_the_cause() {
         let mut a = sample(0, 80., Some(5000));
         let mut b = sample(100, 0., Some(5000));
@@ -602,6 +672,9 @@ mod tests {
             zone: "UTC".into(),
             note: None,
             added: time(0),
+            arrivals: vec![],
+            unseen: vec![],
+            missed: None,
         };
         let classify = |a: &Sample, b: &Sample, announced: Option<crate::global::Entry>| {
             let mut trend = trend(
@@ -627,6 +700,11 @@ mod tests {
             };
             assert_eq!(classify(&a, &b, Some(e)).cause, Cause::Global);
         }
+        let closed = crate::global::Entry {
+            missed: Some(vec![]),
+            ..entry.clone()
+        };
+        assert_eq!(classify(&a, &b, Some(closed)).cause, Cause::Banked);
         let far = crate::global::Entry {
             expected: time(86501),
             ..entry.clone()
