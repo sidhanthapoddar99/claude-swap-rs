@@ -43,6 +43,10 @@ impl App {
             return false;
         }
         let tab = self.analytics.tab;
+        if key.code == KeyCode::Char('H') {
+            self.dispatch(Action::AnalyticsTab(Tab::GlobalResets.index()));
+            return true;
+        }
         let scoped = self.selected_key().is_some();
         if self.analytics.cycles.focused && self.cycle_table_key(key.code) {
             return true;
@@ -55,6 +59,7 @@ impl App {
             KeyCode::BackTab | KeyCode::Char('[') | KeyCode::Char('T') => {
                 self.dispatch(Action::AnalyticsTab(tab.step(-1).index()))
             }
+            code if tab == Tab::GlobalResets => return self.global_history_key(code),
             KeyCode::Char('R') => self.dispatch(Action::AnalyticsReload),
             KeyCode::Char('r') => self.next_filter(),
             KeyCode::Char('w') if tab != Tab::Usage => {
@@ -306,6 +311,7 @@ impl App {
     /// a list it scrolls it. It moves nothing on a tab with none.
     fn wheel_analytics(&mut self, by: i64, at: Option<&Action>) {
         match (at, self.analytics.tab) {
+            (_, Tab::GlobalResets) => self.move_history(by),
             (Some(Action::Row(_)), _) => self.pick_analytics(by),
             (Some(Action::AnalyticsCycle(_) | Action::AnalyticsCycles), _) => {
                 self.scroll_cycles(by);
@@ -323,6 +329,9 @@ impl App {
         }
         let key = self.selected_key();
         let state = &self.analytics;
+        if state.tab == Tab::GlobalResets {
+            return None;
+        }
         let on_chart = state.tab == Tab::Usage && key.is_some();
         if state.cycles.focused {
             Some("leave table")

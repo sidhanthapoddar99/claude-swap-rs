@@ -125,7 +125,7 @@ fn cycle_frames(app: &mut App, size: (u16, u16), name: Option<&str>, row: usize)
     }
     app.filter_to_cycle(row);
     let who = name.unwrap_or("overview");
-    for tab in Tab::ALL {
+    for tab in Tab::usage_tabs() {
         on(app, tab);
         let tab = format!("{tab:?}").to_lowercase();
         write(app, &format!("cycle-{who}-{tab}"), size, &["cycle · "]);
@@ -352,5 +352,150 @@ fn global_reset_frames() {
             .unwrap();
         app.sel[Page::Settings.index()] = zones;
         write(&mut app, "settings", "Reset time zones");
+    }
+}
+
+/// Real dashboard layout with made-up announcements and observations.
+#[test]
+#[ignore = "writes the global history frames to /tmp/global-history/frames"]
+fn global_history_frames() {
+    use crate::global::{Arrival, Entry, Member, Status, Target};
+    use chrono::Duration;
+    let dir = "/tmp/global-history/frames";
+    std::fs::create_dir_all(dir).unwrap();
+    for (w, h) in [(80, 24), (200, 44)] {
+        let (_sb, mut app) = demo(false);
+        let write = |app: &mut App, name: &str, word: &str| {
+            let text = screen(app, w, h);
+            assert!(text.contains(word), "{name} lacks {word}\n{text}");
+            std::fs::write(format!("{dir}/{name}-{w}.txt"), text).unwrap();
+            std::fs::write(
+                format!("{dir}/{name}-{w}.html"),
+                frame_html(app, name, w, h),
+            )
+            .unwrap();
+        };
+        let member = |key| {
+            let a = app.all.get(key).unwrap();
+            Member {
+                target: Target::of(a),
+                name: a.title(),
+            }
+        };
+        let a = member("claude-1");
+        let b = member("claude-2");
+        let root = member("claude-0");
+        let expected = Utc::now() + Duration::hours(1);
+        let mut r = Status {
+            entry: Entry {
+                id: 1,
+                agent: "claude".into(),
+                accounts: Some(vec![a.target.clone(), b.target.clone()]),
+                zone: "PST".into(),
+                expected,
+                added: expected - Duration::days(2),
+                note: Some("Service credit".into()),
+                arrivals: vec![],
+                unseen: vec![],
+                missed: None,
+            },
+            waiting: vec![a.clone(), b.clone()],
+        };
+        let arrival = |member, at| Arrival {
+            member,
+            at,
+            after: at - Duration::minutes(75),
+            by: at,
+            exact: false,
+        };
+        app.dispatch(Action::Go(Page::Resets));
+        app.globals = Ok(vec![r.clone()]);
+        write(&mut app, "box-before", "Service credit");
+        let mut all = r.clone();
+        all.entry.accounts = None;
+        all.waiting.insert(0, root);
+        app.globals = Ok(vec![all]);
+        write(&mut app, "box-standalone-root", "● root");
+        app.dispatch(Action::GlobalAccount("claude-1".into()));
+        write(&mut app, "form-standalone-root", "[ ] root");
+        key(&mut app, KeyCode::Esc);
+        r.entry
+            .arrivals
+            .push(arrival(a, expected - Duration::hours(2)));
+        r.waiting.remove(0);
+        app.globals = Ok(vec![r.clone()]);
+        write(&mut app, "box-partial", "waiting");
+        let partial = r.clone();
+        r.entry
+            .arrivals
+            .push(arrival(b.clone(), expected - Duration::minutes(90)));
+        r.waiting.clear();
+        r.entry.missed = Some(vec![]);
+        app.globals = Ok(vec![r.clone()]);
+        write(&mut app, "box-after", "+ Add a global reset");
+        assert!(!screen(&mut app, w, h).contains("arrived"));
+        app.dispatch(Action::Go(Page::Analytics));
+        key(&mut app, KeyCode::Char('H'));
+        write(&mut app, "history-empty", "Press g");
+        app.globals = Ok(vec![r.clone()]);
+        write(&mut app, "history-one", "1 promised");
+        assert!(!screen(&mut app, w, h).contains("Average"));
+        let mut expired = r.clone();
+        expired.entry.accounts = None;
+        let mut third = app.reg.get("claude-1").unwrap().clone();
+        third.meta.id = 3;
+        expired.entry.unseen.push(Member {
+            target: Target::of(&third),
+            name: "mint".into(),
+        });
+        app.globals = Ok(vec![expired]);
+        key(&mut app, KeyCode::Enter);
+        write(
+            &mut app,
+            "history-expired-login",
+            "its login needs renewing",
+        );
+        key(&mut app, KeyCode::Esc);
+        app.globals = Ok(vec![partial.clone()]);
+        write(&mut app, "history-partial", "1 partial");
+        key(&mut app, KeyCode::Enter);
+        write(&mut app, "history-detail", "Between");
+        key(&mut app, KeyCode::Esc);
+        let mut list = vec![partial];
+        for i in 2..=30 {
+            let mut row = r.clone();
+            let e = &mut row.entry;
+            e.id = i;
+            e.expected = expected - Duration::days(i as i64 * 2);
+            e.added = e.expected - Duration::days(1);
+            e.note = Some(
+                [
+                    "Monthly credit",
+                    "Launch week",
+                    "Usage adjustment",
+                    "Service credit",
+                ][i as usize % 4]
+                    .into(),
+            );
+            e.arrivals.clear();
+            if i == 2 {
+                e.expected = expected + Duration::days(3);
+                e.missed = None;
+                row.waiting = vec![b.clone()];
+            } else if i % 5 == 0 {
+                e.missed = Some(vec![b.clone()]);
+            } else {
+                let minutes = [-210, 35, 90, -40, -110, 0, -62][i as usize % 7];
+                let mut seen = arrival(b.clone(), e.expected + Duration::minutes(minutes));
+                seen.exact = true;
+                e.arrivals.push(seen);
+            }
+            list.push(row);
+        }
+        app.globals = Ok(list);
+        write(&mut app, "history-30", "1 waiting");
+        assert!(screen(&mut app, w, h).contains("30 promised"));
+        key(&mut app, KeyCode::End);
+        write(&mut app, "history-end", "never came");
     }
 }

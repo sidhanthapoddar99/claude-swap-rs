@@ -91,7 +91,7 @@ fn keys() -> Vec<Section> {
                 ("e", "choose a reminder to edit, or click its row. Delete edits Note and Zone. In other fields Del then y removes the reminder"),
                 ("Tab  ← →", "move between fields. Type digits, use ↑ ↓ or turn the wheel. Enter saves"),
                 ("zone", "System, UTC, PST (Los Angeles), IST (Kolkata), an IANA name or +05:30. Choose favourites in Settings. Use an offset for a repeated hour"),
-                ("arrival", "nearest unscheduled reset on a covered account within 24 hours either way, excluding a spent spare. Arrived and overdue reminders leave the page after three days"),
+                ("arrival", "nearest unscheduled reset on a covered account within 24 hours either way, excluding a spent spare. Each drop counts once per account. A shared root login counts once. Logins needing renewal show as not seen. Entries leave when all eligible accounts receive the reset or 24 hours after the promise. Removing a reminder deletes its history"),
             ],
         ),
         section(
@@ -99,16 +99,18 @@ fn keys() -> Vec<Section> {
             &[
                 (
                     "↑ ↓",
-                    "pick Overview (every account) or one account; every tab shows the pick",
+                    "pick Overview (every account) or one account; the five usage tabs show the pick",
                 ),
                 (
                     "Tab / Shift-Tab",
-                    "next / previous tab: Summary, % usage, Tokens, Spaces, Activity",
+                    "next / previous tab: Summary, % usage, Tokens, Spaces, Activity, Global resets",
                 ),
                 ("t T  [ ]", "next / previous tab, as in Settings"),
+                ("H", "Global resets · all announcements, newest first with waiting resets on top. ↑ ↓ or wheel to move, Enter or click for accounts and reading times. g adds a reset"),
+                ("~ and ◆", "An estimated arrival lies between readings. ◆ left of the promised time means early, right means late. The summary uses the final arrival of each completed reset"),
                 (
                     "r",
-                    "the time filter of every tab: 24hr (one day, midnight to midnight), 7d, 30d, 3mo, all, or cycle, the one going on now: since the latest reset",
+                    "the time filter for usage tabs: 24hr (one day, midnight to midnight), 7d, 30d, 3mo, all, or cycle, the one going on now: since the latest reset",
                 ),
                 (
                     "← →",
@@ -117,7 +119,7 @@ fn keys() -> Vec<Section> {
                 ("Home / End", "to the oldest data, and back to now"),
                 (
                     "c",
-                    "move through the cycle table; Enter shows only that cycle, on every tab. With Overview picked it has every account's cycles",
+                    "move through the cycle table; Enter shows only that cycle, on all usage tabs. With Overview picked it has every account's cycles",
                 ),
                 (
                     "Esc",

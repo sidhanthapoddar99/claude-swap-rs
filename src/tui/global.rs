@@ -300,7 +300,7 @@ impl Form {
 
 pub fn reload(app: &mut App) {
     app.globals = Book::load()
-        .and_then(|b| b.statuses(&app.all, &app.settings, Utc::now()))
+        .and_then(|b| b.statuses(&app.all, &app.derived.logged_in, &app.settings, Utc::now()))
         .map_err(|e| format!("{e:#}"));
     if let Err(why) = &app.globals {
         app.say(Tone::Bad, why.clone());
@@ -355,23 +355,23 @@ pub fn open(app: &mut App, id: Option<u64>, key: Option<&str>) {
         // since been disabled. Do not offer other disabled accounts.
         form.choices = app
             .all
-            .accounts
-            .iter()
+            .profiles()
+            .chain(app.all.accounts.iter().filter(|a| a.is_native()))
             .filter(|a| {
-                (!a.is_native() && crate::access::enabled(a))
-                    || form
-                        .targets
-                        .as_ref()
-                        .is_some_and(|ids| ids.iter().any(|t| t.matches(a)))
+                (if a.is_native() {
+                    crate::global::eligible(&app.all, &app.derived.logged_in, a)
+                } else {
+                    crate::access::enabled(a)
+                }) || form
+                    .targets
+                    .as_ref()
+                    .is_some_and(|ids| ids.iter().any(|t| t.matches(a)))
             })
             .map(|a| (a.harness, Target::of(a), a.title()))
             .collect();
         if let Some(ids) = &form.targets {
             let first = form.options().position(|(_, id, _)| ids.contains(id));
             form.cursor = first.map_or(0, |i| i + 1);
-        }
-        if let Some(ids) = &mut form.targets {
-            ids.retain(|id| form.choices.iter().any(|(_, t, _)| t == id));
         }
         Ok(form)
     };
@@ -423,7 +423,7 @@ pub fn confirm(app: &mut App) {
             app.modal = Some(Modal::Confirm {
                 on_cancel,
                 title: format!("Remove global reset #{id}?"),
-                body: vec!["Only this local reminder will be removed.".into()],
+                body: vec!["This removes the announcement and its history from Analytics.".into()],
                 yes: "remove".into(),
                 danger: true,
                 action: Box::new(Action::GlobalRemove(id)),

@@ -203,6 +203,7 @@ pub enum Action {
     SettingsTab(usize),
     /// Show one of the Analytics page's tabs.
     AnalyticsTab(usize),
+    GlobalDetail(usize),
     /// Pick the time filter every Analytics tab shows, by its place on the
     /// bar.
     AnalyticsFilter(usize),
@@ -900,7 +901,7 @@ impl App {
 
     // ---------------------------------------------------------------- rows
 
-    pub fn pending(&self) -> impl Iterator<Item = &crate::global::Entry> + Clone {
+    pub fn pending(&self) -> impl Iterator<Item = &crate::global::Status> + Clone {
         crate::global::pending(self.globals.as_deref().unwrap_or_default())
     }
 
@@ -988,6 +989,7 @@ impl App {
                 self.account_keys(self.page).get(self.row()).cloned()
             }
             // The Overview row is every account, so no one account's.
+            Page::Analytics if self.analytics.tab == pages::analytics::Tab::GlobalResets => None,
             Page::Analytics => pages::analytics::picked_account(self, self.row()).map(|a| a.key()),
             Page::Sync => self.sync_keys().get(self.row()).cloned(),
             Page::Root => self.root_keys().get(self.row()).cloned(),
@@ -2431,6 +2433,7 @@ impl App {
             }
 
             // ---- analytics
+            Action::GlobalDetail(row) => self.global_detail(row),
             Action::AnalyticsTab(i) => {
                 use pages::analytics::Tab;
                 self.analytics.show(Tab::ALL[i.min(Tab::ALL.len() - 1)]);

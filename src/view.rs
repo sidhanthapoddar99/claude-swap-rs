@@ -418,7 +418,7 @@ pub fn limit_resets<'a>(
     reg: &Registry,
     logged_in: &HashSet<String>,
     now: DateTime<Utc>,
-    pending: impl Iterator<Item = &'a crate::global::Entry> + Clone,
+    pending: impl Iterator<Item = &'a crate::global::Status> + Clone,
 ) -> Vec<Event> {
     let mut out = Vec::new();
     for acc in reg.profiles() {

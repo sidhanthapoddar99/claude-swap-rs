@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-20
+
+### Added
+- **Global resets** in Analytics: when each reset was promised, when it came, and how early or late it was, with a summary on top. Press **H** in Analytics to open it, and Enter on a reset for the time of each account. `cswap resets global list` has the same history, in text and in JSON.
+
+### Changed
+- A global reset leaves the Resets page as soon as it came on every account cswap can read, instead of three days later. While it came on some accounts only, the page says which ones still wait, and only those use the expected time. One that never came leaves 24 hours after the promised time.
+- cswap saves when a reset came on each account, so the history stays after readings or accounts are removed. Removing a global reset removes its history too, and the dashboard says so first.
+- An account whose login needs renewing does not hold up a global reset. The history shows it as not seen.
+
+### Fixed
+- One reset no longer counts for two global resets announced within a day of each other.
+- A root login that is the same as one of your accounts is not counted twice.
+- Edit your global resets with this version or a newer one: an older cswap reads the file, but drops the saved arrivals when it changes it.
+
+Released in [#51](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/51).
+
 ## [1.16.2] - 2026-12-20
 
 ### Fixed
@@ -828,7 +845,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.2...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.17.0...HEAD
+[1.17.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.2...v1.17.0
 [1.16.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.1...v1.16.2
 [1.16.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.15.0...v1.16.0

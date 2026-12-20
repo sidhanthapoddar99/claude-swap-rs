@@ -1,5 +1,8 @@
 //! Announcements are local reminders. Only readings can create a reset.
 mod command;
+mod history;
+pub(crate) use history::eligible;
+pub use history::{difference, Arrival, Member, Status};
 pub mod zone;
 pub use command::{Command, HELP};
 
@@ -39,7 +42,7 @@ pub enum Audience {
     Only(Vec<Target>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: u64,
     pub agent: String,
@@ -49,6 +52,14 @@ pub struct Entry {
     pub zone: String,
     pub note: Option<String>,
     pub added: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arrivals: Vec<Arrival>,
+    /// Logins that could not be observed. Frozen with the outcome on closing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<Member>,
+    /// None while pending. Completion or timeout freezes the missing names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Vec<Member>>,
 }
 
 /// The vendor clock stays on Window. Only the live display uses this end.
@@ -85,14 +96,12 @@ impl End {
     }
 }
 
-pub fn pending(rows: &[Status]) -> impl Iterator<Item = &Entry> + Clone {
-    rows.iter()
-        .filter(|r| r.arrived.is_none())
-        .map(|r| &r.entry)
+pub fn pending(rows: &[Status]) -> impl Iterator<Item = &Status> + Clone {
+    rows.iter().filter(|r| r.entry.missed.is_none())
 }
 
 pub fn end<'a>(
-    entries: impl IntoIterator<Item = &'a Entry>,
+    entries: impl IntoIterator<Item = &'a Status>,
     account: &Account,
     window: &model::Window,
     now: DateTime<Utc>,
@@ -100,7 +109,9 @@ pub fn end<'a>(
     let vendor = window.resets_at?;
     let expected = entries
         .into_iter()
-        .filter(|e| e.covers(account) && e.expected > now && e.expected < vendor)
+        .filter(|r| r.pending_for(account))
+        .map(|r| &r.entry)
+        .filter(|e| e.expected > now && e.expected < vendor)
         .min_by_key(|e| (e.expected, e.id))
         .map(|e| Expected {
             id: e.id,
@@ -138,20 +149,8 @@ impl Entry {
         }
         Ok(())
     }
-
-    pub fn nearest<'a>(
-        &self,
-        resets: impl Iterator<Item = &'a usage::resets::Reset>,
-    ) -> Option<DateTime<Utc>> {
-        resets
-            .filter(|r| r.candidate())
-            .map(|r| r.t)
-            .filter(|t| (*t - self.expected).abs() <= Duration::hours(24))
-            .min_by_key(|t| ((*t - self.expected).abs(), *t))
-    }
 }
-
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 pub struct Book {
     schema: u32,
     next_id: u64,
@@ -212,29 +211,52 @@ impl Book {
     ) -> Result<Entry> {
         let expected = Zone::parse(zone)?.resolve(date)?;
         Self::update(|book| {
-            let (id, added, note, previous) = if let Some(id) = id {
-                let old = book.take(id)?;
-                (id, old.added, note.or(old.note), old.accounts)
+            let mut entry = if let Some(id) = id {
+                book.take(id)?
             } else {
                 let id = book.next_id;
                 book.next_id = id.checked_add(1).context("global reset IDs exhausted")?;
-                (id, Utc::now(), note, None)
+                Entry {
+                    id,
+                    agent: agent.id().into(),
+                    accounts: None,
+                    expected,
+                    zone: String::new(),
+                    note: None,
+                    added: Utc::now(),
+                    arrivals: vec![],
+                    unseen: vec![],
+                    missed: None,
+                }
             };
+            let accounts = match audience {
+                Audience::Keep => entry.accounts.clone(),
+                Audience::All => None,
+                Audience::Only(targets) => Some(targets),
+            };
+            let same_accounts = match (&entry.accounts, &accounts) {
+                (Some(a), Some(b)) => a.len() == b.len() && a.iter().all(|id| b.contains(id)),
+                (None, None) => true,
+                _ => false,
+            };
+            let same_promise = entry.expected == expected && entry.agent == agent.id();
+            if !same_promise {
+                entry.arrivals.clear();
+            }
+            if !same_promise || !same_accounts {
+                entry.missed = None;
+                entry.unseen.clear();
+            }
             book.last_zone = zone.trim().into();
-            let entry = Entry {
-                id,
-                agent: agent.id().into(),
-                accounts: match audience {
-                    Audience::Keep => previous,
-                    Audience::All => None,
-                    Audience::Only(targets) => Some(targets),
-                },
-                expected,
-                zone: book.last_zone.clone(),
-                note: note.filter(|s| !s.is_empty()),
-                added,
-            };
+            entry.zone.clone_from(&book.last_zone);
+            entry.note = note.or(entry.note).filter(|s| !s.is_empty());
+            entry.agent = agent.id().into();
+            entry.expected = expected;
+            entry.accounts = accounts;
             entry.validate_accounts()?;
+            if let Some(ids) = &entry.accounts {
+                entry.arrivals.retain(|a| ids.contains(&a.member.target));
+            }
             book.entries.push(entry.clone());
             Ok(entry)
         })
@@ -252,84 +274,8 @@ impl Book {
     pub fn remove(id: u64) -> Result<()> {
         Self::update(|book| book.take(id).map(drop))
     }
-
-    pub fn upcoming(
-        mut self,
-        reg: &Registry,
-        settings: &Settings,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<Entry>> {
-        self.entries.retain(|e| e.expected > now);
-        Ok(self
-            .statuses(reg, settings, now)?
-            .into_iter()
-            .filter(|r| r.arrived.is_none())
-            .map(|r| r.entry)
-            .collect())
-    }
-
-    pub fn statuses(
-        self,
-        reg: &Registry,
-        settings: &Settings,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<Status>> {
-        let mut rows: Vec<_> = self
-            .entries
-            .into_iter()
-            .map(|entry| Status {
-                entry,
-                arrived: None,
-            })
-            .collect();
-        for account in &reg.accounts {
-            let mut matching = rows
-                .iter_mut()
-                .filter(|r| {
-                    r.entry.covers(account) && r.entry.expected <= now + Duration::hours(24)
-                })
-                .peekable();
-            if matching.peek().is_none() {
-                continue;
-            }
-            let samples = usage::readings(account, now)?;
-            let trends = usage::resets::trends(&samples, settings);
-            for row in matching {
-                if let Some(at) = row
-                    .entry
-                    .nearest(trends.iter().flat_map(|(_, trend)| &trend.resets))
-                {
-                    let distance = |t: DateTime<Utc>| ((t - row.entry.expected).abs(), t);
-                    if row.arrived.is_none_or(|old| distance(at) < distance(old)) {
-                        row.arrived = Some(at);
-                    }
-                }
-            }
-        }
-        Ok(rows)
-    }
 }
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Status {
-    #[serde(flatten)]
-    pub entry: Entry,
-    pub arrived: Option<DateTime<Utc>>,
-}
-
 impl Status {
-    pub fn visible(&self, now: DateTime<Utc>) -> bool {
-        now - self.arrived.unwrap_or(self.entry.expected) <= Duration::days(3)
-    }
-    pub fn state(&self, now: DateTime<Utc>) -> &'static str {
-        if self.arrived.is_some() {
-            "arrived"
-        } else if self.entry.expected < now {
-            "overdue"
-        } else {
-            "expected"
-        }
-    }
     pub fn line(&self, now: DateTime<Utc>) -> String {
         self.display(now, false)
     }
@@ -345,17 +291,22 @@ impl Status {
 
     pub fn details(&self, now: DateTime<Utc>, compact: bool) -> String {
         let e = &self.entry;
-        let difference = |a: DateTime<Utc>, b: DateTime<Utc>| {
-            if a - b < Duration::minutes(1) {
-                "<1m".to_string()
-            } else {
-                model::until(a, b)
+        let status = match self.latest() {
+            Some(a) if self.complete() => format!("arrived {}", a.difference(e.expected)),
+            Some(_) => {
+                let got = e.arrivals.len();
+                let total = got + self.outstanding().len();
+                let rest = if self.expired(now) {
+                    "missed"
+                } else if now > e.expected {
+                    "overdue"
+                } else {
+                    "waiting"
+                };
+                format!("{got}/{total} arrived · {rest}")
             }
-        };
-        let status = match self.arrived {
-            Some(t) if t == e.expected => "arrived on time".into(),
-            Some(t) if t < e.expected => format!("arrived {} early", difference(e.expected, t)),
-            Some(t) => format!("arrived {} late", difference(t, e.expected)),
+            None if self.state(now) == "not_seen" => "not seen".into(),
+            None if self.expired(now) => "never came".into(),
             None if now > e.expected => format!("overdue {}", model::until(now, e.expected)),
             None if compact => model::until(e.expected, now),
             None => format!("expected in {}", model::until(e.expected, now)),
@@ -406,6 +357,9 @@ mod tests {
             zone: "UTC".into(),
             note: None,
             added: now,
+            arrivals: vec![],
+            unseen: vec![],
+            missed: None,
         };
         let mut w = model::Window {
             kind: model::WindowKind::Session,
@@ -414,7 +368,7 @@ mod tests {
             resets_at: Some(now + Duration::hours(4)),
             window_secs: Some(18000),
         };
-        let entries = [entry(1, 4), entry(2, 3), entry(3, 1), entry(4, -1)];
+        let entries = [entry(1, 4), entry(2, 3), entry(3, 1), entry(4, -1)].map(Status::new);
         let pick = |w: &model::Window, hours| {
             end(&entries, &account, w, now + Duration::hours(hours))
                 .and_then(|e| e.expected)
@@ -439,31 +393,5 @@ mod tests {
             end.expected = Some(Expected { id: 1, at });
             assert_eq!(end.countdown(now), format!("~{expected}"));
         }
-    }
-
-    #[test]
-    fn three_day_visibility_counts_from_arrival_or_the_missed_estimate() {
-        let now = Utc::now();
-        let cutoff = now - Duration::days(3);
-        let mut row = Status {
-            entry: Entry {
-                id: 1,
-                agent: "codex".into(),
-                accounts: None,
-                zone: "UTC".into(),
-                note: None,
-                expected: cutoff,
-                added: cutoff,
-            },
-            arrived: None,
-        };
-        assert!(row.visible(now));
-        row.entry.expected -= Duration::hours(1);
-        assert_eq!(row.state(now), "overdue");
-        assert!(!row.visible(now));
-        row.arrived = Some(cutoff);
-        assert_eq!(row.state(now), "arrived");
-        assert!(row.visible(now));
-        assert!(!row.visible(now + Duration::seconds(1)));
     }
 }

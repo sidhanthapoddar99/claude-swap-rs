@@ -3534,6 +3534,7 @@ fn global_reset_mouse_and_keyboard_save_edit_and_confirm_removal() {
     assert!(screen(&mut app, 84, 24).contains("Note     not "));
     key(&mut app, KeyCode::Char('!'));
     click(&mut app, "× remove");
+    assert!(screen(&mut app, 84, 24).contains("history from Analytics"));
     key(&mut app, KeyCode::Char('n'));
     assert!(screen(&mut app, 84, 24).contains("Note     not!"));
     click(&mut app, "× remove");
@@ -3568,7 +3569,7 @@ fn reset_tree_and_account_picker_follow_arrows_clicks_and_visibility() {
     app.dispatch(Action::Go(Page::Resets));
     let empty = screen(&mut app, 84, 22);
     assert!(
-        empty.contains("None announced") && empty.contains("+ Add a global reset"),
+        !empty.contains("None announced") && empty.contains("+ Add a global reset"),
         "{empty}"
     );
     key(&mut app, KeyCode::Down);
@@ -3607,11 +3608,12 @@ fn reset_tree_and_account_picker_follow_arrows_clicks_and_visibility() {
     key(&mut app, KeyCode::Enter);
     let page = screen(&mut app, 128, 40);
     assert!(
-        page.contains("├─ ● work") && page.contains("└─ ● side"),
+        page.contains("├─ ● root") && page.contains("├─ ● work") && page.contains("└─ ● side"),
         "{page}"
     );
     key(&mut app, KeyCode::Home);
-    for _ in 0..3 {
+    // The header and the three independent logins, including root.
+    for _ in 0..4 {
         key(&mut app, KeyCode::Down);
     }
     key(&mut app, KeyCode::Enter);
@@ -3644,8 +3646,9 @@ fn shrinking_or_removing_a_reset_keeps_the_last_row_selected() {
     app.dispatch(Action::GlobalEdit(Some(1)));
     app.dispatch(Action::GlobalToggle(1));
     app.dispatch(Action::GlobalSave);
-    assert_eq!(app.rows_len(), last);
-    assert_eq!(app.row(), last - 1);
+    // All three logins became one. The previous last row moved up two.
+    assert_eq!(app.rows_len(), last - 1);
+    assert_eq!(app.row(), last - 2);
     app.dispatch(Action::GlobalRemove(1));
     assert_eq!(app.row(), app.rows_len() - 1);
     assert!(super::pages::resets::selected_account(&app).is_some());
@@ -3675,4 +3678,125 @@ fn a_scrolled_account_picker_stays_under_the_mouse() {
         "{both}"
     );
     assert!(both.contains("space tick · a all accounts"));
+}
+
+#[test]
+fn delivered_schema_one_reset_clears_with_a_carried_root_and_an_expired_login() {
+    use crate::{
+        global::zone::Zone,
+        testutil::week,
+        usage::samples::{self, SampleSource},
+    };
+    use chrono::{Duration, Utc};
+    let sb = Sandbox::new();
+    sb.native(Harness::Codex);
+    let now = Utc::now();
+    let expected = now - Duration::minutes(20);
+    let times = [
+        expected - Duration::hours(2),
+        expected - Duration::minutes(116),
+    ];
+    for (i, name) in ["amber", "violet", "mint", "slate"].into_iter().enumerate() {
+        let mut a = crate::manage::create(Harness::Codex, name).unwrap();
+        sb.login(&a);
+        let mut snap = week(20., 85., 96);
+        snap.fetched_at = now - Duration::days(3);
+        if i < 2 {
+            snap.fetched_at = times[i] - Duration::minutes(10);
+            samples::record(&a, &snap, SampleSource::Background, 30).unwrap();
+            snap.fetched_at = times[i];
+            snap.windows[1].used_pct = 3.;
+        }
+        a.update(|m| {
+            m.refresh.data = Some(snap);
+            m.refresh.last_attempt = Some(now);
+            m.refresh.needs_user = i == 2;
+            m.enabled = i != 3;
+        })
+        .unwrap();
+    }
+    let (mut app, _) = app();
+    for id in ["codex-0", "codex-1"] {
+        let a = app.all.get_mut(id).unwrap();
+        a.meta.identity.user_id = Some("person-a".into());
+        a.meta.identity.account_id = Some("workspace-a".into());
+    }
+    app.derived.logged_in.insert("codex-0".into());
+    app.all.get_mut("codex-0").unwrap().meta.refresh.data = Some(week(20., 85., 96));
+    let file = crate::paths::global_resets();
+    crate::fsx::write_json(&file,&serde_json::json!({"schema":1,"next_id":2,"last_zone":"UTC",
+        "entries":[{"id":1,"agent":"codex","expected":expected,"zone":"UTC","added":expected-Duration::days(1)}]})).unwrap();
+    app.dispatch(Action::Go(Page::Resets));
+    let text = screen(&mut app, 120, 36);
+    assert!(
+        !text.contains("#1 ● Codex") && text.contains("+ Add a global reset"),
+        "{text}"
+    );
+    let status = &app.globals.as_ref().unwrap()[0];
+    assert_eq!(
+        status
+            .entry
+            .arrivals
+            .iter()
+            .map(|a| a.at)
+            .collect::<Vec<_>>(),
+        times
+    );
+    assert!(status.waiting.is_empty());
+    app.dispatch(Action::Go(Page::Analytics));
+    key(&mut app, KeyCode::Char('H'));
+    assert!(screen(&mut app, 80, 24).contains("1 promised · 1 came"));
+    key(&mut app, KeyCode::Enter);
+    let detail = screen(&mut app, 120, 40);
+    for (name, at) in ["amber", "violet"].into_iter().zip(times) {
+        assert!(
+            detail.contains(&format!("{name} · ~{}", Zone::System.show(at))),
+            "{detail}"
+        );
+    }
+    assert!(
+        detail.contains("mint · not seen · its login needs renewing"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("Announced as") && !detail.contains("slate") && !detail.contains("root ·")
+    );
+}
+
+#[test]
+fn standalone_root_is_in_the_tree_and_partial_without_note_has_no_separator() {
+    let sb = Sandbox::new();
+    sb.demo();
+    let (mut app, _) = app();
+    let at = chrono::Utc::now() + chrono::Duration::hours(1);
+    crate::global::Book::save(
+        None,
+        Harness::Claude,
+        &at.format(crate::global::zone::FORMAT).to_string(),
+        "UTC",
+        None,
+        crate::global::Audience::All,
+    )
+    .unwrap();
+    app.dispatch(Action::Go(Page::Resets));
+    let page = screen(&mut app, 120, 40);
+    assert!(page.contains("● root "), "{page}");
+    app.dispatch(Action::Go(Page::Analytics));
+    key(&mut app, KeyCode::Char('H'));
+    let status = &mut app.globals.as_mut().unwrap()[0];
+    let member = status.waiting.remove(0);
+    status.entry.arrivals.push(crate::global::Arrival {
+        member,
+        at,
+        after: at - chrono::Duration::minutes(5),
+        by: at,
+        exact: true,
+    });
+    for w in [80, 200] {
+        let text = screen(&mut app, w, 30);
+        assert!(
+            text.contains("1/3 came") && !text.contains("1/3 came ·"),
+            "{text}"
+        );
+    }
 }

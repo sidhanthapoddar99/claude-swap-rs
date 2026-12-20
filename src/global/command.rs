@@ -12,8 +12,13 @@ Use DD/MM/YYYY HH:MM and a zone. System, UTC, PST/PT/PDT (Los Angeles),
 IST (Kolkata), IANA names and offsets from -12:00 to +14:00 work.
 Use an offset for a repeated hour. Past estimates work too.
 The nearest unscheduled reset on a covered account within 24 hours
-either way marks arrival. Spending a spare does not count. Arrived and
-overdue entries leave the page after three days. The full list keeps both.
+either way marks its arrival. Spending a spare does not count. Each account
+keeps its own arrival and the name it had then. A ~ means an estimate.
+Each drop counts once per account. Shared root logins count only once.
+Resets clears the entry after delivery to all eligible accounts or after
+24 hours. A login needing renewal is marked not seen and cannot hold up
+delivery. Press H in Analytics for history. Use list --json for arrivals,
+waiting, missed and unseen accounts.
 On Resets use g to add and e to edit or remove. Set zones in Settings.
 The % usage chart marks expected and overdue global resets with ~.
 Repeat --account NAME on add or edit. Add defaults to all accounts.
@@ -43,12 +48,12 @@ pub enum Action {
         #[command(flatten)]
         fields: Fields,
     },
-    /// List all announcements, including older arrivals and overdue ones
+    /// List all promises and per-account arrivals, including missed resets
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a local announcement by ID
+    /// Remove a local announcement and its Analytics history by ID
     Remove { id: u64 },
 }
 
@@ -72,6 +77,13 @@ pub struct Fields {
     note: Option<String>,
 }
 
+fn history(now: DateTime<Utc>) -> Result<(Registry, Vec<Status>)> {
+    let mut registry = Registry::load()?;
+    let (signed_in, _) = crate::view::facts(&mut registry);
+    let rows = Book::load()?.statuses(&registry, &signed_in, &Settings::load()?, now)?;
+    Ok((registry, rows))
+}
+
 impl Command {
     pub fn run(self) -> Result<()> {
         let Self::Global { action } = self;
@@ -80,39 +92,45 @@ impl Command {
             Action::Edit { id, fields } => fields.save(Some(id))?,
             Action::Remove { id } => {
                 Book::remove(id)?;
-                println!("Removed global reset #{id}.");
+                println!("Removed global reset #{id} and its Analytics history.");
             }
             Action::List { json } => {
                 let now = Utc::now();
-                let registry = Registry::load()?;
-                let rows = Book::load()?.statuses(&registry, &Settings::load()?, now)?;
-                let covered = |e: &Entry| {
-                    registry
-                        .accounts
-                        .iter()
-                        .filter(|a| e.covers(a) && (!a.is_native() || e.accounts.is_some()))
-                        .collect::<Vec<_>>()
-                };
+                let (registry, rows) = history(now)?;
                 if json {
                     let list: Vec<_> = rows
                         .iter()
                         .map(|r| {
                             let mut value = serde_json::json!(r);
-                            let accounts = covered(&r.entry);
-                            value["accounts"] = serde_json::json!(r
-                                .entry
-                                .accounts
-                                .as_ref()
-                                .map(|_| accounts.iter().map(|a| a.key()).collect::<Vec<_>>()));
-                            value["account_names"] = serde_json::json!(accounts
-                                .iter()
-                                .map(|a| a.title())
+                            // Keep explicit selections even while a profile is signed out.
+                            value["accounts"] =
+                                serde_json::json!(r.entry.accounts.as_ref().map(|_| registry
+                                    .accounts
+                                    .iter()
+                                    .filter(|a| r.entry.covers(a))
+                                    .map(Account::key)
+                                    .collect::<Vec<_>>()));
+                            value["account_names"] = serde_json::json!(r
+                                .accounts(&registry)
+                                .map(Account::title)
                                 .collect::<Vec<_>>());
                             value["state"] = r.state(now).into();
-                            value["delta_seconds"] = r
-                                .arrived
-                                .map(|t| (t - r.entry.expected).num_seconds())
+                            let latest = r.latest();
+                            value["arrived"] = serde_json::json!(latest.map(|a| a.at));
+                            value["delta_seconds"] = latest
+                                .map(|a| (a.at - r.entry.expected).num_seconds())
                                 .into();
+                            value["arrivals"] = serde_json::json!(r
+                                .entry
+                                .arrivals
+                                .iter()
+                                .map(|a| {
+                                    let mut item = serde_json::json!(a);
+                                    item["delta_seconds"] =
+                                        (a.at - r.entry.expected).num_seconds().into();
+                                    item
+                                })
+                                .collect::<Vec<_>>());
                             value
                         })
                         .collect();
@@ -121,15 +139,15 @@ impl Command {
                     println!("No global resets registered.");
                 } else {
                     for row in rows {
-                        let names = covered(&row.entry)
-                            .iter()
-                            .map(|a| a.title())
+                        let names = row
+                            .accounts(&registry)
+                            .map(Account::title)
                             .collect::<Vec<_>>()
                             .join(", ");
                         let scope = match (&row.entry.accounts, names.is_empty()) {
                             (None, true) => "all accounts".to_string(),
                             (None, false) => format!("all accounts ({names})"),
-                            (Some(_), true) => "no remaining accounts".to_string(),
+                            (Some(_), true) => "no visible accounts".to_string(),
                             _ => names,
                         };
                         println!(
@@ -137,6 +155,9 @@ impl Command {
                             row.line(now),
                             crate::text::replace_controls(&scope)
                         );
+                        for line in row.account_lines(now) {
+                            println!("  {line}");
+                        }
                     }
                 }
             }
@@ -168,6 +189,11 @@ impl Fields {
             Audience::Only(targets)
         };
         let e = Book::save(id, agent, &self.date, &zone, self.note, audience)?;
+        // Backfill a past promise immediately, before its readings can be pruned.
+        let now = Utc::now();
+        if e.expected - now <= Duration::hours(24) {
+            history(now).context("Saved the reminder but could not update its history")?;
+        }
         let entered = Zone::parse(&zone)?;
         let name = if entered.label(e.expected) == zone {
             String::new()

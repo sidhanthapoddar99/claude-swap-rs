@@ -98,6 +98,9 @@ mod tests {
             (restored.page, restored.analytics.tab),
             (Page::Analytics, Tab::Tokens)
         );
+        app.dispatch(Action::AnalyticsTab(Tab::GlobalResets.index()));
+        Location::remember(&mut app, &mut previous);
+        assert_eq!(fresh(true).analytics.tab, Tab::GlobalResets);
         assert_eq!(fresh(false).page, Page::Overview);
         for bad in [
             r#"{"page":"future"}"#,
