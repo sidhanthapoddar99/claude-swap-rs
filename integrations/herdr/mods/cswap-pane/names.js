@@ -152,56 +152,82 @@ export const NAME_WRITE_MS = 5000;
 // { tab: [{ value, at }], pane: [...] }, the list's own renames not seen
 // back yet, oldest first; `at`, now in ms; `noTab`, names a tab can't hold
 // as the agent's (programNames); `remote`, another computer's terminal.
-// Returns { name, write, wrote, seen }: `name` the new name or null when
-// nobody renamed it; `write` { record, label, tab, pane } to write
-// (record null: drop it); `wrote` and `seen` for the next look.
+// Returns { name, write, wrote, seen }: `name` the new name, or null when
+// nobody renamed it; `write` { record, label, tab, pane } to write (record
+// null: drop it); `wrote` and `seen` for the next look.
+//
+// A rename seen in one place goes to the others. With none, this
+// computer's own terminal still gets its empty places filled when every
+// place that has a name has the same one: that overwrites nothing.
+//
+// Another computer's terminal: its machine may run herdr's core alone, with
+// no list there to keep its tab and pane alike. A rename here (the Rename
+// dialog, or its tab or its pane alone) goes to the other of the two, never
+// to its label. What comes from its owner (its label, or its tab and pane
+// at once) only updates the record here.
 export function settleName(now, seen = null, { wrote = null, at = Date.now(), noTab = [], remote = false } = {}) {
   const flying = {};
   for (const key of ["tab", "pane"]) flying[key] = (wrote?.[key] ?? []).filter((w) => at - w.at < NAME_WRITE_MS);
+  // What a place will show once the renames of ours on their way land.
+  const will = (key) => (flying[key].length ? flying[key].at(-1).value : now[key]);
   const write = {};
   const next = { ...now };
+  const done = (name) => {
+    for (const key of ["tab", "pane"]) if (key in write) flying[key] = [...flying[key], { value: write[key], at }];
+    if ("record" in write) next.record = write.record ?? undefined;
+    return { name, write, wrote: flying, seen: next };
+  };
   // A record of another computer's terminal that says what its owner's label
   // says is not needed: dropped, so a later clear there is not hidden here.
   if (remote && now.record && now.record === now.label) write.record = null;
-  if (!seen) return { name: null, write, wrote: flying, seen: next };
   const changed = {};
-  if (typeof now.record === "string" && now.record !== seen.record) changed.record = now.record;
-  if (remote && now.label !== seen.label) changed.label = now.label;
-  const sameTab = now.tabId === seen.tabId;
-  if (sameTab && now.tab !== null && seen.tab !== null && now.tab !== seen.tab) changed.tab = now.tab;
-  if (now.paneId === seen.paneId && now.pane !== seen.pane) changed.pane = now.pane;
-  // A rename of ours showing up is no rename: it and those before it are done.
-  for (const key of ["tab", "pane"]) {
-    if (!(key in changed)) continue;
-    const i = flying[key].findIndex((w) => w.value === changed[key]);
-    if (i >= 0) { flying[key] = flying[key].slice(i + 1); delete changed[key]; }
+  const sameTab = seen && now.tabId === seen.tabId;
+  if (seen) {
+    if (typeof now.record === "string" && now.record !== seen.record) changed.record = now.record;
+    if (remote && now.label !== seen.label) changed.label = now.label;
+    if (sameTab && now.tab !== null && seen.tab !== null && now.tab !== seen.tab) changed.tab = now.tab;
+    if (now.paneId === seen.paneId && now.pane !== seen.pane) changed.pane = now.pane;
+    // A rename of ours showing up is no rename: it and those before it are done.
+    for (const key of ["tab", "pane"]) {
+      if (!(key in changed)) continue;
+      const i = flying[key].findIndex((w) => w.value === changed[key]);
+      if (i >= 0) { flying[key] = flying[key].slice(i + 1); delete changed[key]; }
+    }
   }
   const values = new Set(Object.values(changed));
-  if (values.size !== 1) {
-    // Nobody renamed it. A tab that just became the agent's alone (its
-    // neighbour left) still has a name that is not the agent's. An agent
-    // with no name of its own anywhere keeps none: "" in this computer's
-    // record (no other computer reads it), so the tab's name never becomes it.
-    if (!values.size && sameTab && seen.tab === null && now.tab && typeof now.record !== "string" && !now.label && !now.pane) {
-      write.record = "";
-      next.record = "";
+  if (values.size > 1) return done(null);
+  if (values.size === 1) {
+    const [name] = values;
+    // Another computer's terminal: a change of its label is its owner's, and
+    // goes nowhere else. (Its tab and pane changed together already agree.)
+    const push = !remote || !("label" in changed);
+    if (now.record !== name) {
+      const record = remote && name && name === now.label ? null : name;
+      if (record !== null || now.record !== undefined) write.record = record;
     }
-    return { name: null, write, wrote: flying, seen: next };
+    if (!remote && now.label !== name) write.label = name;
+    if (push && now.tab !== null && will("tab") !== name && !noTab.includes(name)) write.tab = name;
+    if (push && will("pane") !== name) write.pane = name;
+    return done(name);
   }
-  const [name] = values;
-  // This computer's own terminal, or a rename given here (the record alone
-  // changed): every place takes it. Else only this computer's record does.
-  const push = !remote || (Object.keys(changed).length === 1 && "record" in changed);
-  if (now.record !== name) {
-    const record = remote && name && name === now.label ? null : name;
-    if (record !== null || now.record !== undefined) write.record = record;
+  // Nobody renamed it. A tab that just became the agent's alone (its
+  // neighbour left) may hold a name that is not the agent's.
+  const tabIsNew = seen && (!sameTab || seen.tab === null);
+  // An agent with no name of its own anywhere keeps none: "" in this
+  // computer's record (no other computer reads it), so the tab's name never becomes it.
+  if (tabIsNew && sameTab && now.tab && typeof now.record !== "string" && !now.label && !now.pane) {
+    write.record = "";
+    return done(null);
   }
-  if (!remote && now.label !== name) write.label = name;
-  // What a place will show once the renames of ours on their way land.
-  const will = (key) => (flying[key].length ? flying[key].at(-1).value : now[key]);
-  if (push && now.tab !== null && will("tab") !== name && !noTab.includes(name)) write.tab = name;
-  if (push && will("pane") !== name) write.pane = name;
-  for (const key of ["tab", "pane"]) if (key in write) flying[key] = [...flying[key], { value: name, at }];
-  if ("record" in write) next.record = write.record ?? undefined;
-  return { name, write, wrote: flying, seen: next };
+  if (remote || now.record === "") return done(null);
+  // This computer's own terminal: fill its empty places when the places
+  // that have a name agree on it (a tab new to it is no source).
+  const named = [now.record, now.label, now.pane, tabIsNew ? "" : now.tab].filter((v) => v);
+  if (new Set(named).size !== 1) return done(null);
+  const [fill] = named;
+  if (now.record === undefined) write.record = fill;
+  if (!now.label) write.label = fill;
+  if (!will("pane")) write.pane = fill;
+  if (now.tab !== null && !will("tab") && !noTab.includes(fill)) write.tab = fill;
+  return done(null);
 }

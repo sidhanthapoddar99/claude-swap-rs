@@ -1256,7 +1256,11 @@ export default class Agents extends View {
     const tab = pane?.tab ?? agents().find(a => a.address === address)?.tab;
     const alone = tab ? ps.filter(p => p.tab === tab).length === 1 : false;
     closeOverlay(props().overlay);
-    if (!sub && tab && alone) { run("tab.rename", { id: tab }); return; }
+    // herdr's own prompt for a lone agent's tab, when the tab holds its name
+    // (or it has none), so that prompt starts from it; else the dialog does.
+    const tabInfo = tab ? spaces().flatMap((s) => s.tabs).find((x) => x.id === tab) : null;
+    const given = givenName({ record: recordOf(address, shared(NAMES)), label: ownerLabel(k), pane: pane?.name, tab: tabName(tabInfo, alone, programNames(pane, k)) });
+    if (!sub && tab && alone && (!given || (tabInfo?.named && tabInfo.name?.trim() === given))) { run("tab.rename", { id: tab }); return; }
     openOverlay({ mod: "cswap-agents", kind: "dialog", width: 420, height: 196,
       props: { rename: address, value: shownNameOf(address, ps, spaces(), all) ?? "" } });
   }

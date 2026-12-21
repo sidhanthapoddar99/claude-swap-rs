@@ -197,7 +197,7 @@ test("sidebar Rename in a split: the dialog starts from the shown name, and its 
   assert.deepEqual(everywhere(), ["fixer", "fixer", "fixer", "pair"]);
 });
 
-test("a sub-agent gets the dialog; a hidden agent keeps the saved name alone, and shown later it is no rename", async () => {
+test("a sub-agent gets the dialog; a hidden agent keeps the saved name alone, and shown again its empty places take it", async () => {
   here.state.terminals.push(live("t0"), live("t1", { parent: "t0" }));
   here.state.spaces[0].tabs.push(tabOf("tb1"));
   here.state.panes.push(paneOf("p1", "t1", "tb1"));
@@ -213,10 +213,10 @@ test("a sub-agent gets the dialog; a hidden agent keeps the saved name alone, an
   await draw();
   assert.deepEqual(asked(here), {});
   assert.equal(record("t1"), "helper");
-  // Shown again, in another pane: a first look writes nothing, and the record names it.
+  // Shown again, in another pane: its empty places take the name, so a clear works from any of them.
   here.state.panes.push(paneOf("p9", "t1", "tb1"));
   await draw();
-  assert.deepEqual(asked(here), {});
+  assert.deepEqual(asked(here), { label: "cswap.name=helper", "tab.rename": "helper", "pane.rename": "helper" });
   H.w = here;
   here.props = { pane: "p9" };
   assert.ok(header().includes("helper"), header().join("|"));
@@ -467,3 +467,194 @@ test("a draw that changes nothing the names read does no work", async () => {
   assert.equal(list.nameSeen.has("sentinel"), false);
   assert.ok(seen);
 });
+
+test("another computer's agent named only here: the sidebar opens the dialog, and clears it", async () => {
+  const owner = computer(herdrState());
+  const viewer = computer(owner.state, "vps/");
+  owner.state.terminals.push(live("t1"));
+  owner.state.spaces[0].tabs.push(tabOf("tb1"));
+  owner.state.panes.push(paneOf("p1", "t1", "tb1"));
+  viewer.store.set("cswap.names", { "vps/t1": "mine" });
+  await look(list, viewer);
+  assert.deepEqual(viewer.did, []);
+  H.w = viewer;
+  viewer.props = { agentAddress: "vps/t1", overlay: "o1" };
+  List.prototype.rename.call(list, cx);
+  const open = viewer.did.find((d) => d[0] === "open");
+  assert.ok(open, JSON.stringify(viewer.did));
+  assert.equal(open[1].props.value, "mine");
+  viewer.did.length = 0;
+  viewer.props = { rename: "vps/t1", overlay: "o1" };
+  List.prototype.saveName.call({ text: "" });
+  viewer.did.length = 0;
+  for (let i = 0; i < 3; i++) await look(list, viewer);
+  assert.equal(record("vps/t1", viewer), "");
+  H.w = viewer;
+  viewer.props = { pane: "p1" };
+  assert.ok(header().length > 0);
+  assert.equal(header().includes("mine"), false, header().join("|"));
+});
+
+// ---- every way to rename or clear, in every situation ----------------------
+// A person renames with one way, every place shows the name; then clears with
+// one way, and no place names it. Ways: the sidebar's Rename (herdr's tab
+// prompt or the dialog, as the list picks), the header's Rename (herdr's
+// pane.rename prompt), the tab's own rename (a double-click on the tab, or
+// F2: both herdr's tab.rename prompt). herdr's prompts start from the name
+// the place holds, so clearing an empty place changes nothing.
+
+const { agentName } = await import("../mods/cswap-agents/names.js");
+const SITUATIONS = ["new", "named before, one place", "shown again", "sleeper woken", "restored", "remote, list there", "remote, no list there"];
+const WAYS = { lone: ["sidebar", "header", "tab"], split: ["sidebar", "header"] };
+
+// The person's side: `name` typed into the place a way renames.
+async function rename(s, way, name) {
+  const { viewer, address, l } = s;
+  H.w = viewer;
+  if (way === "header") { viewer.state.panes.find((p) => p.pane === "p1").name = name || null; return; }
+  if (way === "tab") { Object.assign(viewer.state.spaces[0].tabs[0], name ? { named: true, name } : { named: false, name: "1" }); return; }
+  viewer.did.length = 0;
+  viewer.props = { agentAddress: address, overlay: "o1" };
+  List.prototype.rename.call(l, cx);
+  const asked_ = viewer.did.splice(0);
+  if (asked_.some((d) => d[0] === "tab.rename")) return rename(s, "tab", name);
+  const open = asked_.find((d) => d[0] === "open");
+  assert.ok(open, "the sidebar opens a prompt or the dialog");
+  viewer.props = { rename: address, overlay: "o1" };
+  List.prototype.saveName.call({ text: name });
+  viewer.did.length = 0;
+  l.takeJob = (key, _last, cx, f) => f(viewer.store.get(key), cx);
+  l.takeRename(cx);
+  await settle();
+}
+async function rounds(s) {
+  for (let i = 0; i < 4; i++) {
+    await look(s.l, s.viewer);
+    if (s.ownerList) await look(s.ownerList, s.owner);
+  }
+}
+// What every place says: the owner's places, and what the person sees here.
+function shown(s) {
+  const { viewer, owner, address, layout } = s;
+  H.w = viewer;
+  const p = viewer.panes().find((x) => x.pane === "p1");
+  const k = viewer.terminals().find((x) => x.address === address);
+  const tab = viewer.spaces()[0].tabs[0];
+  viewer.props = { pane: "p1" };
+  return {
+    list: agentName({ address, k, p, tab, alone: layout === "lone", names: viewer.store.get("cswap.names") }),
+    header: strings(Header.prototype.render.call(Object.create(Header.prototype))),
+    pane: owner.state.panes.find((x) => x.pane === "p1").name ?? "",
+    tab: layout === "lone" ? (tab.named ? tab.name : "") : null,
+    label: owner.state.terminals.find((x) => x.address === "t1").labels["cswap.name"] ?? "",
+    record: owner.store.get("cswap.names")?.t1,
+  };
+}
+
+async function situation(kind, layout) {
+  const remote = kind.startsWith("remote");
+  const owner = computer(herdrState());
+  const viewer = remote ? computer(owner.state, "vps/") : owner;
+  const st = owner.state;
+  const cswap = { name: "cswap", key: "cswap" };
+  const l = newList();
+  const ownerList = kind === "remote, list there" ? newList(OwnerList) : null;
+  H.w = viewer;
+  l.syncNames([], [], [], cx);
+  if (ownerList) { H.w = owner; ownerList.syncNames([], [], [], cx); }
+  st.spaces[0].tabs.push(tabOf("tb1", layout === "split" ? "pair" : null));
+  const k = live("t1");
+  st.terminals.push(k);
+  const pane = paneOf("p1", "t1", "tb1");
+  if (kind === "named before, one place") {
+    if (layout === "lone") Object.assign(st.spaces[0].tabs[0], { named: true, name: "deploy" });
+    else pane.name = "deploy";
+  }
+  if (kind === "restored") k.labels = { "cswap.name": "deploy" };
+  if (kind === "sleeper woken") {
+    owner.store.set("cswap.names", { t1: "deploy" });
+    k.program = cswap;
+    k.labels = { "cswap.name": "deploy", "cswap.agent": "claude", "cswap.asleep": "1" };
+    pane.program = cswap;
+    pane.name = "deploy";
+    if (layout === "lone") Object.assign(st.spaces[0].tabs[0], { named: true, name: "deploy" });
+    l.asleep.set("t1", 1);
+  }
+  if (kind !== "shown again") st.panes.push(pane);
+  if (layout === "split") { st.terminals.push(live("t2")); st.panes.push(paneOf("p2", "t2", "tb1")); }
+  const s = { owner, viewer, l, ownerList, address: remote ? "vps/t1" : "t1", layout };
+  await rounds(s);
+  if (kind === "shown again") {
+    // Renamed while hidden, then shown.
+    H.w = viewer;
+    viewer.props = { rename: "t1", overlay: "o1" };
+    List.prototype.saveName.call({ text: "deploy" });
+    l.takeJob = (key, _last, cx, f) => f(viewer.store.get(key), cx);
+    l.takeRename(cx);
+    await settle();
+    apply(viewer);
+    await rounds(s);
+    st.panes.unshift(pane);
+    await rounds(s);
+  }
+  if (kind === "sleeper woken") {
+    k.program = claude;
+    pane.program = claude;
+    k.labels = { "cswap.name": "deploy" };
+    l.asleep.delete("t1");
+    await rounds(s);
+  }
+  return s;
+}
+
+for (const kind of SITUATIONS) {
+  for (const layout of ["lone", "split"]) {
+    for (const by of WAYS[layout]) {
+      for (const clearBy of WAYS[layout]) {
+        test(`${kind}, ${layout}: renamed by the ${by}, cleared by the ${clearBy}`, async () => {
+          const s = await situation(kind, layout);
+          const remote = kind.startsWith("remote");
+          // Named before: every place has its old name once the list has looked.
+          let now = shown(s);
+          if (remote || kind === "new") assert.equal(givenName0(s), null);
+          else {
+            assert.equal(now.list, "deploy", JSON.stringify(now));
+            assert.deepEqual([now.pane, now.label, now.record], ["deploy", "deploy", "deploy"], JSON.stringify(now));
+            if (layout === "lone") assert.equal(now.tab, "deploy", JSON.stringify(now));
+          }
+          await rename(s, by, "night");
+          await rounds(s);
+          now = shown(s);
+          assert.equal(now.list, "night", JSON.stringify(now));
+          assert.ok(now.header.includes("night"), JSON.stringify(now));
+          assert.equal(now.pane, "night", JSON.stringify(now));
+          if (layout === "lone") assert.equal(now.tab, "night", JSON.stringify(now));
+          else assert.equal(s.owner.state.spaces[0].tabs[0].name, "pair");
+          if (!remote || s.ownerList) assert.deepEqual([now.label, now.record], ["night", "night"], JSON.stringify(now));
+          else assert.deepEqual([now.label, now.record], ["", undefined], JSON.stringify(now));
+          await rename(s, clearBy, "");
+          await rounds(s);
+          now = shown(s);
+          assert.notEqual(now.list, "night", JSON.stringify(now));
+          assert.equal(now.header.includes("night"), false, JSON.stringify(now));
+          assert.equal(now.pane, "", JSON.stringify(now));
+          if (layout === "lone") assert.equal(now.tab, "", JSON.stringify(now));
+          if (!remote || s.ownerList) assert.equal(now.label, "", JSON.stringify(now));
+          assert.equal(givenName0(s), null);
+          // And it stays so.
+          await rounds(s);
+          assert.equal(givenName0(s), null);
+        });
+      }
+    }
+  }
+}
+function givenName0(s) {
+  H.w = s.viewer;
+  const p = s.viewer.panes().find((x) => x.pane === "p1");
+  const k = s.viewer.terminals().find((x) => x.address === s.address);
+  const tab = s.viewer.spaces()[0].tabs[0];
+  const names = s.viewer.store.get("cswap.names");
+  const name = agentName({ address: s.address, k, p: { ...p, title: "" }, tab, alone: s.layout === "lone", names });
+  return name === (k.name?.trim() || null) ? null : name;
+}

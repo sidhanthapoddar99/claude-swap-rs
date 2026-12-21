@@ -95,12 +95,31 @@ const T = 1_000_000;
 const at = (over = {}) => ({ record: "lead", label: "lead", tab: "lead", tabId: "tb1", pane: "lead", paneId: "p1", ...over });
 const look = (now, seen, opts = {}) => settleName(now, seen, { at: T, ...opts });
 
-test("a first look writes nothing, however the places disagree: a reload is no rename", () => {
-  for (const now of [at({ tab: "tabby", pane: "header" }), at({ record: undefined, label: "", pane: "header" }), at({ record: "old", label: "", tab: "", pane: "" })]) {
+test("a first look renames nothing: places that disagree stay as they are", () => {
+  for (const now of [at({ tab: "tabby", pane: "header" }), at({ record: undefined, label: "", pane: "header", tab: "tabby" }), at({ record: "", label: "", pane: "header" })]) {
     const r = look(now, null);
     assert.equal(r.name, null);
     assert.deepEqual(r.write, {});
   }
+});
+
+test("empty places of this computer's terminal are filled with the one name the others agree on", () => {
+  // Shown again, restored, or named before this update in one place only.
+  assert.deepEqual(look(at({ tab: "", pane: "" }), null).write, { tab: "lead", pane: "lead" });
+  assert.deepEqual(look(at({ record: undefined, label: "", pane: "" }), null).write, { record: "lead", label: "lead", pane: "lead" });
+  assert.deepEqual(look(at({ record: undefined, label: "", tab: "" }), null).write, { record: "lead", label: "lead", tab: "lead" });
+  assert.deepEqual(look(at({ record: undefined, tab: "", pane: "" }), null).write, { record: "lead", tab: "lead", pane: "lead" });
+  // In a split, no tab; a name a tab can't hold, no tab.
+  assert.deepEqual(look(at({ tab: null, pane: "" }), null).write, { pane: "lead" });
+  assert.deepEqual(look(at({ record: "Claude Code", label: "Claude Code", tab: "", pane: "" }), null, { noTab: ["Claude Code"] }).write, { pane: "Claude Code" });
+  // Moved into an unnamed tab of its own, later on.
+  assert.deepEqual(look(at({ tab: "" }), at({ tab: null })).write, { tab: "lead" });
+  // A tab new to it (moved into a tab named after its title, say) is no name to fill from.
+  const blank = { record: undefined, label: "", tab: "Fix the login", tabId: "tb2", pane: "", paneId: "p1" };
+  assert.deepEqual(look(blank, { ...blank, tabId: "tb1", tab: "" }).write, {});
+  // A clear ("" in the record) fills nothing; nor does another computer's terminal.
+  assert.deepEqual(look(at({ record: "", label: "", tab: "", pane: "lead" }), null).write, {});
+  assert.deepEqual(look(at({ record: "mine", label: "", tab: "", pane: "" }), null, { remote: true }).write, {});
 });
 
 test("the newest rename goes everywhere: from the header, the tab or the Rename dialog", () => {
@@ -146,7 +165,9 @@ test("a tab that becomes the agent's alone is no rename: nobody's name moves", (
 
 test("another tab or pane is no rename", () => {
   assert.deepEqual(look(at({ tabId: "tb2", tab: "other" }), at()).write, {});
-  assert.deepEqual(look(at({ paneId: "p2", pane: "" }), at()).write, {});
+  assert.deepEqual(look(at({ paneId: "p2", pane: "other" }), at()).write, {});
+  // An empty new pane is only filled.
+  assert.deepEqual(look(at({ paneId: "p2", pane: "" }), at()), { name: null, write: { pane: "lead" }, wrote: { tab: [], pane: [{ value: "lead", at: T }] }, seen: at({ paneId: "p2", pane: "" }) });
 });
 
 test("another computer's terminal: its owner's changes only update the record here", () => {
@@ -155,12 +176,20 @@ test("another computer's terminal: its owner's changes only update the record he
   const r = look(at({ record: "lead", label: "", tab: "", pane: "" }), at({ record: "lead" }), { remote: true });
   assert.equal(r.name, "");
   assert.deepEqual(r.write, { record: "" });
-  // A header rename here or there: the record here, nothing to the owner.
-  assert.deepEqual(look(at({ record: undefined, label: "", pane: "review" }), { ...seen, label: "" }, { remote: true }).write, { record: "review" });
+  // Its owner's label arrives before its tab and pane: nothing goes back to it.
+  assert.deepEqual(look(at({ record: undefined, label: "review", tab: "lead", pane: "lead" }), at({ record: undefined }), { remote: true }).write, {});
+  // Its owner renamed it: the label, or the tab and pane at once. Only the record here.
+  assert.deepEqual(look(at({ record: undefined, label: "review", tab: "review", pane: "review" }), seen, { remote: true }).write, {});
+  assert.deepEqual(look(at({ record: undefined, label: "", tab: "review", pane: "review" }), { ...seen, label: "" }, { remote: true }).write, { record: "review" });
+  // A rename here in one place (its header, or its tab), with no list there: the other place, never the label.
+  assert.deepEqual(look(at({ record: undefined, label: "", pane: "review" }), { ...seen, label: "" }, { remote: true }).write, { record: "review", tab: "review" });
+  assert.deepEqual(look(at({ record: undefined, label: "", tab: "review" }), { ...seen, label: "" }, { remote: true }).write, { record: "review", pane: "review" });
   // A rename given here in the Rename dialog goes to its tab and pane, never its label.
   assert.deepEqual(look(at({ record: "mine" }), at({ record: undefined }), { remote: true }).write, { tab: "mine", pane: "mine" });
   // A record that says what the owner's label says is dropped, so a later clear there is not hidden here.
-  assert.deepEqual(look(at(), null, { remote: true }).write, { record: null });
+  const dropped = look(at(), null, { remote: true });
+  assert.deepEqual(dropped.write, { record: null });
+  assert.equal(dropped.seen.record, undefined);
   // After a restart here, a clear made there is not pushed back: a first look writes no name.
   assert.deepEqual(look(at({ record: undefined, label: "", tab: "", pane: "" }), null, { remote: true }).write, {});
 });
@@ -178,10 +207,10 @@ test("renames of ours showing up are no renames, also A, B, A in a row", () => {
   const r4 = look(rm({ record: "lead" }), r3.seen, { remote: true, wrote: r3.wrote, at: T + 300 });
   assert.equal(r4.name, null);
   assert.deepEqual(r4.wrote, { tab: [], pane: [] });
-  // A rename that shows after its time is a rename: here, the record only.
-  const late = look(rm({ record: "lead", pane: "review" }), r2.seen, { remote: true, wrote: r2.wrote, at: T + NAME_WRITE_MS + 1 });
+  // A rename that shows after its time is a rename.
+  const late = look(rm({ record: "lead", pane: "review" }), r2.seen, { remote: true, wrote: r2.wrote, at: T + 100 + NAME_WRITE_MS + 1 });
   assert.equal(late.name, "review");
-  assert.deepEqual(late.write, { record: "review" });
+  assert.deepEqual(late.write, { record: "review", tab: "review" });
 });
 
 test("a name a tab can't hold is left off the tab", () => {
