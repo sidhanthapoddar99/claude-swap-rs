@@ -355,11 +355,11 @@ export function sleeperTitle(k, prog, local = null) {
 }
 
 // A sleeping agent's row name. The name someone gave it, in the order every
-// place uses (givenName: saved, its named tab, its pane's), its terminal's
-// name, its conversation's title (sleeperTitle), then the agent's kind; the
-// address only when nothing names it.
+// place uses (names.js givenName: the saved name, its pane's, its named
+// tab's), its terminal's name, its conversation's title (sleeperTitle), then
+// the agent's kind; the address only when nothing names it.
 export function sleeperName({ address, tab = null, saved = null, pane = null, terminal = null, title = null, held = null }) {
-  return givenName({ saved, tab, pane }) || terminal?.trim() || title || held || address;
+  return givenName({ label: saved, pane, tab }) || terminal?.trim() || title || held || address;
 }
 
 // --------------------------------------------------------------------- pins

@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { sleeperName } from "../mods/cswap-agents/decide.js";
-import { NAME, NAME_WRITE_MS, agentName, givenName, nameSources, programNames, savedName, settleName, tabName } from "../mods/cswap-agents/names.js";
+import { NAME, NAME_WRITE_MS, agentName, givenName, loneTabLabel, nameSources, programNames, savedName, settleName, tabName } from "../mods/cswap-agents/names.js";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -16,11 +16,20 @@ test("the agents list, the pane header and the tab bar carry the same names.js",
   for (const mod of ["cswap-agents", "cswap-pane", "cswap-tabs"]) assert.ok(files.includes(`mods/${mod}/names.js`), mod);
 });
 
-test("every place reads a given name in one order: saved, the lone tab's, the pane's", () => {
-  assert.equal(givenName({ saved: "lead", tab: "tabby", pane: "header" }), "lead");
-  assert.equal(givenName({ tab: "tabby", pane: "header" }), "tabby");
-  assert.equal(givenName({ pane: " header " }), "header");
-  assert.equal(givenName({ saved: " ", tab: "", pane: null }), null);
+test("every place reads a given name in one order: this computer's record, the label, the pane, the lone tab", () => {
+  assert.equal(givenName({ record: "lead", label: "owner", pane: "header", tab: "tabby" }), "lead");
+  // A record "" is this computer's answer too: no name.
+  assert.equal(givenName({ record: "", label: "owner", pane: "header", tab: "tabby" }), null);
+  assert.equal(givenName({ label: "owner", pane: "header", tab: "tabby" }), "owner");
+  assert.equal(givenName({ pane: " header ", tab: "tabby" }), "header");
+  assert.equal(givenName({ tab: "tabby" }), "tabby");
+  assert.equal(givenName({ label: " ", tab: "", pane: null }), null);
+});
+
+test("a sleeping agent's row reads given names in the same order", () => {
+  assert.equal(sleeperName({ address: "t1", tab: "tabby", saved: "lead", pane: "header" }), "lead");
+  assert.equal(sleeperName({ address: "t1", tab: "tabby", pane: "header" }), "header");
+  assert.equal(sleeperName({ address: "t1", tab: "tabby", terminal: "build-070" }), "tabby");
 });
 
 const claude = { name: "Claude Code", key: "claude", agent: true };
@@ -28,33 +37,38 @@ const term = (over = {}) => ({ address: "t1", state: "live", program: claude, ti
 const pane = (over = {}) => ({ pane: "p1", terminal: "t1", tab: "tb1", name: null, title: "", program: claude, ...over });
 const named = (name) => ({ id: "tb1", named: true, name });
 
-test("a sleeping agent's row reads given names in the same order", () => {
-  assert.equal(sleeperName({ address: "t1", tab: "tabby", saved: "lead", pane: "header" }), "lead");
-  assert.equal(sleeperName({ address: "t1", tab: "tabby", pane: "header" }), "tabby");
-  assert.equal(sleeperName({ address: "t1", pane: "header", terminal: "build-070" }), "header");
-});
-
 test("an agent's name: given first, then what it says of itself", () => {
-  const k = term({ name: "build-070", title: "Fix the login" });
-  // Saved beats the tab and the pane, however each was set.
+  const k = term({ name: "build-070", title: "Fix the login", labels: { where: "work / old place" } });
   assert.equal(agentName({ address: "t1", k, p: pane({ name: "header" }), tab: named("tabby"), alone: true, names: { t1: "lead" } }), "lead");
+  assert.equal(agentName({ address: "t1", k, p: pane({ name: "header" }), tab: named("tabby"), alone: true }), "header");
   // A tab's name names the agent only when it is alone in the tab.
-  assert.equal(agentName({ address: "t1", k, p: pane({ name: "header" }), tab: named("tabby"), alone: true }), "tabby");
-  assert.equal(agentName({ address: "t1", k, p: pane({ name: "header" }), tab: named("tabby"), alone: false }), "header");
+  assert.equal(agentName({ address: "t1", k, p: pane(), tab: named("tabby"), alone: true }), "tabby");
+  assert.equal(agentName({ address: "t1", k, p: pane(), tab: named("tabby"), alone: false }), "build-070");
+  // A record "" stops a leftover tab name; the agent says what it is.
+  assert.equal(agentName({ address: "t1", k, p: pane(), tab: named("tabby"), alone: true, names: { t1: "" } }), "build-070");
   // Nothing given: its pane's telling title, its hc name, its own title.
   assert.equal(agentName({ address: "t1", k, p: pane({ title: "✳ Review the patch" }), tab: named("2") }), "Review the patch");
-  assert.equal(agentName({ address: "t1", k }), "build-070");
   assert.equal(agentName({ address: "t1", k: term({ title: "Fix the login" }) }), "Fix the login");
-  assert.equal(agentName({ address: "t1", k: term() }), null);
-  // No pane (hidden, a sub-agent): the saved name, or its owner's label.
+  // The `where` tab only for one with no pane: with a pane it is its tab now.
+  assert.equal(agentName({ address: "t1", k: term({ labels: { where: "work / old place" } }) }), "old place");
+  assert.equal(agentName({ address: "t1", k: term({ labels: { where: "work / old place" } }), p: pane() }), null);
+  // No pane (hidden, a sub-agent): the record, or its owner's label.
   assert.equal(agentName({ address: "t1", k: term({ labels: { [NAME]: "from-owner" } }) }), "from-owner");
 });
 
-test("a clear made here hides the owner's label; one given here wins until its label comes back", () => {
+test("a list row for an agent alone in its tab: no leftover tab name once its record says", () => {
+  assert.equal(loneTabLabel({ given: "lead", record: "lead", tabTitle: "review" }), "lead");
+  assert.equal(loneTabLabel({ record: "", telling: "Fix the login", program: "zsh", tabTitle: "build-api" }), "Fix the login");
+  assert.equal(loneTabLabel({ record: "", program: "zsh", tabTitle: "build-api" }), "zsh");
+  // No record: the tab's own title, as before.
+  assert.equal(loneTabLabel({ program: "zsh", tabTitle: "build-api" }), "build-api");
+});
+
+test("a clear made here hides the owner's label", () => {
   const k = term({ address: "vps/t3", labels: { [NAME]: "owner's" } });
   assert.equal(savedName("vps/t3", k, {}), "owner's");
   assert.equal(savedName("vps/t3", k, { "vps/t3": "" }), null);
-  assert.equal(savedName("vps/t3", k, { "vps/t3": "mine" }), "mine");
+  assert.equal(agentName({ address: "vps/t3", k, names: { "vps/t3": "" } }), null);
   assert.equal(savedName("vps/t3", k, { "vps/t3": "mine" }, new Map([["vps/t3", "newer"]])), "newer");
 });
 
@@ -67,86 +81,110 @@ test("a tab named after the program, or after a sleeper's held agent, is no name
   assert.equal(agentName({ address: "t1", k: sleeper, p: cswapPane, tab: named("night shift"), alone: true }), "night shift");
 });
 
-test("the three places as they are: the tab only for an agent alone in it", () => {
+test("the places as they are: the tab only for an agent alone in it", () => {
   const k = term({ labels: { [NAME]: "lead" } });
-  assert.deepEqual(nameSources({ address: "t1", k, p: pane({ name: "header" }), tab: named("tabby"), alone: true }), { saved: "lead", tab: "tabby", pane: "header" });
-  assert.deepEqual(nameSources({ address: "t1", k, p: pane(), tab: named("tabby"), alone: false }), { saved: "lead", tab: null, pane: "" });
-  assert.deepEqual(nameSources({ address: "t1", k: term(), p: pane(), tab: { id: "tb1", named: false, name: "1" }, alone: true }), { saved: "", tab: "", pane: "" });
+  assert.deepEqual(nameSources({ address: "t1", k, p: pane({ name: "header" }), tab: named("tabby"), alone: true, names: { t1: "lead" } }),
+    { record: "lead", label: "lead", tab: "tabby", tabId: "tb1", pane: "header", paneId: "p1" });
+  assert.deepEqual(nameSources({ address: "t1", k: term(), p: pane(), tab: named("tabby"), alone: false }),
+    { record: undefined, label: "", tab: null, tabId: "tb1", pane: "", paneId: "p1" });
 });
 
 // ---- settling on one name --------------------------------------------------------
 
 const T = 1_000_000;
-// Settle `now` after `seen`, and what the next look sees once herdr shows the writes.
-const after = (now, seen, wrote = null, at = T, noTab = [], remote = false) => settleName(now, seen, { wrote, at, noTab, remote });
+const at = (over = {}) => ({ record: "lead", label: "lead", tab: "lead", tabId: "tb1", pane: "lead", paneId: "p1", ...over });
+const look = (now, seen, opts = {}) => settleName(now, seen, { at: T, ...opts });
 
-test("old state that disagrees settles on the saved name, the one that outlives restarts", () => {
-  const r = after({ saved: "lead", tab: "tabby", pane: "header" }, null);
-  assert.equal(r.name, "lead");
-  assert.deepEqual(r.write, { tab: "lead", pane: "lead" });
-  // No saved name: the tab's, then the pane's.
-  assert.deepEqual(after({ saved: "", tab: "tabby", pane: "header" }, null).write, { saved: "tabby", pane: "tabby" });
-  assert.deepEqual(after({ saved: "", tab: null, pane: "header" }, null).write, { saved: "header" });
-  // Agreeing places, or none named: nothing to write.
-  assert.deepEqual(after({ saved: "lead", tab: "lead", pane: "lead" }, null).write, {});
-  assert.deepEqual(after({ saved: "", tab: "", pane: "" }, null).write, {});
+test("a first look writes nothing, however the places disagree: a reload is no rename", () => {
+  for (const now of [at({ tab: "tabby", pane: "header" }), at({ record: undefined, label: "", pane: "header" }), at({ record: "old", label: "", tab: "", pane: "" })]) {
+    const r = look(now, null);
+    assert.equal(r.name, null);
+    assert.deepEqual(r.write, {});
+  }
 });
 
-test("another computer's terminal: its own tab and pane beat an old name saved here", () => {
-  const r = after({ saved: "old", tab: null, pane: "renamed there" }, null, null, T, [], true);
-  assert.equal(r.name, "renamed there");
-  assert.deepEqual(r.write, { saved: "renamed there" });
-  // A rename here still wins once it is seen.
-  assert.deepEqual(after({ saved: "mine", tab: null, pane: "renamed there" }, r.seen, null, T, [], true).write, { pane: "mine" });
+test("the newest rename goes everywhere: from the header, the tab or the Rename dialog", () => {
+  const seen = at();
+  assert.deepEqual(look(at({ pane: "review" }), seen).write, { record: "review", label: "review", tab: "review" });
+  assert.deepEqual(look(at({ tab: "night" }), seen).write, { record: "night", label: "night", pane: "night" });
+  assert.deepEqual(look(at({ record: "fixer" }), seen).write, { label: "fixer", tab: "fixer", pane: "fixer" });
+  // In a split, no tab.
+  const split = at({ tab: null });
+  assert.deepEqual(look(at({ tab: null, record: "fixer" }), split).write, { label: "fixer", pane: "fixer" });
 });
 
-test("the newest rename wins, from the header, the tab or the Rename dialog", () => {
-  const seen = { saved: "lead", tab: "lead", pane: "lead" };
-  // Header (herdr's pane Rename).
-  assert.deepEqual(after({ ...seen, pane: "review" }, seen).write, { saved: "review", tab: "review" });
-  // The list's Rename for an agent alone in its tab renames the tab.
-  assert.deepEqual(after({ ...seen, tab: "night" }, seen).write, { saved: "night", pane: "night" });
-  // The Rename dialog (a split, a sub-agent shown in a pane): the saved name.
-  const split = { saved: "lead", tab: null, pane: "lead" };
-  assert.deepEqual(after({ ...split, saved: "fixer" }, split).write, { pane: "fixer" });
-});
-
-test("a clear is a rename too: every place goes back to the automatic name", () => {
-  const seen = { saved: "lead", tab: "lead", pane: "lead" };
-  const r = after({ ...seen, pane: "" }, seen);
+test("places that change together to one name are one rename; to different names, doubt: nothing", () => {
+  const seen = at();
+  // A clear that arrives in the tab and the pane at once (another window, another computer).
+  const r = look(at({ tab: "", pane: "" }), seen);
   assert.equal(r.name, "");
-  assert.deepEqual(r.write, { saved: "", tab: "" });
-  assert.deepEqual(after({ ...seen, saved: "" }, seen).write, { tab: "", pane: "" });
+  assert.deepEqual(r.write, { record: "", label: "" });
+  assert.deepEqual(look(at({ tab: "a", pane: "b" }), seen).write, {});
 });
 
-test("a tab that becomes the agent's alone is no rename: the saved name stays", () => {
-  const seen = { saved: "lead", tab: null, pane: "lead" };
-  const r = after({ saved: "lead", tab: "someone else's", pane: "lead" }, seen);
-  assert.equal(r.name, "lead");
-  assert.deepEqual(r.write, { tab: "lead" });
+test("a clear is a rename too, and stays cleared", () => {
+  const seen = at();
+  const r = look(at({ pane: "" }), seen);
+  assert.deepEqual(r.write, { record: "", label: "", tab: "" });
+  const settled = at({ record: "", label: "", tab: "", pane: "" });
+  assert.deepEqual(look(settled, r.seen, { wrote: r.wrote }).write, {});
 });
 
-test("writes on their way count as done, so the old name never flips back", () => {
-  const seen = { saved: "lead", tab: "lead", pane: "lead" };
-  const first = after({ ...seen, pane: "review" }, seen);
-  const wrote = Object.fromEntries(Object.entries(first.write).map(([key, value]) => [key, { value, from: "lead", at: T }]));
-  // herdr has not shown the tab rename yet; the record has the name already.
-  const now = { saved: "review", tab: "lead", pane: "review" };
-  assert.deepEqual(after(now, first.seen, wrote, T + 1000).write, {});
-  // A write that never showed is given up on: the tab's own name wins again.
-  const late = after(now, first.seen, wrote, T + NAME_WRITE_MS + 1);
-  assert.equal(late.name, "lead");
-  // A rename over a write on its way is newer, and wins.
-  const over = after({ saved: "fixer", tab: "lead", pane: "review" }, first.seen, wrote, T + 1000);
-  assert.equal(over.name, "fixer");
-  assert.deepEqual(over.write, { tab: "fixer", pane: "fixer" });
+test("a tab that becomes the agent's alone is no rename: nobody's name moves", () => {
+  // A named agent keeps its name; the group tab keeps its own.
+  const named_ = look(at({ tab: "review" }), at({ tab: null }));
+  assert.equal(named_.name, null);
+  assert.deepEqual(named_.write, {});
+  // The same on another computer: nothing goes to the owner.
+  assert.deepEqual(look(at({ record: undefined, tab: "review" }), at({ record: undefined, tab: null }), { remote: true }).write, {});
+  // An unnamed shell left alone in "build-api" keeps no name: "" in the record, nothing else.
+  const blank = { record: undefined, label: "", tab: "build-api", tabId: "tb1", pane: "", paneId: "p1" };
+  const r = look(blank, { ...blank, tab: null });
+  assert.deepEqual(r.write, { record: "" });
+  assert.equal(givenName({ record: r.seen.record, tab: "build-api" }), null);
 });
 
-test("a name a tab can't hold is left off the tab, and never flips the name back", () => {
-  const seen = { saved: "lead", tab: "lead", pane: "lead" };
-  const noTab = ["Claude Code"];
-  const r = after({ ...seen, saved: "Claude Code" }, seen, null, T, noTab);
-  assert.deepEqual(r.write, { tab: "", pane: "Claude Code" });
-  // Later, with the tab unnamed as written: nothing moves.
-  assert.deepEqual(after({ saved: "Claude Code", tab: "", pane: "Claude Code" }, r.seen, null, T + 60000, noTab).write, {});
+test("another tab or pane is no rename", () => {
+  assert.deepEqual(look(at({ tabId: "tb2", tab: "other" }), at()).write, {});
+  assert.deepEqual(look(at({ paneId: "p2", pane: "" }), at()).write, {});
+});
+
+test("another computer's terminal: its owner's changes only update the record here", () => {
+  const seen = at({ record: undefined });
+  // Cleared there: the tab, pane and label arrive cleared together.
+  const r = look(at({ record: "lead", label: "", tab: "", pane: "" }), at({ record: "lead" }), { remote: true });
+  assert.equal(r.name, "");
+  assert.deepEqual(r.write, { record: "" });
+  // A header rename here or there: the record here, nothing to the owner.
+  assert.deepEqual(look(at({ record: undefined, label: "", pane: "review" }), { ...seen, label: "" }, { remote: true }).write, { record: "review" });
+  // A rename given here in the Rename dialog goes to its tab and pane, never its label.
+  assert.deepEqual(look(at({ record: "mine" }), at({ record: undefined }), { remote: true }).write, { tab: "mine", pane: "mine" });
+  // A record that says what the owner's label says is dropped, so a later clear there is not hidden here.
+  assert.deepEqual(look(at(), null, { remote: true }).write, { record: null });
+  // After a restart here, a clear made there is not pushed back: a first look writes no name.
+  assert.deepEqual(look(at({ record: undefined, label: "", tab: "", pane: "" }), null, { remote: true }).write, {});
+});
+
+test("renames of ours showing up are no renames, also A, B, A in a row", () => {
+  const rm = (over) => at({ label: "", ...over });
+  const r1 = look(rm({ record: "review" }), rm({ record: undefined }), { remote: true });
+  assert.deepEqual(r1.write, { tab: "review", pane: "review" });
+  const r2 = look(rm({ record: "lead" }), r1.seen, { remote: true, wrote: r1.wrote, at: T + 100 });
+  assert.deepEqual(r2.write, { tab: "lead", pane: "lead" });
+  // The first rename shows up: an echo, not a rename back to "review".
+  const r3 = look(rm({ record: "lead", tab: "review", pane: "review" }), r2.seen, { remote: true, wrote: r2.wrote, at: T + 200 });
+  assert.equal(r3.name, null);
+  assert.deepEqual(r3.write, {});
+  const r4 = look(rm({ record: "lead" }), r3.seen, { remote: true, wrote: r3.wrote, at: T + 300 });
+  assert.equal(r4.name, null);
+  assert.deepEqual(r4.wrote, { tab: [], pane: [] });
+  // A rename that shows after its time is a rename: here, the record only.
+  const late = look(rm({ record: "lead", pane: "review" }), r2.seen, { remote: true, wrote: r2.wrote, at: T + NAME_WRITE_MS + 1 });
+  assert.equal(late.name, "review");
+  assert.deepEqual(late.write, { record: "review" });
+});
+
+test("a name a tab can't hold is left off the tab", () => {
+  const r = look(at({ record: "Claude Code" }), at(), { noTab: ["Claude Code"] });
+  assert.deepEqual(r.write, { label: "Claude Code", pane: "Claude Code" });
 });

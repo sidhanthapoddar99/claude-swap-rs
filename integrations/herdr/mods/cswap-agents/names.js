@@ -52,6 +52,16 @@ export function savedName(address, k, names = null, pending = null) {
   return typeof label === "string" && label.trim() ? label.trim() : null;
 }
 
+// This computer's record for a terminal: a string, "" for "no name", when
+// it has one; else undefined.
+export function recordOf(address, names) {
+  const r = names?.[address];
+  return typeof r === "string" ? r.trim() : undefined;
+}
+
+// The name its owner put on a terminal (the `cswap.name` label), "" if none.
+export const labelOf = (k) => (typeof k?.labels?.[NAME] === "string" ? k.labels[NAME].trim() : "");
+
 // A herdr name that names nothing: empty, a number, a tab id, the program.
 export const isAutoName = (s, prog) => !s || /^\d+$/.test(s) || /^tb\d+$/.test(s) || (prog && s === prog);
 
@@ -71,77 +81,127 @@ export function programNames(p, k, more = []) {
   return [p?.program?.name, held, AGENT_NAMES[held], ...more].filter((n) => typeof n === "string" && n);
 }
 
-// The name someone gave it, the same order everywhere: saved, then its
-// tab's name when it is alone in a named tab, then its pane's name.
-export function givenName({ saved = null, tab = null, pane = null } = {}) {
-  return saved?.trim() || tab?.trim() || pane?.trim() || null;
+// The name someone gave it, the same order everywhere. This computer's
+// record, when it has one, is its answer, "" (no name) too: a rename, a
+// clear or a pin (settleName) put it there. Else the owner's label, then
+// its pane's name, then its tab's name when it is alone in a named tab (a
+// tab may hold a name left from another terminal; a pane is its own).
+export function givenName({ record = undefined, label = null, tab = null, pane = null } = {}) {
+  if (typeof record === "string") return record.trim() || null;
+  return label?.trim() || pane?.trim() || tab?.trim() || null;
+}
+
+// What a list row says of an agent alone in its tab: the name given to it;
+// else, when this computer's record has its answer (a clear, or no name of
+// its own), what it says of itself, never a tab name left from another;
+// else the tab's own title.
+export function loneTabLabel({ given = null, record = undefined, telling = null, program = null, tabTitle = "" }) {
+  return given || (typeof record === "string" ? telling || program || "" : tabTitle);
 }
 
 // An agent's name everywhere: the one someone gave it, else what it says of
-// itself (a telling title of its pane or terminal, its hc name, the tab in
-// its `where` label). Null when nothing names it: each place adds its own
-// last word (the program's name, the address).
+// itself (a telling title of its pane or terminal, its hc name, and with no
+// pane the tab in its `where` label, where it was last). Null when nothing
+// names it: each place adds its own last word (the program, the address).
 //   k: its terminal (terminals()), p: its pane or null, tab: that pane's tab,
-//   alone: the only pane in that tab, names: shared(NAMES), pending: names
-//   given here whose label has not come back, programs: more tab names that
-//   are no name (programNames has the usual ones).
-export function agentName({ address, k = null, p = null, tab = null, alone = false, names = null, pending = null, programs = null }) {
+//   alone: the only pane in that tab, names: shared(NAMES), programs: more
+//   tab names that are no name (programNames has the usual ones).
+export function agentName({ address, k = null, p = null, tab = null, alone = false, names = null, programs = null }) {
   const given = givenName({
-    saved: savedName(address ?? k?.address ?? p?.terminal, k, names, pending),
+    record: recordOf(address ?? k?.address ?? p?.terminal, names),
+    label: labelOf(k),
     tab: tabName(tab, alone, programNames(p, k, programs ?? [])),
     pane: p?.name,
   });
-  return given || tellingTitle(p?.title, p?.program) || k?.name?.trim() || tellingTitle(k?.title, k?.program) || whereTab(k) || null;
+  return given || tellingTitle(p?.title, p?.program) || k?.name?.trim() || tellingTitle(k?.title, k?.program) || (p ? null : whereTab(k)) || null;
 }
 
 // ------------------------------------------------------------- keeping one
+//
+// The agents list keeps one name in every place it lives: this computer's
+// record and the terminal's label, the tab when the agent is alone in it,
+// and the pane. It carries a name from one place to the others only because
+// someone renamed or cleared it there. A change no one made writes nothing:
+// a first look (a reload, a machine back online), a tab that became the
+// agent's alone when its neighbour left, a pane or tab that is another one,
+// several places that changed to different names. In doubt nothing is
+// written: a name not copied for a moment is harmless, one overwritten is
+// lost. Another computer's terminal is its owner's: a change seen there only
+// updates this computer's record, and only a rename given here goes to it.
 
-// The three places as they are for one agent with a pane: strings, "" for no
-// name; `tab` is null when the agent is not alone in its tab, as the tab's
-// name is then the tab's own.
-export function nameSources({ address, k = null, p, tab = null, alone = false, names = null, pending = null, programs = null }) {
+// The places as they are for one terminal with a pane. `record`: this
+// computer's (undefined when none), `label`: its owner's ("" none), `tab`:
+// its tab's name, "" unnamed, null when the terminal is not alone in it;
+// `tabId`, `paneId`: which tab and pane they are.
+export function nameSources({ address, k = null, p, tab = null, alone = false, names = null, programs = null }) {
   return {
-    saved: savedName(address, k, names, pending) ?? "",
+    record: recordOf(address, names),
+    label: labelOf(k),
     tab: alone && tab ? tabName(tab, true, programNames(p, k, programs ?? [])) ?? "" : null,
+    tabId: p?.tab ?? null,
     pane: p?.name?.trim() ?? "",
+    paneId: p?.pane ?? null,
   };
 }
 
-// How long a name the list wrote may take to show in its place.
+// How long a tab or pane rename the list asked for may take to show.
 export const NAME_WRITE_MS = 5000;
 
-// What to write so the three places agree. `now`: nameSources() now;
-// `seen`: what they were at the last look (null the first time).
-// The place that changed since the last look holds the newest rename, a
-// clear ("") too. With none or several changed, givenName's order decides:
-// the saved name first, as it outlives restarts, sleep and hiding. For
-// another computer's terminal (`remote`) its tab and pane come first: they
-// live on that computer, whose own list keeps them as its label says, while
-// the saved name here may be an old one of this computer's own.
-// Options: `wrote`, { place: { value, from, at } }, the list's own writes
-// not seen back yet (`from`: what the place showed before); `at`, now in ms; `noTab`, names a tab can't hold as the agent's
-// (programNames): with such a name the tab is left unnamed, and never flips
-// the name back.
-// Returns { name, write: { place: name }, seen } (`seen` for the next look),
-// with `write` empty when they agree.
+// What to write so the places agree. `now`: nameSources() now; `seen`: what
+// they were at the last look (null the first time). Options: `wrote`,
+// { tab: [{ value, at }], pane: [...] }, the list's own renames not seen
+// back yet, oldest first; `at`, now in ms; `noTab`, names a tab can't hold
+// as the agent's (programNames); `remote`, another computer's terminal.
+// Returns { name, write, wrote, seen }: `name` the new name or null when
+// nobody renamed it; `write` { record, label, tab, pane } to write
+// (record null: drop it); `wrote` and `seen` for the next look.
 export function settleName(now, seen = null, { wrote = null, at = Date.now(), noTab = [], remote = false } = {}) {
-  // A write of ours still on its way counts as done, while its place shows
-  // what it showed before: anything else there is a newer rename.
-  const eff = { ...now };
-  for (const key of Object.keys(eff)) {
-    const w = wrote?.[key];
-    if (eff[key] !== null && w && at - w.at < NAME_WRITE_MS && eff[key] === w.from) eff[key] = w.value;
-  }
-  const places = Object.keys(eff).filter((key) => eff[key] !== null);
-  const changed = seen ? places.filter((key) => typeof seen[key] === "string" && eff[key] !== seen[key]) : [];
-  const name = changed.length === 1 ? eff[changed[0]]
-    : (remote ? eff.tab || eff.pane || eff.saved : givenName({ saved: eff.saved, tab: eff.tab, pane: eff.pane })) || "";
+  const flying = {};
+  for (const key of ["tab", "pane"]) flying[key] = (wrote?.[key] ?? []).filter((w) => at - w.at < NAME_WRITE_MS);
   const write = {};
-  const next = { ...eff };
-  for (const key of places) {
-    const want = key === "tab" && noTab.includes(name) ? "" : name;
-    if (eff[key] !== want) write[key] = want;
-    next[key] = want;
+  const next = { ...now };
+  // A record of another computer's terminal that says what its owner's label
+  // says is not needed: dropped, so a later clear there is not hidden here.
+  if (remote && now.record && now.record === now.label) write.record = null;
+  if (!seen) return { name: null, write, wrote: flying, seen: next };
+  const changed = {};
+  if (typeof now.record === "string" && now.record !== seen.record) changed.record = now.record;
+  if (remote && now.label !== seen.label) changed.label = now.label;
+  const sameTab = now.tabId === seen.tabId;
+  if (sameTab && now.tab !== null && seen.tab !== null && now.tab !== seen.tab) changed.tab = now.tab;
+  if (now.paneId === seen.paneId && now.pane !== seen.pane) changed.pane = now.pane;
+  // A rename of ours showing up is no rename: it and those before it are done.
+  for (const key of ["tab", "pane"]) {
+    if (!(key in changed)) continue;
+    const i = flying[key].findIndex((w) => w.value === changed[key]);
+    if (i >= 0) { flying[key] = flying[key].slice(i + 1); delete changed[key]; }
   }
-  return { name, write, seen: next };
+  const values = new Set(Object.values(changed));
+  if (values.size !== 1) {
+    // Nobody renamed it. A tab that just became the agent's alone (its
+    // neighbour left) still has a name that is not the agent's. An agent
+    // with no name of its own anywhere keeps none: "" in this computer's
+    // record (no other computer reads it), so the tab's name never becomes it.
+    if (!values.size && sameTab && seen.tab === null && now.tab && typeof now.record !== "string" && !now.label && !now.pane) {
+      write.record = "";
+      next.record = "";
+    }
+    return { name: null, write, wrote: flying, seen: next };
+  }
+  const [name] = values;
+  // This computer's own terminal, or a rename given here (the record alone
+  // changed): every place takes it. Else only this computer's record does.
+  const push = !remote || (Object.keys(changed).length === 1 && "record" in changed);
+  if (now.record !== name) {
+    const record = remote && name && name === now.label ? null : name;
+    if (record !== null || now.record !== undefined) write.record = record;
+  }
+  if (!remote && now.label !== name) write.label = name;
+  // What a place will show once the renames of ours on their way land.
+  const will = (key) => (flying[key].length ? flying[key].at(-1).value : now[key]);
+  if (push && now.tab !== null && will("tab") !== name && !noTab.includes(name)) write.tab = name;
+  if (push && will("pane") !== name) write.pane = name;
+  for (const key of ["tab", "pane"]) if (key in write) flying[key] = [...flying[key], { value: name, at }];
+  if ("record" in write) next.record = write.record ?? undefined;
+  return { name, write, wrote: flying, seen: next };
 }
