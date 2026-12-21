@@ -1,6 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, terminals, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { NAMES, agentName } from "./names.js";
 
 // Needs input is yellow: the theme's warning, else its yellow (ansi3); herdr's
 // blocked is red in every theme. A copy of needsColor in
@@ -65,23 +66,18 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
-    const telling = (raw, prog) => {
-      const live = (raw ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-      if (!live || live === prog?.name) return null;
-      if (/^[~/]|^[A-Za-z]:\\/.test(live) || live.includes("@") || live.toLowerCase() === prog?.key) return null;
-      return live;
-    };
+    // A tab with one terminal is named as that terminal is everywhere
+    // (names.js agentName); a tab of several by its own name.
     const tabName = (c) => {
       const mine = panes().filter(p => p.tab === c.id);
       const program = mine.find(p => p.program?.agent)?.program ?? mine[0]?.program;
-      if (c.named && c.name && !/^\d+$/.test(c.name) && c.name !== program?.name) return c.name;
       if (mine.length === 1 && mine[0].terminal) {
-        // This computer's own name for it, else the name its owner put on it.
-        const saved = shared("cswap.names")?.[mine[0].terminal]
-          || terminals().find((k) => k.address === mine[0].terminal)?.labels?.["cswap.name"]?.trim();
-        if (saved) return saved;
-        const live = telling(mine[0].title, program);
-        if (live) return live;
+        const p = mine[0];
+        const k = terminals().find((x) => x.address === p.terminal) ?? null;
+        const named = agentName({ address: p.terminal, k, p, tab: c, alone: true, names: shared(NAMES) });
+        if (named) return named;
+      } else if (c.named && c.name && !/^\d+$/.test(c.name) && c.name !== program?.name) {
+        return c.name;
       }
       return /^\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
     };

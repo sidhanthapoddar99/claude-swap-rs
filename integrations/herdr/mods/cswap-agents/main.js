@@ -15,6 +15,7 @@ import { initMachinesMenu, machinesMenu, machinesMenuHeight } from "./machines.j
 import { RESTORE, initRestoreDialog, notTaken, restoreDialog, runRestore } from "./restore.js";
 import { NO_SPACE, bySpace, duration, placeNames, savedSpace, sections } from "./groups.js";
 import { TraceLog, traceLine, firstLine } from "./trace.js";
+import { NAMES, agentName, givenName, isAutoName, labelOf as ownerLabel, loneTabLabel, nameSources, programNames, recordOf, settleName } from "./names.js";
 import {
   ASLEEP, AGENT, NAME, PINS, PINNED, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName, sleeperTitle,
@@ -30,19 +31,11 @@ const SPAWN = "cswap.spawn";
 // so its row title never changes or disappears when a tab closes. This record
 // is this computer's; each name also goes on its terminal as the cswap.name
 // label, so the lists on other computers show the same name.
-const NAMES = "cswap.names";
 // Names given here whose label has not come back yet: address → name ("" cleared),
 // and when each was given (decide.js pendingKept).
 const PENDING_NAMES = new Map();
 const PENDING_AT = new Map();
 const nameOf = (address, k = terminals().find((x) => x.address === address)) => savedName(address, k, shared(NAMES), PENDING_NAMES);
-const isAutoName = (s, prog) => !s || /^\d+$/.test(s) || /^tb\d+$/.test(s) || (prog && s === prog);
-
-function whereTab(k) {
-  const parts = (k?.labels?.where ?? "").split(" / ");
-  const t = parts.length > 1 ? parts.slice(1).join(" / ").trim() : "";
-  return t && !isAutoName(t, k?.program?.name) ? t : null;
-}
 
 // Set labels on a terminal, on whichever computer it runs. Best effort: a
 // failure leaves the label as it was. Never during `herdr-app check`. With
@@ -89,27 +82,25 @@ function rememberName(address, name, cx = null, owner = undefined) {
   labelName(address, cleanName, cx, owner);
 }
 
-// An agent's current shown name: its tab name when alone in a named tab (or a
-// telling live title), else its saved/pane/terminal name or terminal title.
+// A name given here gives way to its label once the label comes back, or
+// after a while (decide.js pendingKept).
+function prunePendingNames(all, now = Date.now()) {
+  for (const [address, name] of PENDING_NAMES) {
+    if (pendingKept(name, PENDING_AT.get(address) ?? 0, all.find((x) => x.address === address), now)) continue;
+    PENDING_NAMES.delete(address);
+    PENDING_AT.delete(address);
+  }
+}
+
+// An agent's shown name, by the one rule every place uses (names.js
+// agentName): the name someone gave it (saved, its tab when alone in it, its
+// pane's), else what it says of itself.
 function shownNameOf(address, ps = panes(), sp = spaces(), all = terminals()) {
   const k = all.find((x) => x.address === address);
-  const saved = nameOf(address, k);
-  const p = ps.find((x) => x.terminal === address);
-  if (p) {
-    const tab = sp.flatMap((s) => s.tabs).find((tb) => tb.id === p.tab);
-    const alone = ps.filter((x) => x.tab === p.tab).length === 1;
-    if (alone && tab) {
-      const named = tabName(tab, true, [p.program?.name]);
-      if (named) return named;
-      if (saved) return saved;
-      if (p.name?.trim()) return p.name.trim();
-      const shown = title(tab, p);
-      if (shown && !isAutoName(shown, p.program?.name)) return shown;
-      return k?.name?.trim() || tellingTitle(k?.title, k?.program) || whereTab(k) || null;
-    }
-    return saved || p.name?.trim() || tellingTitle(p.title, p.program) || k?.name?.trim() || tellingTitle(k?.title, k?.program) || null;
-  }
-  return saved || k?.name?.trim() || tellingTitle(k?.title, k?.program) || whereTab(k) || null;
+  const p = ps.find((x) => x.terminal === address) ?? null;
+  const tab = p ? sp.flatMap((s) => s.tabs).find((tb) => tb.id === p.tab) ?? null : null;
+  const alone = p ? ps.filter((x) => x.tab === p.tab).length === 1 : false;
+  return agentName({ address, k, p, tab, alone, names: shared(NAMES) });
 }
 // The space a terminal was last shown in, on its own machine (decide.js).
 const spaceOf = (k, sp = spaces()) => spaceByWhere(sp, k);
@@ -465,8 +456,6 @@ export default class Agents extends View {
       this.traceTimer = cx.timer.every(1000, (cx) => this.flushTrace(cx));
     }
     this.justDraggedAt = 0;
-    this.knownNames = new Map();
-    this.syncingNames = false;
     this.sidebarWidthReady = false;
     this.lastSidebarPx = null;
     // Clear stale session-only shared state and restore the user's sidebar
@@ -1267,9 +1256,13 @@ export default class Agents extends View {
     const tab = pane?.tab ?? agents().find(a => a.address === address)?.tab;
     const alone = tab ? ps.filter(p => p.tab === tab).length === 1 : false;
     closeOverlay(props().overlay);
-    if (!sub && tab && alone) { run("tab.rename", { id: tab }); return; }
+    // herdr's own prompt for a lone agent's tab, when the tab holds its name
+    // (or it has none), so that prompt starts from it; else the dialog does.
+    const tabInfo = tab ? spaces().flatMap((s) => s.tabs).find((x) => x.id === tab) : null;
+    const given = givenName({ record: recordOf(address, shared(NAMES)), label: ownerLabel(k), pane: pane?.name, tab: tabName(tabInfo, alone, programNames(pane, k)) });
+    if (!sub && tab && alone && (!given || (tabInfo?.named && tabInfo.name?.trim() === given))) { run("tab.rename", { id: tab }); return; }
     openOverlay({ mod: "cswap-agents", kind: "dialog", width: 420, height: 196,
-      props: { rename: address, value: nameOf(address) ?? pane?.name ?? k?.name ?? "" } });
+      props: { rename: address, value: shownNameOf(address, ps, spaces(), all) ?? "" } });
   }
 
   // Close first, then keep the name and hand its label to the list, which
@@ -1278,9 +1271,8 @@ export default class Agents extends View {
     const address = props().rename;
     const name = this.text.trim();
     closeOverlay(props().overlay);
-    const names = { ...(shared(NAMES) ?? {}) };
-    if (name) names[address] = name; else delete names[address];
-    setShared(NAMES, names);
+    // A clear keeps "" (names.js givenName), so another computer's label is hidden too.
+    setShared(NAMES, { ...(shared(NAMES) ?? {}), [address]: name });
     setShared(RENAME, { id: nextId(shared(RENAME)), address, name });
   }
 
@@ -1334,6 +1326,79 @@ export default class Agents extends View {
       ? `herdr still keeps ${address}, so it comes back after a restart.`
       : `herdr does not keep ${address}, so it will not come back after a restart.`;
     notify({ title: "The restore choice is only half set", body, level: "error" });
+  }
+
+  // One name for each terminal with a pane, in every place it lives
+  // (names.js settleName): this computer's record and the terminal's label,
+  // its tab when it is alone in it, and its pane. A rename or a clear in
+  // one (the Rename dialog, a tab rename, herdr's pane Rename in the header)
+  // goes to the others; a change nobody made writes nothing. Another
+  // computer's terminal waits while its machine's layout is not ready. All
+  // records go in one setShared; labels and renames run after the draw.
+  syncNames(ps, sp, all, cx) {
+    if (checking()) return;
+    const names = shared(NAMES) ?? {};
+    const ready = new Set(machines().filter((m) => m.name && m.layout === "ready").map((m) => m.name));
+    const live = new Map(all.filter((k) => k.state === "live").map((k) => [k.address, k]));
+    const shown = ps.filter((p) => p.terminal && live.has(p.terminal));
+    // Nothing it reads changed: nothing to do.
+    const key = JSON.stringify([
+      [...ready], [...this.asleep.keys()],
+      ps.map((p) => [p.pane, p.terminal, p.tab, p.name, p.program?.name]),
+      sp.flatMap((s) => s.tabs.map((tb) => [tb.id, tb.named, tb.name])),
+      shown.map((p) => { const k = live.get(p.terminal); return [k.address, k.name, k.program?.name, k.status, k.labels, names[k.address]]; }),
+    ]);
+    if (key === this.nameKey) return;
+    this.nameKey = key;
+    this.nameSeen ??= new Map();
+    this.nameWrote ??= new Map();
+    const now = Date.now();
+    prunePendingNames(all, now);
+    const tabs = new Map(sp.flatMap((s) => s.tabs.map((tb) => [tb.id, tb])));
+    const inTab = new Map();
+    for (const p of ps) inTab.set(p.tab, (inTab.get(p.tab) ?? 0) + 1);
+    const looked = new Set();
+    const records = {};
+    const jobs = [];
+    for (const p of shown) {
+      const k = live.get(p.terminal);
+      const address = k.address;
+      if (!["agent", "sleeper", "plain"].includes(kindOf(k, { asleep: this.asleep }))) continue;
+      const machine = machineOf(address);
+      looked.add(address);
+      // Its machine's layout is not there: wait, and keep what was seen.
+      if (machine && !ready.has(machine)) continue;
+      const held = this.asleep.has(address) ? this.heldBy(k) : null;
+      const more = held ? [held.name, held.key] : [];
+      const sources = nameSources({ address, k, p, tab: tabs.get(p.tab), alone: inTab.get(p.tab) === 1, names, programs: more });
+      const r = settleName(sources, this.nameSeen.get(address) ?? null, { wrote: this.nameWrote.get(address), at: now, noTab: programNames(p, k, more), remote: Boolean(machine) });
+      this.nameSeen.set(address, r.seen);
+      this.nameWrote.set(address, r.wrote);
+      if ("record" in r.write) records[address] = r.write.record;
+      if ("label" in r.write || "tab" in r.write || "pane" in r.write) jobs.push({ address, pane: p.pane, tab: p.tab, write: r.write });
+    }
+    for (const address of [...this.nameSeen.keys()]) {
+      if (!looked.has(address)) { this.nameSeen.delete(address); this.nameWrote.delete(address); }
+    }
+    if (!Object.keys(records).length && !jobs.length) return;
+    cx.spawn(async (cx) => {
+      // The records first, in one write, so the next draw reads them.
+      if (Object.keys(records).length) {
+        const next = { ...(shared(NAMES) ?? {}) };
+        for (const [address, name] of Object.entries(records)) {
+          if (name === null) delete next[address]; else next[address] = name;
+        }
+        setShared(NAMES, next);
+      }
+      if (!jobs.length) return;
+      // Out of the draw before herdr is asked anything.
+      await cx.sleep(1);
+      for (const { address, pane, tab, write } of jobs) {
+        if ("label" in write) labelName(address, write.label, cx, this);
+        if ("tab" in write) run("tab.rename", { id: tab, name: write.tab });
+        if ("pane" in write) run("pane.rename", { pane, name: write.pane });
+      }
+    });
   }
 
   // The list's side of a rename: the label every computer's list reads.
@@ -1706,7 +1771,9 @@ export default class Agents extends View {
     if (!k || k.state !== "live") return;
     // What herdr's kill would end with it: terminals started from it.
     const paned = new Set(panes().map((p) => p.terminal).filter(Boolean));
-    const ending = endsWith(address, all, paned).map((x) => nameOf(x.address, x) || x.name || x.program?.name || x.address);
+    const ps = panes();
+    const sp = spaces();
+    const ending = endsWith(address, all, paned).map((x) => shownNameOf(x.address, ps, sp, all) || x.program?.name || x.address);
     if (!endAsks(k, ending)) { run("terminal.kill", { terminal: address }); return; }
     openOverlay({
       mod: "cswap-agents", kind: "dialog", width: 440, height: ending.length ? 210 : 180,
@@ -2917,7 +2984,7 @@ export default class Agents extends View {
     const where = named ? spaceOf(k, sp)?.name : null;
     if (this.asleep.has(k.address)) return this.sleepRow(t, k, { where, subs });
     const pic = icon(k.program, 16, t.foreground);
-    const name = nameOf(k.address, k) || k.name || tellingTitle(k.title, k.program) || whereTab(k) || k.program?.name || k.address;
+    const name = agentName({ address: k.address, k, names: shared(NAMES) }) || k.program?.name || k.address;
     const st = kidStatus(k, this.listed);
     const idle = st === "idle";
     const picked = this.selected.has(k.address);
@@ -3018,7 +3085,7 @@ export default class Agents extends View {
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .children(treeLines(t, s.lines))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().flex_basis(NAME_BASIS).min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(nameOf(k.address, k) || k.name || k.template || k.program?.name || k.address))
+      .child(div().flex_1().flex_basis(NAME_BASIS).min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(shownNameOf(k.address) || k.template || k.program?.name || k.address))
       // The same columns as an agent row, which has a 9px gap between them.
       .when(this.showAccounts, el => el.child(this.accountLabel(t, k.address).ml(9)))
       .child(this.statusCell(t, st, picked).ml(9));
@@ -3068,7 +3135,9 @@ export default class Agents extends View {
     const listed = new Map(ags.filter((a) => !a.plain).map((a) => [a.address, a.status]));
     const paneOf = new Map(ags.map((a) => [a.address, a.pane]));
     const live = new Map(all.filter((k) => k.state === "live").map((k) => [k.address, k]));
-    const savedOf = (address) => savedName(address, live.get(address), namesObj, PENDING_NAMES);
+    // The name given to a terminal by its record, label and pane (names.js
+    // givenName); a tab's only when it is alone there (`tab`).
+    const givenOf = (address, pane = null, tab = null) => givenName({ record: recordOf(address, namesObj), label: ownerLabel(live.get(address)), pane: pane?.name, tab });
     // Pinned agents without a pane still belong under Pinned. Other agents
     // without a pane appear under their parent or in the optional hidden rows.
     const withPane = new Set(ps.map((p) => p.terminal).filter(Boolean));
@@ -3118,7 +3187,7 @@ export default class Agents extends View {
       for (const { k, pane } of entries) {
         // The pane runs cswap's sleeper: only the held agent's own name is no name.
         const held = this.heldBy(k);
-        const label = tabName(tab, singlePane, [held.name, held.key]) || savedOf(k.address) || pane.name || null;
+        const label = givenOf(k.address, pane, tabName(tab, singlePane, programNames(pane, k, [held.name, held.key])));
         sleepPaneEntries.push({ k, pane, tab, space, label });
       }
     }
@@ -3183,19 +3252,21 @@ export default class Agents extends View {
       const tab = tabById.get(a.tab);
       const tabPanes = tab ? (panesOf.get(tab.id) ?? []) : [];
       const pane = tabPanes.find((p) => p.terminal === a.address) ?? ps.find((p) => p.pane === a.pane);
-      const saved = savedOf(a.address);
       if (tab && tabPanes.length > 1) {
         const prog = pane?.program?.name || a.program?.name;
         const liveTitle = tellingTitle(pane?.title, pane?.program ?? a.program);
-        return [a.address, saved || pane?.name || liveTitle || tellingTitle(a.title, a.program) || a.title || prog || ""];
+        return [a.address, givenOf(a.address, pane) || liveTitle || tellingTitle(a.title, a.program) || a.title || prog || ""];
       }
       if (tab) {
-        const named = tabName(tab, true, [pane?.program?.name]);
-        if (named) return [a.address, named];
-        if (saved) return [a.address, saved];
-        return [a.address, title(tab, pane ?? lead(tab, tabPanes))];
+        return [a.address, loneTabLabel({
+          given: givenOf(a.address, pane, tabName(tab, true, programNames(pane, live.get(a.address)))),
+          record: recordOf(a.address, namesObj),
+          telling: tellingTitle(pane?.title, pane?.program ?? a.program),
+          program: a.program?.name,
+          tabTitle: title(tab, pane ?? lead(tab, tabPanes)),
+        })];
       }
-      return [a.address, saved || tellingTitle(a.title, a.program) || a.title || a.program?.name || ""];
+      return [a.address, givenOf(a.address) || tellingTitle(a.title, a.program) || a.title || a.program?.name || ""];
     }));
     const detail = new Map(list.map((a) => [a.address, /^\d+$/.test(labelOf.get(a.address)) ? null : labelOf.get(a.address)]));
     const seen = {};
@@ -3430,19 +3501,16 @@ export default class Agents extends View {
     const agentsOnly = data.ags;
     data.ags = [...agentsOnly, ...plainRows(data.ps, data.sp, all, { asleep: this.asleep, listed: new Map(agentsOnly.map((a) => [a.address, a.status])) })];
     const liveSet = new Set(all.filter((k) => k.state === "live").map((k) => k.address));
-    // A name given here gives way to its label once the label comes back, or after a while.
-    for (const [address, name] of PENDING_NAMES) {
-      if (pendingKept(name, PENDING_AT.get(address) ?? 0, all.find((x) => x.address === address), now0)) continue;
-      PENDING_NAMES.delete(address);
-      PENDING_AT.delete(address);
-    }
+    prunePendingNames(all, now0);
     // An agent that ended is no longer selected.
     for (const address of this.selected) if (!liveSet.has(address)) this.selected.delete(address);
     this.keepPins(all, cx);
     this.fixLabels(all, cx);
-    // Track lone named tabs so closing/parking a tab outside our buttons (e.g.
-    // Ctrl+W or tab.close) still preserves a live terminal's name, and renames
-    // on a lone tab stay in sync with cswap.names.
+    // One name in its three places (saved, a lone tab, the pane), for every
+    // terminal with a pane: the newest rename goes to the other two.
+    this.syncNames(data.ps, data.sp, all, cx);
+    // A name in a tab or a pane is the saved name too (syncNames), so it
+    // outlives the pane: closed, parked or hidden outside the list's buttons.
     const names = shared(NAMES);
     const panesByTab = new Map();
     const withPaneNow = new Set();
@@ -3450,57 +3518,6 @@ export default class Agents extends View {
       if (p.terminal) withPaneNow.add(p.terminal);
       if (!panesByTab.has(p.tab)) panesByTab.set(p.tab, []);
       panesByTab.get(p.tab).push(p);
-    }
-    const nameSet = [];
-    const nameDrop = [];
-    for (const s of data.sp) {
-      for (const tb of s.tabs) {
-        const mine = panesByTab.get(tb.id) ?? [];
-        if (mine.length !== 1 || !mine[0].terminal) continue;
-        const p = mine[0];
-        const addr = p.terminal;
-        // Only this computer's terminals: another computer's list keeps its own names.
-        if (machineOf(addr)) continue;
-        const prev = this.knownNames.get(addr);
-        // A sleeper's pane runs cswap: only the held agent's own name is no name.
-        const held = this.asleep.has(addr) ? this.heldBy(all.find((k) => k.address === addr)) : null;
-        const tname = tabName(tb, true, held ? [held.name, held.key] : [p.program?.name]);
-        if (tname) {
-          this.knownNames.set(addr, { name: tname, tab: tb.id, named: true });
-          if (names?.[addr] && names[addr] !== tname) nameSet.push([addr, tname]);
-        } else if (prev && prev.tab === tb.id && prev.named && !tb.named) {
-          // User explicitly cleared the name on this same tab.
-          this.knownNames.delete(addr);
-          if (names?.[addr]) nameDrop.push(addr);
-        } else {
-          const liveTitle = tellingTitle(p.title, p.program);
-          if (liveTitle && !names?.[addr]) this.knownNames.set(addr, { name: liveTitle, tab: tb.id, named: false });
-        }
-      }
-    }
-    for (const [addr, info] of [...this.knownNames]) {
-      if (!liveSet.has(addr)) { this.knownNames.delete(addr); continue; }
-      if (!withPaneNow.has(addr) && !names?.[addr] && info?.name) nameSet.push([addr, info.name]);
-    }
-    if ((nameSet.length || nameDrop.length) && !this.syncingNames) {
-      this.syncingNames = true;
-      cx.spawn((cx) => {
-        try {
-          const curNames = { ...(shared(NAMES) ?? {}) };
-          let changed = false;
-          for (const [addr, val] of nameSet) {
-            if (curNames[addr] !== val) { curNames[addr] = val; changed = true; }
-            labelName(addr, val, cx, this);
-          }
-          for (const addr of nameDrop) {
-            if (addr in curNames) { delete curNames[addr]; changed = true; }
-            labelName(addr, "", cx, this);
-          }
-          if (changed) setShared(NAMES, curNames);
-        } finally {
-          this.syncingNames = false;
-        }
-      });
     }
     // Drop orphaned docked-peek entries (e.g. closed or unsplit outside our buttons).
     const peeks = shared(VIEWS)?.peeks;

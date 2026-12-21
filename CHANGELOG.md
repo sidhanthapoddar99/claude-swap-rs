@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-21
+
+### Fixed
+- An agent in herdr has one name. A rename in the agents list, the tab or the pane header (right-click › Rename) shows everywhere within a moment: the list, the header, the tab bar, the menus and the End dialog. Clearing a name clears it everywhere too, and the agent goes back to its automatic name.
+- These parts run on the computer where the herdr app runs: run `cswap update` there too.
+
+Released in [#53](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/53).
+
 ## [1.18.0] - 2026-12-21
 
 ### Changed
@@ -855,7 +863,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.1...HEAD
+[1.18.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.0...v1.18.1
 [1.18.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.17.0...v1.18.0
 [1.17.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.2...v1.17.0
 [1.16.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.1...v1.16.2
