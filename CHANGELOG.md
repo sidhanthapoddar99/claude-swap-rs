@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.18.2] - 2026-12-23
+
+### Changed
+- The ✕ on fastgate's window in herdr ends fastgate, as it does for cswap's dashboard, so nothing stays running in the background. fastgate opens again on the page where you left it once it has `fastgate tui --last-page`; until then it opens on its first page. This runs where the herdr app runs: run `cswap update` there too.
+
+Released in [#54](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/54).
+
 ## [1.18.1] - 2026-12-21
 
 ### Fixed
@@ -863,7 +870,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.1...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.2...HEAD
+[1.18.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.1...v1.18.2
 [1.18.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.0...v1.18.1
 [1.18.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.17.0...v1.18.0
 [1.17.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.16.2...v1.17.0
