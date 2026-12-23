@@ -501,11 +501,11 @@ export default class WorkspaceChrome extends View {
   // Start a dashboard with `hc run`, within HC_MS: herdr's hc() has no time
   // limit of its own. One that answers late is ended when it does, since
   // nobody waits for it any more. Its address, or a plain line on why not.
-  async startDashboard(cx, machine, { name, title, args }, bin) {
+  async startDashboard(cx, machine, { name, title, argv }, bin) {
     // There, it starts in that machine's home; here, in this one's.
     const on = machine == null ? [] : ["--on", machine];
     const cwd = machine == null ? ["--cwd", home()] : [];
-    const call = ownCall(cx, () => hc(["run", ...on, "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", name, "--label", "cswap.utility=1", ...cwd, "--", bin, ...args]), this);
+    const call = ownCall(cx, () => hc(["run", ...on, "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", name, "--label", "cswap.utility=1", ...cwd, "--", ...argv(bin)]), this);
     const r = await Promise.race([call, cx.sleep(HC_MS).then(() => null)]);
     if (r === null) {
       call.then((late) => { const terminal = late?.code === 0 ? addressOf(late.stdout, machine) : null; if (terminal) run("terminal.kill", { terminal }); }, () => {});
@@ -567,12 +567,12 @@ export default class WorkspaceChrome extends View {
     });
   }
   // The bar over a dashboard. Closing ends the terminal, and the dialog with
-  // it, unless the dashboard is kept (DASHBOARDS).
+  // it.
   dashboardBar(t) {
     // A bar from before fastgate's has no `of`.
     const { dashboard: terminal, of = "cswap", machine = null } = props();
-    const { title, note, keep } = DASHBOARDS[of];
-    const close = () => { if (!keep) run("terminal.kill", { terminal }); closeOverlay(props().overlay); };
+    const { title, note } = DASHBOARDS[of];
+    const close = () => { run("terminal.kill", { terminal }); closeOverlay(props().overlay); };
     return h_flex().size_full().px(12).gap(8).items_center().bg(t.surface).border_b(1).border_color(t.border).text_size(12)
       .child(svg(`mods/cswap-chrome/${of}.svg`).size(14).flex_none().text_color(t.foreground))
       .child(div().font_semibold().text_color(t.foreground).child(title))

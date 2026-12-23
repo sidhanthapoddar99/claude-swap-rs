@@ -2,15 +2,14 @@
 // shows. No herdr imports: node tests load it.
 
 // Each runs in a hidden terminal of its own, by its fixed `name`. `title` and
-// `note` are what the bar over it says, and `args` what the program is given.
-// A running one is shown again as it was left. cswap opens on the page and
-// Analytics tab it was last left on (`--last-page`), and its ✕ ends it, so
-// nothing keeps fetching usage in the background. fastgate cannot be told a
-// page, so its ✕ only closes the dialog (`keep`): it goes on reading its own
-// status and opens where it was, until q quits it.
+// `note` are what the bar over it says, and `argv` what runs, given the
+// program's path. Each opens on the page it was last left on (`--last-page`),
+// and its ✕ ends it, so nothing keeps running in the background. A fastgate
+// that does not take the option ends with an error, and is then started once
+// more without it, on its first page. A normal end (q) starts nothing.
 export const DASHBOARDS = {
-  cswap: { name: "cswap-dashboard", title: "cswap", note: "accounts and usage", args: ["--last-page"] },
-  fastgate: { name: "fastgate-dashboard", title: "fastgate", note: "tests and checks", args: ["tui"], keep: true },
+  cswap: { name: "cswap-dashboard", title: "cswap", note: "accounts and usage", argv: (bin) => [bin, "--last-page"] },
+  fastgate: { name: "fastgate-dashboard", title: "fastgate", note: "tests and checks", argv: (bin) => ["sh", "-c", '"$0" tui --last-page || exec "$0" tui', bin] },
 };
 
 // Does the footer show the fastgate row? `policy` is what cswap last said

@@ -2,8 +2,12 @@
 // elements and cswap: what is asked, what is kept, and what a click does.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { addressOf, hcError } from "../mods/cswap-chrome/dashboards.js";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DASHBOARDS, addressOf, hcError } from "../mods/cswap-chrome/dashboards.js";
 
 // ---------------------------------------------------------------- stand-ins
 // An element takes every style call and keeps what a test looks at.
@@ -390,6 +394,8 @@ function footer(fastgate, px = 157) {
   view.bin = "cswap";
   return { view, draw: () => view.render(cx) };
 }
+// Its page as it was left, else once more on the first page.
+const fastArgv = (bin) => ["sh", "-c", '"$0" tui --last-page || exec "$0" tui', bin];
 const ROWS = ["settings", "cswap", "fastgate", "spaces", "machines"];
 const rowsOf = (el) => all(el).map((e) => e.key).filter((id) => ROWS.includes(id));
 const resizes = () => H.did.filter(([what]) => what === "layout.resize").map(([, args]) => args);
@@ -441,7 +447,7 @@ test("a click opens fastgate tui in its own terminal, and the cswap row its dash
   click(f.draw(), "fastgate");
   await settle();
   const [, ...hc] = H.did.find(([what]) => what === "hc");
-  assert.deepEqual(hc, ["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", "fastgate-dashboard", "--label", "cswap.utility=1", "--cwd", "/home/me", "--", FASTGATE.path, "tui"]);
+  assert.deepEqual(hc, ["run", "--bg", "--json", "--no-parent", "--no-notify", "--rm", "--name", "fastgate-dashboard", "--label", "cswap.utility=1", "--cwd", "/home/me", "--", ...fastArgv(FASTGATE.path)]);
   assert.deepEqual(opened()[0].children.map((c) => c.content), [{ mod: "cswap-chrome", props: { dashboard: "t50", of: "fastgate" } }, { terminal: "t50" }]);
 
   // A key asks for cswap's while that one is open: it takes its place.
@@ -460,17 +466,34 @@ test("a click opens fastgate tui in its own terminal, and the cswap row its dash
   assert.deepEqual(H.toasts, []);
 });
 
-test("the bar names its program; closing ends cswap's terminal and keeps fastgate's", () => {
+test("the bar names its program; closing ends its terminal", () => {
   const bar = (props) => { H.props = { overlay: 7, ...props }; return new Footer().render(cx); };
   assert.deepEqual(texts(bar({ dashboard: "t50", of: "fastgate" })).slice(0, 2), ["fastgate", "tests and checks"]);
   assert.deepEqual(texts(bar({ dashboard: "t9", of: "cswap" })).slice(0, 2), ["cswap", "accounts and usage"]);
   assert.equal(texts(bar({ dashboard: "t9" }))[0], "cswap", "a bar from before fastgate's");
   click(bar({ dashboard: "t9", of: "cswap" }), "cswap-dashboard-close");
   assert.deepEqual(H.did, [["terminal.kill", { terminal: "t9" }], ["close", 7]]);
-  // fastgate cannot be opened on a page: it stays running, as it was left.
   H.did.length = 0;
   click(bar({ dashboard: "t50", of: "fastgate" }), "cswap-dashboard-close");
-  assert.deepEqual(H.did, [["close", 7]]);
+  assert.deepEqual(H.did, [["terminal.kill", { terminal: "t50" }], ["close", 7]]);
+});
+
+test("fastgate starts once more without --last-page when that fails, and only then", { skip: process.platform === "win32" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "fast gate-"));
+  try {
+    const bin = join(dir, "fastgate"), log = join(dir, "log");
+    // What `sh` runs for a fastgate that ends each start with these codes.
+    const starts = (withPage, plain) => {
+      writeFileSync(log, "");
+      writeFileSync(bin, `#!/bin/sh\necho "$*" >> "$(dirname "$0")/log"\n[ "$2" = --last-page ] && exit ${withPage}\nexit ${plain}\n`, { mode: 0o755 });
+      const [cmd, ...args] = DASHBOARDS.fastgate.argv(bin);
+      const { status } = spawnSync(cmd, args);
+      return [status, readFileSync(log, "utf8").trim().split("\n")];
+    };
+    assert.deepEqual(starts(0, 0), [0, ["tui --last-page"]], "left with q");
+    assert.deepEqual(starts(2, 0), [0, ["tui --last-page", "tui"]], "an older fastgate");
+    assert.deepEqual(starts(2, 1), [1, ["tui --last-page", "tui"]], "never a third time");
+  } finally { rmSync(dir, { recursive: true }); }
 });
 
 test("a key that asks for fastgate where it is not installed says so", async () => {
@@ -552,7 +575,7 @@ test("fastgate's row follows the shown machine's cswap, not this computer's", as
   await settle();
   const [, ...hc] = H.did.find(([what]) => what === "hc");
   assert.deepEqual(hc.slice(0, 3), ["run", "--on", "vps"]);
-  assert.deepEqual(hc.slice(-3), ["--", "/srv/far/.local/bin/fastgate", "tui"]);
+  assert.deepEqual(hc.slice(-5), ["--", ...fastArgv("/srv/far/.local/bin/fastgate")]);
   // Back on this computer: its own row, from its own cswap.
   H.spaces = undefined;
   assert.ok(rowsOf(f.draw()).includes("fastgate"));
@@ -677,7 +700,7 @@ test("a key for fastgate before vps's settings were read waits for them", async 
   await settle();
   assert.deepEqual(H.toasts, []);
   const [, ...hc] = H.did.find(([what]) => what === "hc");
-  assert.deepEqual(hc.slice(-3), ["--", "/srv/far/.local/bin/fastgate", "tui"]);
+  assert.deepEqual(hc.slice(-5), ["--", ...fastArgv("/srv/far/.local/bin/fastgate")]);
   // One read of vps's settings, shared with the row's own.
   f.draw();
   await settle();
