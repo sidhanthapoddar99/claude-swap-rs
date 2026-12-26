@@ -2008,6 +2008,49 @@ fn refresh_prints_a_mark_and_the_key_first() {
     assert!(starts.contains(&("\u{2717}", "claude-0")), "{lines:?}");
 }
 
+/// Antigravity takes seconds to answer, the others well under one: each line
+/// comes as its account answers, and the list says when it was asked, so the
+/// popup of herdr's bottom bar can show it at once.
+#[test]
+fn a_slow_account_holds_up_no_other_in_a_refresh() {
+    use std::io::BufRead;
+    let env = Env::new();
+    env.add_agy();
+    let usage_file = env.home().join("usage.json");
+    fs::write(&usage_file, include_str!("fixtures/agy-usage.json")).unwrap();
+    // This agy answers only once the test says so.
+    let go = env.home().join("go");
+    write_executable(
+        &env.home().join("bin/agy"),
+        &format!(
+            "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\ncat '{}'\n",
+            go.display(),
+            usage_file.display()
+        ),
+    );
+    assert_eq!(env.account("agy-1")["asked_at"], Value::Null);
+    let mut child = env
+        .cmd(&["refresh"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    assert!(!first.contains(" agy-"), "{first}");
+    // It is saved and told apart from the one still on its way.
+    let key = first.split(' ').nth(1).unwrap().to_string();
+    assert!(env.account(&key)["asked_at"].is_string(), "{key}");
+    assert_eq!(env.account("agy-1")["asked_at"], Value::Null);
+    fs::write(&go, "").unwrap();
+    let rest: Vec<String> = lines.map(|l| l.unwrap()).collect();
+    assert!(
+        rest.iter().any(|l| l.starts_with("\u{2713} agy-1 ")),
+        "{rest:?}"
+    );
+    assert!(child.wait().unwrap().success());
+    assert!(env.account("agy-1")["asked_at"].is_string());
+}
+
 #[test]
 fn agy_wraps_and_lists_both_windows_of_each_group() {
     let env = Env::new();
@@ -3885,6 +3928,11 @@ fn herdr_closed_failed_root_keeps_the_whole_tree_closed() {
     snapshot["terminals"][0]["account"] = serde_json::json!("claude-99");
     let before = snapshot.to_string();
     fs::write(&path, &before).unwrap();
+    // No other account can start it either, so nothing is offered.
+    let work = env.account_dir("claude-1").join("config_dir");
+    for login in [h.join(".claude"), work] {
+        fs::remove_file(login.join(".credentials.json")).unwrap();
+    }
     let listed = env.ok(&["herdr", "closed", "--json"]);
     let result = env.run(&["herdr", "reopen", "scout", "--json"]);
     assert!(!result.status.success());
@@ -3897,6 +3945,33 @@ fn herdr_closed_failed_root_keeps_the_whole_tree_closed() {
     let after = env.ok(&["herdr", "closed", "--json"]);
     let rows = |s: &str| serde_json::from_str::<Value>(s).unwrap()["closed"].clone();
     assert_eq!(rows(&after), rows(&listed));
+}
+
+/// The account of a closed agent is gone and another one can start it: it
+/// comes back asleep, and says why, so a person can pick that one.
+#[test]
+#[cfg(target_os = "linux")]
+fn herdr_closed_agent_without_its_account_comes_back_asleep() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let path = env.cswap_home().join("herdr-saved.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["terminals"][0]["account"] = serde_json::json!("claude-99");
+    fs::write(&path, snapshot.to_string()).unwrap();
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "reopen", "scout", "--json"])).unwrap();
+    let first = &done["terminals"][0];
+    assert_eq!(first["asleep"], true, "{done}");
+    let note = first["note"].as_str().unwrap();
+    assert!(note.contains("is gone. It is asleep"), "{note}");
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert!(
+        log.lines()
+            .next()
+            .unwrap()
+            .contains(" cswap herdr sleeper "),
+        "{log}"
+    );
 }
 
 fn add_closed_grandchild(snapshot: &mut Value) {
@@ -4175,11 +4250,12 @@ fn an_idle_agent_sleeps_in_its_terminal_and_wakes_there() {
     let saved: Value = serde_json::from_str(&env.ok(&["herdr", "save", "--json"])).unwrap();
     assert_eq!(saved["terminals"][0]["asleep"], true, "{saved}");
     assert_eq!(saved["terminals"][0]["session"], SESSION);
-    for args in [
-        vec!["herdr", "info", "t7"],
-        vec!["herdr", "restart", "t7"],
-        vec!["herdr", "sleep", "t7"],
-    ] {
+    let info: Value = serde_json::from_str(&env.ok(&["herdr", "info", "t7", "--json"])).unwrap();
+    assert_eq!(info["asleep"], true, "{info}");
+    assert_eq!(info["account"], "claude-0");
+    assert_eq!(info["session"], SESSION);
+    assert_eq!(info["cannot_wake"], Value::Null);
+    for args in [vec!["herdr", "restart", "t7"], vec!["herdr", "sleep", "t7"]] {
         let err = env.fails(&args);
         assert!(err.contains("t7 is asleep"), "{err}");
     }
@@ -4203,6 +4279,122 @@ fn an_idle_agent_sleeps_in_its_terminal_and_wakes_there() {
     assert!(err.contains("t7 is not asleep"), "{err}");
 
     let _ = Command::new("kill").arg(woke.to_string()).status();
+}
+
+/// The account an agent sleeps on is signed out: a wake says so and shows the
+/// others in the terminal, and a switch starts it on one of them, in the same
+/// terminal and conversation, past Claude's question.
+#[test]
+fn an_agent_asleep_on_a_signed_out_account_starts_on_another() {
+    let env = Env::new();
+    let next = herdr_terminal(&env, "claude\0");
+    let h = env.home();
+    env.add_claude("spare", "spare@example.com");
+    let work = env.account_dir("claude-1").join("config_dir");
+    let spare = env.account_dir("claude-2").join("config_dir");
+    fs::remove_file(work.join(".credentials.json")).unwrap();
+    // t7 holds a sleeper on `work`, and starts an agent on `spare` next.
+    let held = serde_json::json!({
+        "terminal": "t7", "name": null, "agent": "claude",
+        "account": "claude-1", "account_name": "work",
+        "conversation": "open", "session": SESSION,
+        "resume": ["--resume", SESSION], "options": ["--model", "opus"],
+        "cwd": h, "parent": null, "keep": false, "outlive": false,
+        "notify": true, "asleep": true,
+    })
+    .to_string();
+    let words = ["cswap", "herdr", "sleeper", held.as_str()];
+    let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+    let old = old.trim();
+    let dir = h.join("proc").join(old);
+    fs::write(dir.join("comm"), "cswap\n").unwrap();
+    fs::write(dir.join("cmdline"), words.join("\0")).unwrap();
+    fs::write(
+        h.join(format!("hc/argv-{old}")),
+        serde_json::json!(words).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        h.join("hc/next-proc/environ"),
+        format!("CLAUDE_CONFIG_DIR={}\0", spare.display()),
+    )
+    .unwrap();
+
+    let info: Value = serde_json::from_str(&env.ok(&["herdr", "info", "t7", "--json"])).unwrap();
+    assert_eq!(info["asleep"], true, "{info}");
+    assert_eq!(info["account"], "claude-1");
+    let why = info["cannot_wake"].as_str().unwrap();
+    assert!(why.contains("work is not signed in"), "{why}");
+    let ready = |key: &str| {
+        info["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["key"] == key && a["signed_in"] == true)
+    };
+    assert!(ready("claude-2") && !ready("claude-1"), "{info}");
+
+    // Refused before anything is touched.
+    let err = env.fails(&["herdr", "switch", "t7", "work"]);
+    assert!(err.contains("work is not signed in"), "{err}");
+    assert!(!h.join("hc/log").exists(), "a refusal touched the terminal");
+
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "switch", "t7", "spare", "--json"])).unwrap();
+    assert_eq!(done["started"], true, "{done}");
+    assert_eq!(done["from"], "work");
+    assert_eq!(done["to"], "spare");
+    assert_eq!(done["session"], SESSION);
+    let line = done["line"].as_str().unwrap();
+    assert_eq!(
+        line,
+        format!(
+            "cd {} && cswap claude --cswap=spare --model opus --resume {SESSION}",
+            h.display()
+        )
+    );
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert!(log.contains("keys t7 ctrl+c"), "{log}");
+    assert!(log.contains("label t7 cswap.asleep="), "{log}");
+    assert!(log.contains(&format!("send t7 {line}")), "{log}");
+    stop(&next.to_string());
+}
+
+/// `cswap herdr wake` on such an agent wakes the sleeper's list, not the
+/// agent, and names the way on.
+#[test]
+fn a_wake_on_a_signed_out_account_shows_the_others() {
+    let env = Env::new();
+    let next = herdr_terminal(&env, "claude\0");
+    let h = env.home();
+    let work = env.account_dir("claude-1").join("config_dir");
+    let held = serde_json::json!({
+        "terminal": "t7", "name": null, "agent": "claude",
+        "account": "claude-1", "account_name": "work",
+        "conversation": "open", "session": SESSION,
+        "resume": ["--resume", SESSION], "options": [],
+        "cwd": null, "parent": null, "keep": false, "outlive": false,
+        "notify": true, "asleep": true,
+    })
+    .to_string();
+    let old = fs::read_to_string(h.join("hc/pid")).unwrap();
+    let old = old.trim().to_string();
+    fs::write(
+        h.join(format!("hc/argv-{old}")),
+        serde_json::json!(["cswap", "herdr", "sleeper", held]).to_string(),
+    )
+    .unwrap();
+    fs::remove_file(work.join(".credentials.json")).unwrap();
+    let err = env.fails(&["herdr", "wake", "t7"]);
+    assert!(err.contains("work is not signed in"), "{err}");
+    assert!(
+        err.contains("cswap herdr switch t7 <account>"),
+        "root can take it: {err}"
+    );
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert_eq!(log.trim(), "keys t7 ctrl+w");
+    stop(&next.to_string());
+    let _ = Command::new("kill").arg(old).status();
 }
 
 /// After a stop of herdr, the saved agents can come back asleep.

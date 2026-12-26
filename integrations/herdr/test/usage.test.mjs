@@ -378,27 +378,34 @@ test("the bottom bar is cswap-status, and it ships with the layout", () => {
   assert.ok(files.includes("mods/cswap-chrome/machine.js"));
 });
 
-test("only the refresh button and its command ask a vendor; everything else reads cswap's files", () => {
+test("only the refresh buttons and the command ask a vendor; everything else reads cswap's files", () => {
   const main = read("../mods/cswap-status/main.js");
   // Every program runs through machine.js, here or on the shown machine.
   assert.doesNotMatch(main, /\bexec\(|\bhc\(|\["usage"/);
   const calls = [...main.matchAll(/\.run\(\s*[^,]+,\s*(\[[^\]]*\])/g)].map((m) => m[1]);
-  assert.deepEqual(calls, ['["list", "--json"]', '["refresh"]']);
+  assert.deepEqual(calls, ['["list", "--json"]']);
+  // `cswap refresh` runs in one place, for all or for the one account given.
+  assert.equal([...main.matchAll(/\.run\(/g)].length, 2);
+  assert.match(main, /\.run\(machine, account == null \? \["refresh"\] : \["refresh", account\], REFRESH_MS\)/);
   const machine = read("../mods/cswap-status/machine.js");
   const execs = [...machine.matchAll(/exec\(\s*[^,]+,\s*(\[[^\]]*\]|args)/g)].map((m) => m[1]);
   assert.deepEqual(execs, ['["--version"]', '["-c", FIND]', "args"]);
-  // The refresh runs in refresh(), called from the button's click and the
-  // "cswap-status.refresh" command only.
-  const refreshBody = main.slice(main.indexOf("  refresh(cx) {"), main.indexOf("  // \"3m ago\""));
-  assert.match(refreshBody, /\["refresh"\]/);
+  // refresh() and refreshOne() call it. The header's button and the
+  // "cswap-status.refresh" command call the first, an account's button the
+  // second, and a button calls either only on a click.
+  assert.equal([...main.matchAll(/this\.fetch\(/g)].length, 2);
   assert.equal([...main.matchAll(/this\.refresh\(/g)].length, 2);
-  assert.match(main, /on_click\(\(_e, cx\) => this\.refresh\(cx\)\)/);
+  assert.equal([...main.matchAll(/this\.refreshOne\(/g)].length, 1);
+  assert.match(main, /"cswap-usage-refresh", .*\(cx\) => this\.refresh\(cx\)\);/);
+  assert.match(main, /`cswap-usage-refresh-\$\{a\.key\}`, .*\(cx\) => this\.refreshOne\(cx, a\), t\.dim\)/);
+  assert.match(main, /on_click\(\(_e, cx\) => press\(cx\)\)/);
+  assert.equal([...main.matchAll(/press\(/g)].length, 1);
   assert.match(main, /command === "refresh"\) \{\n\s+this\.open \|\|= Boolean\(this\.drawn\);\n\s+this\.refresh\(cx\);/);
   // Off the render path: the read starts in init, a timer, a popup opening,
   // and after a draw that found another machine shown (follow).
   const render = main.slice(main.indexOf("  render(cx) {"), main.indexOf("  // The rings take"));
   assert.ok(render.length > 100);
-  assert.doesNotMatch(render, /read\(|exec\(|refresh\(/);
+  assert.doesNotMatch(render, /read\(|exec\(|refresh\(|refreshOne\(|fetch\(/);
   const follow = main.slice(main.indexOf("  follow(cx) {"), main.indexOf("  // Why this machine's rings"));
   assert.match(follow, /await cx\.sleep\(1\);[\s\S]*this\.read\(cx, machine\)/);
   assert.match(main, /cx\.timer\.every\(READ_MS/);

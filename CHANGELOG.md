@@ -6,6 +6,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-27
+
+### Added
+- The usage popup in herdr's bottom bar has a refresh button at the end of each account's line. It asks that account's vendor and no other. The popup is a little wider for it.
+- `cswap list --json` says when each account was last asked, as `asked_at`.
+
+### Changed
+- A refresh of every account no longer waits for the slowest one before it shows anything. cswap already asked all of them at once; now the popup shows each account's numbers as soon as it answers, and `cswap refresh` prints each line then. Antigravity takes about six seconds, because its own program asks Google several things in a row; the others take under one.
+- The popup runs on the computer where the herdr app runs: run `cswap update` there too.
+
+Released in [#58](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/58).
+
+## [1.19.0] - 2026-12-27
+
+### Added
+- An agent asleep on an account that is signed out, disabled or gone is no longer stuck. Its terminal lists the accounts that can start it; pick one with ↑ ↓ and Enter, and the same conversation goes on there.
+- `cswap herdr switch` and **Switch account** in the sidebar's menu work on a sleeping agent, and `cswap herdr info` answers for one.
+
+### Fixed
+- A restore or a reopen no longer leaves out an agent whose account cannot start it, when another account can: it comes back asleep and offers the others.
+- The list runs on the computer where the herdr app runs: run `cswap update` there too.
+
+Released in [#57](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/57).
+
+## [1.18.4] - 2026-12-27
+
+### Fixed
+- A command an agent ran in the background no longer stays in herdr's sidebar as a closed terminal once it ends. A click on such a row opened an empty shell under the agent. The rows left by earlier versions go too, and a restore after a stop of herdr leaves these commands out.
+- A closed terminal that never had a tab gets its own name back when it is reopened, not the name of its parent's tab.
+- The list runs on the computer where the herdr app runs: run `cswap update` there too.
+
+Released in [#56](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/56).
+
 ## [1.18.3] - 2026-12-26
 
 ### Changed
@@ -881,7 +914,10 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.3...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.0...HEAD
+[1.20.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.19.0...v1.20.0
+[1.19.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.4...v1.19.0
+[1.18.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.3...v1.18.4
 [1.18.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.2...v1.18.3
 [1.18.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.1...v1.18.2
 [1.18.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.0...v1.18.1

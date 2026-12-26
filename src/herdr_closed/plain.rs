@@ -83,7 +83,9 @@ pub(super) fn merge(
     forgotten.retain(|f| now - f.at < KEEP_SECS);
     let mut rows = by_key(kept.into_iter().chain(add));
     rows.retain(|c| {
-        now - c.last_seen < KEEP_SECS
+        // An older cswap kept background jobs too.
+        !c.row.background()
+            && now - c.last_seen < KEEP_SECS
             && !running.contains(&c.key)
             && !forgotten.iter().any(|f| f.key == c.key)
     });
@@ -108,7 +110,8 @@ pub(super) fn listing(
     by_key(kept.iter().cloned().chain(saved))
         .into_iter()
         .filter(|c| {
-            now - c.last_seen < KEEP_SECS
+            !c.row.background()
+                && now - c.last_seen < KEEP_SECS
                 && !forgotten.iter().any(|f| f.key == c.key)
                 // Seen in this run of herdr and its address runs: it is back.
                 && !(c.last_seen > started && live.contains(&c.row.terminal))
@@ -270,6 +273,36 @@ mod tests {
                 .last_seen,
             now - 5
         );
+    }
+
+    /// A background job an older cswap kept leaves the list and the book;
+    /// one that had a pane, or was kept, pinned or given a choice, stays.
+    #[test]
+    fn a_background_job_from_an_older_cswap_is_dropped() {
+        let now = 100_000;
+        let job = |t: &str, ms: i64| Plain {
+            keep: false,
+            parent: Some("t0".into()),
+            ..row(t, ms)
+        };
+        let mut shown = job("t2", 2);
+        shown.space = Some("s1".into());
+        let mut kept = job("t3", 3);
+        kept.keep = true;
+        let mut pinned = job("t4", 4);
+        pinned.pinned = true;
+        let mut chosen = job("t5", 5);
+        chosen.chosen = true;
+        let book: Vec<_> = [job("t1", 1), shown, kept, pinned, chosen]
+            .iter()
+            .map(|r| ClosedPlain::of(r, now - 10))
+            .collect();
+        let want = ["term:t2:2", "term:t3:3", "term:t4:4", "term:t5:5"];
+        let keys = |rows: Vec<ClosedPlain>| rows.into_iter().map(|c| c.key).collect::<Vec<_>>();
+        let listed = listing(&book, &[], None, now - 1000, &set(&[]), now);
+        assert_eq!(keys(listed), want);
+        let merged = merge(book, Vec::new(), &mut Vec::new(), &set(&[]), now);
+        assert_eq!(keys(merged), want);
     }
 
     /// Forgetting by key, by the live address the layout passes, or by an

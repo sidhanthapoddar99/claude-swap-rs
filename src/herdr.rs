@@ -640,7 +640,7 @@ pub(crate) fn why_not(r: &Running) -> Option<String> {
 }
 
 /// Usage in a few words: `week 76% · 5h 12%`.
-fn usage_note(c: &Ctx, acc: &Account) -> String {
+pub(crate) fn usage_note(c: &Ctx, acc: &Account) -> String {
     if !c.signed_in(acc) {
         return "not signed in".to_string();
     }
@@ -674,16 +674,20 @@ fn row(c: &Ctx, acc: &Account, current: Option<&str>) -> Value {
 /// The root login, then the enabled accounts: a disabled one is offered in
 /// no menu.
 fn rows(c: &Ctx, h: Harness, current: Option<&str>) -> Vec<Value> {
+    offered(c, h)
+        .into_iter()
+        .map(|a| row(c, a, current))
+        .collect()
+}
+
+/// The accounts a menu offers, in its order.
+fn offered(c: &Ctx, h: Harness) -> Vec<&Account> {
     let (roots, rest): (Vec<&Account>, Vec<&Account>) = c
         .reg
         .of(h)
         .filter(|a| crate::access::may_auto_pick(a))
         .partition(|a| a.is_native());
-    roots
-        .into_iter()
-        .chain(rest)
-        .map(|a| row(c, a, current))
-        .collect()
+    roots.into_iter().chain(rest).collect()
 }
 
 /// How `--cswap=` names an account in a line a person will read: its name
@@ -837,12 +841,12 @@ pub struct Allow {
     pub force: bool,
 }
 
-/// Can a switch or a restart start an agent on `target`? Asked before
-/// anything is stopped: a disabled account never starts again, not even for
-/// the agent that runs on it now.
-fn can_start(c: &Ctx, target: &Account) -> Result<()> {
+/// Can an agent start on `target`? Asked before anything is stopped or
+/// woken: a disabled account never starts again, not even for the agent that
+/// runs on it now. `signed_in`: does `target` hold a login?
+pub(crate) fn can_start(target: &Account, signed_in: bool) -> Result<()> {
     crate::access::check_launch(target)?;
-    if !c.signed_in(target) {
+    if !signed_in {
         bail!(
             "{} is not signed in: run `cswap login {}` first",
             target.title(),
@@ -852,8 +856,27 @@ fn can_start(c: &Ctx, target: &Account) -> Result<()> {
     Ok(())
 }
 
+/// The accounts an agent of `h` can start on now, other than `except`: signed
+/// in and enabled, the root login first.
+pub(crate) fn ready_accounts<'a>(c: &'a Ctx, h: Harness, except: &str) -> Vec<&'a Account> {
+    offered(c, h)
+        .into_iter()
+        .filter(|a| a.key() != except && c.signed_in(a))
+        .collect()
+}
+
+/// The terminal `t` and the agent its sleeper holds, when one sleeps there.
+fn asleep_in(t: &str) -> Result<Option<(Terminal, crate::herdr_saved::Entry)>> {
+    let terminal = Terminal::get(t)?;
+    let held = crate::herdr_sleep::sleeper_entry(&terminal.front_argv).filter(|_| terminal.live);
+    Ok(held.map(|held| (terminal, held)))
+}
+
 /// Move the agent in terminal `t` to the account `to`.
 pub fn switch(c: &Ctx, t: &str, to: &str, allow: Allow) -> Result<Switched> {
+    if let Some((terminal, held)) = asleep_in(t)? {
+        return switch_asleep(c, terminal, &held, to, allow);
+    }
     let r = running(c, t)?;
     let target = c.reg.find(r.acc.harness, to)?;
     if target.key() == r.acc.key() {
@@ -1038,13 +1061,13 @@ pub(crate) fn type_once(t: &str, line: &str) -> Result<()> {
     }
 }
 
-/// Stop the agent `r` and wait for a shell in its place. `line` is what
-/// starts it again by hand, said when something goes wrong half way.
-pub(crate) fn stop_to_shell(r: &Running, line: &str) -> Result<()> {
-    let t = &r.terminal.address;
-    let old = r.pid;
-    let back = if r.terminal.shell {
-        stop(t, old, r.acc.harness)?;
+/// Stop `h`'s agent, or the sleeper that holds one, which is program `old` in
+/// `terminal`, and wait for a shell in its place. `line` is what starts it
+/// again by hand, said when something goes wrong half way.
+pub(crate) fn stop_to_shell(terminal: &Terminal, old: u32, h: Harness, line: &str) -> Result<()> {
+    let t = &terminal.address;
+    let back = if terminal.shell {
+        stop(t, old, h)?;
         crate::timing::mark("stop.exited");
         // A shell takes the front; herdr notices a moment after the kernel.
         // The launch is typed only once both have.
@@ -1055,7 +1078,7 @@ pub(crate) fn stop_to_shell(r: &Running, line: &str) -> Result<()> {
             Ok(term.front != Some(old) && term.kernel_front() != Some(old))
         })?
     } else {
-        replace_with_shell(&r.terminal, old)?;
+        replace_with_shell(terminal, old)?;
         wait_for(t, Duration::from_secs(6), |term| {
             Ok(term.live && term.shell && term.front != Some(old))
         })?
@@ -1067,20 +1090,86 @@ pub(crate) fn stop_to_shell(r: &Running, line: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to stop what runs in `t` while its sub-agents `working` are in a
+/// turn, unless the caller goes ahead anyway.
+fn check_children(t: &str, working: &[String], allow: Allow) -> Result<()> {
+    if !allow.force && !working.is_empty() {
+        bail!(
+            "{} Wait for them, or go ahead with `--force` and check on them afterwards.",
+            children_note(t, working)
+        );
+    }
+    Ok(())
+}
+
+/// Start the agent asleep in `terminal` on the account `to`, in the
+/// conversation the sleeper holds. The account it slept on is not needed, so
+/// this is the way on when that one is signed out, disabled or gone.
+fn switch_asleep(
+    c: &Ctx,
+    terminal: Terminal,
+    held: &crate::herdr_saved::Entry,
+    to: &str,
+    allow: Allow,
+) -> Result<Switched> {
+    let t = terminal.address.clone();
+    let h = Harness::from_id(&held.agent)
+        .with_context(|| format!("{t} holds an agent that cswap does not know"))?;
+    let target = c.reg.find(h, to)?;
+    can_start(target, c.signed_in(target))?;
+    // Where a wake would start it: on the owner of its conversation.
+    if crate::herdr_saved::on_owner(c, held).account == target.key() {
+        bail!(
+            "{t} sleeps on {} already. To wake it there: cswap herdr wake {t}",
+            target.title()
+        );
+    }
+    if let Some(cwd) = held.cwd.as_deref().filter(|d| !Path::new(d).is_dir()) {
+        bail!("the folder {t} ran in is gone: {cwd}");
+    }
+    if held.session.is_none() && !allow.fresh {
+        bail!("cswap cannot tell which conversation {t} was in. `--fresh` starts a new one.");
+    }
+    check_children(&t, &working_under(&listed()?, &t), allow)?;
+    let pid = terminal
+        .front
+        .with_context(|| format!("herdr does not say which program runs in {t}"))?;
+    let options = crate::herdr_saved::following_model(&c.reg, held).options;
+    // The shell behind a sleeper may be in another folder than its agent was.
+    let launch = launch_line(target, &options, &held.resume);
+    let line = match &held.cwd {
+        Some(cwd) => format!("cd {} && {launch}", quote(cwd)),
+        None => launch,
+    };
+    stop_to_shell(&terminal, pid, h, &line)?;
+    // A sleeper that had to be killed could not take its label off.
+    crate::herdr_sleep::unmark(&t);
+    let from = c
+        .reg
+        .get(&held.account)
+        .map_or_else(|| held.account_name.clone(), Account::title);
+    start_on(
+        c,
+        target,
+        Start {
+            t,
+            clear: terminal.shell,
+            from,
+            session: held.session.clone(),
+            line,
+        },
+    )
+}
+
 /// Stop the agent `r` and start it on `target` with its conversation.
 fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switched> {
     let t = r.terminal.address.clone();
     let h = r.acc.harness;
-    can_start(c, target)?;
+    can_start(target, c.signed_in(target))?;
     if let Some(why) = why_not(&r) {
         bail!(why);
     }
-    if !allow.force && !r.working_under.is_empty() {
-        bail!(
-            "{} Wait for them, or go ahead with `--force` and check on them afterwards.",
-            children_note(&t, &r.working_under)
-        );
-    }
+    check_children(&t, &r.working_under, allow)?;
     let (session, resume) = match &r.talk {
         Talk::Open { id, resume } => (Some(id.clone()), resume.clone()),
         Talk::Fresh => (None, Vec::new()),
@@ -1099,7 +1188,43 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
     );
     let line = launch_line(target, &options, &resume);
     crate::timing::mark("check");
-    stop_to_shell(&r, &line)?;
+    stop_to_shell(&r.terminal, r.pid, h, &line)?;
+    start_on(
+        c,
+        target,
+        Start {
+            t,
+            clear: r.terminal.shell,
+            from: r.acc.title(),
+            session,
+            line,
+        },
+    )
+}
+
+/// A launch to type at the shell that a stop left.
+struct Start {
+    /// The terminal.
+    t: String,
+    /// Was the shell there all along (`launch`)?
+    clear: bool,
+    /// The account it ran on, as a person reads it.
+    from: String,
+    /// The conversation the launch resumes.
+    session: Option<String>,
+    line: String,
+}
+
+/// Type the launch `s` on `target` and see it through Claude's question.
+fn start_on(c: &Ctx, target: &Account, s: Start) -> Result<Switched> {
+    let Start {
+        t,
+        clear,
+        from,
+        session,
+        line,
+    } = s;
+    let h = target.harness;
     // Claude's account question: only one that shows after the launch counts.
     let asks = h == Harness::Claude && session.is_some();
     let before = if asks {
@@ -1108,7 +1233,7 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
         None
     };
     let key = target.key();
-    let started = launch(c, &t, &line, &key, r.terminal.shell)?;
+    let started = launch(c, &t, &line, &key, clear)?;
     let landed = land(c, &t, &key, before, started, session.as_deref());
     // The next save, restore or wake resumes the conversation it runs now,
     // as its own files name it.
@@ -1121,7 +1246,7 @@ fn relaunch(c: &Ctx, r: Running, target: &Account, allow: Allow) -> Result<Switc
     Ok(Switched {
         terminal: t,
         agent: h,
-        from: r.acc.title(),
+        from,
         to: target.title(),
         copied_from: session.filter(|old| landed.session.as_ref() != Some(old)),
         session: landed.session,
@@ -1393,6 +1518,9 @@ pub fn ls_cmd(as_json: bool) -> Result<()> {
 /// `cswap herdr info <terminal>`: the account in use and the ones on offer.
 pub fn info_cmd(t: &str, as_json: bool) -> Result<()> {
     let c = Ctx::load()?;
+    if let Some((terminal, held)) = asleep_in(t)? {
+        return info_asleep(&c, &terminal, &held, as_json);
+    }
     let r = running(&c, t)?;
     let h = r.acc.harness;
     let key = r.acc.key();
@@ -1406,6 +1534,7 @@ pub fn info_cmd(t: &str, as_json: bool) -> Result<()> {
             "agent": h.id(),
             "agent_name": h.name(),
             "pid": r.pid,
+            "asleep": false,
             "account": key,
             "name": r.acc.title(),
             "status": r.terminal.status,
@@ -1445,6 +1574,60 @@ pub fn info_cmd(t: &str, as_json: bool) -> Result<()> {
                 children_note(&r.terminal.address, &r.working_under)
             ))
         );
+    }
+    Ok(())
+}
+
+/// `info_cmd` for an agent that sleeps: the account a wake starts it on, and
+/// the ones a switch can start it on instead.
+fn info_asleep(
+    c: &Ctx,
+    terminal: &Terminal,
+    held: &crate::herdr_saved::Entry,
+    as_json: bool,
+) -> Result<()> {
+    let t = &terminal.address;
+    let h = Harness::from_id(&held.agent)
+        .with_context(|| format!("{t} holds an agent that cswap does not know"))?;
+    let e = crate::herdr_saved::on_owner(c, held);
+    let acc = c.reg.get(&e.account);
+    let name = acc.map_or_else(|| e.account_name.clone(), Account::title);
+    let cannot_wake = crate::herdr_sleep::cannot_start(acc, &e.account_name, |a| c.signed_in(a));
+    if as_json {
+        let v = json!({
+            "terminal": t,
+            "agent": h.id(),
+            "agent_name": h.name(),
+            "pid": terminal.front,
+            "asleep": true,
+            "account": e.account,
+            "name": name,
+            "status": null,
+            "conversation": if e.session.is_some() { "open" } else { "unknown" },
+            "session": e.session,
+            "owner": e.session.as_deref().and_then(|id| owner_json(c, h, id)),
+            "why_not": null,
+            // Why its own account cannot start it, if it cannot.
+            "cannot_wake": cannot_wake,
+            "children_working": working_under(&listed()?, t),
+            "accounts": rows(c, h, Some(&e.account)),
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    println!(
+        "{}  {} asleep on {} ({})",
+        c.p.bold(t),
+        h.name(),
+        c.p.bold(&name),
+        e.account
+    );
+    if let Some(id) = &e.session {
+        println!("{}", c.p.dim(&format!("conversation {id}")));
+    }
+    if let Some(why) = cannot_wake {
+        println!("{}", c.p.warn(&format!("It cannot wake: {why}")));
+        println!("Start it on another account: cswap herdr switch {t} <account>");
     }
     Ok(())
 }
@@ -2046,10 +2229,14 @@ esac
         let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
         sb.login(&work);
         let c = Ctx::load().unwrap();
-        assert!(can_start(&c, c.reg.get("claude-1").unwrap()).is_ok());
+        let start = |c: &Ctx| {
+            let acc = c.reg.get("claude-1").unwrap();
+            can_start(acc, c.signed_in(acc))
+        };
+        assert!(start(&c).is_ok());
         crate::manage::set_enabled(&mut work, false).unwrap();
         let c = Ctx::load().unwrap();
-        let err = can_start(&c, c.reg.get("claude-1").unwrap()).unwrap_err();
+        let err = start(&c).unwrap_err();
         assert!(
             err.to_string().ends_with("run: cswap enable claude-1"),
             "{err}"

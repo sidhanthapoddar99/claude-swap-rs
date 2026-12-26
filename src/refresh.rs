@@ -375,25 +375,44 @@ pub fn fetch(
     Ok(true)
 }
 
+/// Fetch several accounts at once. `done` gets each one's result as it comes
+/// in, so a slow vendor holds up no other account's.
+pub fn fetch_each(
+    keys: &[String],
+    schedule: Option<Schedule<'_>>,
+    source: SampleSource,
+    mut done: impl FnMut(&str, Result<bool, String>),
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for key in keys {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let result = std::panic::catch_unwind(|| fetch(key, schedule, source))
+                    .unwrap_or_else(|_| Err("the fetch crashed".into()));
+                let _ = tx.send((key, result));
+            });
+        }
+        drop(tx);
+        for (key, result) in rx {
+            done(key, result);
+        }
+    });
+}
+
+/// [`fetch_each`], waiting for all of them. The results are in the order of
+/// `keys`.
 pub fn fetch_many(
     keys: &[String],
     schedule: Option<Schedule<'_>>,
     source: SampleSource,
 ) -> Vec<(String, Result<bool, String>)> {
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = keys
-            .iter()
-            .map(|key| (key, scope.spawn(move || fetch(key, schedule, source))))
-            .collect();
-        jobs.into_iter()
-            .map(|(key, job)| {
-                let result = job
-                    .join()
-                    .unwrap_or_else(|_| Err("the fetch crashed".into()));
-                (key.clone(), result)
-            })
-            .collect()
-    })
+    let mut results = Vec::with_capacity(keys.len());
+    fetch_each(keys, schedule, source, |key, result| {
+        results.push((key.to_string(), result));
+    });
+    results.sort_by_key(|(key, _)| keys.iter().position(|k| k == key));
+    results
 }
 
 /// When the dashboard will next fetch this account, for the header countdown.

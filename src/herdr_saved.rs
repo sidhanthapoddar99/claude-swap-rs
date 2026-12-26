@@ -1024,13 +1024,13 @@ pub(crate) fn following_model(reg: &Registry, e: &Entry) -> Entry {
     }
 }
 
-/// Watch the launch of `e` on `acc` for Claude's account question? Not when
-/// Claude is sure not to ask: the transcript binds the conversation to `acc`.
-fn may_ask(c: &Ctx, e: &Entry, acc: &Account) -> bool {
-    acc.harness == Harness::Claude
-        && e.session
-            .as_deref()
-            .is_some_and(|id| !claude_owner::bound_to(&c.reg, id, acc))
+/// Watch the launch of `e` on its account for Claude's account question? Not when
+/// Claude is sure not to ask: the transcript binds the conversation to it.
+fn may_ask(c: &Ctx, e: &Entry) -> bool {
+    let (Some(acc), Some(id)) = (c.reg.get(&e.account), e.session.as_deref()) else {
+        return false;
+    };
+    acc.harness == Harness::Claude && !claude_owner::bound_to(&c.reg, id, acc)
 }
 
 /// The line a person can paste into a shell to start the agent of `e`.
@@ -1103,15 +1103,23 @@ pub(crate) enum Destination<'a> {
 /// Bring one saved agent back: what became of it, what was typed or run,
 /// and what Claude asks that cswap left to a person. `e` is resumed on the
 /// account it names, and asleep when it says so; `on_owner` picks the account
-/// and `herdr_sleep::back_asleep` the sleep first.
+/// and `herdr_sleep::back_asleep` the sleep first. An agent whose account
+/// cannot start it comes back asleep too (`herdr_sleep::asleep_instead`).
 pub(crate) fn restore_one(c: &Ctx, e: &Entry, destination: Destination<'_>, how: How) -> Restored {
     let mut learned = None;
+    let instead = herdr_sleep::asleep_instead(c, e);
+    let (e, why) = match &instead {
+        Some((e, why)) => (e, Some(why.clone())),
+        None => (e, None),
+    };
     let (did, line, note) = launch_saved(c, e, destination, how, &mut learned);
+    let back = !matches!(did, Did::Skipped(_) | Did::Failed(_));
     Restored {
+        note: note.or(why.filter(|_| back)),
         did,
         line,
-        note,
         learned,
+        asleep: instead.is_some(),
     }
 }
 
@@ -1123,6 +1131,8 @@ pub(crate) struct Restored {
     /// The conversation it runs, as its files named it once it ran or once
     /// it ran another one than `e` resumed (Claude's copy).
     pub(crate) learned: Option<String>,
+    /// It came back asleep because its account cannot start it.
+    pub(crate) asleep: bool,
 }
 
 impl Restored {
@@ -1132,14 +1142,19 @@ impl Restored {
             line: String::new(),
             note: None,
             learned: None,
+            asleep: false,
         }
     }
 
     /// `e` as it came back.
     pub(crate) fn entry(&self, e: &Entry) -> Entry {
-        match &self.learned {
+        let e = match &self.learned {
             Some(id) => resuming(e, id),
             None => e.clone(),
+        };
+        Entry {
+            asleep: e.asleep || self.asleep,
+            ..e
         }
     }
 }
@@ -1263,15 +1278,14 @@ fn launch_saved(
             known.join(", ")
         ));
     }
-    let Some(acc) = c.reg.get(&e.account) else {
-        return skip(format!("the account {} is gone", e.account_name));
-    };
-    // Skipped, not dropped: the save keeps it for when it is enabled again.
-    if !crate::access::may_launch(acc) {
-        return skip(crate::access::refusal(acc));
-    }
-    if !c.signed_in(acc) {
-        return skip(format!("{} is not signed in", acc.title()));
+    // Skipped, not dropped: the save keeps it for when its account is back.
+    // A sleeper needs no account yet, and offers the others that can start.
+    if herdr_sleep::asleep_instead(c, e).is_none() {
+        if let Some(why) =
+            herdr_sleep::cannot_start(c.reg.get(&e.account), &e.account_name, |a| c.signed_in(a))
+        {
+            return skip(why);
+        }
     }
     if (e.conversation == "unknown" || e.session.is_none()) && !how.fresh {
         return skip(
@@ -1301,7 +1315,8 @@ fn launch_saved(
             Err(err) => return (Did::Failed(err.to_string()), String::new(), None),
         }
     } else {
-        launch_words(e, &herdr::selector(acc))
+        let on = c.reg.get(&e.account);
+        launch_words(e, &on.map_or_else(|| e.account.clone(), herdr::selector))
     };
 
     // Its own terminal is there: the agent goes back into it.
@@ -1351,8 +1366,8 @@ fn launch_saved(
         if term.asleep_label {
             herdr_sleep::unmark(&term.address);
         }
-        let key = acc.key();
-        let watch = may_ask(c, e, acc);
+        let key = e.account.clone();
+        let watch = may_ask(c, e);
         let before = watch
             .then(|| herdr_guard::snapshot(&term.address))
             .flatten();
@@ -1472,11 +1487,11 @@ fn launch_saved(
     }
     // A new terminal showed nothing before the launch.
     let mut note = None;
-    if !asleep && may_ask(c, e, acc) {
+    if !asleep && may_ask(c, e) {
         let landed = herdr::land(
             c,
             &address,
-            &acc.key(),
+            &e.account,
             Some(String::new()),
             true,
             e.session.as_deref(),
