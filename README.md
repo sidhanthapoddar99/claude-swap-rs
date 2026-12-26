@@ -587,11 +587,14 @@ An idle Claude Code holds about 300 MB, and the MCP servers it starts about 200 
 ```
 cswap herdr sleep t7               stop it and leave a sleeper in its place
 cswap herdr wake t7                wake it: same terminal, conversation and account
+cswap herdr switch t7 work         start it on `work` instead, same terminal and conversation
 cswap herdr restore --asleep       bring the saved agents back asleep
 cswap herdr sleep-policy --json    the auto-sleep timer, the pin rule, the restore setting and the fastgate row
 ```
 
 The sleeper shows one line: "💤 work is asleep · press Enter to wake". Enter wakes the agent in the same terminal, on the same account, in the same conversation. Text typed into the sleeper goes to the agent as its first prompt, and `hc send` types its text the same way. So a message sent to a sleeping agent wakes it and is not lost; it arrives once the agent has started, a few seconds later. Ctrl+C leaves the sleeper without waking the agent, and prints the line that starts it by hand.
+
+When its account cannot start an agent any more, because it is signed out, disabled or gone, the sleeper says so and lists the accounts of that agent that can, with their usage. Pick one with ↑ and ↓ and press Enter: the same conversation goes on there, and Claude's question about the other account is answered as a switch answers it. The list opens on the agent's own account and typed text goes back to it, so a message from another agent never picks one for you. **Switch account** in a sleeping agent's menu and `cswap herdr switch` do the same from outside, and also when its own account works. A restore or a reopen brings such an agent back asleep, so its terminal offers the choice; with no other account ready it is skipped, and the save keeps it.
 
 Sleep refuses an agent in a turn, one waiting for your answer, one with sub-agents or helpers at work, and one whose conversation cswap cannot tell, because waking that one would start a new conversation. It says why. `cswap herdr ls` lists sleeping agents with their account, and a save writes them down as asleep, so a restore brings them back asleep too, unless a setting below keeps them awake.
 

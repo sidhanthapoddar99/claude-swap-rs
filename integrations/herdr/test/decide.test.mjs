@@ -867,3 +867,10 @@ test("a closed plain terminal's row says where it reopens and what it runs", () 
     "Closed. Click to reopen it in srv as a shell: its command was not saved: it may hold a secret (a header).",
   );
 });
+
+test("a selection leaves a sleeping agent asleep", () => {
+  const awake = { terminal: "t1", account: "claude-1", children_working: [] };
+  const asleep = { terminal: "t2", account: "claude-1", asleep: true, children_working: [] };
+  assert.equal(stays(asleep), "asleep");
+  assert.deepEqual(selectionSwitch([awake, asleep], "claude-2").addresses, ["t1"]);
+});

@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-27
+
+### Added
+- An agent asleep on an account that is signed out, disabled or gone is no longer stuck. Its terminal lists the accounts that can start it; pick one with ↑ ↓ and Enter, and the same conversation goes on there.
+- `cswap herdr switch` and **Switch account** in the sidebar's menu work on a sleeping agent, and `cswap herdr info` answers for one.
+
+### Fixed
+- A restore or a reopen no longer leaves out an agent whose account cannot start it, when another account can: it comes back asleep and offers the others.
+- The list runs on the computer where the herdr app runs: run `cswap update` there too.
+
+Released in [#57](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/57).
+
 ## [1.18.4] - 2026-12-27
 
 ### Fixed
@@ -890,7 +902,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.4...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.19.0...HEAD
+[1.19.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.4...v1.19.0
 [1.18.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.3...v1.18.4
 [1.18.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.2...v1.18.3
 [1.18.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.1...v1.18.2

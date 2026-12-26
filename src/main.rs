@@ -188,7 +188,8 @@ enum HerdrCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Move the agent in a terminal to another account, same conversation
+    /// Move the agent in a terminal to another account, same conversation.
+    /// One that sleeps starts there, whatever became of its own account
     Switch {
         /// The terminal: `t7` or its name
         terminal: String,
@@ -249,6 +250,14 @@ enum HerdrCmd {
     Sleeper {
         /// The agent, as a save writes it, in JSON
         data: String,
+    },
+    /// Answers Claude's account question after a sleeper started its agent on
+    /// another account (started by the sleeper)
+    #[command(hide = true)]
+    Landing {
+        terminal: String,
+        account: String,
+        session: String,
     },
     /// Write down which agent runs in which terminal, to restore later
     Save {
@@ -515,7 +524,7 @@ enum Cmd {
 
     /// Agents in herdr terminals: which account, switch it, restart it
     #[command(
-        after_help = "Examples:\n  cswap herdr ls                  which account each terminal's agent runs on\n  cswap herdr info t7              the account the agent in t7 runs on\n  cswap herdr switch t7 work      stop it, start it on `work`, same conversation\n  cswap herdr restart t7          stop it, start it again where it is, same conversation\n  cswap herdr sleep t7            stop it and leave a sleeper; Enter or a message wakes it\n  cswap herdr wake t7             wake it: same terminal, conversation and account\n  cswap herdr menu                agents and accounts for a launch menu, as JSON\n  cswap herdr save                write down which agent is in which terminal\n  cswap herdr restore --dry-run   what would be started again after a stop\n  cswap herdr restore             start them again, same conversations\n  cswap herdr restore --asleep    bring them back asleep, to wake one at a time\n  cswap herdr machine off devbox   herdr forgets devbox; cswap keeps what brings it back\n  cswap herdr machine on devbox    add it again, same name\n  cswap herdr install --show      put the cswap layout into herdr and show it\n  cswap herdr status              whether the layout is installed\n\nA switch presses Ctrl+C until the agent leaves, then types the launch on the\nnew account at the shell behind it. A restart does the same on the account it\nis on, so an update takes hold. Both refuse in the middle of a turn, and while\nsub-agents of the agent are still working: a report they send meanwhile would\nbe lost. `--force` goes ahead anyway.\n\nA stop of herdr ends every agent. `save` keeps the list a `restore` needs:\nagent, account, conversation, folder and parent of every terminal. The layout\nsaves every ten minutes; Settings changes that.\n\nA sleeping agent uses no memory but its sleeper's. A message sent to it with\n`hc send` wakes it and becomes its first prompt. Sleep refuses an agent in a\nturn, waiting for you, with sub-agents at work, or whose conversation cswap\ncannot tell. The layout puts idle agents to sleep by itself: Settings, in the\nIntegrations tab, has the timer and keeps pinned agents awake."
+        after_help = "Examples:\n  cswap herdr ls                  which account each terminal's agent runs on\n  cswap herdr info t7              the account the agent in t7 runs on\n  cswap herdr switch t7 work      stop it, start it on `work`, same conversation\n  cswap herdr restart t7          stop it, start it again where it is, same conversation\n  cswap herdr sleep t7            stop it and leave a sleeper; Enter or a message wakes it\n  cswap herdr wake t7             wake it: same terminal, conversation and account\n  cswap herdr switch t7 work      also starts a sleeping agent, on `work`\n  cswap herdr menu                agents and accounts for a launch menu, as JSON\n  cswap herdr save                write down which agent is in which terminal\n  cswap herdr restore --dry-run   what would be started again after a stop\n  cswap herdr restore             start them again, same conversations\n  cswap herdr restore --asleep    bring them back asleep, to wake one at a time\n  cswap herdr machine off devbox   herdr forgets devbox; cswap keeps what brings it back\n  cswap herdr machine on devbox    add it again, same name\n  cswap herdr install --show      put the cswap layout into herdr and show it\n  cswap herdr status              whether the layout is installed\n\nA switch presses Ctrl+C until the agent leaves, then types the launch on the\nnew account at the shell behind it. A restart does the same on the account it\nis on, so an update takes hold. Both refuse in the middle of a turn, and while\nsub-agents of the agent are still working: a report they send meanwhile would\nbe lost. `--force` goes ahead anyway.\n\nA stop of herdr ends every agent. `save` keeps the list a `restore` needs:\nagent, account, conversation, folder and parent of every terminal. The layout\nsaves every ten minutes; Settings changes that.\n\nA sleeping agent uses no memory but its sleeper's. A message sent to it with\n`hc send` wakes it and becomes its first prompt. Sleep refuses an agent in a\nturn, waiting for you, with sub-agents at work, or whose conversation cswap\ncannot tell. The layout puts idle agents to sleep by itself: Settings, in the\nIntegrations tab, has the timer and keeps pinned agents awake."
     )]
     Herdr {
         #[command(subcommand)]
@@ -1256,6 +1265,11 @@ fn run() -> Result<ExitCode> {
             HerdrCmd::Wake { terminal, json } => herdr_sleep::wake_cmd(&terminal, json)?,
             HerdrCmd::SleepPolicy { json } => herdr_sleep::policy_cmd(json)?,
             HerdrCmd::Sleeper { data } => herdr_sleep::sleeper_cmd(&data)?,
+            HerdrCmd::Landing {
+                terminal,
+                account,
+                session,
+            } => herdr_sleep::landing_cmd(&terminal, &account, &session)?,
             HerdrCmd::Save {
                 auto,
                 changed,
