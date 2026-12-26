@@ -1,0 +1,23 @@
+description: the two install scripts
+paths: [install.sh, install.ps1]
+
+custom:
+  bash:
+    description: install.sh is valid Bash
+    type: lint
+    run: [bash, -n, "{file}"]
+    each: [install.sh]
+    reads: []
+  powershell:
+    description: install.ps1 is valid PowerShell; CI asks for it on Windows
+    type: lint
+    when: asked
+    run:
+      - pwsh
+      - -NoProfile
+      - -Command
+      - >-
+        $errors = $null;
+        [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null;
+        if ($errors) {{ $errors | ForEach-Object {{ Write-Error $_ }}; exit 1 }}
+    reads: []

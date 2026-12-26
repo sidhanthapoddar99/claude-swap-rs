@@ -1,0 +1,26 @@
+#!/bin/sh
+# Start every herdr mod once in herdr's own checker (`herdr-app check`), away
+# from this account: an empty home, and a PATH with neither cswap nor hc, so a
+# mod that runs a command while it starts reaches no real account and no
+# running herdr. Its argument is the path of herdr-app.
+#
+# herdr-app is no download that a CI machine can fetch, so there this says so
+# and checks nothing. Anywhere else a missing herdr-app is an error.
+set -eu
+cd "$(dirname "$0")/../.."
+app=$(command -v "$1" || true)
+if [ -z "$app" ]; then
+  [ -n "${CI:-}" ] && { echo "herdr-app is not here: the mods were not started"; exit 0; }
+  echo "herdr-app is not installed: the mods cannot be checked" >&2
+  exit 1
+fi
+home=$(mktemp -d)
+trap 'rm -rf "$home"' EXIT
+# The checker writes type files beside a mod, so it gets a copy.
+mkdir "$home/mods"
+cp -R integrations/herdr/mods/. "$home/mods"
+failed=0
+for mod in "$home"/mods/*/; do
+  env -i HOME="$home" HERDR_APP_HOME="$home" PATH=/usr/bin:/bin "$app" check "${mod%/}" || failed=1
+done
+exit $failed
