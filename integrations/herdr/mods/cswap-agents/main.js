@@ -15,13 +15,13 @@ import { initMachinesMenu, machinesMenu, machinesMenuHeight } from "./machines.j
 import { RESTORE, initRestoreDialog, notTaken, restoreDialog, runRestore } from "./restore.js";
 import { NO_SPACE, bySpace, duration, placeNames, savedSpace, sections } from "./groups.js";
 import { TraceLog, traceLine, firstLine } from "./trace.js";
-import { NAMES, agentName, givenName, isAutoName, labelOf as ownerLabel, loneTabLabel, nameSources, programNames, recordOf, settleName } from "./names.js";
+import { NAMES, agentName, givenName, labelOf as ownerLabel, loneTabLabel, nameSources, programNames, recordOf, settleName } from "./names.js";
 import {
   ASLEEP, AGENT, NAME, PINS, PINNED, PINS_INHERITED, NAMES_LABELLED, WAKE_MAX_MS, WAKE_KEY, SUB_H, ROW_H, GROUP_GAP,
   machineOf, sleepState, agentKind, heldProgram, tellingTitle, tabName, savedName, sleeperName, sleeperTitle,
   inheritedPins, carriedPins, prunedPins, togglePin, splitPinned, labelChores, gapAbove, machineFoldKey, shownWorld, statusColor,
   kindOf, plainRows, endAsks, endsWith, endText, terminalItems, UTILITY,
-  RESTORE_CHOICES, restoreChoice, restoreLabel, closedPlainTip, keepFor, keepsHidden, unkeepShown,
+  RESTORE_CHOICES, restoreChoice, restoreLabel, closedPlainTip, reopenName, keepFor, keepsHidden, unkeepShown,
   pendingKept, spaceByWhere, remoteWakeRefusal, withErrors, working, stays, selectionSwitch, nextId, BUSY, newRun, busyStart, busyEnd, busyNext, busyOverdue, lateVerdict, CswapRunner, ownCall, SWITCH_MS, SLEEP_MS, BUSY_MARGIN_MS, PROBE_MS } from "./decide.js";
 
 // A sub-agent a menu asked for: started under an agent, which is told about it.
@@ -2722,8 +2722,7 @@ export default class Agents extends View {
     for (const x of family) this.reopening.add(x);
     const place = closedPlaceHint(root, shared(PLACES) ?? {});
     const parts = (root.place ?? "").split(" / ");
-    const oldTab = parts.length > 1 ? parts.slice(1).join(" / ").trim() : "";
-    const name = place?.tab || (oldTab && !isAutoName(oldTab, root.program ?? null) ? oldTab : null) || root.label || root.name || null;
+    const name = reopenName(root, place?.tab);
     cx.notify();
     cx.spawn(async (cx) => {
       let placing = false;
