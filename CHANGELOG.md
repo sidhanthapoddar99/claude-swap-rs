@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- An agent asleep on an account that is signed out, disabled or gone is no longer stuck. Its terminal lists the accounts that can start it; pick one with ↑ ↓ and Enter, and the same conversation goes on there.
+- `cswap herdr switch` and **Switch account** in the sidebar's menu work on a sleeping agent, and `cswap herdr info` answers for one.
+
+### Fixed
+- A restore or a reopen no longer leaves out an agent whose account cannot start it, when another account can: it comes back asleep and offers the others.
+- The list runs on the computer where the herdr app runs: run `cswap update` there too.
+
 ## [1.18.4] - 2026-12-27
 
 ### Fixed

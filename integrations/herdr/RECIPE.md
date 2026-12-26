@@ -113,7 +113,7 @@ Left to right: the sidebar (268px), then the top bar over the panes. The top bar
 - A sub-agent with a pane is in `agents()` and in its parent's tree from `terminals()`. Leave it out of the top level whenever any live ancestor is drawn with its tree (an awake or sleeping agent with a pane, or a shown hidden agent), or it shows twice. A plain terminal with a pane follows the same rule, since it is a row like an agent's.
 - Every read of `panes()` copies every pane. Read each of `agents()`, `terminals()`, `panes()` and `spaces()` once per render and pass them on; the shipped list read `panes()` once per row.
 - `herdr-app check` runs `init()` for real, `exec` included. Auto-sleep and restore asleep check `checking()` first, so a check never puts an agent to sleep or restores one.
-- A sleeping agent runs `cswap herdr sleeper`, not the agent: it is not in `agents()`, its `program` is not an agent, and `cswap herdr info`, `switch` and `restart` refuse it. Find it by its label, and wake it first.
+- A sleeping agent runs `cswap herdr sleeper`, not the agent: it is not in `agents()`, its `program` is not an agent, and `cswap herdr restart` refuses it, `cswap herdr info` answers with `asleep: true`, and `cswap herdr switch` starts it on the account it names. Find it by its label.
 - herdr gives mods no list of open center peeks (`terminal.peek`), so auto-sleep skips a center-peeked agent only while it has the keyboard (`focused()`); the open side peek is recorded in `shared("cswap.views").side` and is always skipped while open.
 - herdr's popups go where the pointer is. The Spaces popup is opened by the list when the footer row sends `cswap-agents.spaces`, a moment after the click, so the pointer is still on the row.
 

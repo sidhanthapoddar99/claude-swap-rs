@@ -684,8 +684,10 @@ export const BUSY_FORGET_MS = 300000;
 // as it is.
 export const working = (info) => info?.children_working ?? [];
 
-// Why a selected agent stays where it is, if it does.
+// Why a selected agent stays where it is, if it does. A switch would wake one
+// that sleeps, so a selection leaves it asleep; its own menu can move it.
 export const stays = (i) => i.error ?? i.why_not
+  ?? (i.asleep ? "asleep" : null)
   ?? (i.conversation === "unknown" ? "conversation not found" : null)
   ?? (working(i).length ? "sub-agents working" : null);
 

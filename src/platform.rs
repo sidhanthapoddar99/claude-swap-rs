@@ -217,6 +217,39 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Start `cmd` and leave it: it has no terminal, a session of its own, and no
+/// tie to this process, which may become another program that would never
+/// collect it. Nothing it prints is seen.
+pub fn start_detached(cmd: &mut Command) -> std::io::Result<()> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid`, `fork` and `_exit` are async-signal-safe, and
+        // nothing else is called between fork and exec. The child in between
+        // ends at once and is collected below; the one it leaves runs `cmd`.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                match libc::fork() {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    0 => Ok(()),
+                    _ => libc::_exit(0),
+                }
+            });
+        }
+        cmd.spawn()?.wait()?;
+    }
+    #[cfg(not(unix))]
+    cmd.spawn()?;
+    Ok(())
+}
+
 /// Run `cmd` in the foreground and wait. Ctrl-C goes to the child only, so
 /// cancelling it brings control back here instead of ending cswap too.
 pub fn run_foreground(cmd: &mut Command) -> std::io::Result<ExitStatus> {

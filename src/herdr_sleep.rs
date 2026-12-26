@@ -17,6 +17,11 @@
 //! agent binary: same terminal, same pid, same account and conversation, and
 //! any pre-launch error stays inside the sleeper without losing the message.
 //!
+//! When its account cannot start an agent (signed out, disabled or gone), the
+//! sleeper lists the accounts that can, and starts the agent on the one a
+//! person picks. The list opens on the agent's own account, and typed text
+//! goes back there, so a message from another agent never picks one.
+//!
 //! A sleeper marks its terminal with the label `cswap.asleep`, so the cswap
 //! layout can show it, and takes the label off on every exit path (including
 //! SIGTERM and SIGHUP).
@@ -47,7 +52,7 @@ use crate::herdr::{self, hc, Running, Terminal};
 use crate::herdr_guard;
 use crate::herdr_saved::{self, Entry};
 use crate::sessions::{self, Talk};
-use crate::store::{Registry, Settings};
+use crate::store::{Account, Registry, Settings};
 use crate::text::{truncate, Paint};
 
 /// The label on a sleeping agent's terminal. Its value is when it fell
@@ -356,7 +361,7 @@ pub fn sleep(c: &Ctx, t: &str, auto: bool) -> Result<Slept> {
     }
     let line = herdr_saved::quoted(&sleeper_words(&held)?);
     let manual = herdr_saved::manual_line(c, &held);
-    herdr::stop_to_shell(&r, &manual)?;
+    herdr::stop_to_shell(&r.terminal, r.pid, r.acc.harness, &manual)?;
     let asleep = herdr::launch_until(&r.terminal.address, &line, r.terminal.shell, is_sleeper)?;
     Ok(Slept {
         terminal: r.terminal.address.clone(),
@@ -388,6 +393,43 @@ pub struct Woke {
     pub note: Option<String>,
 }
 
+/// Why no agent can start on the account `acc`, called `name`, if none can:
+/// it is gone, disabled or signed out. Another account is the way on then.
+pub(crate) fn cannot_start(
+    acc: Option<&Account>,
+    name: &str,
+    signed_in: impl Fn(&Account) -> bool,
+) -> Option<String> {
+    match acc {
+        None => Some(format!("the account {name} is gone")),
+        Some(acc) => herdr::can_start(acc, signed_in(acc))
+            .err()
+            .map(|e| e.to_string()),
+    }
+}
+
+/// `e` as a restore brings it back: asleep when its account cannot start an
+/// agent and another one can, because its sleeper then offers those. With why.
+/// None when it comes back as it says.
+pub(crate) fn asleep_instead(c: &Ctx, e: &Entry) -> Option<(Entry, String)> {
+    let h = Harness::from_id(&e.agent)?;
+    if !cfg!(target_os = "linux") || e.session.is_none() {
+        return None;
+    }
+    let why = cannot_start(c.reg.get(&e.account), &e.account_name, |a| c.signed_in(a))?;
+    if herdr::ready_accounts(c, h, &e.account).is_empty() {
+        return None;
+    }
+    let e = Entry {
+        asleep: true,
+        ..e.clone()
+    };
+    Some((
+        e,
+        format!("{why}. It is asleep: its terminal offers the other accounts"),
+    ))
+}
+
 /// Wake the agent asleep in `t`, without submitting any draft typed in its
 /// sleeper.
 pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
@@ -401,21 +443,21 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
     // The sleeper wakes on the account that owns its conversation, as
     // `become_agent` decides it there, so Claude does not ask.
     let held = herdr_saved::on_owner(c, &held);
-    let acc = c.reg.get(&held.account).with_context(|| {
-        format!(
-            "the account {} is gone, so {address} cannot wake on it",
-            held.account_name
-        )
-    })?;
-    // Refused before any key goes in, so the sleeper keeps its place.
-    crate::access::check_launch(acc)?;
-    if !c.signed_in(acc) {
+    let acc = c.reg.get(&held.account);
+    if let Some(why) = cannot_start(acc, &held.account_name, |a| c.signed_in(a)) {
+        let others = Harness::from_id(&held.agent)
+            .is_some_and(|h| !herdr::ready_accounts(c, h, &held.account).is_empty());
+        if !others {
+            bail!(why);
+        }
+        // The sleeper finds the same, stays, and lists the other accounts.
+        hc(&["keys", &address, WAKE_KEY])?;
         bail!(
-            "{} is not signed in: run `cswap login {}` first",
-            acc.title(),
-            acc.key()
+            "{why}. Or go on with another account: pick one in its terminal, or run \
+             cswap herdr switch {address} <account>"
         );
     }
+    let acc = acc.with_context(|| format!("the account {} is gone", held.account_name))?;
     if let Some(cwd) = held.cwd.as_deref().filter(|d| !Path::new(d).is_dir()) {
         bail!("the folder {address} ran in is gone: {cwd}");
     }
@@ -431,14 +473,7 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
     let started = herdr::wait_for(&address, Duration::from_secs(15), |term| {
         Ok(herdr::seen_on(&c.reg, term, &key))
     })?;
-    let landed = herdr::land(c, &address, &key, before, started, held.session.as_deref());
-    // The next save, restore or wake resumes the conversation it runs now,
-    // as its own files name it.
-    if let Some(id) = landed.to_write(held.session.as_deref()) {
-        if let Err(e) = herdr_saved::note_running(c, &address, id) {
-            eprintln!("cswap: {address} was not written down in the save: {e:#}");
-        }
-    }
+    let landed = settle(c, &address, &key, before, started, held.session.as_deref());
     Ok(Woke {
         terminal: address,
         agent: acc.harness,
@@ -451,6 +486,50 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
         copied: landed.copied,
         note: landed.note,
     })
+}
+
+/// See a sleeper's agent through Claude's account question, and write down
+/// the conversation it runs then, as its own files name it: the next save,
+/// restore or wake resumes that one.
+fn settle(
+    c: &Ctx,
+    t: &str,
+    key: &str,
+    before: Option<String>,
+    started: bool,
+    session: Option<&str>,
+) -> herdr::Landed {
+    let landed = herdr::land(c, t, key, before, started, session);
+    if let Some(id) = landed.to_write(session) {
+        if let Err(e) = herdr_saved::note_running(c, t, id) {
+            eprintln!("cswap: {t} was not written down in the save: {e:#}");
+        }
+    }
+    landed
+}
+
+/// `cswap herdr landing <terminal> <account> <conversation>`: what a sleeper
+/// leaves behind when it becomes the agent on an account a person picked in
+/// it. Claude then asks whether to copy the conversation to that account, and
+/// the sleeper is gone, so this answers as a switch does. Nobody reads what
+/// it says: a question it leaves alone stays on the screen.
+pub fn landing_cmd(t: &str, key: &str, session: &str) -> Result<()> {
+    let c = Ctx::load()?;
+    let started = herdr::wait_for(t, Duration::from_secs(15), |term| {
+        Ok(herdr::seen_on(&c.reg, term, key))
+    })?;
+    // The sleeper had cleared the screen, so a question on it is a new one.
+    settle(&c, t, key, Some(String::new()), started, Some(session));
+    Ok(())
+}
+
+/// Start [`landing_cmd`] on its own, out of this terminal's way.
+fn leave_landing(t: &str, key: &str, session: &str) -> Result<()> {
+    let exe = std::env::current_exe().context("cswap cannot find its own program")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["herdr", "landing", t, key, session]);
+    crate::platform::start_detached(&mut cmd)
+        .context("cannot start the watch for Claude's question")
 }
 
 // ------------------------------------------------------------- the sleeper
@@ -493,12 +572,17 @@ enum Ask {
 #[derive(Debug, Default)]
 struct Input {
     text: String,
+    /// The accounts on offer, below the agent's own.
+    others: usize,
+    /// The one picked: 0 is the agent's own account.
+    at: usize,
 }
 
 impl Input {
     fn feed(&mut self, ev: &Event) -> Option<Ask> {
         match ev {
             Event::Paste(text) => {
+                self.at = 0;
                 self.text.push_str(text);
                 Some(Ask::Redraw)
             }
@@ -518,13 +602,28 @@ impl Input {
                         let text = text.trim();
                         Some(Ask::Wake((!text.is_empty()).then(|| text.to_string())))
                     }
+                    KeyCode::Up if self.at > 0 => {
+                        self.at -= 1;
+                        Some(Ask::Redraw)
+                    }
+                    KeyCode::Down if self.at < self.others => {
+                        self.at += 1;
+                        Some(Ask::Redraw)
+                    }
                     KeyCode::Tab => {
+                        self.at = 0;
                         self.text.push('\t');
                         Some(Ask::Redraw)
                     }
-                    KeyCode::Char('w') if ctrl => Some(Ask::Wake(None)),
+                    KeyCode::Char('w') if ctrl => {
+                        self.at = 0;
+                        Some(Ask::Wake(None))
+                    }
                     KeyCode::Char('c' | 'd') if ctrl => Some(Ask::Leave),
                     KeyCode::Char(ch) if !ctrl => {
+                        // Typed text may be another agent's message, whose
+                        // Enter must not start a picked account.
+                        self.at = 0;
                         self.text.push(ch);
                         Some(Ask::Redraw)
                     }
@@ -653,8 +752,59 @@ impl Drop for Signals {
     }
 }
 
-fn draw(p: &Paint, e: &Entry, input: &Input, note: Option<&str>) -> Result<()> {
-    let cols = terminal::size().map_or(80, |(w, _)| usize::from(w)).max(20) - 1;
+/// An account the sleeper offers in place of the agent's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Other {
+    key: String,
+    name: String,
+    usage: String,
+}
+
+/// Why the agent `held` cannot start on its account, and the accounts it can
+/// start on instead. None when its own account can start it.
+fn stuck(held: &Entry) -> Option<(String, Vec<Other>)> {
+    let c = Ctx::load().ok()?;
+    let e = herdr_saved::on_owner(&c, held);
+    let why = cannot_start(c.reg.get(&e.account), &e.account_name, |a| c.signed_in(a))?;
+    let others = herdr::ready_accounts(&c, Harness::from_id(&e.agent)?, &e.account)
+        .into_iter()
+        .map(|a| Other {
+            key: a.key(),
+            name: a.title(),
+            usage: herdr::usage_note(&c, a),
+        })
+        .collect();
+    Some((why, others))
+}
+
+/// The lines that offer `others`: at most `room` accounts, the picked one
+/// among them.
+fn offer_lines(e: &Entry, others: &[Other], at: usize, room: usize) -> Vec<String> {
+    if others.is_empty() {
+        return Vec::new();
+    }
+    let wide = others.iter().map(|o| o.name.chars().count()).max();
+    let rows = std::iter::once(format!("Try {} again", e.account_name)).chain(
+        others
+            .iter()
+            .map(|o| format!("{:<w$}  {}", o.name, o.usage, w = wide.unwrap_or(0))),
+    );
+    let room = room.max(1);
+    let from = (at + 1).saturating_sub(room);
+    std::iter::once("Start it on another account? ↑↓ to choose, Enter to start".to_string())
+        .chain(
+            rows.enumerate()
+                .skip(from)
+                .take(room)
+                .map(|(i, row)| format!("{} {}", if i == at { "❯" } else { " " }, row.trim_end())),
+        )
+        .collect()
+}
+
+fn draw(p: &Paint, e: &Entry, input: &Input, note: Option<&str>, others: &[Other]) -> Result<()> {
+    let (cols, lines) =
+        terminal::size().map_or((80, 24), |(w, h)| (usize::from(w), usize::from(h)));
+    let cols = cols.max(20) - 1;
     let mut out = std::io::stdout();
     execute!(out, Clear(ClearType::All), MoveTo(0, 0))?;
     let line = format!("💤 {} is asleep · press Enter to wake", called(e));
@@ -679,6 +829,21 @@ fn draw(p: &Paint, e: &Entry, input: &Input, note: Option<&str>) -> Result<()> {
     if let Some(note) = note {
         write!(out, "\r\n{}\r\n", p.warn(&truncate(note, cols)))?;
     }
+    // What the lines above and the offer's own heading take.
+    let taken = 6 + if input.text.is_empty() { 0 } else { 3 };
+    for (i, line) in offer_lines(e, others, input.at, lines.saturating_sub(taken))
+        .iter()
+        .enumerate()
+    {
+        let line = truncate(line, cols);
+        let gap = if i == 0 { "\r\n" } else { "" };
+        let line = if i == input.at + 1 {
+            p.bold(&line)
+        } else {
+            line
+        };
+        write!(out, "{gap}{line}\r\n")?;
+    }
     out.flush()?;
     Ok(())
 }
@@ -694,26 +859,38 @@ fn resumed(e: &Entry) -> Result<(Registry, Entry)> {
 }
 
 /// Become the agent in-process up to the final `exec` of the real agent binary.
-/// Returns only when waking failed, leaving the sleeper alive with its message.
-fn become_agent(e: &Entry, prompt: Option<&str>) -> anyhow::Error {
+/// `on`: the account a person picked instead of its own; `terminal`: where
+/// this runs. Returns only when waking failed, leaving the sleeper alive with
+/// its message.
+fn become_agent(
+    e: &Entry,
+    prompt: Option<&str>,
+    on: Option<&Other>,
+    terminal: Option<&str>,
+) -> anyhow::Error {
     let prev_cwd = std::env::current_dir().ok();
     let attempt = || -> Result<std::convert::Infallible> {
-        let (reg, e) = &resumed(e)?;
+        let (reg, mut e) = resumed(e)?;
+        if let Some(o) = on {
+            e.account = o.key.clone();
+            e.account_name = o.name.clone();
+        }
+        let e = &e;
         let acc = reg
             .get(&e.account)
             .with_context(|| format!("the account {} is gone", e.account_name))?
             .clone();
-        crate::access::check_launch(&acc)?;
-        if !acc.harness.logged_in(&acc.config_dir()) {
-            bail!(
-                "{} is not signed in: run `cswap login {}` first",
-                acc.title(),
-                acc.key()
-            );
-        }
+        herdr::can_start(&acc, acc.harness.logged_in(&acc.config_dir()))?;
         if let Some(cwd) = &e.cwd {
             std::env::set_current_dir(cwd)
                 .with_context(|| format!("its folder cannot be opened: {cwd}"))?;
+        }
+        // Another account's Claude asks before it goes on.
+        if let (Some(_), Harness::Claude, Some(t), Some(id)) =
+            (on, acc.harness, terminal, e.session.as_deref())
+        {
+            // Without the watch the question waits for a person.
+            let _ = leave_landing(t, &acc.key(), id);
         }
         crate::wrap::launch_account(acc, wake_agent_args(e, prompt))
     };
@@ -738,13 +915,25 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
         .ok()
         .filter(|t| !t.is_empty());
     let p = Paint::stdout();
-    let title = Registry::load()
-        .ok()
-        .and_then(|reg| held_title(&reg, &held));
+    let reg = Registry::load().ok();
+    let title = reg.as_ref().and_then(|reg| held_title(reg, &held));
     let _title = TitleGuard::show(title.as_deref());
     let mut input = Input::default();
     let mut note: Option<String> = None;
+    // Everything is read only when its account cannot start it: after a stop
+    // of herdr many sleepers start at once.
+    let mut others = Vec::new();
+    let usable = |a: &Account| a.harness.logged_in(&a.config_dir());
+    if reg.as_ref().is_some_and(|reg| {
+        cannot_start(reg.get(&held.account), &held.account_name, usable).is_some()
+    }) {
+        if let Some((why, list)) = stuck(&held) {
+            note = Some(format!("It cannot wake: {why}"));
+            others = list;
+        }
+    }
     loop {
+        input.others = others.len();
         let ask = {
             // Enter raw mode and bracketed paste BEFORE marking the terminal
             // asleep so an `hc send` that reacts to the label never lands in
@@ -752,7 +941,7 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
             let _raw = Raw::enter()?;
             let _signals = Signals::install();
             let _label = LabelGuard::enter(terminal.as_deref(), &held.agent);
-            draw(&p, &held, &input, note.as_deref())?;
+            draw(&p, &held, &input, note.as_deref(), &others)?;
             loop {
                 if Signals::requested() {
                     break Ask::Terminated;
@@ -760,7 +949,7 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
                 match event::poll(Duration::from_millis(100)) {
                     Ok(true) => match event::read() {
                         Ok(ev) => match input.feed(&ev) {
-                            Some(Ask::Redraw) => draw(&p, &held, &input, note.as_deref())?,
+                            Some(Ask::Redraw) => draw(&p, &held, &input, note.as_deref(), &others)?,
                             None => {}
                             Some(ask) => break ask,
                         },
@@ -791,15 +980,27 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
                     called(&held),
                     herdr_saved::quoted(&herdr_saved::launch_words(&held, &selector))
                 );
+                if let Some((why, others)) = stuck(&held) {
+                    println!("{why}.");
+                    if let Some(first) = others.first() {
+                        println!(
+                            "To start it on another account:\n  {}",
+                            herdr_saved::quoted(&herdr_saved::launch_words(&held, &first.key))
+                        );
+                    }
+                }
                 return Ok(());
             }
         };
-        let err = become_agent(&held, prompt.as_deref());
+        let picked = input.at.checked_sub(1).and_then(|i| others.get(i));
+        let err = become_agent(&held, prompt.as_deref(), picked, terminal.as_deref());
         // Not woken: the message is kept, to go with the next try.
         if let Some(text) = prompt {
             input.text = text;
         }
         note = Some(format!("It did not wake: {err:#}"));
+        input.at = 0;
+        others = stuck(&held).map_or_else(Vec::new, |(_, list)| list);
     }
 }
 
@@ -1084,7 +1285,7 @@ mod tests {
         e.account = acc.key();
         e.account_name = acc.title();
         e.cwd = Some(sb.root().to_string_lossy().to_string());
-        let err = become_agent(&e, Some("keep this message"));
+        let err = become_agent(&e, Some("keep this message"), None, None);
         assert!(err.to_string().contains("not signed in"), "{err:#}");
     }
 
@@ -1157,6 +1358,98 @@ mod tests {
         assert_eq!(input.text, "a");
     }
 
+    /// The cursor opens on the agent's own account and goes back there with
+    /// any typed text, so the Enter of an `hc send` never picks another one.
+    #[test]
+    fn only_a_person_at_the_list_picks_another_account() {
+        let none = KeyModifiers::NONE;
+        let mut input = Input::default();
+        // Nothing on offer: the arrows do nothing.
+        assert_eq!(input.feed(&key(KeyCode::Down, none)), None);
+        input.others = 2;
+        for (press, at) in [
+            (KeyCode::Down, 1),
+            (KeyCode::Down, 2),
+            (KeyCode::Down, 2),
+            (KeyCode::Up, 1),
+        ] {
+            input.feed(&key(press, none));
+            assert_eq!(input.at, at);
+        }
+        assert_eq!(
+            input.feed(&key(KeyCode::Enter, none)),
+            Some(Ask::Wake(None))
+        );
+        assert_eq!(input.at, 1, "Enter starts the picked one");
+        // A message, pasted or typed, and `cswap herdr wake`.
+        input.feed(&Event::Paste("a report".to_string()));
+        assert_eq!(input.at, 0);
+        input.feed(&key(KeyCode::Down, none));
+        assert_eq!(
+            input.feed(&key(KeyCode::Enter, none)),
+            Some(Ask::Wake(Some("a report".to_string())))
+        );
+        assert_eq!(input.at, 1, "a kept message goes to the picked one");
+        input.feed(&key(KeyCode::Char('1'), none));
+        assert_eq!(input.at, 0);
+        input.feed(&key(KeyCode::Down, none));
+        input.feed(&key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(input.at, 0);
+    }
+
+    #[test]
+    fn the_offer_keeps_the_picked_account_in_view() {
+        let other = |name: &str, usage: &str| Other {
+            key: "claude-2".into(),
+            name: name.into(),
+            usage: usage.into(),
+        };
+        let e = entry("claude", &["--resume", "abc"]);
+        let own = &e.account_name;
+        let others = [other("work", "week 42%"), other("personal", "")];
+        let lines = offer_lines(&e, &others, 1, 9);
+        assert_eq!(
+            lines[1..],
+            [
+                format!("  Try {own} again"),
+                "❯ work      week 42%".to_string(),
+                "  personal".to_string()
+            ]
+        );
+        // A small pane.
+        assert_eq!(offer_lines(&e, &others, 2, 1)[1..], ["❯ personal"]);
+        assert!(offer_lines(&e, &[], 0, 9).is_empty());
+    }
+
+    /// Signed out, disabled or gone: each says so and offers the accounts of
+    /// the same agent that can start. A working account offers nothing.
+    #[test]
+    fn a_stuck_sleeper_offers_the_accounts_that_can_start() {
+        let sb = crate::testutil::Sandbox::new();
+        sb.native(Harness::Claude);
+        let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
+        let spare = crate::manage::create(Harness::Claude, "spare").unwrap();
+        crate::manage::create(Harness::Claude, "empty").unwrap();
+        sb.login(&spare);
+        let mut e = entry("claude", &["--resume", "abc"]);
+        e.account = work.key();
+        e.account_name = work.title();
+        let own = work.key();
+        let offered = |e: &Entry| {
+            let (why, others) = stuck(e).expect("stuck");
+            assert!(others.iter().any(|o| o.key == spare.key()), "{others:?}");
+            assert!(others.iter().all(|o| o.key != own && o.name != "empty"));
+            why
+        };
+        assert!(offered(&e).contains("not signed in"));
+        sb.login(&work);
+        assert_eq!(stuck(&e), None);
+        crate::manage::set_enabled(&mut work, false).unwrap();
+        assert!(offered(&e).contains("is disabled"));
+        e.account = "claude-9".into();
+        assert!(offered(&e).contains("is gone"));
+    }
+
     /// A sleeper on an account disabled since never wakes: it stays, with
     /// the refusal, so enabling the account brings it back.
     #[test]
@@ -1203,7 +1496,12 @@ mod tests {
         let mut work = crate::manage::create(Harness::Claude, "work").unwrap();
         sb.login(&work);
         crate::manage::set_enabled(&mut work, false).unwrap();
-        let err = become_agent(&entry("claude", &["--resume", "abc"]), Some("go on"));
+        let err = become_agent(
+            &entry("claude", &["--resume", "abc"]),
+            Some("go on"),
+            None,
+            None,
+        );
         assert_eq!(
             err.to_string(),
             "claude-1 (work) is disabled. Enable it in the dashboard or run: cswap enable claude-1"

@@ -907,8 +907,6 @@ export default class Agents extends View {
   // The account in use and the ones on offer, from `cswap herdr info`.
   loadAccount(cx) {
     const address = this.menuAddress();
-    // A sleeping agent runs no agent for cswap to look at: wake it first.
-    if (props().asleep) { this.accountError = "asleep"; return; }
     // cswap sees this machine's agents only.
     if (machineOf(address)) { this.accountError = "other machine"; return; }
     cx.spawn(async cx => {
@@ -979,7 +977,7 @@ export default class Agents extends View {
   requestRestart(cx) {
     cx.stop_propagation();
     const info = this.account;
-    if (!info || info.why_not) return;
+    if (!info || info.why_not || info.asleep) return;
     const address = this.menuAddress();
     closeOverlay(props().overlay);
     this.askOrGo(info, { addresses: [address], restart: true, name: info.name });
@@ -1831,14 +1829,14 @@ export default class Agents extends View {
     // The account in use sits beside the item that changes it.
     const account = this.account ? this.account.name : this.accountError ?? "\u2026";
     // Stop it and start it again where it is: how an update takes hold.
-    const canRestart = Boolean(this.account) && !this.account.why_not;
+    const canRestart = Boolean(this.account) && !this.account.why_not && !this.account.asleep;
     const below = working(this.account).length;
     // Beside the pane you are on: not the one it is in already.
     const ps = panes();
     const here = ps.some(p => p.terminal === this.menuAddress() && p.focused);
     const shownNow = ps.some(p => p.terminal === this.menuAddress());
     const openAsLabel = pinnedMode(this.menuAddress()) ? MODE_LABELS[modeOf(this.menuAddress())] : "Default";
-    const restartNote = !this.account ? (this.accountError ?? "\u2026") : this.account.why_not ? "in a turn" : below ? `${below} working below` : "";
+    const restartNote = !this.account ? (this.accountError ?? "\u2026") : this.account.asleep ? "asleep" : this.account.why_not ? "in a turn" : below ? `${below} working below` : "";
     // Sleep or Wake, beside Restart agent.
     const asleep = Boolean(props().asleep);
     const sleepNote = asleep ? "" : this.sleepNote();
@@ -2742,14 +2740,17 @@ export default class Agents extends View {
             index: Number.isFinite(place?.index) ? place.index : null,
           }, cx);
           placing = true;
-          const asleep = (out.terminals ?? []).filter((x) => x.asleep && x.now).length;
-          const note = out.terminals?.[0]?.note;
+          const [first, ...under] = out.terminals ?? [];
+          const asleep = under.filter((x) => x.asleep && x.now).length;
+          const note = first?.note;
+          // Its account cannot start it: its terminal offers the others.
+          const stuck = !out.plain && first?.asleep && note;
           notify({
             title: `${name ?? root.terminal} is back`,
-            body: out.plain
+            body: stuck ? `${note[0].toUpperCase()}${note.slice(1)}.` : out.plain
               ? note ? `In its folder. ${note[0].toUpperCase()}${note.slice(1)}.` : out.reran ? "In its folder, running its command again." : "In its folder."
               : asleep ? `In its conversation, with ${asleep} sub-agent${asleep === 1 ? "" : "s"} asleep under it.` : "In its conversation.",
-            level: out.plain && note ? "warning" : "success", timeout: 5000,
+            level: note && (out.plain || stuck) ? "warning" : "success", timeout: stuck ? 10000 : 5000,
           });
         }
       } catch (error) {
