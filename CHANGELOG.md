@@ -6,12 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.18.3] - 2026-12-26
+
 ### Changed
 - In herdr's bottom bar, a click anywhere from the first usage ring to the last opens the usage popup, the gaps between the rings included.
 
 ### Fixed
 - In the usage popup, a longer time to the reset, such as `~19h 30m`, no longer wraps into the line below. The popup is a little wider.
 - These parts run on the computer where the herdr app runs: run `cswap update` there too.
+
+Released in [#55](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/55).
 
 ## [1.18.2] - 2026-12-23
 
@@ -877,7 +881,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.2...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.3...HEAD
+[1.18.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.2...v1.18.3
 [1.18.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.1...v1.18.2
 [1.18.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.0...v1.18.1
 [1.18.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.17.0...v1.18.0
