@@ -186,6 +186,8 @@ pub fn account_json(c: &Ctx, acc: &Account) -> serde_json::Value {
         "enabled": crate::access::enabled(acc),
         "hidden_in": crate::access::hidden_tabs(acc).iter().map(|t| t.id()).collect::<Vec<_>>(),
         "fetched_at": snap.map(|s| s.fetched_at),
+        // The last try, whether it worked or not.
+        "asked_at": acc.meta.refresh.last_attempt,
         "windows": snap.map(|s| view::all_windows(s).into_iter().map(|w| json!({
             "kind": w.kind,
             "label": w.label,
@@ -486,24 +488,35 @@ pub fn refresh_cmd(account: Option<&str>) -> Result<()> {
         println!("No signed-in account to refresh.");
         return Ok(());
     }
-    let results = refresh::fetch_many(&keys, None, crate::usage::samples::SampleSource::Refresh);
-    let c = Ctx::with_resets()?;
-    let p = &c.p;
     let mut failed = 0;
+    let mut broken = None;
     // herdr's bottom bar reads these lines to learn which accounts were
     // fetched (integrations/herdr/mods/cswap-status/usage.js refreshedKeys):
     // `✓` or `✗`, one space, the key, a space. Keep that start, or change
     // both; tests/cli.rs refresh_prints_a_mark_and_the_key_first holds it.
-    for (key, error) in results {
-        let Some(acc) = c.reg.get(&key) else { continue };
-        let name = format!("{} {}", fit(&key, 10), fit(&acc.title(), 18));
-        match error {
-            Ok(_) => println!("{} {name} {}", p.ok("✓"), usage_cell(&c, acc)),
+    // Each line comes as its account answers: Antigravity takes seconds, the
+    // others well under one.
+    let source = crate::usage::samples::SampleSource::Refresh;
+    refresh::fetch_each(&keys, None, source, |key, result| {
+        failed += usize::from(result.is_err());
+        // Read again for each: the fetch has just saved its numbers.
+        let c = match Ctx::with_resets() {
+            Ok(c) => c,
             Err(e) => {
-                failed += 1;
-                println!("{} {name} {}", p.bad("✗"), p.warn(&e));
+                broken = Some(e);
+                return;
             }
+        };
+        let p = &c.p;
+        let Some(acc) = c.reg.get(key) else { return };
+        let name = format!("{} {}", fit(key, 10), fit(&acc.title(), 18));
+        match result {
+            Ok(_) => println!("{} {name} {}", p.ok("✓"), usage_cell(&c, acc)),
+            Err(e) => println!("{} {name} {}", p.bad("✗"), p.warn(&e)),
         }
+    });
+    if let Some(e) = broken {
+        return Err(e);
     }
     if failed > 0 && account.is_some() {
         bail!("the fetch failed");

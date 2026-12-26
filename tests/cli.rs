@@ -2008,6 +2008,49 @@ fn refresh_prints_a_mark_and_the_key_first() {
     assert!(starts.contains(&("\u{2717}", "claude-0")), "{lines:?}");
 }
 
+/// Antigravity takes seconds to answer, the others well under one: each line
+/// comes as its account answers, and the list says when it was asked, so the
+/// popup of herdr's bottom bar can show it at once.
+#[test]
+fn a_slow_account_holds_up_no_other_in_a_refresh() {
+    use std::io::BufRead;
+    let env = Env::new();
+    env.add_agy();
+    let usage_file = env.home().join("usage.json");
+    fs::write(&usage_file, include_str!("fixtures/agy-usage.json")).unwrap();
+    // This agy answers only once the test says so.
+    let go = env.home().join("go");
+    write_executable(
+        &env.home().join("bin/agy"),
+        &format!(
+            "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\ncat '{}'\n",
+            go.display(),
+            usage_file.display()
+        ),
+    );
+    assert_eq!(env.account("agy-1")["asked_at"], Value::Null);
+    let mut child = env
+        .cmd(&["refresh"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    assert!(!first.contains(" agy-"), "{first}");
+    // It is saved and told apart from the one still on its way.
+    let key = first.split(' ').nth(1).unwrap().to_string();
+    assert!(env.account(&key)["asked_at"].is_string(), "{key}");
+    assert_eq!(env.account("agy-1")["asked_at"], Value::Null);
+    fs::write(&go, "").unwrap();
+    let rest: Vec<String> = lines.map(|l| l.unwrap()).collect();
+    assert!(
+        rest.iter().any(|l| l.starts_with("\u{2713} agy-1 ")),
+        "{rest:?}"
+    );
+    assert!(child.wait().unwrap().success());
+    assert!(env.account("agy-1")["asked_at"].is_string());
+}
+
 #[test]
 fn agy_wraps_and_lists_both_windows_of_each_group() {
     let env = Env::new();

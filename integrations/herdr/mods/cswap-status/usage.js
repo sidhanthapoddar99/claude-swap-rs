@@ -246,13 +246,33 @@ export function refreshNote(failed, list, since, confirmed = new Set()) {
   return { text: `${missed.length} of ${all} accounts not refreshed; they show their last numbers`, detail };
 }
 
+// What an account said of its last fetch, to tell when it was asked again:
+// the time of the last try, or, from a cswap that does not list it, what that
+// try left behind.
+export const askedMark = (a) => a?.asked_at ?? `${a?.fetched_at ?? ""} ${a?.error ?? ""}`;
+
+// The line under the popup's header after one account's refresh, or null when
+// it was fetched, or when the account's own line already says why not. `out`
+// is what `cswap refresh <key>` printed: with a `✗` for the account its vendor
+// did not answer, and cswap's own "the fetch failed" adds nothing.
+export function oneNote(account, failed, list, out) {
+  const keep = "showing its last numbers";
+  if (refreshedKeys(out).has(account.key) && list == null) return { text: `${account.name} refreshed, but cswap could not be read; ${keep}`, detail: null };
+  const now = list?.find((a) => a?.key === account.key);
+  const asked = String(out ?? "").split("\n").some((l) => l.startsWith(`\u2717 ${account.key} `));
+  const why = failed == null ? null : asked ? now?.error ?? "the fetch failed" : failed;
+  if (why == null || (asked && now?.state === "stale")) return null;
+  return { text: `${account.name} not refreshed: ${why}; ${keep}`, detail: why };
+}
+
 // A refresh in flight in any copy of the bar, kept in herdr's shared values
 // so a reloaded bar or a second window sees it: `{ id, until }`. A claim
 // past its deadline is free, so a bar that went away mid-refresh never
 // wedges it.
-// Each machine has its own: this computer's keeps the old key.
+// Each machine has its own: this computer's keeps the old key. So has each
+// account refreshed alone.
 export const REFRESH_KEY = "cswap-status.refresh";
-export const refreshKey = (machine) => (machine ? `${REFRESH_KEY}@${machine}` : REFRESH_KEY);
+export const refreshKey = (machine, account = null) => `${REFRESH_KEY}${account == null ? "" : `/${account}`}${machine ? `@${machine}` : ""}`;
 export const refreshBusy = (claim, now) => typeof claim?.until === "number" && claim.until > now;
 
 // What a `cswap list --json` answer ({ code, stdout, stderr }) gives the bar:

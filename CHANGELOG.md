@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-27
+
+### Added
+- The usage popup in herdr's bottom bar has a refresh button at the end of each account's line. It asks that account's vendor and no other. The popup is a little wider for it.
+- `cswap list --json` says when each account was last asked, as `asked_at`.
+
+### Changed
+- A refresh of every account no longer waits for the slowest one before it shows anything. cswap already asked all of them at once; now the popup shows each account's numbers as soon as it answers, and `cswap refresh` prints each line then. Antigravity takes about six seconds, because its own program asks Google several things in a row; the others take under one.
+- The popup runs on the computer where the herdr app runs: run `cswap update` there too.
+
+Released in [#58](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/58).
+
 ## [1.19.0] - 2026-12-27
 
 ### Added
@@ -902,7 +914,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.19.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.0...HEAD
+[1.20.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.19.0...v1.20.0
 [1.19.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.4...v1.19.0
 [1.18.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.3...v1.18.4
 [1.18.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.2...v1.18.3
