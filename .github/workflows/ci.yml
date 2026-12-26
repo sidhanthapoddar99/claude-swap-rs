@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# Every check stands in .fastgate/ and runs the same here as on a developer's
+# computer. fastgate itself is the version that .fastgate/fastgate.yaml names.
+env:
+  FASTGATE_GUARD: "off"  # a runner has no user systemd for fastgate's memory guard
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -15,14 +20,16 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Format check
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Tests
-        run: cargo test
-      - name: Installer syntax check
-        run: bash -n install.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install fastgate
+        run: |
+          version=$(sed -n 's/^min-version: *//p' .fastgate/fastgate.yaml)
+          curl -fsSL "https://raw.githubusercontent.com/sidhanthapoddar99/fastgate/v$version/install.sh" | sh -s -- --version "$version" --to "$HOME/.local/bin" --yes
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Lint, format, tests and the installer
+        run: fastgate gate --all
 
   # The tests use shell scripts as stand-in agents and a fabricated /proc, so
   # they run on Linux. macOS and Windows are built, and the binary is asked
@@ -35,11 +42,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build
-      - name: Smoke test
+      - name: Install fastgate
         run: |
-          ./target/debug/cswap --version
-          ./target/debug/cswap --help
-          ./target/debug/cswap shell-init zsh
+          version=$(sed -n 's/^min-version: *//p' .fastgate/fastgate.yaml)
+          curl -fsSL "https://raw.githubusercontent.com/sidhanthapoddar99/fastgate/v$version/install.sh" | sh -s -- --version "$version" --to "$HOME/.local/bin" --yes
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Smoke test
+        run: fastgate run rust.smoke-version rust.smoke-help rust.smoke-zsh
 
   windows:
     runs-on: windows-latest
@@ -49,14 +58,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build
-      - name: Smoke test
+      - name: Install fastgate
         run: |
-          ./target/debug/cswap.exe --version
-          ./target/debug/cswap.exe --help
-          ./target/debug/cswap.exe shell-init powershell
-      - name: Installer syntax check
-        shell: pwsh
-        run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
-          if ($errors) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+          $version = (Select-String -Path .fastgate/fastgate.yaml -Pattern '^min-version: *(\S+)').Matches[0].Groups[1].Value
+          & ([scriptblock]::Create((irm "https://raw.githubusercontent.com/sidhanthapoddar99/fastgate/v$version/install.ps1"))) -Version $version -To "$HOME\.local\bin" -Yes
+          "$HOME\.local\bin" >> $env:GITHUB_PATH
+      - name: Smoke test and installer
+        run: fastgate run rust.smoke-version rust.smoke-help rust.smoke-powershell installers.powershell

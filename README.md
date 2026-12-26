@@ -874,13 +874,13 @@ If you share an instruction file, run `cswap instructions unshare` for each agen
 ## Develop
 
 ```bash
-cargo test                                   # unit tests and end-to-end tests of the binary
-cargo clippy --all-targets -- -D warnings
+fastgate gate --all                          # every test, lint and format check
+fastgate run --changed main                  # only the tests your branch reaches
 CSWAP_SHOW=1 cargo test every_page -- --nocapture   # print every dashboard page
 scripts/shots.sh                             # make the pictures in docs/img again (needs a Chromium-family browser and ImageMagick)
 ```
 
-Tests run in a fabricated home with shell scripts standing in for the agents. They never touch your logins or the network.
+The checks run through [fastgate](https://github.com/sidhanthapoddar99/fastgate), and [AGENTS.md](AGENTS.md) says how to work here. Tests run in a fabricated home with shell scripts standing in for the agents. They never touch your logins or the network.
 
 Inspired by [claude-swap](https://github.com/realiti4/claude-swap).
 

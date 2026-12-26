@@ -3255,6 +3255,8 @@ fn a_saved_agent_whose_terminal_is_gone_gets_a_new_one() {
         )]
     );
 
+    // `hc/gone` hid the first program from cswap; it still ran.
+    stop(fs::read_to_string(h.join("hc/pid")).unwrap().trim());
     let _ = Command::new("kill").arg(next.to_string()).status();
 }
 
@@ -4494,7 +4496,7 @@ fn set_setting(env: &Env, name: &str, value: Value) {
 #[test]
 fn the_layout_is_told_whether_to_show_fastgate() {
     let env = Env::new();
-    let _sleeper = herdr_terminal(&env, "claude\0");
+    let sleeper = herdr_terminal(&env, "claude\0");
     let h = env.home();
     let said = |args: &[&str]| -> Value { serde_json::from_str(&env.ok(args)).unwrap() };
     let policy = || said(&["herdr", "sleep-policy", "--json"])["fastgate"].clone();
@@ -4521,6 +4523,8 @@ fn the_layout_is_told_whether_to_show_fastgate() {
         policy(),
         serde_json::json!({"show": false, "path": on_path})
     );
+    stop(&sleeper.to_string());
+    stop(fs::read_to_string(h.join("hc/pid")).unwrap().trim());
 }
 
 /// The layout's timer (`--auto`) leaves a pinned agent awake, and every agent

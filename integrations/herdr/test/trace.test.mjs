@@ -1,5 +1,5 @@
 // The agents list's trace file, without a window:
-//   node --test integrations/herdr/test/*.test.mjs
+//   fastgate run herdr.unit
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { TraceLog, traceLine, firstLine, appended, TRACE_LINES } from "../mods/cswap-agents/trace.js";

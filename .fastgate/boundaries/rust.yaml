@@ -1,0 +1,42 @@
+description: the cswap program and its end-to-end tests
+# build.rs puts the herdr layout and mods into the program, and the tests read the
+# installer and the skill. The mods' own Node tests are no part of it.
+paths:
+  - Cargo.toml
+  - Cargo.lock
+  - build.rs
+  - src/**
+  - tests/**
+  - install.sh
+  - integrations/**
+  - "!integrations/herdr/test/**"
+language: rust
+reads: [integrations/skills/**]  # Markdown counts only here
+
+# CI builds on macOS and Windows, then asks the program for these by name. The
+# tests run on Linux only: they use shell scripts and a made-up /proc.
+custom:
+  smoke-version:
+    type: test
+    when: asked
+    run: [cargo, run, --quiet, --locked, --, --version]
+    reads: []
+    request: { CSWAP_HOME: folder }
+  smoke-help:
+    type: test
+    when: asked
+    run: [cargo, run, --quiet, --locked, --, --help]
+    reads: []
+    request: { CSWAP_HOME: folder }
+  smoke-zsh:
+    type: test
+    when: asked
+    run: [cargo, run, --quiet, --locked, --, shell-init, zsh]
+    reads: []
+    request: { CSWAP_HOME: folder }
+  smoke-powershell:
+    type: test
+    when: asked
+    run: [cargo, run, --quiet, --locked, --, shell-init, powershell]
+    reads: []
+    request: { CSWAP_HOME: folder }

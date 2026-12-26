@@ -119,7 +119,7 @@ Left to right: the sidebar (268px), then the top bar over the panes. The top bar
 
 ## Done when
 
-- `herdr-app check` passes for every mod and `herdr-app status` lists no errors with the layout shown.
+- `fastgate run herdr.mods` passes (it runs `herdr-app check` on every mod, on a copy and in an empty home) and `herdr-app status` lists no errors with the layout shown.
 - The + menu lists each installed agent, and an agent's arrow lists the accounts `cswap list` shows.
 - `herdr-app do cswap-agents.accounts` puts an account name on every agent row that `cswap herdr ls` knows.
 - Switch account on an idle agent ends with the same conversation open on the other account, in the same terminal, with its sub-agents still under it.

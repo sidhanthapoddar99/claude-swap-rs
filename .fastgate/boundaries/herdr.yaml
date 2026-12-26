@@ -1,0 +1,20 @@
+description: the herdr layout and mods, and their tests
+paths: [integrations/herdr/**]
+
+custom:
+  unit:
+    type: test
+    run:
+      - node
+      - --test
+      - --test-reporter=./.fastgate/scripts/node-junit.mjs
+      - "--test-reporter-destination={junit}"
+      - "integrations/herdr/test/*.test.mjs"
+    report: junit
+    parallel: true
+    reads: []
+  mods:
+    description: herdr starts every mod once, in an empty home
+    type: check
+    run: [.fastgate/scripts/herdr-check, herdr-app]
+    reuse: false  # the installed herdr-app decides too, and it takes half a second

@@ -2,7 +2,7 @@
 // data: whether a terminal sleeps, which agent it holds, what it is called,
 // which agents this computer pins, which labels this computer fixes on its own
 // terminals, and the list's spacing. Nothing here imports herdr, so
-// `node --test integrations/herdr/test/*.test.mjs` checks them without a window.
+// `fastgate run herdr.unit` checks them without a window.
 //
 // Another computer (a Mac with this one added as a machine) sees this
 // computer's terminals only through herdr: their status, program, title and
