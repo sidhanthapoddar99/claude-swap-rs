@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  MORE_PX, OLD_MS, RING_STEP, accountLines, anchorFor, oldNote, ringColors, tint, ago, byAgent, fitRings, hoverText, mainWindow, reading, resetOf, ringArc, ringed, timeLeft, windowName,
+  MORE_PX, OLD_MS, RING_STEP, accountLines, oldNote, ringColors, tint, ago, byAgent, fitRings, hoverText, mainWindow, reading, resetOf, ringArc, ringed, timeLeft, windowName,
   lastFetched, missedRefresh, refreshNote, sinceText, refreshedKeys, refreshBusy, refreshKey, readList, REFRESH_KEY,
 } from "../mods/cswap-status/usage.js";
 
@@ -211,17 +211,6 @@ test("malformed accounts never throw, and an account without a key is left out",
   assert.deepEqual(byAgent(rings).map((g) => g.name), ["Codex", "Other"]);
 });
 
-test("an open popup whose ring went away moves to +N or the first ring", () => {
-  assert.equal(anchorFor("b", ["a", "b"]), "b");
-  assert.equal(anchorFor(null, ["a"]), null);
-  // Pushed into +N by a narrower bar, or gone from cswap's list.
-  assert.equal(anchorFor("c", ["a", "b", "more"]), "more");
-  // +N gone on a wider bar.
-  assert.equal(anchorFor("more", ["a", "b"]), "a");
-  // No ring left: closed.
-  assert.equal(anchorFor("a", []), null);
-});
-
 test("an account's note says why any of its lines is old, not only the first", () => {
   const a = account({
     fetched_at: iso(NOW - 5 * H),
@@ -404,7 +393,7 @@ test("only the refresh button and its command ask a vendor; everything else read
   assert.match(refreshBody, /\["refresh"\]/);
   assert.equal([...main.matchAll(/this\.refresh\(/g)].length, 2);
   assert.match(main, /on_click\(\(_e, cx\) => this\.refresh\(cx\)\)/);
-  assert.match(main, /command === "refresh"\) \{\n\s+this\.open \?\?= this\.first \?\? null;\n\s+this\.refresh\(cx\);/);
+  assert.match(main, /command === "refresh"\) \{\n\s+this\.open \|\|= Boolean\(this\.drawn\);\n\s+this\.refresh\(cx\);/);
   // Off the render path: the read starts in init, a timer, a popup opening,
   // and after a draw that found another machine shown (follow).
   const render = main.slice(main.indexOf("  render(cx) {"), main.indexOf("  // The rings take"));

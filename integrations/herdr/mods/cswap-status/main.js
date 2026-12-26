@@ -1,12 +1,13 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
 import { spaces, agents, machines, theme, run, window, keys, exec, home, checking, nextCommand, shared, setShared } from "herdr";
-import { RING_PX, accountLines, anchorFor, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, readList, reading, refreshBusy, refreshKey, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
+import { RING_PX, accountLines, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, readList, reading, refreshBusy, refreshKey, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
 import { Cswaps, FIND_MS, lastLine, machineOnScreen, onMachine } from "./machine.js";
 
 // herdr's bottom bar (a clone of `workspace-status`), with one ring per
 // account after the agent count: how much of its main limit is used, in its
-// agent's colour. A click on a ring opens every account's usage above it.
+// agent's colour. A click on the rings, or between them,
+// opens every account's usage above them.
 // The numbers are cswap's last refresh (`cswap list --json` reads only its
 // own files). Only the popup's refresh button and its palette command ask
 // the vendors, through `cswap refresh`; opening, hovering and the minute's
@@ -31,6 +32,8 @@ const FRESH_MS = 15000;
 // How often the open popup's "3m ago" is checked, to count it up.
 const TICK_MS = 10000;
 const RING_STROKE = 2.4;
+// The strip of rings is as high as the bar inside its border (28px).
+const STRIP_PX = 27;
 
 function formatShortcut(keys, mac) {
   const labels = mac
@@ -85,7 +88,7 @@ const levelColor = (t, pct) => (pct >= 90 ? t.blocked : pct >= 75 ? (t.ansi3 ?? 
 export default class CswapStatus extends View {
   init(_props, cx) {
     this.room = null;
-    this.open = null;
+    this.open = false;
     this.machine = machineOnScreen(spaces());
     this.cswap = new Cswaps(exec, home(), (m) => (Array.isArray(machines()) ? machines() : []).some((x) => x?.name === m && x.layout === "unavailable"));
     if (checking()) return;
@@ -110,18 +113,18 @@ export default class CswapStatus extends View {
       // that ran out its time stops spinning.
       if (this.open && (this.since() !== this.shownSince || this.busy() !== this.shownBusy)) cx.notify();
     });
-    // A key or the palette: "cswap-status.usage" opens the popup over the
-    // first ring and closes it again; "cswap-status.refresh" opens it and
+    // A key or the palette: "cswap-status.usage" opens the popup and
+    // closes it again; "cswap-status.refresh" opens it and
     // presses its refresh button, for those who would rather not click.
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
         if (command === "usage") {
-          this.open = this.open ? null : this.first;
+          this.open = !this.open && Boolean(this.drawn);
           if (this.open) this.read(cx);
           else if (!this.refreshing) this.note = null;
         } else if (command === "refresh") {
-          this.open ??= this.first ?? null;
+          this.open ||= Boolean(this.drawn);
           this.refresh(cx);
         }
         cx.notify();
@@ -306,22 +309,22 @@ export default class CswapStatus extends View {
     const known = byAgent(ringed(this.list)).flatMap((g) => g.accounts);
     const accounts = away && !known.length ? [{ key: "away", name: this.machine, windows: [] }] : known;
     const { shown, more } = fitRings(accounts.length, this.room ?? 0);
-    this.first = shown ? accounts[0].key : more ? "more" : null;
-    // A refresh or a resize can take away the ring the popup hangs on. It
-    // moves to `+N` or the first ring in this same draw, so no notify.
-    const keys = [...accounts.slice(0, shown).map((a) => a.key), ...(more ? ["more"] : [])];
-    this.open = anchorFor(this.open, keys);
-    return h_flex().id("cswap-usage-rings").flex_1().min_w(0).overflow_hidden().gap(6).items_center()
+    this.drawn = shown > 0 || more > 0;
+    // No ring at all closes the popup, so it never opens by itself later.
+    if (!this.drawn) this.open = false;
+    return h_flex().id("cswap-usage-rings").flex_1().min_w(0).overflow_hidden().items_center()
       .on_size_change((size, cx) => {
         if (this.room != null && Math.abs(size.width - this.room) < 1) return;
         this.room = size.width;
         cx.notify();
       })
-      .children(accounts.slice(0, shown).map((a) => this.popover(t, a.key, this.ring(t, a, now, away))))
-      .when(more > 0, (el) => el.child(this.popover(t, "more",
-        div().id("cswap-usage-more").flex_none().px(3).rounded(4).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(away ?? accounts.slice(shown).map((a) => hoverText(a, reading(a, mainWindow(a.windows), now))).join("\n"))
-          .child(`+${more}`))));
+      .when(this.drawn, (el) => el.child(this.popover(t,
+        h_flex().id("cswap-usage-strip").flex_none().h(STRIP_PX).gap(6).items_center().cursor_pointer()
+          .children(accounts.slice(0, shown).map((a) => this.ring(t, a, now, away)))
+          .when(more > 0, (s) => s.child(
+            div().id("cswap-usage-more").flex_none().px(3).rounded(4).text_color(t.dim).hover((h) => h.bg(t.hover).text_color(t.foreground))
+              .tooltip(away ?? accounts.slice(shown).map((a) => hoverText(a, reading(a, mainWindow(a.windows), now))).join("\n"))
+              .child(`+${more}`))))));
   }
 
   // One account's ring: its main window's use in its agent's colour over a
@@ -343,23 +346,26 @@ export default class CswapStatus extends View {
     const fill = r.pct == null || geo.empty ? null
       : geo.full ? circle(PathBuilder.stroke(RING_STROKE)).build()
       : arc(PathBuilder.stroke(RING_STROKE).move_to(geo.start.x, geo.start.y)).arc_to(geo.r, geo.r, 0, false, true, geo.end.x, geo.end.y).build();
-    return div().id(`cswap-usage-ring-${a.key}`).flex_none().relative().size(RING_PX).rounded_full().cursor_pointer()
+    return div().id(`cswap-usage-ring-${a.key}`).flex_none().relative().size(RING_PX).rounded_full()
       .tooltip(a.key === "away" ? away : hoverText(a, r))
       .child(paint(track, colors.track))
       .when(Boolean(fill), (el) => el.child(paint(fill, color)));
   }
 
-  // A ring that opens the popup over itself, growing up from the bar. A
-  // second click, Esc or a click beside it closes it.
-  popover(t, key, trigger) {
-    return Popover.new(`cswap-usage-${key}`).anchor("bottom_left")
-      .open(this.open === key)
+  // The strip of rings, from the first to the last and the gaps between them:
+  // a click anywhere in it opens the popup, growing up from the bar. A second
+  // click, Esc or a click beside it closes it.
+  popover(t, trigger) {
+    return Popover.new("cswap-usage").anchor("bottom_left")
+      .open(this.open)
       .on_open_change((open, cx) => {
-        if (open) { this.open = key; this.read(cx); } else if (this.open === key) { this.open = null; if (!this.refreshing) this.note = null; }
+        this.open = open;
+        if (open) this.read(cx);
+        else if (!this.refreshing) this.note = null;
         cx.notify();
       })
       .trigger(trigger)
-      .content(this.open === key ? this.popup(t) : div());
+      .content(this.open ? this.popup(t) : div());
   }
 
   // Every account with a ring, by agent: its name, a bar for each window,
@@ -372,7 +378,7 @@ export default class CswapStatus extends View {
     // A later fetch, by the dashboard or the sampler, answers the line.
     const note = away ? { text: away, detail: null } : this.note && !(lastFetched(this.list) > this.note.made) ? this.note : null;
     const high = Math.max(160, Math.min(520, (globalThis.window?.viewport_size?.()?.height ?? 600) - 80));
-    return v_flex().id("cswap-usage-popup").w(380).max_h(high).mb(6).p(10).gap(10).rounded(8).border_1().border_color(t.border).bg(t.popover ?? t.surface).shadow_lg()
+    return v_flex().id("cswap-usage-popup").w(400).max_h(high).mb(6).p(10).gap(10).rounded(8).border_1().border_color(t.border).bg(t.popover ?? t.surface).shadow_lg()
       .text_size(12).text_color(t.foreground)
       .child(this.header(t))
       .when(Boolean(note), (el) => el.child(div().id("cswap-usage-note").text_size(11).text_color(t.ansi3 ?? t.dim)
@@ -419,7 +425,8 @@ export default class CswapStatus extends View {
   }
 
   // One window: the account's name on its main line, the window's name on
-  // the thin ones under it.
+  // the thin ones under it. The time column holds the longest one,
+  // `~23h 59m`, and no number ever wraps into the line below.
   line(t, a, line, i) {
     const color = a.color ?? t.muted;
     const known = line.pct != null;
@@ -433,10 +440,10 @@ export default class CswapStatus extends View {
     return h_flex().id(`cswap-usage-line-${a.key}-${i}`).gap(8).items_center().h(line.main ? 20 : 15).tooltip(tip)
       .child(name)
       .child(known ? bar : div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(line.why))
-      .child(div().w(30).flex_none().text_right().text_color(known ? (line.old ? t.dim : levelColor(t, line.pct)) : t.dim)
+      .child(div().w(32).flex_none().whitespace_nowrap().text_right().text_color(known ? (line.old ? t.dim : levelColor(t, line.pct)) : t.dim)
         .when(!line.main, (s) => s.text_size(11)).child(known ? `${line.pct}%` : ""))
-      .child(div().w(54).flex_none().text_right().text_color(t.dim).text_size(11).child(known ? `${100 - line.pct}% left` : ""))
-      .child(div().w(52).flex_none().text_right().text_color(line.left?.startsWith("~") ? (t.ansi3 ?? t.muted) : t.muted)
+      .child(div().w(54).flex_none().whitespace_nowrap().text_right().text_color(t.dim).text_size(11).child(known ? `${100 - line.pct}% left` : ""))
+      .child(div().w(68).flex_none().whitespace_nowrap().text_right().text_color(line.left?.startsWith("~") ? (t.ansi3 ?? t.muted) : t.muted)
         .when(!line.main, (s) => s.text_size(11)).child(known ? line.left ?? "" : ""));
   }
 }
