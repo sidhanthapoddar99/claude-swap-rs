@@ -194,7 +194,7 @@ test("one refresh at a time: more clicks while it runs do nothing", async () => 
   const button = find(drawn, "cswap-usage-refresh");
   assert.ok(!("clicked" in button), "no click while busy");
   assert.equal(button.tip, "Refreshing usage\u2026");
-  assert.ok([...all(button)].some((n) => n.spinning));
+  assert.ok([...all(button)].some((n) => "spinning" in n));
   view.refresh(cx);
   view.refresh(cx);
   await settle();
@@ -284,7 +284,7 @@ test("a second copy of the bar sees a refresh in flight and starts none", async 
   await settle();
   const button = find(openPopup(second.view), "cswap-usage-refresh");
   assert.ok(!("clicked" in button), "the second copy shows it busy");
-  assert.ok([...all(button)].some((n) => n.spinning));
+  assert.ok([...all(button)].some((n) => "spinning" in n));
   assert.equal(refreshes(first.calls) + refreshes(second.calls), 1);
   finish(ok(""));
   await settle();
@@ -513,7 +513,7 @@ test("a refresh runs on the shown machine, with that machine's own claim and lin
   assert.ok(calls.includes("vps: refresh"));
   assert.equal(H.store.get("cswap-status.refresh@vps")?.until > Date.now(), true);
   assert.equal(H.store.get("cswap-status.refresh"), undefined);
-  assert.ok([...all(find(openPopup(view), "cswap-usage-refresh"))].some((n) => n.spinning));
+  assert.ok([...all(find(openPopup(view), "cswap-usage-refresh"))].some((n) => "spinning" in n));
   // This computer is not busy: its refresh runs, and its line stays its own.
   await show(HERE);
   assert.equal(view.busy(), false);
@@ -635,5 +635,142 @@ test("with no numbers for a machine, the header shows no fetch time either", asy
   const drawn = openPopup(view);
   assert.ok(texts(drawn).includes("vps cannot be reached: refused"));
   assert.ok(!texts(drawn).some((x) => /ago$|never fetched/.test(x)), texts(drawn).join(" | "));
+  done();
+});
+
+// ---- one account's own refresh button ---------------------------------------
+
+const buttonOf = (view, key) => find(openPopup(view), `cswap-usage-refresh-${key}`);
+const spins = (node) => [...all(node)].some((n) => "spinning" in n);
+
+test("an account's button refreshes that account and no other", async () => {
+  H.store = new Map();
+  let finish;
+  let list = [account("a"), account("b")];
+  const { view, calls, cx } = await scripted((args) => (args[0] === "refresh" ? new Promise((done) => { finish = done; }) : ok(list)));
+  assert.equal(buttonOf(view, "a").tip, "Refresh a only");
+  const before = calls.length;
+  buttonOf(view, "a").clicked({}, cx);
+  await settle();
+  assert.deepEqual(calls.slice(before), ["refresh a"]);
+  // Only that account is busy: the other and the header still take a click.
+  assert.ok(spins(buttonOf(view, "a")) && !("clicked" in buttonOf(view, "a")));
+  assert.ok(!spins(buttonOf(view, "b")) && "clicked" in buttonOf(view, "b"));
+  assert.ok("clicked" in find(openPopup(view), "cswap-usage-refresh"));
+  view.refreshOne(cx, account("a"));
+  await settle();
+  assert.deepEqual(calls.slice(before), ["refresh a"], "a second click asks nothing");
+  assert.equal(H.store.get("cswap-status.refresh"), undefined, "the claim is the account's");
+  assert.ok(H.store.get("cswap-status.refresh/a").until > Date.now());
+  list = [account("a", { fetched_at: iso(Date.now()), windows: [{ kind: "weekly", label: "week", used_pct: 77 }] }), account("b")];
+  finish({ code: 0, stdout: "\u2713 a          a   77%\n", stderr: "" });
+  await settle();
+  assert.deepEqual(calls.slice(before), ["refresh a", "list --json"]);
+  assert.equal(view.list[0].windows[0].used_pct, 77);
+  assert.equal(H.store.get("cswap-status.refresh/a"), null);
+  assert.equal(view.note, null);
+  assert.ok("clicked" in buttonOf(view, "a"));
+});
+
+test("two accounts refresh side by side, and an older list never undoes a newer one", async () => {
+  H.store = new Map();
+  const ends = {};
+  const lists = [];
+  let first = true;
+  const { view, cx } = await scripted((args) => {
+    if (args[0] === "refresh") return new Promise((done) => { ends[args[1]] = done; });
+    if (first) { first = false; return ok([account("a"), account("b")]); }
+    return new Promise((done) => { lists.push(done); });
+  });
+  buttonOf(view, "a").clicked({}, cx);
+  buttonOf(view, "b").clicked({}, cx);
+  await settle();
+  assert.deepEqual([...view.pending()], ["a", "b"]);
+  const used = (a, b) => ok([account("a", { windows: [{ kind: "weekly", used_pct: a }] }), account("b", { windows: [{ kind: "weekly", used_pct: b }] })]);
+  ends.a(ok(""));
+  await settle();
+  ends.b(ok(""));
+  await settle();
+  // The list asked for after `b` comes back before the one after `a`.
+  lists[1](used(71, 72));
+  await settle();
+  assert.deepEqual([...view.pending()], ["a"]);
+  lists[0](used(71, 40));
+  await settle();
+  assert.deepEqual(view.list.map((a) => a.windows[0].used_pct), [71, 72]);
+  assert.equal(view.pending().size, 0);
+});
+
+test("one account that could not be refreshed says why, once", async () => {
+  H.store = new Map();
+  let answer = { code: 1, stdout: "\u2717 a          a   rate limited\n", stderr: "Error: the fetch failed\n" };
+  let row = account("a", { error: "rate limited", state: "stale" });
+  const { view, cx } = await scripted((args) => (args[0] === "refresh" ? answer : ok([row])));
+  view.refreshOne(cx, account("a"));
+  await settle();
+  assert.equal(view.note, null, "its own line says it");
+  assert.ok(texts(openPopup(view)).includes("old: rate limited"));
+  // At its limit, the account's line says nothing of the error.
+  row = account("a", { error: "rate limited", state: "limit hit" });
+  view.refreshOne(cx, account("a"));
+  await settle();
+  assert.equal(view.note.text, "a not refreshed: rate limited; showing its last numbers");
+  // cswap itself failed.
+  answer = { code: 1, stdout: "", stderr: "Error: the registry is locked\n" };
+  view.refreshOne(cx, account("a"));
+  await settle();
+  assert.equal(view.note.text, "a not refreshed: the registry is locked; showing its last numbers");
+  assert.equal(view.pending().size, 0);
+});
+
+test("a refresh of all shows each account as soon as it answered", async () => {
+  H.store = new Map();
+  let finish;
+  let list = [account("fast", { asked_at: iso(NOW - 60000) }), account("slow", { asked_at: iso(NOW - 60000) })];
+  const { view, calls, timers, cx } = await scripted((args) => (args[0] === "refresh" ? new Promise((done) => { finish = done; }) : ok(list)));
+  const idle = timers.length;
+  find(openPopup(view), "cswap-usage-refresh").clicked({}, cx);
+  await settle();
+  assert.deepEqual([...view.pending()], ["fast", "slow"]);
+  assert.equal(timers.length, idle + 1);
+  const look = async () => { timers[idle](cx); await settle(); };
+  await look();
+  assert.deepEqual([...view.pending()], ["fast", "slow"], "nobody answered yet");
+  // Claude Code's own answer keeps its older fetched_at: asked_at tells.
+  list = [account("fast", { asked_at: iso(Date.now()), windows: [{ kind: "weekly", used_pct: 55 }] }), list[1]];
+  await look();
+  assert.deepEqual([...view.pending()], ["slow"]);
+  assert.equal(view.list[0].windows[0].used_pct, 55);
+  assert.ok(!spins(buttonOf(view, "fast")) && spins(buttonOf(view, "slow")));
+  assert.ok(spins(find(openPopup(view), "cswap-usage-refresh")), "the whole refresh still runs");
+  assert.equal(refreshes(calls), 1);
+  finish(ok(""));
+  await settle();
+  assert.equal(view.pending().size, 0);
+  const before = calls.length;
+  await look();
+  assert.equal(calls.length, before, "no more looks once it ended");
+});
+
+test("another window's refresh of one account spins here, and its numbers are read after", async () => {
+  H.store = new Map([["cswap-status.refresh/a", { id: "other", until: Date.now() + 60000 }]]);
+  const { view, calls, timers, cx } = await scripted(() => ok([account("a"), account("b")]));
+  assert.ok(spins(buttonOf(view, "a")) && !spins(buttonOf(view, "b")));
+  H.store.set("cswap-status.refresh/a", null);
+  const before = calls.length;
+  timers[1](cx);
+  await settle();
+  assert.deepEqual(calls.slice(before), ["list --json"]);
+  H.store = new Map();
+});
+
+test("an account's button on another machine asks that machine", async () => {
+  const { view, calls, cx, show } = await twoMachines({ here: () => ok([account("a")]), vps: () => far() });
+  await show(VPS);
+  const before = calls.length;
+  buttonOf(view, "far").clicked({}, cx);
+  assert.ok(H.store.get("cswap-status.refresh/far@vps"));
+  await settle();
+  assert.deepEqual(calls.slice(before), ["vps: refresh far", "vps: list --json"]);
   done();
 });

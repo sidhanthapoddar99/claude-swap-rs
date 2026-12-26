@@ -1,7 +1,7 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
 import { spaces, agents, machines, theme, run, window, keys, exec, home, checking, nextCommand, shared, setShared } from "herdr";
-import { RING_PX, accountLines, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, readList, reading, refreshBusy, refreshKey, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
+import { RING_PX, accountLines, askedMark, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, oneNote, readList, reading, refreshBusy, refreshKey, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
 import { Cswaps, FIND_MS, lastLine, machineOnScreen, onMachine } from "./machine.js";
 
 // herdr's bottom bar (a clone of `workspace-status`), with one ring per
@@ -9,9 +9,10 @@ import { Cswaps, FIND_MS, lastLine, machineOnScreen, onMachine } from "./machine
 // agent's colour. A click on the rings, or between them,
 // opens every account's usage above them.
 // The numbers are cswap's last refresh (`cswap list --json` reads only its
-// own files). Only the popup's refresh button and its palette command ask
-// the vendors, through `cswap refresh`; opening, hovering and the minute's
-// read never do.
+// own files). Only the popup's refresh buttons and the palette command ask
+// the vendors, through `cswap refresh`: the header's for every account, the
+// one at the end of an account's line for that account alone. Opening,
+// hovering and the minute's read never do.
 // It follows the shown space's machine, as its left label does: on another
 // machine the rings, the popup, the refresh and the agent count are that
 // machine's, read by running its cswap there (machine.js). Each machine keeps
@@ -32,6 +33,11 @@ const FRESH_MS = 15000;
 // How often the open popup's "3m ago" is checked, to count it up.
 const TICK_MS = 10000;
 const RING_STROKE = 2.4;
+// How often a refresh of every account looks for those that already answered:
+// Antigravity takes seconds, the others well under one.
+const POLL_MS = 500;
+// The refresh button's column, at the end of the header and of each account.
+const BUTTON_PX = 20;
 // The strip of rings is as high as the bar inside its border (28px).
 const STRIP_PX = 27;
 
@@ -104,14 +110,14 @@ export default class CswapStatus extends View {
       // read at once; another one at its next switch, however recent its read.
       for (const [key, s] of this.slots ?? []) {
         const machine = key || null;
-        if (!s.otherBusy || this.busy(Date.now(), machine)) continue;
+        if (!s.otherBusy || this.busy(Date.now(), machine) || this.pending(Date.now(), machine).size) continue;
         s.otherBusy = false;
         if (machine === this.machine) this.read(cx, machine);
         else s.readAt = 0;
       }
       // The open popup's "3m ago" counts up between reads, and a refresh
       // that ran out its time stops spinning.
-      if (this.open && (this.since() !== this.shownSince || this.busy() !== this.shownBusy)) cx.notify();
+      if (this.open && (this.since() !== this.shownSince || this.busy() !== this.shownBusy || [...this.pending()].join() !== this.shownPending)) cx.notify();
     });
     // A key or the palette: "cswap-status.usage" opens the popup and
     // closes it again; "cswap-status.refresh" opens it and
@@ -135,12 +141,14 @@ export default class CswapStatus extends View {
   // What the bar knows of one machine (null: this computer): its last list,
   // why there is none now (`problem`, other machines only), the read and the
   // refresh in flight, whether another copy's refresh was seen there
-  // (`otherBusy`), and the line a refresh left. `gen` counts each new list
-  // or problem, so a read begun before it is dropped.
+  // (`otherBusy`), and the line a refresh left. `ones` holds the accounts
+  // being refreshed alone, and `waiting` what each account said when a refresh
+  // of all began (askedMark), until it answers. Each question gets a number
+  // (`asked`), and an answer older than the one shown (`shown`) is dropped.
   slot(machine = this.machine) {
     this.slots ??= new Map();
     const key = machine ?? "";
-    if (!this.slots.has(key)) this.slots.set(key, { list: null, problem: null, gen: 0, reading: false, readAt: 0, refreshing: false, otherBusy: false, note: null });
+    if (!this.slots.has(key)) this.slots.set(key, { list: null, problem: null, asked: 0, shown: 0, reading: false, readAt: 0, refreshing: false, ones: new Set(), waiting: new Map(), otherBusy: false, note: null });
     return this.slots.get(key);
   }
   // The machine on screen's.
@@ -159,12 +167,9 @@ export default class CswapStatus extends View {
     if (s.reading) return;
     s.reading = true;
     s.readAt = Date.now();
-    const gen = s.gen;
     cx.spawn(async (cx) => {
       try {
-        const got = await this.ask(machine);
-        // A refresh that ended meanwhile brought a newer list.
-        if (gen === s.gen) this.take(machine, got);
+        await this.update(machine);
       } finally {
         s.reading = false;
         cx.notify();
@@ -181,35 +186,86 @@ export default class CswapStatus extends View {
     }
   }
 
+  // Ask, and show the answer unless one to a later question already is.
+  async update(machine) {
+    const n = ++this.slot(machine).asked;
+    const got = await this.ask(machine);
+    this.take(machine, got, n);
+    return got;
+  }
+
   // This computer keeps its last list through a failed read, as it always
   // did. Another machine shows why instead of numbers that may be its last.
-  take(machine, got) {
+  take(machine, got, n = ++this.slot(machine).asked) {
     const s = this.slot(machine);
+    if (n < s.shown) return;
     if (got?.list) {
       s.list = got.list;
       s.problem = null;
-      s.gen += 1;
+      s.shown = n;
+      // Those that answered the refresh of all are done waiting.
+      for (const a of got.list) if (s.waiting.has(a?.key) && s.waiting.get(a.key) !== askedMark(a)) s.waiting.delete(a.key);
     } else if (machine != null) {
       s.problem = got?.problem ?? "cswap did not answer";
-      s.gen += 1;
+      s.shown = n;
     }
   }
 
-  // The refresh button or "cswap-status.refresh", and nothing else: cswap
-  // fetches every enabled, signed-in account from its vendor once, then the
-  // list is read again. One at a time on each machine; the popup keeps the
-  // last numbers meanwhile, and keeps them for every account the refresh did
-  // not fetch, with a line that says so.
+  // The header's refresh button or "cswap-status.refresh": cswap fetches every
+  // enabled, signed-in account from its vendor once, all at the same time. The
+  // list is read again twice a second meanwhile, so an account's new numbers show
+  // as soon as it answered, and once more at the end. One at a time on each
+  // machine; an account keeps its last numbers until it answers, and for good
+  // when it does not, with a line that says so.
   refresh(cx) {
     const machine = machineOnScreen(spaces());
     const s = this.slot(machine);
-    const key = refreshKey(machine);
+    if (this.busy(Date.now(), machine)) return;
+    s.refreshing = true;
+    s.waiting = new Map(ringed(s.list).map((a) => [a.key, askedMark(a)]));
+    let looking = false;
+    const poll = cx.timer.every(POLL_MS, (cx) => {
+      if (looking || !s.refreshing) return;
+      looking = true;
+      cx.spawn(async (cx) => {
+        // A look that fails says nothing: the read at the end does.
+        const n = ++s.asked;
+        try {
+          const got = await this.ask(machine);
+          if (got.list && s.refreshing) this.take(machine, got, n);
+        } finally {
+          looking = false;
+          cx.notify();
+        }
+      });
+    });
+    this.fetch(cx, machine, null, (failed, got, since, out) => refreshNote(failed, got.list ?? null, since, refreshedKeys(out)), () => {
+      poll.cancel();
+      s.waiting = new Map();
+      s.refreshing = false;
+    });
+  }
+
+  // The button at the end of an account's line: cswap fetches that account
+  // and no other. Several accounts can be on their way at once.
+  refreshOne(cx, account) {
+    const machine = machineOnScreen(spaces());
+    const s = this.slot(machine);
+    if (this.pending(Date.now(), machine).has(account.key)) return;
+    s.ones.add(account.key);
+    this.fetch(cx, machine, account.key, (failed, got, _since, out) => oneNote(account, failed, got.list ?? null, out), () => s.ones.delete(account.key));
+  }
+
+  // Run `cswap refresh`, for one account when `account` is its key, then read
+  // the list again. `noteOf` makes the line under the header out of what
+  // happened; `ended` runs whatever happened.
+  fetch(cx, machine, account, noteOf, ended) {
+    const s = this.slot(machine);
+    const key = refreshKey(machine, account);
     const since = Date.now();
-    if (this.busy(since, machine)) return;
     // Every copy of the bar sees this claim; only this run may end it.
     const id = `${since}-${Math.random().toString(36).slice(2)}`;
     setShared(key, { id, until: since + CLAIM_MS });
-    s.refreshing = true;
     s.note = null;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -218,7 +274,7 @@ export default class CswapStatus extends View {
         let out = "";
         let ran = true;
         try {
-          const r = await this.cswap.run(machine, ["refresh"], REFRESH_MS);
+          const r = await this.cswap.run(machine, account == null ? ["refresh"] : ["refresh", account], REFRESH_MS);
           out = r.stdout;
           if (r.code !== 0) failed = lastLine(r.stderr) || `cswap refresh ended with code ${r.code}`;
         } catch (e) {
@@ -227,22 +283,34 @@ export default class CswapStatus extends View {
           failed = String(e?.message ?? e) || "cswap refresh did not run";
         }
         // Read again after cswap ran, even when it failed: it kept what it did fetch.
-        const got = ran ? await this.ask(machine) : { problem: failed };
-        this.take(machine, got);
-        const note = refreshNote(failed, got.list ?? null, since, refreshedKeys(out));
+        let got = { problem: failed };
+        if (ran) got = await this.update(machine);
+        else this.take(machine, got);
+        const note = noteOf(failed, got, since, out);
         // Timed by that machine's own clock, as the fetches that answer it are.
         s.note = note && { ...note, made: lastFetched(s.list) ?? 0 };
       } finally {
         if (shared(key)?.id === id) setShared(key, null);
-        s.refreshing = false;
+        ended();
         cx.notify();
       }
     });
   }
 
-  // Is a refresh running on that machine, here or in another copy of the bar?
+  // Is a refresh of every account running on that machine, here or in another
+  // copy of the bar?
   busy(now = Date.now(), machine = this.machine) {
     return this.slot(machine).refreshing || refreshBusy(shared(refreshKey(machine)), now);
+  }
+
+  // The accounts with a ring whose new numbers are on their way: refreshed
+  // alone, or not yet heard from in a refresh of all. Another copy of the bar
+  // says only that its refresh of all runs, so then it is all of them.
+  pending(now = Date.now(), machine = this.machine) {
+    const s = this.slot(machine);
+    const all = !s.refreshing && this.busy(now, machine);
+    return new Set(ringed(s.list).map((a) => a.key)
+      .filter((key) => all || s.waiting.has(key) || s.ones.has(key) || refreshBusy(shared(refreshKey(machine, key)), now)));
   }
 
   // The shown space went to another machine: its last numbers show at once,
@@ -375,16 +443,20 @@ export default class CswapStatus extends View {
     const now = Date.now();
     const away = this.away();
     const groups = away ? [] : byAgent(ringed(this.list));
+    const pending = this.pending(now);
+    this.shownPending = [...pending].join();
+    const s = this.slot();
+    if ([...pending].some((key) => !s.waiting.has(key) && !s.ones.has(key))) s.otherBusy = true;
     // A later fetch, by the dashboard or the sampler, answers the line.
     const note = away ? { text: away, detail: null } : this.note && !(lastFetched(this.list) > this.note.made) ? this.note : null;
     const high = Math.max(160, Math.min(520, (globalThis.window?.viewport_size?.()?.height ?? 600) - 80));
-    return v_flex().id("cswap-usage-popup").w(400).max_h(high).mb(6).p(10).gap(10).rounded(8).border_1().border_color(t.border).bg(t.popover ?? t.surface).shadow_lg()
+    return v_flex().id("cswap-usage-popup").w(428).max_h(high).mb(6).p(10).gap(10).rounded(8).border_1().border_color(t.border).bg(t.popover ?? t.surface).shadow_lg()
       .text_size(12).text_color(t.foreground)
       .child(this.header(t))
       .when(Boolean(note), (el) => el.child(div().id("cswap-usage-note").text_size(11).text_color(t.ansi3 ?? t.dim)
         .when(Boolean(note?.detail), (s) => s.tooltip(note.detail)).child(note?.text ?? "")))
       .child(v_flex().id("cswap-usage-list").min_h(0).flex_1().overflow_y_scrollbar().gap(10)
-        .children(groups.map((g) => this.section(t, g, now))));
+        .children(groups.map((g) => this.section(t, g, now, pending))));
   }
 
   // `Usage` (`Usage · vps` on another machine), and on the right when the
@@ -396,12 +468,7 @@ export default class CswapStatus extends View {
     this.shownBusy = busy;
     if (busy && !this.refreshing) this.slot().otherBusy = true;
     this.shownSince = this.since();
-    const button = div().id("cswap-usage-refresh").size(20).flex_none().flex().items_center().justify_center().rounded(4)
-      .tooltip(busy ? "Refreshing usage\u2026" : "Refresh usage")
-      .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.refresh(cx)))
-      .child(busy
-        ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900)
-        : svg("mods/cswap-status/refresh.svg").size(12).text_color(t.muted));
+    const button = this.button(t, "cswap-usage-refresh", busy, busy ? "Refreshing usage\u2026" : "Refresh usage", (cx) => this.refresh(cx));
     return h_flex().gap(8).items_center()
       .child(div().font_semibold().child(this.machine ? `Usage \u00b7 ${this.machine}` : "Usage"))
       .child(div().flex_1())
@@ -409,7 +476,18 @@ export default class CswapStatus extends View {
       .child(button);
   }
 
-  section(t, g, now) {
+  // A refresh button, `BUTTON_PX` wide: a spinner that takes no click while its
+  // refresh runs.
+  button(t, id, busy, tip, press, color = t.muted) {
+    return div().id(id).size(BUTTON_PX).flex_none().flex().items_center().justify_center().rounded(4)
+      .tooltip(tip)
+      .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => press(cx)))
+      .child(busy
+        ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.dim).spin(900)
+        : svg("mods/cswap-status/refresh.svg").size(12).text_color(color));
+  }
+
+  section(t, g, now, pending) {
     return v_flex().gap(4)
       .child(h_flex().gap(6).items_center()
         .child(div().size(7).rounded_full().bg(g.color ?? t.muted))
@@ -419,15 +497,17 @@ export default class CswapStatus extends View {
         // Why the numbers may be off, once per account, as cswap's Usage page says it.
         const old = oldNote(lines);
         return v_flex().gap(2).pl(13)
-          .children(lines.map((line, i) => this.line(t, a, line, i)))
+          .children(lines.map((line, i) => this.line(t, a, line, i, pending.has(a.key))))
           .when(Boolean(old), (el) => el.child(div().pl(10).truncate().text_size(11).text_color(t.ansi3 ?? t.dim).child(old)));
       }));
   }
 
   // One window: the account's name on its main line, the window's name on
   // the thin ones under it. The time column holds the longest one,
-  // `~23h 59m`, and no number ever wraps into the line below.
-  line(t, a, line, i) {
+  // `~23h 59m`, and no number ever wraps into the line below. The main line
+  // ends in the account's own refresh button; the others keep its room free,
+  // so the columns stay one under the other.
+  line(t, a, line, i, busy) {
     const color = a.color ?? t.muted;
     const known = line.pct != null;
     const bar = div().flex_1().min_w(0).h(line.main ? 5 : 3).rounded_full().bg(t.hover).relative()
@@ -437,7 +517,7 @@ export default class CswapStatus extends View {
       ? div().w(108).flex_none().truncate().text_color(t.foreground).child(a.name)
       : div().w(108).flex_none().truncate().pl(10).text_color(t.dim).text_size(11).child(line.name ?? "");
     const tip = line.old ? `${line.name ?? "limit"} \u00b7 ${line.old}` : line.name ?? "";
-    return h_flex().id(`cswap-usage-line-${a.key}-${i}`).gap(8).items_center().h(line.main ? 20 : 15).tooltip(tip)
+    const cells = h_flex().id(`cswap-usage-line-${a.key}-${i}`).flex_1().min_w(0).gap(8).items_center().tooltip(tip)
       .child(name)
       .child(known ? bar : div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(line.why))
       .child(div().w(32).flex_none().whitespace_nowrap().text_right().text_color(known ? (line.old ? t.dim : levelColor(t, line.pct)) : t.dim)
@@ -445,5 +525,9 @@ export default class CswapStatus extends View {
       .child(div().w(54).flex_none().whitespace_nowrap().text_right().text_color(t.dim).text_size(11).child(known ? `${100 - line.pct}% left` : ""))
       .child(div().w(68).flex_none().whitespace_nowrap().text_right().text_color(line.left?.startsWith("~") ? (t.ansi3 ?? t.muted) : t.muted)
         .when(!line.main, (s) => s.text_size(11)).child(known ? line.left ?? "" : ""));
+    return h_flex().gap(8).items_center().h(line.main ? 20 : 15).child(cells)
+      .child(line.main
+        ? this.button(t, `cswap-usage-refresh-${a.key}`, busy, busy ? `Refreshing ${a.name}\u2026` : `Refresh ${a.name} only`, (cx) => this.refreshOne(cx, a), t.dim)
+        : div().w(BUTTON_PX).flex_none());
   }
 }
