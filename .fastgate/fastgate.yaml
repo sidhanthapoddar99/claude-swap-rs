@@ -1,5 +1,5 @@
 # cswap's checks. Each part of the code has a file of its own in boundaries/.
-min-version: 0.9.2
+min-version: 0.9.5
 
 checks:
   fail-fast: false  # a red Node test does not hide a red Rust test

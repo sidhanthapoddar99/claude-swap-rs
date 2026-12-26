@@ -7,7 +7,7 @@ custom:
     run:
       - node
       - --test
-      - --test-reporter=junit
+      - --test-reporter=./.fastgate/scripts/node-junit.mjs
       - "--test-reporter-destination={junit}"
       - "integrations/herdr/test/*.test.mjs"
     report: junit
