@@ -11,7 +11,7 @@
 
 // An agent's name and its parts are names.js's, shared with the pane header
 // and the tab bar. NAME is the label the agents list puts a name in.
-import { NAME, givenName, savedName, tabName, tellingTitle } from "./names.js";
+import { NAME, givenName, isAutoName, savedName, tabName, tellingTitle } from "./names.js";
 export { NAME, savedName, tabName, tellingTitle };
 
 // Labels on a terminal. Set on the terminal's own computer, read everywhere.
@@ -247,6 +247,17 @@ export function unkeepShown(all, paneOf, seen = new Map(), { asleep = null, skip
     }
   }
   return { off, seen: next };
+}
+
+// The name a closed row gets back when it is reopened: its own tab's (`tab`,
+// from the list's places, else from `place`, "space / tab"), else its own.
+// `place` of one that never had a tab is its parent's (herdr gives a hidden
+// terminal its parent's `where` label), so that tab's name is not its name.
+export function reopenName(row, tab = null) {
+  const parts = (row.place ?? "").split(" / ");
+  const own = !row.parent || row.space != null;
+  const old = own && parts.length > 1 ? parts.slice(1).join(" / ").trim() : "";
+  return tab || (old && !isAutoName(old, row.program ?? null) ? old : null) || row.label || row.name || null;
 }
 
 // What a click on a closed plain terminal's row does, for its tooltip.

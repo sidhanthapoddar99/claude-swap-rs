@@ -12,7 +12,7 @@ import {
   nextId, newRun, busyStart, busyEnd, busyNext, busyOverdue, BUSY_FORGET_MS, lateVerdict, firstWorking, CswapRunner, SWITCH_MS, BUSY_MARGIN_MS,
   stays, selectionSwitch,
   UTILITY, UTILITY_NAMES, kindOf, plainRows, endAsks, endsWith, endText, spaceCounts, terminalItems,
-  RESTORE, RESTORE_CHOICES, restoreChoice, restoreLabel, closedPlainTip, keepFor, keepsHidden, unkeepShown, UNKEEP_TRIES, UNKEEP_GAP_MS,
+  RESTORE, RESTORE_CHOICES, restoreChoice, restoreLabel, closedPlainTip, reopenName, keepFor, keepsHidden, unkeepShown, UNKEEP_TRIES, UNKEEP_GAP_MS,
 } from "../mods/cswap-agents/decide.js";
 import * as paneKind from "../mods/cswap-pane/kind.js";
 import { DASHBOARDS } from "../mods/cswap-chrome/dashboards.js";
@@ -839,6 +839,19 @@ test("every hc keep in the list goes through the restore choice", () => {
     assert.match(body, /cx\.spawn\(async \(cx\) => \{[\s\S]*?await cx\.sleep\(1\);[\s\S]*?(ownCall|setLabels)\(/, m);
   }
   assert.match(src, /async function keepHidden\(address, cx, owner\) \{\n  if \(!keepsHidden\(/);
+});
+
+test("a reopened row gets its own name back, never its parent's tab name", () => {
+  const helper = { name: "lint", parent: "t1", place: "work / lead", program: "sh" };
+  assert.equal(reopenName(helper), "lint");
+  assert.equal(reopenName({ ...helper, label: "Lint run" }), "Lint run");
+  assert.equal(reopenName(helper, "checks"), "checks", "the tab it had, from the list's places");
+  assert.equal(reopenName({ ...helper, space: "s1", place: "work / checks" }), "checks", "shown in a tab of its own");
+  assert.equal(reopenName({ name: "x", parent: null, place: "work / notes" }), "notes");
+  // A tab nobody named says nothing.
+  assert.equal(reopenName({ name: "x", place: "work / 2" }), "x");
+  assert.equal(reopenName({ place: "work / zsh", program: "zsh" }), null);
+  assert.equal(reopenName({}), null);
 });
 
 test("a closed plain terminal's row says where it reopens and what it runs", () => {

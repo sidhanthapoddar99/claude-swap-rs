@@ -180,6 +180,14 @@ impl Plain {
         format!("term:{}:{}", self.terminal, self.created_ms)
     }
 
+    /// A job another terminal ran in the background, that nobody saw: no
+    /// herdr space of its own, not kept, not pinned and no choice made for
+    /// it. Its `place` says nothing: herdr gives a hidden terminal its
+    /// parent's `where` label.
+    pub(crate) fn background(&self) -> bool {
+        self.parent.is_some() && self.space.is_none() && !self.keep && !self.pinned && !self.chosen
+    }
+
     /// What reopening it runs: its command when that is to be run again.
     pub(crate) fn rerun(&self) -> Option<&[String]> {
         (self.policy == Policy::Command && !self.argv.is_empty()).then_some(self.argv.as_slice())
@@ -194,8 +202,7 @@ pub(crate) fn row_of(term: &Terminal) -> Option<Plain> {
     if !term.live || term.utility || !herdr::here(&term.address) {
         return None;
     }
-    let shown = term.where_label.is_some() || term.space.is_some();
-    if !shown && !term.keep {
+    if term.where_label.is_none() && term.space.is_none() && !term.keep {
         return None;
     }
     let (command, in_shell) = command_of(term);
@@ -216,7 +223,7 @@ pub(crate) fn row_of(term: &Terminal) -> Option<Plain> {
         .first()
         .or(term.argv.first())
         .map(|w| stem(w).to_string());
-    Some(Plain {
+    let row = Plain {
         terminal: term.address.clone(),
         name: term.name.clone(),
         label: term.name_label.clone().filter(|n| !n.is_empty()),
@@ -237,7 +244,8 @@ pub(crate) fn row_of(term: &Terminal) -> Option<Plain> {
         created_ms: term.created_ms.unwrap_or_default(),
         waiting_since: None,
         tried_at: None,
-    })
+    };
+    (!row.background()).then_some(row)
 }
 
 /// Every plain terminal on this computer to save, and those of them that
@@ -609,6 +617,17 @@ mod tests {
         assert!(row_of(&term(hidden.clone())).is_none());
         hidden["keep"] = json!(true);
         assert!(row_of(&term(hidden)).is_some(), "kept, so meant to last");
+        // Under a parent, herdr gives it the parent's place, not one of its own.
+        let mut job = shell_with(Some(&["sh", "lint.sh"]), json!({"where": "work / lead"}));
+        job["keep"] = json!(false);
+        assert!(
+            row_of(&term(job.clone())).is_some(),
+            "no parent: its own tab"
+        );
+        job["parent"] = json!("t1");
+        assert!(row_of(&term(job.clone())).is_none());
+        job["labels"]["herdr.space"] = json!("s1");
+        assert!(row_of(&term(job)).is_some(), "a helper shown in a pane");
         let mut rm = shell_with(Some(&["leaf", "-w", "todo.md"]), json!({"where": "a / b"}));
         rm["rm"] = json!(true);
         assert_eq!(row_of(&term(rm)).unwrap().policy, Policy::Command);
