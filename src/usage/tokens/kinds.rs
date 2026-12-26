@@ -123,7 +123,7 @@ impl Tokens {
     /// nothing was sent.
     pub fn cache_pct(self) -> Option<f64> {
         let sent = self.prompt();
-        (sent > 0).then(|| self.cache_read as f64 / sent as f64 * 100.0)
+        (sent > 0).then_some(self.cache_read as f64 / sent as f64 * 100.0)
     }
 }
 
