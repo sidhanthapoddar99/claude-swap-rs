@@ -1,5 +1,5 @@
 // Which agents the footer's timer puts to sleep, without a window:
-//   node --test integrations/herdr/test/*.test.mjs
+//   fastgate run herdr.unit
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ASLEEP, PINS, dueToSleep, restored, movedPins, startupToast } from "../mods/cswap-chrome/sleep.js";
