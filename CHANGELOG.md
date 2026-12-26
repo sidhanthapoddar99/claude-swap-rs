@@ -6,10 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.18.4] - 2026-12-27
+
 ### Fixed
 - A command an agent ran in the background no longer stays in herdr's sidebar as a closed terminal once it ends. A click on such a row opened an empty shell under the agent. The rows left by earlier versions go too, and a restore after a stop of herdr leaves these commands out.
 - A closed terminal that never had a tab gets its own name back when it is reopened, not the name of its parent's tab.
 - The list runs on the computer where the herdr app runs: run `cswap update` there too.
+
+Released in [#56](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/56).
 
 ## [1.18.3] - 2026-12-26
 
@@ -886,7 +890,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.3...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.4...HEAD
+[1.18.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.3...v1.18.4
 [1.18.3]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.2...v1.18.3
 [1.18.2]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.1...v1.18.2
 [1.18.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.0...v1.18.1
