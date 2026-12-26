@@ -60,7 +60,9 @@ function* all(node) {
   for (const k of node.kids ?? []) yield* all(k);
 }
 const texts = (node) => [...all(node)].flatMap((n) => n.kids.filter((k) => typeof k === "string"));
-const popovers = (node) => [...all(node)].filter((n) => typeof n.key === "string" && n.key.startsWith("cswap-usage-") && "isOpen" in n);
+const popovers = (node) => [...all(node)].filter((n) => typeof n.key === "string" && n.key.startsWith("cswap-usage") && "isOpen" in n);
+// The rings drawn, by their account, and `more` for `+N`.
+const rings = (node) => [...all(node)].map((n) => /^cswap-usage-(?:ring-(.+)|(more))$/.exec(n.key ?? "")).filter(Boolean).map((m) => m[1] ?? m[2]);
 
 // A bar whose cswap answers `answers` in turn.
 async function bar(...answers) {
@@ -83,35 +85,42 @@ test("malformed accounts draw without throwing", async () => {
   const view = await bar(ok([account("a", { hidden_in: {} }), account(undefined), account("c", { name: undefined, windows: null })]));
   view.room = 500;
   const drawn = view.render();
-  assert.deepEqual(popovers(drawn).map((p) => p.key), ["cswap-usage-a", "cswap-usage-c"]);
+  assert.deepEqual(rings(drawn), ["a", "c"]);
 });
 
-test("an open popup moves when its ring goes away, and closes when none is left", async () => {
+test("one popup for the whole strip: any ring, any gap and +N open it", async () => {
   const view = await bar(ok([account("a"), account("b"), account("c")]));
-  view.room = 500;
-  view.open = "c";
-  let drawn = view.render();
-  assert.deepEqual(popovers(drawn).filter((p) => p.isOpen).map((p) => p.key), ["cswap-usage-c"]);
-  // A narrow bar puts c into +N: the popup hangs on +N, in this same draw.
   view.room = 50; // one ring and +2
-  drawn = view.render();
-  assert.equal(view.open, "more");
-  assert.deepEqual(popovers(drawn).filter((p) => p.isOpen).map((p) => p.key), ["cswap-usage-more"]);
-  // Wide again: +N is gone, so the first ring.
+  let drawn = view.render();
+  assert.deepEqual(popovers(drawn).map((p) => p.key), ["cswap-usage"]);
+  const [popover] = popovers(drawn);
+  const strip = popover.kids[0];
+  assert.equal(strip.key, "cswap-usage-strip", "the strip is what a click opens it by");
+  assert.deepEqual(rings(drawn), ["a", "more"]);
+  assert.deepEqual([...all(strip)].filter((n) => /^cswap-usage-(ring|more)/.test(n.key ?? "")).map((n) => n.key), ["cswap-usage-ring-a", "cswap-usage-more"]);
+  assert.match(find(drawn, "cswap-usage-ring-a").tip, /a/, "each ring keeps its own hover");
+  popover.opened(true, cx);
+  await settle();
+  assert.equal(popovers(view.render())[0].isOpen, true);
+  popover.opened(false, cx);
+  assert.equal(popovers(view.render())[0].isOpen, false);
+});
+
+test("an open popup stays through a resize or a new list, and closes when no ring is left", async () => {
+  const view = await bar(ok([account("a"), account("b"), account("c")]));
+  view.room = 50;
+  view.open = true;
+  view.render();
   view.room = 500;
-  drawn = view.render();
-  assert.equal(view.open, "a");
-  assert.deepEqual(popovers(drawn).filter((p) => p.isOpen).map((p) => p.key), ["cswap-usage-a"]);
-  // cswap no longer lists a: the first ring left.
   view.list = [account("b")];
   view.render();
-  assert.equal(view.open, "b");
+  assert.equal(view.open, true);
   // No ring at all: closed, so it never opens by itself later.
   view.list = [];
-  view.render();
-  assert.equal(view.open, null);
+  assert.deepEqual(popovers(view.render()), []);
+  assert.equal(view.open, false);
   view.list = [account("b")];
-  assert.deepEqual(popovers(view.render()).filter((p) => p.isOpen), []);
+  assert.equal(popovers(view.render())[0].isOpen, false);
 });
 
 test("the popup says why an account is old when only a later line is", async () => {
@@ -124,7 +133,7 @@ test("the popup says why an account is old when only a later line is", async () 
   });
   const view = await bar(ok([stale]));
   view.room = 500;
-  view.open = "a";
+  view.open = true;
   assert.ok(texts(view.render()).includes("read 5 h ago"));
 });
 
@@ -147,7 +156,7 @@ async function scripted(answer) {
   return { view, calls, timers, cx: tcx };
 }
 const find = (node, key) => [...all(node)].find((n) => n.key === key);
-const openPopup = (view, key = "a") => { view.open = key; return view.render(); };
+const openPopup = (view) => { view.open = true; return view.render(); };
 const refreshes = (calls) => calls.filter((c) => c === "refresh").length;
 
 test("the header says when cswap last fetched, as the dashboard does", async () => {
@@ -164,7 +173,7 @@ test("nothing but a click refreshes: not opening, the minute's read, the palette
   const { view, calls, timers, cx } = await scripted(() => ok([account("a")]));
   assert.equal(H.commands.length, 0);
   const drawn = openPopup(view);
-  find(drawn, "cswap-usage-a").opened(true, cx);
+  find(drawn, "cswap-usage").opened(true, cx);
   await settle();
   for (const tick of timers) { tick(cx); await settle(); }
   view.render();
@@ -190,7 +199,7 @@ test("one refresh at a time: more clicks while it runs do nothing", async () => 
   view.refresh(cx);
   await settle();
   assert.equal(refreshes(calls), 1);
-  assert.equal(view.open, "a");
+  assert.equal(view.open, true);
   // Done: the list is read again, and the button is back.
   const before = calls.length;
   finish({ code: 0, stdout: "", stderr: "" });
@@ -235,10 +244,10 @@ test("a failed refresh keeps the numbers and says so", async () => {
 test("the palette's Refresh usage opens the popup and refreshes once", async () => {
   const { view, calls } = await scripted(() => ok([account("a", { fetched_at: iso(Date.now()) })]));
   view.render();
-  assert.equal(view.open, null);
+  assert.equal(view.open, false);
   H.wake("refresh");
   await settle();
-  assert.equal(view.open, "a");
+  assert.equal(view.open, true);
   assert.equal(refreshes(calls), 1);
   assert.equal(view.note, null);
 });
@@ -328,13 +337,13 @@ test("closing the popup with its command drops the refresh note", async () => {
   view.render();
   H.wake("usage");
   await settle();
-  assert.equal(view.open, "a");
+  assert.equal(view.open, true);
   view.refresh(cx);
   await settle();
   assert.match(view.note.text, /locked/);
   H.wake("usage");
   await settle();
-  assert.equal(view.open, null);
+  assert.equal(view.open, false);
   assert.equal(view.note, null);
 });
 
@@ -368,7 +377,6 @@ async function twoMachines(answers, spaces = HERE) {
   const show = async (sp) => { H.spaces = sp; const drawn = view.render(tcx); await settle(); return drawn; };
   return { view, calls, timers, cx: tcx, show };
 }
-const rings = (drawn) => popovers(drawn).map((p) => p.key.replace("cswap-usage-", ""));
 const far = (pct = 70) => ok([account("far", { windows: [{ kind: "weekly", label: "week", used_pct: pct, resets_at: iso(NOW + 2 * 86400000) }] })]);
 const done = () => { H.spaces = undefined; H.agents = undefined; H.machines = undefined; H.store = new Map(); };
 
@@ -385,7 +393,7 @@ test("on another machine the bar shows that machine's accounts, title and agents
   assert.deepEqual(rings(drawn), ["far"]);
   assert.ok(texts(drawn).includes("2 agents"));
   assert.ok(texts(drawn).includes("\u00b7 1 needs you"));
-  drawn = openPopup(view, "far");
+  drawn = openPopup(view);
   assert.ok(texts(drawn).includes("Usage \u00b7 vps"));
   assert.ok(texts(drawn).includes("70%"));
   // This computer's popup has no machine in its title.
@@ -457,18 +465,18 @@ test("a machine that cannot be read: grey rings and one line on why, never 0%", 
   assert.deepEqual(rings(drawn), ["away"]);
   const why = "vps cannot be reached: ssh: connect to host: Connection refused";
   assert.equal(find(drawn, "cswap-usage-ring-away").tip, why);
-  drawn = openPopup(view, "away");
+  drawn = openPopup(view);
   assert.ok(texts(drawn).includes(why));
   assert.ok(!texts(drawn).some((x) => /%/.test(x)), "no percentage at all");
   // Read once, then lost: its accounts stay as grey rings, with no numbers.
   reach = true;
   view.read(cx);
   await settle();
-  assert.ok(texts(openPopup(view, "far")).includes("0%"), "a real 0% reading shows");
+  assert.ok(texts(openPopup(view)).includes("0%"), "a real 0% reading shows");
   reach = false;
   view.read(cx);
   await settle();
-  drawn = openPopup(view, "far");
+  drawn = openPopup(view);
   assert.deepEqual(rings(drawn), ["far"]);
   assert.match(find(drawn, "cswap-usage-ring-far").tip, /Connection refused/);
   assert.ok(texts(drawn).includes(why));
@@ -505,7 +513,7 @@ test("a refresh runs on the shown machine, with that machine's own claim and lin
   assert.ok(calls.includes("vps: refresh"));
   assert.equal(H.store.get("cswap-status.refresh@vps")?.until > Date.now(), true);
   assert.equal(H.store.get("cswap-status.refresh"), undefined);
-  assert.ok([...all(find(openPopup(view, "far"), "cswap-usage-refresh"))].some((n) => n.spinning));
+  assert.ok([...all(find(openPopup(view), "cswap-usage-refresh"))].some((n) => n.spinning));
   // This computer is not busy: its refresh runs, and its line stays its own.
   await show(HERE);
   assert.equal(view.busy(), false);
@@ -531,7 +539,7 @@ test("another window's refresh seen on one machine is that machine's to follow",
   await show(VPS);
   // Another window refreshes vps; this one sees it in the popup.
   H.store.set("cswap-status.refresh@vps", { id: "other", until: Date.now() + 60000 });
-  openPopup(view, "far");
+  openPopup(view);
   await show(HERE);
   H.store.set("cswap-status.refresh@vps", null);
   const before = calls.length;
@@ -620,11 +628,11 @@ test("with no numbers for a machine, the header shows no fetch time either", asy
     vps: () => (reach ? ok([account("far", { fetched_at: iso(Date.now() - 5 * 60000) })]) : Promise.reject(new Error("refused"))),
   });
   await show(VPS);
-  assert.ok(texts(openPopup(view, "far")).includes("5m ago"));
+  assert.ok(texts(openPopup(view)).includes("5m ago"));
   reach = false;
   view.read(cx);
   await settle();
-  const drawn = openPopup(view, "far");
+  const drawn = openPopup(view);
   assert.ok(texts(drawn).includes("vps cannot be reached: refused"));
   assert.ok(!texts(drawn).some((x) => /ago$|never fetched/.test(x)), texts(drawn).join(" | "));
   done();

@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- In herdr's bottom bar, a click anywhere from the first usage ring to the last opens the usage popup, the gaps between the rings included.
+
+### Fixed
+- In the usage popup, a longer time to the reset, such as `~19h 30m`, no longer wraps into the line below. The popup is a little wider.
+- These parts run on the computer where the herdr app runs: run `cswap update` there too.
+
 ## [1.18.2] - 2026-12-23
 
 ### Changed

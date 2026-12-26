@@ -114,16 +114,6 @@ export function hoverText(account, r) {
   return [account.agent_name ?? account.agent, account.name, ...facts].join(" \u00b7 ");
 }
 
-// The popover that is open, after the rings changed under it: kept while its
-// ring is drawn, else moved to `+N` when there is one, else to the first
-// ring, and closed only when no ring is left. `keys` are the drawn ones,
-// "more" for `+N`.
-export function anchorFor(open, keys) {
-  if (open == null || keys.includes(open)) return open;
-  if (!keys.length) return null;
-  return keys.includes("more") ? "more" : keys[0];
-}
-
 // The note under an account in the popup: why any of its lines is old.
 export const oldNote = (lines) => lines.find((l) => l.old)?.old ?? null;
 
