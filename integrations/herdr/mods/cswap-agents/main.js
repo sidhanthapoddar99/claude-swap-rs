@@ -3052,7 +3052,10 @@ export default class Agents extends View {
       .when(!open, (el) => el.child(String(subs.length)));
   };
 
-  subRow(t, s, shown, compact, dragMeta = null) {
+  // `data`: the draw's own panes(), spaces() and terminals(). Reading them here
+  // copied every terminal once per row, and with a few dozen sub-agents on screen
+  // the draw ran past the 50 ms or so herdr gives it.
+  subRow(t, s, shown, compact, data, dragMeta = null) {
     if (this.asleep.has(s.t.address)) return this.sleepRow(t, s.t, { lines: s.lines, dragMeta });
     const k = s.t;
     const st = kidStatus(k, this.listed);
@@ -3085,7 +3088,7 @@ export default class Agents extends View {
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .children(treeLines(t, s.lines))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().flex_basis(NAME_BASIS).min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(shownNameOf(k.address) || k.template || k.program?.name || k.address))
+      .child(div().flex_1().flex_basis(NAME_BASIS).min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(shownNameOf(k.address, data.ps, data.sp, data.all) || k.template || k.program?.name || k.address))
       // The same columns as an agent row, which has a 9px gap between them.
       .when(this.showAccounts, el => el.child(this.accountLabel(t, k.address).ml(9)))
       .child(this.statusCell(t, st, picked).ml(9));
@@ -3611,7 +3614,7 @@ export default class Agents extends View {
       const subs = m.treeOf(a.address);
       const r = row(a, subs);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address)))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, data, subDragMeta(s.t.address)))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
@@ -3774,7 +3777,7 @@ export default class Agents extends View {
     // agent is awake, asleep or closed from view. Waking must not move a row.
     const tabAt = new Map((data.sp ?? []).flatMap((sp) => (sp.tabs ?? []).map((tb, i) => [tb.id, i])));
     const at = (tab) => tabAt.get(tab) ?? Infinity;
-    const kidsOf = (address) => this.folded.has(address) ? [] : m.treeOf(address).map((s) => this.subRow(t, s, shown, byPriority, subDragMeta(s.t.address)));
+    const kidsOf = (address) => this.folded.has(address) ? [] : m.treeOf(address).map((s) => this.subRow(t, s, shown, byPriority, data, subDragMeta(s.t.address)));
     const body = (g) => {
       const pinned = g.id === "pinned";
       const entries = [

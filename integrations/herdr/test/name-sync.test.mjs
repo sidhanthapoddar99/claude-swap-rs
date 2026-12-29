@@ -468,6 +468,42 @@ test("a draw that changes nothing the names read does no work", async () => {
   assert.ok(seen);
 });
 
+// herdr stops a draw after some 50 ms, and each read of its live data copies
+// the whole list: a read per row stopped the sidebar at a few dozen sub-agents.
+function readsOf(w, drawIt) {
+  const reads = {};
+  for (const what of ["terminals", "panes", "spaces"]) {
+    const own = w[what];
+    w[what] = () => { reads[what] = (reads[what] ?? 0) + 1; return own(); };
+  }
+  return { drawn: drawIt(), reads };
+}
+
+test("the agents list reads herdr's data as often for 60 sub-agents as for 2, and names each", () => {
+  const drawList = (count) => {
+    const w = (H.w = computer(herdrState()));
+    w.store.set("cswap.names", { s1: "first helper" });
+    w.state.terminals.push(live("t0", { status: "working" }));
+    for (let i = 1; i <= count; i++) w.state.terminals.push(live(`s${i}`, { parent: "t0", status: "working", labels: i === 2 ? { "cswap.name": "second helper" } : {} }));
+    const l = Object.assign(newList(), {
+      folded: Object.assign(new Set(), { sync() {} }), changed: {}, legacyPins: [], labelsAsked: new Set(), selected: new Set(),
+      accountOf: new Map(), waking: new Map(), wakingAgent: new Map(), placeQueue: [], closed: [], closedKey: "", reopening: new Set(),
+      asleepKey: "", lsAt: 0, justDraggedAt: 0, showHidden: true, tick: {},
+    });
+    return readsOf(w, () => strings(l.render(cx)));
+  };
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  try {
+    const few = drawList(2);
+    const many = drawList(60);
+    assert.ok(many.drawn.includes("first helper") && many.drawn.includes("second helper"), many.drawn.join("|"));
+    assert.equal(many.drawn.filter((x) => x === "Claude Code").length, 59);
+    assert.deepEqual(many.reads, few.reads);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
+
 test("another computer's agent named only here: the sidebar opens the dialog, and clears it", async () => {
   const owner = computer(herdrState());
   const viewer = computer(owner.state, "vps/");

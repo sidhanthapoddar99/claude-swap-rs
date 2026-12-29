@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.20.1] - 2026-12-29
+
+### Fixed
+- The agents list in herdr's sidebar works again with many sub-agents on screen. With a few dozen of them it stopped with "This view could not be re-rendered … interrupted" and kept showing an old list, since 1.18.1. It read every terminal again for each sub-agent's row, which took longer than herdr lets a mod draw; now it reads them once.
+
+Released in [#60](https://github.com/sidhanthapoddar99/claude-swap-rs/pull/60).
+
 ## [1.20.0] - 2026-12-27
 
 ### Added
@@ -914,7 +921,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.1...HEAD
+[1.20.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.0...v1.20.1
 [1.20.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.19.0...v1.20.0
 [1.19.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.4...v1.19.0
 [1.18.4]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.3...v1.18.4
