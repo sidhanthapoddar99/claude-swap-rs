@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- The agents list in herdr's sidebar works again with many sub-agents on screen. With a few dozen of them it stopped with "This view could not be re-rendered … interrupted" and kept showing an old list, since 1.18.1. It read every terminal again for each sub-agent's row, which took longer than herdr lets a mod draw; now it reads them once.
+
 ## [1.20.0] - 2026-12-27
 
 ### Added
