@@ -70,6 +70,8 @@ pub const SPEC: Spec = Spec {
     scrub_env: &["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
     own_args: &["update"],
     login_args: &["login"],
+    remote_login_args: &["login", "--device-auth"],
+    remote_login_how: "Open the link on any device, sign in there, and enter the code shown here.",
     rgb: (16, 163, 127),
 };
 

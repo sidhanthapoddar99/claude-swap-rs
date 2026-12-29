@@ -495,6 +495,7 @@ impl Spec {
         if self.commands.contains(&command)
             || h.spec().own_args.contains(&command)
             || h.spec().login_args.contains(&command)
+            || h.spec().remote_login_args.first() == Some(&command)
         {
             return None;
         }

@@ -12,6 +12,7 @@ use std::io::{IsTerminal, Write};
 
 use crate::harness::{Harness, Local};
 use crate::health::{self, Level};
+use crate::manage::SignIn;
 use crate::sessions::{self, Live};
 use crate::store::{Account, HarnessSettings, Registry, Settings};
 use crate::sync::{self, State};
@@ -961,19 +962,52 @@ fn after_sign_in(reg: &Registry, acc: &Account) -> Result<()> {
     Ok(())
 }
 
-pub fn add(agent: &str, name: Option<&str>) -> Result<()> {
+/// Ask where the browser of the sign-in is, unless an option said so. With
+/// nobody to ask, it is this device.
+fn ask_where(said: Option<SignIn>) -> Result<SignIn> {
+    if let Some(how) = said {
+        return Ok(how);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Ok(SignIn::Here);
+    }
+    let likely = SignIn::likely();
+    eprintln!("Where do you want to sign in?");
+    for (i, how) in SignIn::ALL.into_iter().enumerate() {
+        eprintln!("  {}  {:<16}{}", i + 1, how.label(), how.detail());
+    }
+    let first = if likely == SignIn::Here { 1 } else { 2 };
+    loop {
+        eprint!("1 or 2 [{first}]: ");
+        std::io::stderr().flush().ok();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            bail!("no answer, so nothing was changed");
+        }
+        match line.trim() {
+            "" => return Ok(likely),
+            "1" => return Ok(SignIn::Here),
+            "2" => return Ok(SignIn::Remote),
+            _ => {}
+        }
+    }
+}
+
+pub fn add(agent: &str, name: Option<&str>, how: Option<SignIn>) -> Result<()> {
     let h = harness(agent)?;
     manage::find_bin(h, &HarnessSettings::load(h)?)?;
     let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => n.to_string(),
         None => ask(&format!("Name for the new {} account:", h.name()))?,
     };
+    manage::check_new_name(h, &name)?;
+    let how = ask_where(how)?;
     let mut acc = manage::create(h, &name)?;
-    eprintln!("{}", manage::sign_in_banner(&acc));
+    eprintln!("{}", manage::sign_in_banner(&acc, how));
     let undo = |acc: &Account| {
         let _ = manage::take_back(acc);
     };
-    match manage::sign_in(&mut acc) {
+    match manage::sign_in(&mut acc, how) {
         Ok(true) => {
             // One account per login. The agent's own default is the one
             // place the same login may also sit.
@@ -1000,7 +1034,7 @@ pub fn add(agent: &str, name: Option<&str>) -> Result<()> {
     }
 }
 
-pub fn login(account: &str) -> Result<()> {
+pub fn login(account: &str, how: Option<SignIn>) -> Result<()> {
     let mut reg = Registry::load()?;
     let key = reg.find_any(account)?.key();
     let live = sessions::scan(&reg);
@@ -1015,8 +1049,9 @@ pub fn login(account: &str) -> Result<()> {
     if live.get(&key).is_some_and(|p| !p.is_empty()) {
         bail!("{key} has a session running. Close it first");
     }
-    eprintln!("{}", manage::sign_in_banner(acc));
-    if !manage::sign_in(acc)? {
+    let how = ask_where(how)?;
+    eprintln!("{}", manage::sign_in_banner(acc, how));
+    if !manage::sign_in(acc, how)? {
         bail!("the sign-in was not completed. {key} is unchanged");
     }
     let reg = sign_in_registry(acc.harness)?;

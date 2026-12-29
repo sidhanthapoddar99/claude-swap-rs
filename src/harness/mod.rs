@@ -62,6 +62,10 @@ pub struct Spec {
     pub own_args: &'static [&'static str],
     /// Arguments that start the agent's own login flow.
     pub login_args: &'static [&'static str],
+    /// Arguments that sign in with a browser on another device.
+    pub remote_login_args: &'static [&'static str],
+    /// What the person does during that sign-in, in one sentence.
+    pub remote_login_how: &'static str,
     /// Accent colour in the dashboard.
     pub rgb: (u8, u8, u8),
 }

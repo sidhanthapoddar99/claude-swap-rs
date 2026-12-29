@@ -20,6 +20,7 @@ use super::widgets::Hits;
 use crate::access::{self, Tab};
 use crate::harness::{launch, Harness, Local};
 use crate::health::{self, Check};
+use crate::manage::SignIn;
 use crate::model::{Grant, Source};
 use crate::sessions::{self, Live};
 use crate::store::{Account, Cycle, HarnessSettings, Registry, Settings};
@@ -174,7 +175,11 @@ pub enum Action {
     AccountMenu(String),
     QuotaModels(String),
     Login(String),
+    /// Ask where to sign in to this account.
     DoLogin(String),
+    SignIn(String, SignIn),
+    /// Create an account with this name and sign in to it.
+    CreateAccount(Harness, String, SignIn),
     Remove(String),
     DoRemove(String),
     EditLabel(String),
@@ -477,6 +482,7 @@ pub enum Suspend {
     Login {
         key: String,
         created: bool,
+        how: SignIn,
     },
     /// An agent's own installer or update command, with the confirmed plan.
     Install(Harness, crate::agent_install::Plan),
@@ -1900,19 +1906,36 @@ impl App {
         }
     }
 
+    /// Ask whether the browser of a sign-in is on this device or another one.
+    fn ask_where(&mut self, title: &str, action: impl Fn(SignIn) -> Action) {
+        let likely = SignIn::likely();
+        self.modal = Some(Modal::Choice {
+            title: title.to_string(),
+            hint: "where is the browser you sign in with?".to_string(),
+            items: SignIn::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, how)| ChoiceItem {
+                    heading: None,
+                    label: how.label().to_string(),
+                    detail: how.detail().to_string(),
+                    enabled: true,
+                    key: char::from_digit(i as u32 + 1, 10),
+                    action: action(how),
+                })
+                .collect(),
+            sel: SignIn::ALL.iter().position(|h| *h == likely).unwrap_or(0),
+        });
+    }
+
     /// The text of an input modal was confirmed.
     fn submit(&mut self, then: Then, value: String) {
         let value = value.trim().to_string();
         match then {
-            Then::CreateAccount(h) => match manage::create(h, &value) {
-                Ok(acc) => {
-                    self.modal = None;
-                    self.reload();
-                    self.suspend = Some(Suspend::Login {
-                        key: acc.key(),
-                        created: true,
-                    });
-                }
+            Then::CreateAccount(h) => match manage::check_new_name(h, &value) {
+                Ok(()) => self.ask_where(&format!("Sign in to {value}"), |how| {
+                    Action::CreateAccount(h, value.clone(), how)
+                }),
                 Err(e) => self.input_error(format!("{e:#}")),
             },
             Then::Label(key) => {
@@ -2200,12 +2223,30 @@ impl App {
             Action::AccountMenu(key) => self.account_menu(&key),
             Action::QuotaModels(key) => self.quota_models(&key),
             Action::Login(key) => self.login(&key),
-            Action::DoLogin(key) => {
+            Action::DoLogin(key) => self.ask_where(&format!("Sign in to {key}"), |how| {
+                Action::SignIn(key.clone(), how)
+            }),
+            Action::SignIn(key, how) => {
                 self.modal = None;
                 self.suspend = Some(Suspend::Login {
                     key,
                     created: false,
+                    how,
                 });
+            }
+            Action::CreateAccount(h, name, how) => {
+                self.modal = None;
+                match manage::create(h, &name) {
+                    Ok(acc) => {
+                        self.reload();
+                        self.suspend = Some(Suspend::Login {
+                            key: acc.key(),
+                            created: true,
+                            how,
+                        });
+                    }
+                    Err(e) => self.fail(e),
+                }
             }
             Action::Remove(key) => self.remove(&key),
             Action::DoRemove(key) => {
@@ -2551,8 +2592,7 @@ impl App {
             .collect();
         self.modal = Some(Modal::Choice {
             title: "Add an account".to_string(),
-            hint: "pick the agent · then name the account · then the agent's own sign-in runs"
-                .to_string(),
+            hint: "pick the agent · name the account · sign in here or remotely".to_string(),
             items,
             sel: 0,
         });

@@ -614,12 +614,24 @@ Suggestions and automatic account choice use the vendor deadline."
         agent: String,
         /// The account's name, used as --cswap=<name>
         name: Option<String>,
+        /// Sign in with a browser on another device
+        #[arg(long, conflicts_with = "here")]
+        remote: bool,
+        /// Sign in with the browser on this device
+        #[arg(long)]
+        here: bool,
     },
 
     /// Sign in to an account again
     Login {
         /// An alias, a key such as claude-2, or an email
         account: String,
+        /// Sign in with a browser on another device
+        #[arg(long, conflicts_with = "here")]
+        remote: bool,
+        /// Sign in with the browser on this device
+        #[arg(long)]
+        here: bool,
     },
 
     /// Delete an account's login
@@ -1130,6 +1142,15 @@ fn help(p: &Paint) -> String {
     out
 }
 
+/// Which sign-in the options name, if one does.
+fn said_where(remote: bool, here: bool) -> Option<manage::SignIn> {
+    match (remote, here) {
+        (true, _) => Some(manage::SignIn::Remote),
+        (_, true) => Some(manage::SignIn::Here),
+        _ => None,
+    }
+}
+
 fn dashboard(page: Option<tui::app::Page>, last_page: bool) -> Result<()> {
     // The check runs beside the dashboard and is read from its cache there.
     let settings = store::Settings::load()?;
@@ -1409,8 +1430,17 @@ fn run() -> Result<ExitCode> {
             })?
         }
         Cmd::Suggest { agent } => cli::suggest_cmd(agent.as_deref())?,
-        Cmd::Add { agent, name } => cli::add(&agent, name.as_deref())?,
-        Cmd::Login { account } => cli::login(&account)?,
+        Cmd::Add {
+            agent,
+            name,
+            remote,
+            here,
+        } => cli::add(&agent, name.as_deref(), said_where(remote, here))?,
+        Cmd::Login {
+            account,
+            remote,
+            here,
+        } => cli::login(&account, said_where(remote, here))?,
         Cmd::Remove { account, yes } => cli::remove(&account, yes)?,
         Cmd::Rename { account, name } => cli::rename(&account, &name)?,
         Cmd::Alias {

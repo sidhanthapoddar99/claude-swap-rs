@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- After you name a new account, cswap asks where you want to sign in: on this device, or remotely with a link you open on another device. This works for Claude Code, Codex, Grok and Antigravity, in the dashboard and in `cswap add`, and also when you sign in to an account again. Over SSH, or on Linux without a desktop, remote is chosen first. `--remote` and `--here` answer the question in advance.
+
 ### Fixed
 - Analytics and `cswap usage report` credit each Codex request to the account that paid for it. Tokens of Codex's own subagents were counted under "account unknown" when several accounts share a workspace, and a conversation that moved to another account stayed with the first one. Codex logs when the paying account's week ends with every request, and cswap now matches that to its readings of each account. Past days are corrected too: the first read after the update goes through all logs again, which can take half a minute. The total stays the same.
 - A forked Codex conversation cannot count its parent's requests again when Codex copies them into the new log with their old times.

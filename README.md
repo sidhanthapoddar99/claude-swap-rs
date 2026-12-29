@@ -195,6 +195,7 @@ Good to know:
 cswap                     # open the dashboard on Overview
 cswap --last-page         # resume the last page and Analytics tab
 cswap add claude work     # add a Claude account named "work", then sign in
+cswap add codex vps --remote  # sign in with a browser on another device
 claude --cswap=work       # start Claude Code on it
 claude                    # start it on its root login, as before
 cswap use claude work     # make "work" the default: a plain `claude` starts there"
@@ -244,6 +245,8 @@ A **disabled** account is set aside without being removed:
 From the command line: `cswap disable <account>`, `cswap enable <account>`, `cswap hide <account> <pages…|all>` and `cswap show <account> <pages…|all>`, where the pages are `overview`, `analytics`, `usage` and `resets`. `cswap list` says which accounts are disabled and which pages leave one out, and `--json` has `enabled` and `hidden_in`. The root logins are always enabled and shown.
 
 To turn a root login into an account, press `c` on the Root page (or run `cswap add <agent> <name>`), name it, and sign in once more. cswap does not copy the root's login into the account. The vendors replace a login's token every time it is renewed, so two copies of one login sign each other out.
+
+**Signing in on a server.** After the name, cswap asks where you want to sign in. **On this device** opens the browser here. **Remotely** shows a link to open on any other device, such as your laptop or phone. Codex and Grok show a code to enter there; Claude Code and Antigravity give you one to paste back. `cswap add` and `cswap login` take `--remote` or `--here` to skip the question.
 
 ## How accounts work
 

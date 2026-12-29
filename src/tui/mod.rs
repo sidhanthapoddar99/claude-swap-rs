@@ -113,8 +113,8 @@ fn main_loop(
         }
         app.tick();
         match app.suspend.take() {
-            Some(Suspend::Login { key, created }) => {
-                let result = hand_off(term, mouse, || sign_in(&key)).and_then(|r| r);
+            Some(Suspend::Login { key, created, how }) => {
+                let result = hand_off(term, mouse, || sign_in(&key, how)).and_then(|r| r);
                 app.after_login(&key, created, result);
             }
             Some(Suspend::Install(h, plan)) => match hand_off(term, mouse, || install(h, &plan)) {
@@ -181,13 +181,13 @@ fn install(
     outcome
 }
 
-fn sign_in(key: &str) -> Result<bool> {
+fn sign_in(key: &str, how: manage::SignIn) -> Result<bool> {
     let mut reg = Registry::load()?;
     let acc = reg.get_mut(key).context("the account is gone")?;
     let mut out = stdout();
-    let _ = writeln!(out, "\n{}", manage::sign_in_banner(acc));
+    let _ = writeln!(out, "\n{}", manage::sign_in_banner(acc, how));
     let _ = out.flush();
-    let done = manage::sign_in(acc)?;
+    let done = manage::sign_in(acc, how)?;
     if !done {
         // Leave whatever the agent printed on screen until it has been read.
         let _ = writeln!(out, "\ncswap · no login was saved. Press Enter to go back.");

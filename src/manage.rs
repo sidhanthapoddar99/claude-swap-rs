@@ -63,6 +63,11 @@ pub fn suggest_name(reg: &Registry, h: Harness, email: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Can a new account of `h` be called `name`? Says why not.
+pub fn check_new_name(h: Harness, name: &str) -> Result<()> {
+    check_name(&Registry::load()?, h, name.trim(), None)
+}
+
 /// Register a new, empty account for `h`, called `name`. It has a directory
 /// and its links, and no login yet.
 pub fn create(h: Harness, name: &str) -> Result<Account> {
@@ -166,14 +171,63 @@ pub fn apply_env(cmd: &mut Command, acc: &Account) {
     }
 }
 
+/// Where the browser of a sign-in is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    /// On this device: the agent opens it.
+    Here,
+    /// On another device: the agent shows a link, and a code goes one way or
+    /// the other.
+    Remote,
+}
+
+impl SignIn {
+    pub const ALL: [SignIn; 2] = [SignIn::Here, SignIn::Remote];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SignIn::Here => "On this device",
+            SignIn::Remote => "Remotely",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            SignIn::Here => "opens the browser here",
+            SignIn::Remote => "shows a link to open on another device",
+        }
+    }
+
+    /// The one to offer first: remotely over SSH, or on Linux with no desktop.
+    pub fn likely() -> SignIn {
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let over_ssh = set("SSH_CONNECTION") || set("SSH_TTY");
+        let no_desktop = cfg!(target_os = "linux") && !set("DISPLAY") && !set("WAYLAND_DISPLAY");
+        if over_ssh || no_desktop {
+            SignIn::Remote
+        } else {
+            SignIn::Here
+        }
+    }
+}
+
 /// The command that runs the agent's own sign-in on this account.
-pub fn login_command(acc: &mut Account) -> Result<Command> {
+pub fn login_command(acc: &mut Account, how: SignIn) -> Result<Command> {
     let hs = HarnessSettings::load(acc.harness)?;
     let bin = find_bin(acc.harness, &hs)?;
     prepare(acc, &hs)?;
     let mut cmd = Command::new(bin);
     apply_env(&mut cmd, acc);
-    cmd.args(acc.harness.spec().login_args);
+    let spec = acc.harness.spec();
+    match how {
+        SignIn::Here => cmd.args(spec.login_args),
+        SignIn::Remote => {
+            // Claude Code has no option for it: it always shows the link too.
+            #[cfg(unix)]
+            cmd.env("BROWSER", crate::platform::NO_BROWSER);
+            cmd.args(spec.remote_login_args)
+        }
+    };
     Ok(cmd)
 }
 
@@ -196,22 +250,27 @@ pub fn finish_login(acc: &mut Account) -> Result<bool> {
 
 /// Run the agent's own sign-in on this account, in the foreground. True when
 /// a login was saved.
-pub fn sign_in(acc: &mut Account) -> Result<bool> {
-    let mut cmd = login_command(acc)?;
+pub fn sign_in(acc: &mut Account, how: SignIn) -> Result<bool> {
+    let mut cmd = login_command(acc, how)?;
     crate::platform::run_foreground(&mut cmd)
         .with_context(|| format!("cannot start {}", acc.harness.spec().bins[0]))?;
     finish_login(acc)
 }
 
-/// The two lines said before an agent's sign-in takes over the terminal.
-pub fn sign_in_banner(acc: &Account) -> String {
+/// The lines said before an agent's sign-in takes over the terminal.
+pub fn sign_in_banner(acc: &Account, how: SignIn) -> String {
     let h = acc.harness;
     let mut text = format!(
         "cswap · signing in {} with {}'s own sign-in\n",
         acc.key(),
         h.name()
     );
-    if h.spec().login_args.is_empty() {
+    if how == SignIn::Remote {
+        text.push_str(&format!(
+            "  {}\n  Ctrl-C cancels.\n",
+            h.spec().remote_login_how
+        ));
+    } else if h.spec().login_args.is_empty() {
         text.push_str(&format!(
             "  {} has no sign-in command, so this is the agent itself.\n  Sign in, then quit it to come back.\n",
             h.name()

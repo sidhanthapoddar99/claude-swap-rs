@@ -51,6 +51,8 @@ pub const SPEC: Spec = Spec {
     ],
     own_args: &[],
     login_args: &["login"],
+    remote_login_args: &["login", "--device-auth"],
+    remote_login_how: "Open the link on any device, sign in there, and enter the code shown here.",
     rgb: (176, 184, 201),
 };
 

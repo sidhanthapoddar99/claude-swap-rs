@@ -67,10 +67,12 @@ pub const SPEC: Spec = Spec {
     cred_file: TOKEN_FILE,
     login_life: "Access token lasts 1 hour and agy renews it by itself. Google publishes no fixed lifetime for the login; it ends on sign-out or when access is revoked in your Google account.",
     scrub_env: &["GEMINI_API_KEY", "AGY_ADC_AUTH"],
-    // agy has no sign-in subcommand: started on an empty dir it walks its own
-    // sign-in, and the user quits when done.
+    // Started on an empty dir, agy walks its own sign-in, and the user quits
+    // when done. That works on older versions too, which have no `agy login`.
     own_args: &[],
     login_args: &[],
+    remote_login_args: &["login", "--no-browser"],
+    remote_login_how: "Open the link on any device, sign in there, and paste the code you get here.",
     rgb: (76, 141, 246),
 };
 

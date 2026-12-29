@@ -1299,6 +1299,40 @@ fn start_with_default_and_an_agent_needs_no_terminal() {
 
 // ------------------------------------------------------------------ accounts
 
+/// Each agent's own way to sign in with a browser on another device, and no
+/// browser opened on this one.
+#[test]
+fn a_remote_sign_in_uses_the_agents_own_option() {
+    let env = Env::new();
+    write_executable(&env.home().join("bin/agy"), FAKE_AGENT);
+    write_executable(&env.home().join("bin/grok"), FAKE_AGENT);
+    for (agent, args) in [
+        ("claude", &["auth", "login"][..]),
+        ("codex", &["login", "--device-auth"]),
+        ("grok", &["login", "--device-auth"]),
+        ("agy", &["login", "--no-browser"]),
+    ] {
+        // The stand-in need not know how to sign in as every agent.
+        let out = env
+            .cmd(&["add", agent, "server", "--remote"])
+            .output()
+            .unwrap();
+        let said = text(&out.stderr);
+        assert!(
+            said.contains("Open the link on any device"),
+            "{agent}: {said}"
+        );
+        // agy is pointed at its account by an option in front of these.
+        let log = env.log();
+        assert!(args_of(&log).ends_with(args), "{agent}: {log}");
+    }
+    let out = env
+        .cmd(&["add", "claude", "both", "--remote", "--here"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
 #[test]
 fn add_shares_everything_but_the_login() {
     let env = Env::new();

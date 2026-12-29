@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use super::app::{Action, App, Focus, Modal, Msg, Page, Session, Suspend, UpdateCheck};
 use super::ui;
 use crate::harness::Harness;
+use crate::manage::SignIn;
 use crate::store::Registry;
 use crate::testutil::Sandbox;
 
@@ -632,10 +633,12 @@ fn adding_an_account_asks_for_the_agent_then_a_name_then_hands_over() {
     }
     type_text(&mut app, "night");
     key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('1')); // on this device
     assert!(app.modal.is_none());
     let Some(Suspend::Login {
         key: new_key,
         created: true,
+        ..
     }) = app.suspend.take()
     else {
         panic!("the sign-in hand-off was not asked for");
@@ -659,15 +662,17 @@ fn account_from_root(app: &mut App) -> String {
     assert_eq!(app.selected_key().as_deref(), Some("claude-0"));
     key(app, KeyCode::Char('c'));
     key(app, KeyCode::Enter);
+    key(app, KeyCode::Char('1')); // on this device
     let Some(Suspend::Login {
         key: new_key,
         created: true,
+        how: SignIn::Here,
     }) = app.suspend.take()
     else {
         panic!("no hand-off: {:?}", app.modal);
     };
     let mut reg = Registry::load().unwrap();
-    let done = crate::manage::sign_in(reg.get_mut(&new_key).unwrap());
+    let done = crate::manage::sign_in(reg.get_mut(&new_key).unwrap(), SignIn::Here);
     app.after_login(&new_key, true, done);
     new_key
 }
@@ -722,13 +727,55 @@ fn a_new_account_is_taken_back_while_an_agent_hides_its_account() {
         let mut acc = crate::manage::create(Harness::Claude, name).unwrap();
         let key = acc.key();
         let done = match how {
-            0 => crate::manage::sign_in(&mut acc),
+            0 => crate::manage::sign_in(&mut acc, SignIn::Here),
             1 => Ok(false),
             _ => Err(anyhow::anyhow!("no such program")),
         };
         app.after_login(&key, true, done);
         assert!(!acc.dir().exists(), "{name} was kept");
     }
+}
+
+#[test]
+fn a_new_account_asks_where_to_sign_in_before_it_exists() {
+    let sb = Sandbox::new();
+    sb.demo();
+    sb.fake_agents();
+    let (mut app, _rx) = app();
+    let before = Registry::load().unwrap().accounts.len();
+    let name_it = |app: &mut App| {
+        key(app, KeyCode::Char('a'));
+        key(app, KeyCode::Enter); // Claude Code
+        type_text(app, "server");
+        key(app, KeyCode::Enter);
+    };
+    name_it(&mut app);
+    let text = screen(&mut app, 132, 40);
+    show("where to sign in", &text);
+    assert!(
+        text.contains("On this device") && text.contains("Remotely"),
+        "{text}"
+    );
+    // Going back leaves nothing behind.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none() && app.suspend.is_none());
+    assert_eq!(Registry::load().unwrap().accounts.len(), before);
+
+    name_it(&mut app);
+    key(&mut app, KeyCode::Char('2'));
+    assert!(
+        matches!(
+            &app.suspend,
+            Some(Suspend::Login {
+                created: true,
+                how: SignIn::Remote,
+                ..
+            })
+        ),
+        "{:?}",
+        app.modal
+    );
+    assert_eq!(Registry::load().unwrap().accounts.len(), before + 1);
 }
 
 #[test]
@@ -745,15 +792,17 @@ fn a_login_can_be_held_by_one_account_only() {
     key(&mut app, KeyCode::Enter); // Claude Code
     type_text(&mut app, "again");
     key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Char('1')); // on this device
     let Some(Suspend::Login {
         key: second,
         created: true,
+        ..
     }) = app.suspend.take()
     else {
         panic!("no hand-off");
     };
     let mut reg = Registry::load().unwrap();
-    let done = crate::manage::sign_in(reg.get_mut(&second).unwrap());
+    let done = crate::manage::sign_in(reg.get_mut(&second).unwrap(), SignIn::Here);
     app.after_login(&second, true, done);
 
     let reg = Registry::load().unwrap();
