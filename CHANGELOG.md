@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-30
+
 ### Added
 - After you name a new account, cswap asks where you want to sign in: on this device, or remotely with a link you open on another device. This works for Claude Code, Codex, Grok and Antigravity, in the dashboard and in `cswap add`, and also when you sign in to an account again. Over SSH, or on Linux without a desktop, remote is chosen first. `--remote` and `--here` answer the question in advance.
 
@@ -928,7 +930,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.1...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.0...HEAD
+[1.21.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.1...v1.21.0
 [1.20.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.0...v1.20.1
 [1.20.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.19.0...v1.20.0
 [1.19.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.18.4...v1.19.0
