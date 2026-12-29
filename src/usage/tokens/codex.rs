@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -48,7 +49,27 @@ impl Counts {
     }
 }
 
+/// The length of the weekly limit's window, in the minutes the log gives it.
+const WEEK_MINUTES: u64 = 7 * 24 * 60;
+/// One week's end is told a second or so apart from request to request. A
+/// nearer time than this, in seconds, is the same week.
+const SAME_WEEK: u64 = 5;
+
+/// When the week of the account that made this request ends, in seconds. Only
+/// the plan's own limit names an account: a single model's limit has a week of
+/// its own. As in `codex_logs`, a limit without a name is the plan's.
+fn week_end(limits: &Value) -> Option<i64> {
+    if text(&limits["limit_id"]).is_some_and(|id| !id.eq_ignore_ascii_case("codex")) {
+        return None;
+    }
+    [&limits["primary"], &limits["secondary"]]
+        .into_iter()
+        .find(|window| window["window_minutes"].as_u64() == Some(WEEK_MINUTES))?["resets_at"]
+        .as_i64()
+}
+
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct State {
     last: Counts,
     session: String,
@@ -59,11 +80,43 @@ pub(super) struct State {
     speed: Speed,
     fork: bool,
     has_count: bool,
+    /// When this file's own conversation began.
+    started: Option<DateTime<Utc>>,
+    parent: Option<String>,
+    /// When the paying account's week ends, from each time on that it changed.
+    weeks: Vec<(DateTime<Utc>, Option<i64>)>,
 }
 
 impl State {
     pub fn account(&self) -> Option<&str> {
         self.creator_account.as_deref()
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    /// The conversation that started this one as its subagent.
+    pub fn parent(&self) -> Option<&str> {
+        self.parent.as_deref()
+    }
+
+    /// When the week of the account in use at `time` ends, if the log says.
+    pub fn week_end(&self, time: DateTime<Utc>) -> Option<i64> {
+        let next = self.weeks.partition_point(|(from, _)| *from <= time);
+        self.weeks[..next].last()?.1
+    }
+
+    fn see_week(&mut self, time: DateTime<Utc>, limits: &Value) {
+        let end = week_end(limits);
+        let same = match (self.weeks.last(), end) {
+            (Some((_, Some(last))), Some(end)) => last.abs_diff(end) <= SAME_WEEK,
+            (Some((_, last)), end) => *last == end,
+            (None, end) => end.is_none(),
+        };
+        if !same {
+            self.weeks.push((time, end));
+        }
     }
 
     pub fn parse(&mut self, line: &[u8]) -> Result<Option<Turn>> {
@@ -81,7 +134,7 @@ impl State {
         let row: Value = serde_json::from_slice(line)?;
         let data = &row["payload"];
         match text(&row["type"]) {
-            Some("session_meta") if self.session.is_empty() => self.session(data),
+            Some("session_meta") if self.session.is_empty() => self.session(&row, data),
             Some("turn_context") => {
                 if let Some(model) = owned(&data["model"]) {
                     self.model = Some(model);
@@ -102,7 +155,7 @@ impl State {
         Ok(None)
     }
 
-    fn session(&mut self, data: &Value) {
+    fn session(&mut self, row: &Value, data: &Value) {
         self.session = owned(&data["id"])
             .or_else(|| owned(&data["session_id"]))
             .unwrap_or_default();
@@ -116,6 +169,10 @@ impl State {
             || text(&data["parent_thread_id"]).is_some()
             || text(&data["agent_path"]).is_some_and(|path| path != "/root");
         self.fork = text(&data["forked_from_id"]).is_some();
+        self.parent = owned(&data["parent_thread_id"]);
+        self.started = time(&data["timestamp"])
+            .or_else(|_| time(&row["timestamp"]))
+            .ok();
     }
 
     fn set_speed(&mut self, data: &Value) {
@@ -136,7 +193,14 @@ impl State {
             return Ok(None);
         }
         let total: Counts = serde_json::from_value(total.clone())?;
+        let timestamp = time(&row["timestamp"])?;
         let previous = std::mem::replace(&mut self.last, total);
+        // A request from before the fork is the parent's, copied with the
+        // conversation. The parent's own log counts it.
+        if self.fork && self.started.is_some_and(|start| timestamp < start) {
+            return Ok(None);
+        }
+        self.see_week(timestamp, &data["rate_limits"]);
         if total == previous {
             return Ok(None);
         }
@@ -164,7 +228,6 @@ impl State {
         if self.session.is_empty() {
             anyhow::bail!("Codex token counters precede the session ID");
         }
-        let timestamp = time(&row["timestamp"])?;
         let entry = Entry {
             session: self.session.clone(),
             id: format!(
@@ -246,5 +309,71 @@ mod tests {
         parse(&mut state, count(1000, 800, 1000, 800)).unwrap();
         let reset = parse(&mut state, count(1200, 0, 1200, 0)).unwrap().unwrap();
         assert_eq!(reset.tokens.total(), 1200);
+    }
+
+    #[test]
+    fn usage_codex_leaves_a_parents_copied_requests_to_the_parent() {
+        let at = |time: &str, mut record: Value| {
+            record["timestamp"] = time.into();
+            record
+        };
+        let start = |fork: Option<&str>| {
+            json!({"type":"session_meta","payload":{
+                "id":"child", "forked_from_id":fork, "timestamp":"2026-12-08T02:00:00Z"
+            }})
+        };
+        let copied = [
+            at("2026-12-08T01:00:00Z", count(100, 0, 100, 0)),
+            at("2026-12-08T01:30:00Z", count(300, 0, 200, 0)),
+        ];
+        let own = [
+            at("2026-12-08T02:00:05Z", count(350, 0, 50, 0)),
+            at("2026-12-08T02:01:00Z", count(420, 0, 70, 0)),
+        ];
+        let total = |fork| {
+            let mut state = State::default();
+            parse(&mut state, start(fork)).unwrap();
+            copied
+                .iter()
+                .chain(&own)
+                .filter_map(|record| parse(&mut state, record.clone()).unwrap())
+                .map(|turn| turn.tokens.total())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(total(Some("parent")), [50, 70]);
+        // Only a fork copies: a clock set back loses nothing elsewhere.
+        assert_eq!(total(None), [100, 200, 50, 70]);
+    }
+
+    #[test]
+    fn usage_codex_keeps_the_week_of_the_plans_own_limit_from_each_change_on() {
+        let mut state = State::default();
+        parse(
+            &mut state,
+            json!({"type":"session_meta","payload":{"id":"session"}}),
+        )
+        .unwrap();
+        let week = |end: i64| json!({"window_minutes":10080,"resets_at":end});
+        let short = json!({"window_minutes":300,"resets_at":7});
+        for (minute, limits) in [
+            (1, json!({"primary":short, "secondary":week(1000)})),
+            (2, json!({"limit_id":"codex", "primary":week(1001)})),
+            (3, json!({"limit_id":"codex", "primary":week(9000)})),
+            // One model's own limit, and no limit at all.
+            (4, json!({"limit_id":"codex_spark", "primary":week(5)})),
+            (5, Value::Null),
+        ] {
+            let mut record = count(minute * 100, 0, 100, 0);
+            record["timestamp"] = format!("2026-12-08T01:0{minute}:00Z").into();
+            record["payload"]["rate_limits"] = limits;
+            parse(&mut state, record).unwrap();
+        }
+        let at =
+            |minute| state.week_end(time(&json!(format!("2026-12-08T01:0{minute}:30Z"))).unwrap());
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(at),
+            [None, Some(1000), Some(1000), Some(9000), None, None]
+        );
+        assert_eq!(state.weeks.len(), 3);
     }
 }

@@ -178,6 +178,18 @@ impl Parsed {
     pub fn codex_account(&self) -> Option<&str> {
         self.codex.account()
     }
+
+    pub fn codex_session(&self) -> &str {
+        self.codex.session_id()
+    }
+
+    pub fn codex_parent(&self) -> Option<&str> {
+        self.codex.parent()
+    }
+
+    pub fn codex_week_end(&self, time: DateTime<Utc>) -> Option<i64> {
+        self.codex.week_end(time)
+    }
 }
 
 fn has(line: &[u8], key: &[u8]) -> bool {

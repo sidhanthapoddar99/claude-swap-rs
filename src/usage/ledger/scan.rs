@@ -20,6 +20,10 @@ use super::{
 use crate::{fsx, store::Registry};
 
 const FORMAT: &[u8] = b"cswap usage ledger 4\n";
+/// Raise it when a parser keeps more of a log than before. The next read then
+/// goes through every log again, and keeps the account evidence it has. A
+/// changed `FORMAT` would drop that too.
+const PARSER: u8 = 1;
 const ANCHOR_BYTES: u64 = 4096;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -32,6 +36,9 @@ pub(super) struct Cache {
     pub cycle_totals: Option<CycleTotals>,
     #[serde(default)]
     pub saved_sightings: SavedByAgent,
+    /// The `PARSER` that read the logs.
+    #[serde(default)]
+    parser: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -380,6 +387,11 @@ impl Cache {
         Ok(cache)
     }
 
+    /// Did an older parser read these logs?
+    pub fn outdated(&self) -> bool {
+        self.parser != PARSER
+    }
+
     pub fn matches(&self, inventory: &Inventory) -> bool {
         self.files.len() == inventory.len()
             && self
@@ -402,6 +414,7 @@ impl Cache {
         if force {
             dirty.extend(self.blocks.keys().copied());
             prior.clear();
+            self.parser = PARSER;
         }
         let mut jobs = Vec::new();
         for ((path, kind), (source, stamp)) in inventory {
@@ -441,4 +454,15 @@ impl Cache {
         data.extend_from_slice(&manifest);
         fsx::write_private(path, &data)
     }
+}
+
+/// Drop from a saved ledger what the parser before `PARSER` did not keep.
+#[cfg(test)]
+pub(super) fn as_an_older_parser_left_it(path: &Path) {
+    let mut cache = Cache::load(path).unwrap();
+    cache.parser = PARSER - 1;
+    for file in &mut cache.files {
+        file.parsed = Parsed::default();
+    }
+    cache.save(path).unwrap();
 }

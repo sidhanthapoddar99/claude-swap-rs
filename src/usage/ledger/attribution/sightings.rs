@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::weeks::Weeks;
 use crate::usage::spaces::Locations;
 use crate::{
     harness::Harness,
@@ -45,6 +46,8 @@ pub(in crate::usage::ledger) struct History<'a> {
     pub locations: &'a Locations,
     saved: SavedByAgent,
     registry: &'a Registry,
+    /// The weeks of the Codex accounts' limits.
+    pub weeks: Weeks,
 }
 
 impl<'a> History<'a> {
@@ -59,6 +62,7 @@ impl<'a> History<'a> {
             locations,
             saved: others.clone(),
             registry,
+            weeks: Weeks::load(&super::codex_logins(registry)),
         };
         if let Some(claude) = claude {
             history.saved.insert("claude".to_owned(), claude.clone());
@@ -171,6 +175,7 @@ impl<'a> History<'a> {
 
     pub fn other_fingerprint(&self, sessions: &[(String, String, i64)]) -> Result<[u8; 32]> {
         let mut digest = Sha256::new();
+        digest.update(serde_json::to_vec(&self.weeks.evidence())?);
         for (agent, session, _) in sessions.iter().filter(|(agent, _, _)| agent != "claude") {
             let evidence = self.fingerprint(agent, session)?;
             if evidence != [0; 32] {
@@ -325,6 +330,7 @@ mod tests {
                 BTreeMap::from([("old".into(), BTreeSet::from([(10, "claude-1".into())]))]),
             )]),
             registry: &registry,
+            weeks: Weeks::default(),
         };
         assert_eq!(history.account("claude", "old", 20), None);
     }

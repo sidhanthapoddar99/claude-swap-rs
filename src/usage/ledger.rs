@@ -412,7 +412,10 @@ fn refresh(
     fsx::with_lock(&dir.join("ledger-lock"), || {
         let path = dir.join("ledger.json");
         let read = || match Cache::load(&path) {
-            Ok(cache) => (cache, force),
+            Ok(cache) => {
+                let rebuild = force || cache.outdated();
+                (cache, rebuild)
+            }
             Err(error) => {
                 eprintln!("cswap: rebuilding {}: {error:#}", path.display());
                 (Cache::default(), true)

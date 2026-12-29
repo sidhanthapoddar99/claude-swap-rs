@@ -20,6 +20,8 @@ struct Call<'a> {
 
 pub(super) struct Evidence<'a> {
     codex: CodexLogins<'a>,
+    /// Each Codex conversation's log, by its ID.
+    codex_files: BTreeMap<&'a str, &'a FileState>,
     agy: BTreeMap<&'a str, BTreeSet<&'a str>>,
     grok: BTreeMap<&'a str, Vec<Call<'a>>>,
     grok_ends: BTreeMap<String, BTreeMap<DateTime<Utc>, BTreeSet<String>>>,
@@ -101,6 +103,11 @@ impl<'a> Evidence<'a> {
     pub fn collect(registry: &'a Registry, files: &'a [FileState]) -> Result<Self> {
         let mut evidence = Self {
             codex: codex_logins(registry),
+            codex_files: files
+                .iter()
+                .filter(|file| file.kind == Kind::Codex)
+                .map(|file| (file.parsed.codex_session(), file))
+                .collect(),
             agy: BTreeMap::new(),
             grok: BTreeMap::new(),
             grok_ends: BTreeMap::new(),
@@ -179,6 +186,59 @@ impl<'a> Evidence<'a> {
         )
     }
 
+    /// The conversations that led to a Codex subagent, the nearest first.
+    fn parents(&self, file: &'a FileState) -> impl Iterator<Item = &'a FileState> + '_ {
+        std::iter::successors(Some(file), |file| {
+            self.codex_files.get(file.parsed.codex_parent()?).copied()
+        })
+        .skip(1)
+        .take(32)
+    }
+
+    /// The account that paid for a Codex request, by the best evidence there
+    /// is: the end of its week, which the log keeps with the request; for a
+    /// subagent, which runs inside its parent's Codex, the parent's account at
+    /// that time; then who made the conversation and where herdr saw it.
+    fn codex_account<'b>(
+        &'b self,
+        file: &'a FileState,
+        turn: &Turn,
+        folder: Option<&'b str>,
+        history: &'b sightings::History<'_>,
+    ) -> Option<&'b str> {
+        let fit = |file: &FileState| {
+            let end = file.parsed.codex_week_end(turn.time);
+            end.map_or_else(BTreeSet::new, |end| history.weeks.fit(end))
+        };
+        // Two accounts whose weeks end together both fit. The nearer one is
+        // only a guess, so other evidence must name one of the two.
+        let fits = fit(file);
+        if let Some(account) = unique(&fits) {
+            return Some(account);
+        }
+        let seen = |session: &str| history.account("codex", session, turn.time.timestamp());
+        let parent = || {
+            self.parents(file).find_map(|parent| {
+                unique(&fit(parent)).or_else(|| seen(parent.parsed.codex_session()))
+            })
+        };
+        let creator = || {
+            if self.codex.may_be_unknown(file, folder) {
+                return None;
+            }
+            file.parsed
+                .codex_account()
+                .and_then(|id| self.codex.workspaces.get(id))
+                .filter(|matches| matches.len() == 1)
+                .and_then(BTreeSet::first)
+                .map(String::as_str)
+        };
+        [parent(), creator(), folder, seen(&turn.session_id)]
+            .into_iter()
+            .flatten()
+            .find(|account| fits.is_empty() || fits.contains(account))
+    }
+
     pub fn for_turn(
         &self,
         file: &'a FileState,
@@ -193,16 +253,7 @@ impl<'a> Evidence<'a> {
         let mut cwd = turn.cwd.as_deref();
         let mut requests = None;
         match turn.agent.as_str() {
-            "codex" if !self.codex.may_be_unknown(file, account) => {
-                let creator = file
-                    .parsed
-                    .codex_account()
-                    .and_then(|id| self.codex.workspaces.get(id))
-                    .filter(|matches| matches.len() == 1)
-                    .and_then(BTreeSet::first)
-                    .map(String::as_str);
-                account = creator.or(account);
-            }
+            "codex" => account = self.codex_account(file, turn, account, history),
             "agy" => {
                 if let Some(metadata) = self.agy.get(turn.session_id.as_str()) {
                     cwd = cwd.or_else(|| unique(metadata));
@@ -218,7 +269,11 @@ impl<'a> Evidence<'a> {
         let time = turn.time.timestamp();
         // A direct per-request record takes precedence over sightings.
         // Otherwise recorded herdr sightings can establish the account.
-        let account = account.or_else(|| history.account(&turn.agent, &turn.session_id, time));
+        // Codex has its own order (codex_account).
+        let account = match file.kind {
+            Kind::Codex => account,
+            _ => account.or_else(|| history.account(&turn.agent, &turn.session_id, time)),
+        };
         let space = spaces.space(&turn.agent, &turn.session_id, time);
         Resolved {
             account: account.map(str::to_owned),
@@ -451,3 +506,4 @@ mod tests {
 
 pub(super) mod claude;
 pub(super) mod sightings;
+pub(super) mod weeks;
