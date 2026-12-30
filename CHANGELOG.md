@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.21.1] - 2026-12-30
+
 ### Fixed
 - Analytics and `cswap usage resets` list the first cycle of an account, the one it was added in. It was left out until now, because cswap had seen no reset before it. Its start comes from the week's end that the vendor gives. Past first cycles appear by themselves.
 
@@ -933,7 +935,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.1...HEAD
+[1.21.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.0...v1.21.1
 [1.21.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.1...v1.21.0
 [1.20.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.0...v1.20.1
 [1.20.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.19.0...v1.20.0
