@@ -106,7 +106,9 @@ mod tests {
         }
     }
 
-    /// Readings as (hour, percent, the hour of the deadline it came with).
+    /// Readings as (hour, percent, the hour of the deadline it came with). One
+    /// of the week that ends at hour 0 has no length, so where that week began is
+    /// not known: it is there to show the reset at 0 and is no cycle.
     fn samples(readings: &[(i64, f64, i64)]) -> Vec<Sample> {
         readings
             .iter()
@@ -122,7 +124,7 @@ mod tests {
                     id: week(),
                     used_pct,
                     resets_at: Some(at(due)),
-                    window_secs: Some(WEEK * 3600),
+                    window_secs: (due > 0).then_some(WEEK * 3600),
                 }],
                 credits: None,
             })
@@ -270,8 +272,7 @@ mod tests {
             [(72, None, None), (0, Some(72), Some(Restored))]
         );
         assert_eq!((rows[1].readings, rows[1].gained), (1, 85.0));
-        // Once the week is over its start is not known any more, and what came
-        // before the restore is no cycle.
+        // Once the week is over, its start is known from the readings.
         let later = [
             (70, 85.0, WEEK),
             (72, 0.0, WEEK),
@@ -280,8 +281,43 @@ mod tests {
         ];
         assert_eq!(
             brief(&rows_of(&later, Some(WEEK), 170)),
-            [(WEEK, None, None), (72, Some(WEEK), Some(Planned))]
+            [
+                (WEEK, None, None),
+                (72, Some(WEEK), Some(Planned)),
+                (0, Some(72), Some(Restored))
+            ]
         );
+    }
+
+    #[test]
+    fn the_cycle_an_account_was_added_in_is_listed() {
+        // Added unused at 10, its week began with the first use at 11, and an
+        // early reset came at 22. While unused, the deadline moves along.
+        let due = 11 + WEEK;
+        let added = [
+            (10, 0.0, 10 + WEEK),
+            (11, 0.0, due),
+            (12, 6.0, due),
+            (21, 98.0, due),
+            (22, 0.0, 22 + WEEK),
+            (24, 2.0, 22 + WEEK),
+        ];
+        let rows = rows_of(&added, Some(22), 25);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.start, r.end, r.peak))
+                .collect::<Vec<_>>(),
+            [
+                (at(22), None, Some(2.0)),
+                (at(11), Some(at(22)), Some(98.0))
+            ]
+        );
+        // One in use before it was added began before its first reading, and
+        // the row says how long nothing was read.
+        let late = [(50, 40.0, WEEK), (51, 41.0, WEEK), (60, 0.0, 60 + WEEK)];
+        let rows = rows_of(&late, Some(60), 61);
+        assert_eq!((rows[1].start, rows[1].end), (at(0), Some(at(60))));
+        assert_eq!(rows[1].longest_gap, Duration::hours(50));
     }
 
     #[test]

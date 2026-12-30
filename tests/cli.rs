@@ -1875,18 +1875,22 @@ fn usage_resets_has_the_cycles_of_the_analytics_page() {
         let list = found[0][list].as_array().unwrap();
         list.iter().map(|c| c[field].clone()).collect()
     };
-    assert_eq!(each("cycles", "ended"), ["restored", "partial"]);
-    assert_eq!(each("cycles", "cause"), ["banked", "partial"]);
+    // The first is the week before, whose start is known by its deadline.
+    assert_eq!(
+        each("cycles", "ended"),
+        ["scheduled", "restored", "partial"]
+    );
+    assert_eq!(each("cycles", "cause"), ["weekly", "banked", "partial"]);
     assert_eq!(each("resets", "cause"), ["weekly", "banked", "partial"]);
-    assert_eq!(each("cycles", "used_at_end"), [85.0, 80.0]);
-    assert_eq!(each("cycles", "peak_used"), [85.0, 80.0]);
-    assert_eq!(each("cycles", "samples"), [2, 2]);
+    assert_eq!(each("cycles", "used_at_end"), [90.0, 85.0, 80.0]);
+    assert_eq!(each("cycles", "peak_used"), [90.0, 85.0, 80.0]);
+    assert_eq!(each("cycles", "samples"), [1, 2, 2]);
     assert_eq!(each("cycles", "window")[0]["kind"], "weekly");
     // Each ends where the next begins. Only closed ones are here, so scripts
     // find an end in every one; the open one has a list of its own.
-    let times = |list: [Time; 2]| list.map(|t| serde_json::json!(t));
-    assert_eq!(each("cycles", "start"), times([friday, day(3)]));
-    assert_eq!(each("cycles", "end"), times([day(3), day(4)]));
+    let times = |list: [Time; 3]| list.map(|t| serde_json::json!(t));
+    assert_eq!(each("cycles", "start"), times([day(-7), friday, day(3)]));
+    assert_eq!(each("cycles", "end"), times([friday, day(3), day(4)]));
     assert_eq!(each("open_cycles", "start"), [serde_json::json!(day(4))]);
     assert_eq!(each("open_cycles", "used_at_end"), [55.0]);
     let open = found[0]["open_cycles"][0].as_object().unwrap();
@@ -1988,8 +1992,10 @@ fn usage_resets_calls_a_planned_reset_scheduled_in_both_lists() {
         ],
     );
     let found = found();
-    assert_eq!(found[0]["cycles"].as_array().unwrap().len(), 1);
+    // The week before the first reset, and the one after it.
+    assert_eq!(found[0]["cycles"].as_array().unwrap().len(), 2);
     assert_eq!(found[0]["cycles"][0]["ended"], "scheduled");
+    assert_eq!(found[0]["cycles"][1]["ended"], "scheduled");
     assert_eq!(found[0]["resets"][1]["kind"], "scheduled");
     assert!(found[0]["cycles"][0]["end"].is_string());
 }
@@ -7283,8 +7289,9 @@ fn global_reset_relabels_only_the_nearest_unscheduled_drop_for_that_agent() {
     assert_eq!(after[0]["resets"][0]["cause"], "weekly");
     assert_eq!(after[0]["resets"][1]["cause"], "global");
     assert_eq!(after[0]["resets"][2]["cause"], "partial");
-    assert_eq!(after[0]["cycles"][0]["cause"], "global");
-    assert_eq!(after[0]["cycles"][0]["ended"], "partial");
+    assert_eq!(after[0]["cycles"][0]["cause"], "weekly");
+    assert_eq!(after[0]["cycles"][1]["cause"], "global");
+    assert_eq!(after[0]["cycles"][1]["ended"], "partial");
     let list: Value =
         serde_json::from_str(&env.ok(&["resets", "global", "list", "--json"])).unwrap();
     assert_eq!(list[0]["state"], "overdue");

@@ -147,6 +147,10 @@ pub struct Reset {
     /// The first reading after it, in the trend's points.
     #[serde(skip)]
     pub(crate) point: usize,
+    /// When the vendor's window before it began: the deadline that stood, less
+    /// the window's length.
+    #[serde(skip)]
+    pub(crate) window_began: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +160,13 @@ struct Observation<'a> {
     /// Its deadline, or the one that still stood when it gave none.
     resets_at: Option<DateTime<Utc>>,
     weekly_reset: Option<DateTime<Utc>>,
+}
+
+impl Observation<'_> {
+    fn window_began(&self) -> Option<DateTime<Utc>> {
+        let len = Duration::try_seconds(self.window.window_secs?)?;
+        (len > Duration::zero()).then(|| self.resets_at?.checked_sub_signed(len))?
+    }
 }
 
 fn classify(kind: ResetKind, window: WindowKind, spare: Spare, announced: bool) -> Cause {
@@ -532,6 +543,7 @@ impl Trend {
             t,
             exact,
             point: self.points.len(),
+            window_began: a.window_began(),
         });
         cause
     }
@@ -561,11 +573,13 @@ mod tests {
         summarize(samples).0
     }
 
-    /// The resets and the closed cycles of every window.
+    /// The resets of every window, and the cycles from one of them to the next.
+    /// The one before the first reset is tested with the Analytics rows.
     fn summarize(samples: &[Sample]) -> (Vec<Reset>, Vec<Cycle>) {
         let (mut resets, mut closed) = (Vec::new(), Vec::new());
         for (window, trend) in trends(samples, &Settings::default()) {
-            closed.extend(cycles::cycles(&window, &trend, None));
+            let found = cycles::cycles(&window, &trend, None);
+            closed.extend(found.into_iter().filter(|c| c.began.is_some()));
             resets.extend(trend.resets);
         }
         (resets, closed)

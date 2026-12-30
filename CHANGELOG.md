@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Analytics and `cswap usage resets` list the first cycle of an account, the one it was added in. It was left out until now, because cswap had seen no reset before it. Its start comes from the week's end that the vendor gives. Past first cycles appear by themselves.
+
 ## [1.21.0] - 2026-12-30
 
 ### Added

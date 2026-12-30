@@ -209,8 +209,10 @@ fn readings(specs: &[Spec], w: &Window) -> Vec<Sample> {
         }],
         credits: None,
     };
-    // One reading of the week before the first one, so its reset is seen.
+    // One reading of the week before the first one, so its reset is seen. It
+    // has no length, so that week is no cycle.
     let mut samples = vec![sample(bounds[0].0 - step, 50.0, bounds[0].0)];
+    samples[0].windows[0].window_secs = None;
     for (spec, &(start, end)) in specs.iter().zip(&bounds) {
         let len = (end - start).num_seconds() as f64;
         let at = |frac: f64| start + Duration::seconds((len * frac) as i64);

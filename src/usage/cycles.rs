@@ -79,17 +79,19 @@ struct Start<'a> {
     /// The first reading in it.
     point: usize,
     /// The reset it began with. `None` when that was not seen, and the start
-    /// is the one the vendor gives for the window in progress.
+    /// is the one the vendor gives for the window.
     reset: Option<&'a Reset>,
 }
 
 /// The cycles of a window, oldest first. `live` is the start of the vendor's
 /// window in progress: with none, what comes after the last reset is not
-/// known, and there is no open cycle. What came before the first reset has no
-/// start, so it is no cycle either, unless that window began there.
+/// known, and there is no open cycle. No reset was seen before the first cycle
+/// of an account, so it starts where the vendor's window did. With no deadline
+/// in the readings that is not known, and it is no cycle.
 pub(crate) fn cycles(window: &WindowId, trend: &Trend, live: Option<DateTime<Utc>>) -> Vec<Cycle> {
     let unseen = live
         .filter(|at| began_unseen(&trend.resets, *at))
+        .or_else(|| first_window(trend))
         .map(|t| Start {
             t,
             point: trend.points.partition_point(|p| p.t < t),
@@ -117,6 +119,17 @@ fn began_unseen(resets: &[Reset], start: DateTime<Utc>) -> bool {
     resets
         .iter()
         .all(|r| r.kind.within_a_window() && start < r.t)
+}
+
+/// The start of the window the first reset on record ended, when a reading of
+/// it was kept.
+fn first_window(trend: &Trend) -> Option<DateTime<Utc>> {
+    let first = trend.resets.first()?;
+    let began = first.window_began.filter(|t| *t < first.t)?;
+    trend.points[..first.point]
+        .iter()
+        .any(|p| p.t >= began)
+        .then_some(began)
 }
 
 fn cycle(window: &WindowId, trend: &Trend, start: &Start, next: Option<&Start>) -> Cycle {
