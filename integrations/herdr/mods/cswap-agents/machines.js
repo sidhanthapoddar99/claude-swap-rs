@@ -1,6 +1,7 @@
 // The Machines panel, from the footer's Machines row: every machine with its
 // state, Add at the foot, and for each machine an on/off switch, an eye that
-// hides it from this window, Rename, Delete, and Log in when it needs one.
+// hides it from this window, Rename, Delete, and Log in when it needs one. A
+// click on a machine's icon opens the icons and colors in the panel's place.
 //
 // herdr can forget a machine but not pause one, so "off" is cswap's:
 // `cswap herdr machine off` writes down what brings it back, then has herdr
@@ -12,6 +13,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { shared, setShared, spaces, machines, run, closeOverlay, props, checking, hc } from "herdr";
 import { MACHINES_HIDDEN, PINS, hiddenSet, machineRows, renameRefusal, renamedKeys, renamedAddresses, renamedFolds } from "./decide.js";
+import { MACHINE_ICONS, PICKER_H, byItself, choiceOf, saveChoice, forgetChoice, machineIcon, iconPicker } from "./machine-icons.js";
 import { popupFrame, popupAction, onOffSwitch, POPUP_MAX_H, POPUP_CHROME_H } from "./spaces.js";
 
 // Where the list keeps its folds (cswap-agents/main.js, KeptSet).
@@ -21,12 +23,14 @@ const ROW_H = 52;
 // The note under the title, and room for a rename or a delete to open.
 const NOTE_H = 34;
 const EDIT_H = 76;
+// A machine's icon, after its state dot; the state line starts under the name.
+const ICON_W = 22;
 
 // What off means, by the switch and as its tooltip.
 const OFF_MEANS = "Off: herdr forgets it, cswap keeps its details, and its terminals keep running there.";
 
 export function machinesMenuHeight() {
-  return Math.min(POPUP_MAX_H, POPUP_CHROME_H + NOTE_H + (machines().length + 1) * ROW_H + EDIT_H);
+  return Math.min(POPUP_MAX_H, POPUP_CHROME_H + Math.max(PICKER_H, NOTE_H + (machines().length + 1) * ROW_H + EDIT_H));
 }
 
 // `tools`: the list's own { cswap, complaint }, so cswap is found one way.
@@ -38,6 +42,7 @@ export function initMachinesMenu(view, cx, tools) {
   view.mBusy = {};
   view.mNote = {};
   view.mEdit = null;
+  view.mPick = null;
   view.renameInput = InputState.new({ value: "" });
   view.renameInput.on("submit", (_e, cx) => saveRename(view, cx));
   view.mTools = tools;
@@ -125,11 +130,15 @@ function saveRename(view, cx) {
   // A name taken here, or by an off machine, would mix the two up.
   if (why) { view.mNote[edit.key] = { text: `Not renamed: ${why}.`, ok: false }; cx.notify(); return; }
   act(view, cx, edit.key, "Renaming…", async () => {
+    const icon = choiceOf(shared(MACHINE_ICONS), from);
     const r = await hc(["machine", "rename", "--json", "--", from, to]);
     if (r.code !== 0) failed(r, "hc machine rename failed");
     // What this window keeps for it moves to the new name.
     const hidden = renamedKeys(shared(MACHINES_HIDDEN), from, to);
     if (hidden) setShared(MACHINES_HIDDEN, hidden);
+    // The icon it got by its old name stays too.
+    saveChoice(to, icon);
+    forgetChoice(from);
     const pins = renamedAddresses(shared(PINS), from, to);
     if (pins) setShared(PINS, pins);
     const folds = renamedFolds(shared(FOLDED), from, to);
@@ -146,6 +155,7 @@ function remove(view, cx, row) {
     if (r.code !== 0) failed(r, "Delete failed");
     const hidden = { ...(shared(MACHINES_HIDDEN) ?? {}) };
     if (hidden[row.name]) { delete hidden[row.name]; setShared(MACHINES_HIDDEN, hidden); }
+    forgetChoice(row.name);
     return null;
   });
 }
@@ -166,7 +176,31 @@ function deleteWarning(row) {
     : `Delete ${row.name}? Herdr here forgets how to reach it (${row.detail}) and its spaces leave this window; ${row.name}/… addresses stop working. Its terminals keep running there.`;
 }
 
+// The icons and colors for one machine. Each click counts at once, so the
+// list behind shows it; a color picked first waits for its icon.
+function pickerMenu(view, t) {
+  const { name } = view.mPick;
+  const now = choiceOf(shared(MACHINE_ICONS), name);
+  const color = now?.color ?? view.mPick.color;
+  const back = (cx) => { view.mPick = null; cx.notify(); };
+  return popupFrame(t, {
+    id: "machines-menu", handle: view.menuHandle, title: `Icon for ${name}`, hint: "shown after the agent's icon",
+    body: iconPicker(t, {
+      icon: now?.icon ?? null, color,
+      onColor: (c, cx) => { view.mPick.color = c; if (now) saveChoice(name, { icon: now.icon, color: c }); cx.notify(); },
+      onIcon: (icon, cx) => { view.mPick.color = color; saveChoice(name, icon && { icon, color }); cx.notify(); },
+    }),
+    foot: popupAction(t, "machines-menu-back", "mods/workspace-chrome/chevron-left.svg", "Back to machines", (_e, cx) => back(cx)),
+    onKey: (e, cx) => {
+      if (e.key !== "escape") return false;
+      back(cx);
+      return true;
+    },
+  });
+}
+
 export function machinesMenu(view, t) {
+  if (view.mPick) return pickerMenu(view, t);
   const close = () => closeOverlay(props().overlay);
   const rows = machineRows(view.mData ?? {}, hiddenSet(shared(MACHINES_HIDDEN)));
   const icon = (id, path, tip, onClick) => div().id(id).size(24).flex_none().flex().items_center().justify_center().rounded(6)
@@ -189,6 +223,15 @@ export function machinesMenu(view, t) {
     return v_flex().id(`machines-${row.key}`).px(8).py(6).gap(2).flex_none().rounded(7).hover((el) => el.bg(t.hover))
       .child(h_flex().h(24).gap(6).items_center()
         .child(div().size(7).flex_none().rounded_full().bg(dot(row)))
+        .child(div().id(id("icon")).size(ICON_W).flex_none().flex().items_center().justify_center().rounded(6)
+          .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Pick an icon and a color")
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            endEdit(view);
+            view.mPick = { name: row.name, color: byItself(row.name).color };
+            cx.notify();
+          })
+          .child(machineIcon(t, row.name, 15) ?? svg("mods/workspace-chrome/server.svg").size(14).text_color(t.dim)))
         .child(div().flex_1().min_w(0).truncate().text_color(row.off ? t.muted : t.foreground).child(row.name))
         .when(row.needsLogin && !busy, (el) => el.child(button(id("login"), "Log in", () => logIn(row))))
         .when(!busy, (el) => el
@@ -204,8 +247,8 @@ export function machinesMenu(view, t) {
           .child(icon(id("delete"), "mods/workspace-chrome/x.svg", "Delete", (cx) => { view.mEdit = { key: row.key, name: row.name, action: "delete" }; cx.notify(); })))
         .child(h_flex().flex_none().tooltip(row.canSwitch ? OFF_MEANS : `Can't switch: ${row.why}`)
           .child(onOffSwitch(t, id("switch"), !row.off, (_e, cx) => switchMachine(view, cx, row), !busy && row.canSwitch))))
-      .child(div().pl(13).text_size(11.5).truncate().text_color(note && !note.ok ? t.blocked : t.dim).child(line))
-      .when(!row.canSwitch && Boolean(row.why) && !busy && !note, (el) => el.child(div().pl(13).text_size(11.5).truncate().text_color(t.dim).child(`Can't switch: ${row.why}`)))
+      .child(div().pl(19 + ICON_W).text_size(11.5).truncate().text_color(note && !note.ok ? t.blocked : t.dim).child(line))
+      .when(!row.canSwitch && Boolean(row.why) && !busy && !note, (el) => el.child(div().pl(19 + ICON_W).text_size(11.5).truncate().text_color(t.dim).child(`Can't switch: ${row.why}`)))
       .when(edit?.action === "rename", (el) => el.child(h_flex().pl(13).pt(4).gap(6).items_center()
         .child(Input.new(view.renameInput).flex_1().min_w(0).h(28).px(8).rounded(7).border_1().border_color(t.accent).bg(t.background).text_size(12.5).text_color(t.foreground))
         .child(button(id("rename-cancel"), "Cancel", (cx) => { endEdit(view); cx.notify(); }))

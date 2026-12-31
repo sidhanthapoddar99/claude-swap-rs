@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- In herdr, each other machine has an icon in a color. It stands after the agent's icon on every row that runs there, sub-agents too, and on the machine's heading. A machine starts with a random one, which it keeps. Click it in the **Machines** panel to pick another: 80 icons, such as Apple, NVIDIA, ASUS, AWS, Azure, Google Cloud, NAS, home server and laptop, in ten colors, or no icon.
+
 ## [1.21.1] - 2026-12-30
 
 ### Fixed

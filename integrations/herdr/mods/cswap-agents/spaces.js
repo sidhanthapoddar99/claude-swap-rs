@@ -7,6 +7,7 @@
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, agents, panes, terminals, machines, shared, setShared, layoutOptions, run, openOverlay, closeOverlay, props } from "herdr";
+import { machineIcon } from "./machine-icons.js";
 import { machineOf, spaceCounts, MACHINES_HIDDEN, hiddenSet, shownSpaces, statusColor, nextId, ROW_H, GROUP_GAP, HEAD_GAP } from "./decide.js";
 
 export const GOTO = "cswap.goto";
@@ -112,7 +113,7 @@ export function machineHead(t, m, { divider = false, gap = 6, height = 26, id = 
       .when(Boolean(fold), (el) => el.cursor_pointer()
         .hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => fold.toggle(cx)))
-      .child(svg(`mods/workspace-chrome/${m.name ? "server" : "monitor"}.svg`).size(12).flex_none())
+      .child(machineIcon(t, m.name, 13) ?? svg(`mods/workspace-chrome/${m.name ? "server" : "monitor"}.svg`).size(12).flex_none())
       .child(div().flex_none().max_w(160).truncate().child((m.name ?? "This computer").toUpperCase()))
       .when(Boolean(fold) && !fold.open, (el) => el.child(div().flex_none().text_color(t.dim).child(String(fold.count))))
       .child(div().flex_1())

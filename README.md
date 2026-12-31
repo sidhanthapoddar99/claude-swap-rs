@@ -629,6 +629,10 @@ Use the key from `cswap herdr closed`: `claude:<session>` for an agent, `term:<a
 
 cswap knows them from its saves, so the layout saves as soon as an agent or a terminal starts. The save keeps terminals in a list of their own, which an older cswap leaves alone. Each save keeps the agents that ended since the last one in `~/.cswap/herdr-closed.json`. A sub-agent that ended while an ancestor ran is left out. Agents that ended with a stop of herdr are `cswap herdr restore`'s to bring back.
 
+### Machine icons
+
+Every other machine has an icon in a color. It stands after the agent's icon on each row in the sidebar that runs there, so a sub-agent on another machine is easy to tell. A machine starts with a random icon, which it keeps. To pick another, open **Machines** in the layout's footer and click the machine's icon: there are 80, such as Apple, NVIDIA, ASUS, AWS, Azure, Google Cloud, NAS, home server and laptop, in ten colors. **No icon** takes it away. The choice is this computer's own.
+
 ### Machines off and on
 
 herdr can forget another machine but not pause it. The Machines panel in the layout's footer, and these commands, turn one off by forgetting it after cswap has written down what brings it back: its name, target (or `--via` command), session and whether it is temporary. Its terminals keep running there. On adds it again under the same name; cswap drops the record once herdr lists it again. A machine whose `hc machine ls` entry holds something cswap can't give back stays on, and says what.

@@ -107,7 +107,8 @@ pub fn fastgate_bin() -> Option<PathBuf> {
 }
 
 /// May an install write this file? Only the layout's own files and the mods
-/// named after cswap, and nothing that climbs out of herdr's folder.
+/// named after cswap, with their icons, and nothing that climbs out of herdr's
+/// folder.
 fn allowed(path: &str) -> bool {
     let plain = path
         .chars()
@@ -118,7 +119,7 @@ fn allowed(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let ours = match parts.as_slice() {
         ["layouts", file] => file.starts_with("cswap."),
-        ["mods", dir, _file] => dir.starts_with("cswap-"),
+        ["mods", dir, _file] | ["mods", dir, "icons", _file] => dir.starts_with("cswap-"),
         _ => false,
     };
     plain && inside && ours && parts.iter().all(|p| !p.is_empty() && !p.starts_with('.'))
@@ -597,6 +598,7 @@ mod tests {
             "layouts/cswap.svg",
             "mods/cswap-agents/main.js",
             "mods/cswap-chrome/cswap.svg",
+            "mods/cswap-agents/icons/nas.svg",
         ] {
             assert!(allowed(ok), "{ok}");
         }
@@ -609,6 +611,8 @@ mod tests {
             "keys.json",
             "mods/cswap-agents/.hidden",
             "mods/cswap-agents/a/b.js",
+            "mods/cswap-agents/icons/a/b.svg",
+            "mods/agents/icons/nas.svg",
             "layouts/cswap.json\\..\\x",
             "mods/cswap-agents//main.js",
         ] {

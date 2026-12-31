@@ -731,3 +731,67 @@ test("quick switches back to a machine do not ask its settings again", async () 
   await settle();
   assert.equal(calls.filter(([, what]) => what === "herdr sleep-policy --json").length, 2);
 });
+
+// ---- a machine's icon --------------------------------------------------------
+
+const icons = await import("../mods/cswap-agents/machine-icons.js");
+const { machinesMenu } = await import("../mods/cswap-agents/machines.js");
+const pictures = (el) => all(el).map((e) => e.src).filter((src) => typeof src === "string");
+const iconsIn = (el) => pictures(el).filter((src) => src.includes("/icons/"));
+
+test("a machine nobody picked an icon for has one by its name, and it stays the same", () => {
+  assert.equal(icons.choiceOf({}, null), null, "this computer has none");
+  const box = icons.choiceOf({}, "box");
+  assert.deepEqual(icons.choiceOf(undefined, "box"), box);
+  const some = ["box", "vps", "nas", "devbox", "studio", "attic", "pi", "gpu-1"].map((n) => icons.choiceOf({}, n));
+  assert.ok(new Set(some.map((c) => c.icon)).size >= 5, "machines get different ones");
+  for (const c of some) {
+    // Not a brand or a kind of machine: it would claim something.
+    assert.ok(icons.ICONS.indexOf(c.icon) >= icons.ICONS.indexOf("rocket"), c.icon);
+    assert.ok(icons.COLORS[c.color], c.color);
+  }
+  // An icon a newer version saved, and a color: its own instead.
+  assert.deepEqual(icons.choiceOf({ box: { icon: "from-later", color: "red" } }, "box"), box);
+  assert.deepEqual(icons.choiceOf({ box: { icon: "nas", color: "from-later" } }, "box"), { icon: "nas", color: box.color });
+});
+
+test("the icons are ten in a row, each one once and with its file", () => {
+  assert.equal(new Set(icons.ICONS).size, icons.ICONS.length);
+  assert.equal(icons.ICONS.length % icons.PER_ROW, 0);
+  for (const n of icons.ICONS) {
+    const svg = readFileSync(new URL(`../${icons.iconPath(n)}`, import.meta.url), "utf8");
+    assert.ok(svg.startsWith("<svg ") && svg.includes("currentColor"), n);
+  }
+});
+
+test("the Machines panel: a click on the icon opens the picker, and each pick counts at once", () => {
+  const view = { mData: { machines: [{ name: "vps", state: "connected", can_off: true }] }, mBusy: {}, mNote: {}, mEdit: null, mPick: null, menuHandle: { focus() {} } };
+  const kept = () => H.store.get(icons.MACHINE_ICONS)?.vps;
+  const press = (id) => byId(machinesMenu(view, theme), id).click({}, { ...cx, stop_propagation() {} });
+  const first = icons.choiceOf({}, "vps");
+  assert.deepEqual(iconsIn(machinesMenu(view, theme)), [icons.iconPath(first.icon)]);
+  press("machines-icon-vps");
+  assert.equal(iconsIn(machinesMenu(view, theme)).length, icons.ICONS.length);
+  press("machine-icon-aws");
+  assert.deepEqual(kept(), { icon: "aws", color: first.color });
+  press("machine-color-orange");
+  assert.deepEqual(kept(), { icon: "aws", color: "orange" });
+  press("machines-menu-back");
+  assert.deepEqual(iconsIn(machinesMenu(view, theme)), [icons.iconPath("aws")]);
+  // None is a choice too: it does not fall back to the one by its name.
+  press("machines-icon-vps");
+  press("machine-icon-none");
+  assert.equal(icons.choiceOf(H.store.get(icons.MACHINE_ICONS), "vps"), null);
+  assert.equal(byId(machinesMenu(view, theme), "machine-icon-none"), undefined);
+  press("machines-menu-back");
+  assert.deepEqual(iconsIn(machinesMenu(view, theme)), []);
+});
+
+test("a row leads with the agent's icon, then its machine's; a row of this computer has the agent's alone", () => {
+  const list = Object.assign(Object.create(List.prototype), { machineIcons: { vps: { icon: "nas", color: "blue" }, bare: { icon: null, color: null } }, leadId: 0 });
+  const pic = Object.assign(H.element(), { src: "icons/codex.svg" });
+  assert.deepEqual(pictures(list.leadIcons(theme, pic, "vps", true)), ["icons/codex.svg", icons.iconPath("nas")]);
+  assert.deepEqual(pictures(list.leadIcons(theme, pic, null, true)), ["icons/codex.svg"]);
+  assert.deepEqual(pictures(list.leadIcons(theme, pic, "bare")), ["icons/codex.svg"]);
+  assert.equal(list.leadIcons(theme, null, null), null);
+});

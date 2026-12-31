@@ -11,6 +11,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, checking, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, settings, hc, notify, exec, home, nextCommand, readTextFile, writeTextFile } from "herdr";
 import { GOTO, icon, groupHead, foldMark, nextColors, machineList, machineHead, openSpaceMenu, initSpacesMenu, spacesMenu, spacesMenuHeight, hiddenMachines } from "./spaces.js";
+import { MACHINE_ICONS, choiceOf, machineIcon } from "./machine-icons.js";
 import { initMachinesMenu, machinesMenu, machinesMenuHeight } from "./machines.js";
 import { RESTORE, initRestoreDialog, notTaken, restoreDialog, runRestore } from "./restore.js";
 import { NO_SPACE, bySpace, duration, placeNames, savedSpace, sections } from "./groups.js";
@@ -2832,6 +2833,18 @@ export default class Agents extends View {
       .child(status.when(sub, (el) => el.ml(9)));
   }
 
+  // What a row leads with: the agent's icon, then the icon its machine was
+  // given, when it runs on another one. Null with neither. A sub-agent's row has
+  // no gap of its own.
+  leadIcons(t, pic, machine, sub = false) {
+    const where = machineIcon(t, machine, sub ? 13 : 14, this.machineIcons);
+    if (!pic && !where) return null;
+    if (!where) return sub ? div().mr(8).child(pic) : pic;
+    return h_flex().flex_none().gap(6).items_center().when(sub, (el) => el.mr(8))
+      .when(Boolean(pic), (el) => el.child(pic))
+      .child(div().id(`machine-of-${++this.leadId}`).flex_none().tooltip(`On ${machine}`).child(where));
+  }
+
   hoverRow(address, on, cx) {
     if (on) this.hovered = address;
     else if (this.hovered === address) this.hovered = null;
@@ -2910,7 +2923,7 @@ export default class Agents extends View {
       .on_mouse_down("left", (e) => viewPress(address, e, dragMeta))
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(address, cx, { asleep: true }); })
       .when(sub, el => el.children(treeLines(t, lines)))
-      .child(pic ? (sub ? div().mr(8).child(pic) : pic) : div().size(sub ? 0 : 16).flex_none())
+      .child(this.leadIcons(t, pic, machineOf(address), sub) ?? div().size(sub ? 0 : 16).flex_none())
       .child(h_flex().flex_1().flex_basis(NAME_BASIS).min_w(0).gap(5).items_center()
         .child(div().min_w(0).truncate().text_color(t.muted).child(where ? `${where} · ${name}` : name))
         .when(waking, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child("waking…"))))
@@ -2973,7 +2986,7 @@ export default class Agents extends View {
         cx.stop_propagation();
         openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: tab.id, space: space.id } } });
       })
-      .child(pic ?? div().size(16).flex_none())
+      .child(this.leadIcons(t, pic, space.machine) ?? div().size(16).flex_none())
       .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(named ? `${space.name} \u00b7 ${name}` : name));
   }
 
@@ -3009,7 +3022,7 @@ export default class Agents extends View {
       .on_click((e, cx) => { viewDragEnd(cx); if (Date.now() - this.justDraggedAt < 200) return; if (!this.pick(k.address, e, cx)) this.peek(k.address, cx); })
       .on_mouse_down("left", (e) => viewPress(k.address, e, { listEnabled: !named && !this.showAccounts }))
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
-      .child(pic ?? div().size(16).flex_none())
+      .child(this.leadIcons(t, pic, machineOf(k.address)) ?? div().size(16).flex_none())
       .child(h_flex().flex_1().flex_basis(NAME_BASIS).min_w(0).gap(5).items_center()
         .child(div().min_w(0).max_w(secondary ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
         .when(Boolean(secondary), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${secondary}`)))
@@ -3087,7 +3100,7 @@ export default class Agents extends View {
       .on_mouse_down("left", (e) => viewPress(k.address, e, dragMeta))
       .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(k.address, cx); })
       .children(treeLines(t, s.lines))
-      .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
+      .children([this.leadIcons(t, pic, machineOf(k.address), true)].filter(Boolean))
       .child(div().flex_1().flex_basis(NAME_BASIS).min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(shownNameOf(k.address, data.ps, data.sp, data.all) || k.template || k.program?.name || k.address))
       // The same columns as an agent row, which has a 9px gap between them.
       .when(this.showAccounts, el => el.child(this.accountLabel(t, k.address).ml(9)))
@@ -3589,6 +3602,9 @@ export default class Agents extends View {
     const list = m.list;
     this.listed = m.listed;
     this.paneOf = m.paneOf;
+    // Read once per draw, not once per row.
+    this.machineIcons = shared(MACHINE_ICONS) ?? {};
+    this.leadId = 0;
     const orderKey = m.order.join(" ");
     if (orderKey !== this.orderKey) { this.orderKey = orderKey; setAgentOrder(m.order); }
     this.takeGoto(m, collapsed, data.sp, cx);
@@ -3642,6 +3658,7 @@ export default class Agents extends View {
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = machineOf(a.address);
+      const lead = this.leadIcons(t, pic, machine);
       const when = a.plain ? 0 : this.since(a);
       const idle = a.status === "idle" && !a.focused;
       const isPinned = pinsHere()[a.address] != null;
@@ -3697,21 +3714,21 @@ export default class Agents extends View {
         .on_click((e, cx) => { viewDragEnd(cx); if (Date.now() - this.justDraggedAt < 200) return; if (!this.pick(a.address, e, cx)) run("pane.focus", { pane: a.pane }); })
         .on_mouse_down("left", (e) => viewPress(a.address, e, rowDragMeta))
         .on_mouse_down("right", (_e, cx) => { viewDragEnd(cx); this.openAgentMenu(a.address, cx); })
-        .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
+        .when(Boolean(lead), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => {
               cx.stop_propagation();
               this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
               cx.notify();
-            })).child(pic)))
+            })).child(lead)))
         .child(h_flex().flex_1().flex_basis(NAME_BASIS).min_w(0).gap(5).items_center()
           .child(div().min_w(0).max_w(where ? 150 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
           .when(Boolean(where), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${where}`)))
           // A switch or a restart under way, in words; the status column turns meanwhile.
           .when(Boolean(busyWord(a.address)), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyWord(a.address)))))
-        // Under a machine heading the machine goes without saying.
-        .when(Boolean(machine) && (!m.headed || isPinned || byPriority), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
+        // Under a machine heading, or with its icon, the machine goes without saying.
+        .when(Boolean(machine) && !choiceOf(this.machineIcons, machine) && (!m.headed || isPinned || byPriority), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         // Fixed columns, so nothing moves when a time, a state or the view changes:
         // the account (accounts view) or the time, 26px, with the pin there while hovered...
