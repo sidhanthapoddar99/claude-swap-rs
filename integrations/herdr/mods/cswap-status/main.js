@@ -1,10 +1,10 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
-import { spaces, agents, machines, theme, run, window, keys, exec, home, checking, nextCommand, layoutOptions, shared, setShared } from "herdr";
+import { spaces, agents, machines, theme, run, window, keys, exec, hc, home, checking, nextCommand, layoutOptions, shared, setShared } from "herdr";
 import { RING_PX, RING_STEP, accountLines, askedMark, byAgent, fitRings, hoverText, lastFetched, mainWindow, oldNote, oneNote, readList, reading, refreshBusy, refreshKey, refreshNote, refreshedKeys, ringArc, ringColors, ringed, sinceText } from "./usage.js";
 import { Cswaps, FIND_MS, lastLine, machineOnScreen, onMachine } from "./machine.js";
 import { MACHINE_ICONS, machineIcon } from "./machine-icons.js";
-import { barMachines, shareRoom } from "./bar.js";
+import { barMachines, shareRoom, temporaryOnes } from "./bar.js";
 
 // herdr's bottom bar (a clone of `workspace-status`), with one ring per
 // account after the agent count: how much of its main limit is used, in its
@@ -109,6 +109,9 @@ export default class CswapStatus extends View {
     this.machine = machineOnScreen(spaces());
     // The machines in the bar, and whose popup is open (`open`).
     this.showing = [this.machine];
+    // The temporary machines, which herdr's own list leaves out (readTemps).
+    this.temps = [];
+    this.all = false;
     this.open = false;
     this.openAt = this.machine;
     this.off = (m) => (Array.isArray(machines()) ? machines() : []).some((x) => x?.name === m && x.layout === "unavailable");
@@ -119,6 +122,7 @@ export default class CswapStatus extends View {
       // The agents run on while the window is away; their usage can wait.
       if (window()?.visible === false) return;
       for (const machine of this.showing) this.read(cx, machine);
+      if (this.all) this.readTemps(cx);
     });
     cx.timer.every(TICK_MS, (cx) => {
       // Another copy's refresh ended on a machine this one saw busy: its
@@ -202,6 +206,19 @@ export default class CswapStatus extends View {
         s.reading = false;
         cx.notify();
       }
+    });
+  }
+
+  // Which temporary machines are connected, for the bar with all machines. One
+  // that comes in is read by the draw that finds it (follow).
+  readTemps(cx) {
+    cx.spawn(async (cx) => {
+      let r = null;
+      try { r = await hc(["machine", "ls", "--json"]); } catch { /* the next minute asks again */ }
+      const temps = r?.code === 0 ? temporaryOnes(r.stdout) : null;
+      if (!temps || temps.join() === this.temps.join()) return;
+      this.temps = temps;
+      cx.notify();
     });
   }
 
@@ -381,7 +398,9 @@ export default class CswapStatus extends View {
     const all = layoutOptions().bar_all_machines === true;
     const before = this.showing;
     this.machine = machine;
-    this.showing = all ? barMachines(machines(), machine) : [machine];
+    if (all && !this.all && cx && !checking()) cx.spawn(async (cx) => { await cx.sleep(1); this.readTemps(cx); });
+    this.all = all;
+    this.showing = all ? barMachines(machines(), machine, this.temps) : [machine];
     for (const m of this.showing) if (!before.includes(m)) this.follow(cx, m);
     // One machine: an open popup goes along with it. All: it stays with its own.
     if (!all) this.openAt = machine;

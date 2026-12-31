@@ -381,7 +381,10 @@ test("the bottom bar is cswap-status, and it ships with the layout", () => {
 test("only the refresh buttons and the command ask a vendor; everything else reads cswap's files", () => {
   const main = read("../mods/cswap-status/main.js");
   // Every program runs through machine.js, here or on the shown machine.
-  assert.doesNotMatch(main, /\bexec\(|\bhc\(|\["usage"/);
+  // hc only says which machines there are.
+  assert.equal([...main.matchAll(/\bhc\(/g)].length, 1);
+  assert.match(main, /\bhc\(\["machine", "ls", "--json"\]\)/);
+  assert.doesNotMatch(main, /\bexec\(|\["usage"/);
   const calls = [...main.matchAll(/\.run\(\s*[^,]+,\s*(\[[^\]]*\])/g)].map((m) => m[1]);
   assert.deepEqual(calls, ['["list", "--json"]']);
   // `cswap refresh` runs in one place, for all or for the one account given.

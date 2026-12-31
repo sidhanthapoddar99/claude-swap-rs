@@ -33,7 +33,7 @@ const sources = {
   herdr: exportsOf({
     spaces: "() => H.spaces ?? []", agents: "() => H.agents ?? []", machines: "() => H.machines ?? []", keys: "() => []", run: "() => null", window: "() => ({ visible: true })",
     layoutOptions: "() => H.options ?? {}", theme: "() => new Proxy({}, { get: () => '#101010' })", exec: "(...a) => H.exec(...a)", home: "() => '/home/me'",
-    checking: "() => false", shared: "(k) => H.store.get(k)", setShared: "(k, v) => { H.store.set(k, v); return null; }", nextCommand: "() => (H.commands?.length ? Promise.resolve(H.commands.shift()) : new Promise((r) => { H.wake = r; }))",
+    checking: "() => false", shared: "(k) => H.store.get(k)", setShared: "(k, v) => { H.store.set(k, v); return null; }", hc: "() => Promise.resolve({ code: 0, stdout: JSON.stringify({ machines: H.hcMachines ?? [] }), stderr: '' })", nextCommand: "() => (H.commands?.length ? Promise.resolve(H.commands.shift()) : new Promise((r) => { H.wake = r; }))",
   }),
   "gpui-kit": exportsOf({ div: el, svg: el, View: "H.View", PathBuilder: "{ stroke: () => H.path(), fill: () => H.path() }" }),
   "gpui-base": exportsOf({ h_flex: el, v_flex: el, Popover: "{ new: (id) => H.element().id(id) }" }),
@@ -777,7 +777,7 @@ test("an account's button on another machine asks that machine", async () => {
 
 // ---- every machine in the bar ----------------------------------------------------
 
-const { barMachines, shareRoom } = await import("../mods/cswap-status/bar.js");
+const { barMachines, shareRoom, temporaryOnes } = await import("../mods/cswap-status/bar.js");
 const ALL = [{ name: null, layout: "ready" }, { name: "vps", layout: "ready" }, { name: "attic", layout: "unavailable" }];
 const part = (drawn, m) => find(drawn, `cswap-bar-${m}`);
 async function everyMachine(answers) {
@@ -788,12 +788,13 @@ async function everyMachine(answers) {
   await s.show(HERE);
   return s;
 }
-const allDone = () => { H.options = undefined; done(); };
+const allDone = () => { H.options = undefined; H.hcMachines = undefined; done(); };
 
 test("the machines of the bar: this computer first, then by name, and the shown one always", () => {
   assert.deepEqual(barMachines([{ name: "vps" }, { name: null }, { name: "attic" }]), [null, "attic", "vps"]);
   assert.deepEqual(barMachines([{ name: null }], "vps"), [null, "vps"]);
   assert.deepEqual(barMachines(null, null), [null]);
+  assert.deepEqual(barMachines([{ name: null }, { name: "vps" }], null, ["sandbox", "vps"]), [null, "sandbox", "vps"]);
 });
 
 test("the machines share the room: the small ones whole, the rest evenly", () => {
@@ -858,6 +859,24 @@ test("on: a machine's rings open its own popup, whose button refreshes that mach
   H.machines = [{ name: null, layout: "ready" }];
   view.render();
   assert.equal(view.open, false);
+  allDone();
+});
+
+test("on: a temporary machine is in the bar while it is connected, though herdr's list leaves it out", async () => {
+  assert.equal(temporaryOnes("not json"), null);
+  assert.equal(temporaryOnes('{"error":"x"}'), null);
+  H.hcMachines = [{ name: "vps", temporary: false, state: "connected" }, { name: "sandbox", temporary: true, state: "connected" }, { name: "old", temporary: true, state: "offline" }];
+  const { view, calls, timers, cx } = await everyMachine({ here: () => ok([account("a")]), vps: () => far(), sandbox: () => ok([account("sb")]) });
+  view.render(cx);
+  await settle();
+  assert.deepEqual(rings(part(view.render(cx), "sandbox")), ["sb"]);
+  assert.equal(part(view.render(cx), "old"), undefined);
+  assert.ok(calls.includes("sandbox: list --json"));
+  // Gone at the next minute's look.
+  H.hcMachines = [];
+  timers[0](cx);
+  await settle();
+  assert.equal(part(view.render(cx), "sandbox"), undefined);
   allDone();
 });
 

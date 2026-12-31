@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-31
+
 ### Added
 - In herdr, each other machine has an icon in a color. It stands after the agent's icon on every row that runs there, sub-agents too, and on the machine's heading. A machine starts with a random one, which it keeps. Click it in the **Machines** panel to pick another: 80 icons, such as Apple, NVIDIA, ASUS, AWS, Azure, Google Cloud, NAS, home server and laptop, in ten colors, or no icon. A brand's icon can have its original color too.
 - In herdr, the bottom bar can show every machine side by side, each with its icon, its agents and its accounts' usage. A click on a machine's rings opens that machine's usage. Turn it on with **All machines in the bottom bar** under Settings › Look.
@@ -939,7 +941,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.1...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.22.0...HEAD
+[1.22.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.1...v1.22.0
 [1.21.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.0...v1.21.1
 [1.21.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.1...v1.21.0
 [1.20.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.20.0...v1.20.1
