@@ -11,7 +11,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { shared, setShared, spaces, machines, run, closeOverlay, props, checking, hc } from "herdr";
+import { shared, setShared, spaces, machines, run, openOverlay, closeOverlay, props, checking, hc } from "herdr";
 import { MACHINES_HIDDEN, PINS, hiddenSet, machineRows, renameRefusal, renamedKeys, renamedAddresses, renamedFolds } from "./decide.js";
 import { MACHINE_ICONS, choiceOf, saveChoice, forgetChoice, machineIcon } from "./machine-icons.js";
 import { PICKER_H, colorRows, iconRows } from "./icon-picker.js";
@@ -269,7 +269,7 @@ export function machinesMenu(view, t) {
   ];
   return popupFrame(t, {
     id: "machines-menu", handle: view.menuHandle, title: "Machines", hint: "eye: hide here", body,
-    foot: popupAction(t, "machines-menu-add", "mods/workspace-chrome/plus.svg", "Add machine", () => { close(); run("mod.open", { name: "machine-add" }); }),
+    foot: popupAction(t, "machines-menu-add", "mods/workspace-chrome/plus.svg", "Add machine", () => { close(); openOverlay({ mod: "cswap-machine-add", kind: "dialog", width: 0.6, height: 0.8 }); }),
     onKey: (e) => {
       if (e.key !== "escape") return false;
       if (view.mEdit) endEdit(view);

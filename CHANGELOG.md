@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- In herdr, **Add machine** in the Machines panel opens a larger panel that grows with the window. A click on a machine shows how ssh reaches it, before anything connects: its address, user, port, key file and the lines of your ssh config. Temporary machines have a section of their own, and a machine can be added as a temporary one.
+
 ## [1.22.0] - 2026-12-31
 
 ### Added

@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Add a machine",
+  "overlay": { "kind": "dialog", "width": 0.6, "height": 0.8 },
+  "cloned_from": {
+    "name": "machine-add",
+    "version": "0.1.21"
+  }
+}

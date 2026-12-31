@@ -631,6 +631,10 @@ Use the key from `cswap herdr closed`: `claude:<session>` for an agent, `term:<a
 
 cswap knows them from its saves, so the layout saves as soon as an agent or a terminal starts. The save keeps terminals in a list of their own, which an older cswap leaves alone. Each save keeps the agents that ended since the last one in `~/.cswap/herdr-closed.json`. A sub-agent that ended while an ancestor ran is left out. Agents that ended with a stop of herdr are `cswap herdr restore`'s to bring back.
 
+### Add a machine
+
+**Machines** › **Add machine** in the layout's footer lists the hosts of your ssh config, the temporary machines and the ones already added. Click one to see its configuration: what `ssh -G` works out for it, and its lines in the config as written. That connects to nothing. **Add** adds it. **Add as temporary** does too, but herdr gives a temporary machine no spaces, so its terminals can't be moved. To make a temporary one permanent, remove it with `hc machine rm` and add it again without `--temp`; its terminals keep running there.
+
 ### Machine icons
 
 Every other machine has an icon in a color. It stands after the agent's icon on each row in the sidebar that runs there, so a sub-agent on another machine is easy to tell. A machine starts with a random icon, which it keeps. To pick another, open **Machines** in the layout's footer and click the machine's icon. Pick one of 80, such as Apple, NVIDIA, ASUS, AWS, Azure, Google Cloud, NAS, home server and laptop, then one of ten colors. A brand also has its original color, the first one. **No icon** takes it away. The choice is this computer's own.
