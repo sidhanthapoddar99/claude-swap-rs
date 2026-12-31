@@ -396,17 +396,17 @@ test("only the refresh buttons and the command ask a vendor; everything else rea
   assert.equal([...main.matchAll(/this\.fetch\(/g)].length, 2);
   assert.equal([...main.matchAll(/this\.refresh\(/g)].length, 2);
   assert.equal([...main.matchAll(/this\.refreshOne\(/g)].length, 1);
-  assert.match(main, /"cswap-usage-refresh", .*\(cx\) => this\.refresh\(cx\)\);/);
-  assert.match(main, /`cswap-usage-refresh-\$\{a\.key\}`, .*\(cx\) => this\.refreshOne\(cx, a\), t\.dim\)/);
+  assert.match(main, /"cswap-usage-refresh", .*\(cx\) => this\.refresh\(cx, machine\)\);/);
+  assert.match(main, /`cswap-usage-refresh-\$\{a\.key\}`, .*\(cx\) => this\.refreshOne\(cx, a, machine\), t\.dim\)/);
   assert.match(main, /on_click\(\(_e, cx\) => press\(cx\)\)/);
   assert.equal([...main.matchAll(/press\(/g)].length, 1);
-  assert.match(main, /command === "refresh"\) \{\n\s+this\.open \|\|= Boolean\(this\.drawn\);\n\s+this\.refresh\(cx\);/);
+  assert.match(main, /command === "refresh"\) \{\n\s+this\.openAt = this\.machine;\n\s+this\.open \|\|= Boolean\(this\.slot\(\)\.drawn\);\n\s+this\.refresh\(cx\);/);
   // Off the render path: the read starts in init, a timer, a popup opening,
-  // and after a draw that found another machine shown (follow).
-  const render = main.slice(main.indexOf("  render(cx) {"), main.indexOf("  // The rings take"));
+  // and after a draw that found another machine in the bar (follow).
+  const render = main.slice(main.indexOf("  render(cx) {"), main.indexOf("  // One account's ring:"));
   assert.ok(render.length > 100);
   assert.doesNotMatch(render, /read\(|exec\(|refresh\(|refreshOne\(|fetch\(/);
-  const follow = main.slice(main.indexOf("  follow(cx) {"), main.indexOf("  // Why this machine's rings"));
+  const follow = main.slice(main.indexOf("  follow(cx, machine) {"), main.indexOf("  // Why this machine's rings"));
   assert.match(follow, /await cx\.sleep\(1\);[\s\S]*this\.read\(cx, machine\)/);
   assert.match(main, /cx\.timer\.every\(READ_MS/);
   assert.match(main, /const READ_MS = 60000;/);

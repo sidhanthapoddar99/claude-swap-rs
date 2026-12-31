@@ -15,6 +15,10 @@ test("cswap-status and cswap-chrome carry the same machine.js", () => {
   assert.equal(read("../mods/cswap-chrome/machine.js"), read("../mods/cswap-status/machine.js"));
 });
 
+test("cswap-agents and cswap-status carry the same machine-icons.js", () => {
+  assert.equal(read("../mods/cswap-agents/machine-icons.js"), read("../mods/cswap-status/machine-icons.js"));
+});
+
 test("the machine on screen is the shown space's, else this computer", () => {
   assert.equal(machineOnScreen([{ active: false, machine: "vps" }, { active: true, machine: null }]), null);
   assert.equal(machineOnScreen([{ active: false, machine: null }, { active: true, machine: "vps" }]), "vps");

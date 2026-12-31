@@ -61,6 +61,12 @@
           "label": "Full"
         }
       ]
+    },
+    "bar_all_machines": {
+      "kind": "switch",
+      "label": "All machines in the bottom bar",
+      "description": "Each machine's agents and usage side by side. Off shows only the machine of the space you are in.",
+      "default": false
     }
   },
   "children": [

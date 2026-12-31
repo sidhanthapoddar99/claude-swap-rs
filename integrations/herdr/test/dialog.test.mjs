@@ -764,7 +764,23 @@ test("the icons are ten in a row, each one once and with its file", () => {
   }
 });
 
-test("the Machines panel: a click on the icon opens the picker, and each pick counts at once", () => {
+test("a brand has its original color first; other icons have the ten colors", () => {
+  const t = { foreground: "#ffffff" };
+  const brands = icons.ICONS.filter((n) => icons.colorsOf(n)[0] === "original");
+  assert.deepEqual(brands.slice(0, 6), ["apple", "nvidia", "asus", "aws", "azure", "google-cloud"]);
+  assert.equal(brands.length, 16);
+  assert.equal(icons.colorOf(t, "original", "nvidia"), "#76b900");
+  assert.equal(icons.colorsOf("nvidia").length, 11);
+  // A black logo is drawn in the text's color, so there is no second one of it.
+  assert.equal(icons.colorOf(t, "original", "apple"), "#ffffff");
+  assert.ok(!icons.colorsOf("apple").includes("default"));
+  assert.deepEqual(icons.colorsOf("rocket"), Object.keys(icons.COLORS));
+  // Kept and read back; an icon with no original color gets one that it has.
+  assert.deepEqual(icons.choiceOf({ box: { icon: "aws", color: "original" } }, "box"), { icon: "aws", color: "original" });
+  assert.notEqual(icons.choiceOf({ box: { icon: "rocket", color: "original" } }, "box").color, "original");
+});
+
+test("the Machines panel: a click on the icon opens the icons, then the colors, and a color ends it", () => {
   const view = { mData: { machines: [{ name: "vps", state: "connected", can_off: true }] }, mBusy: {}, mNote: {}, mEdit: null, mPick: null, menuHandle: { focus() {} } };
   const kept = () => H.store.get(icons.MACHINE_ICONS)?.vps;
   const press = (id) => byId(machinesMenu(view, theme), id).click({}, { ...cx, stop_propagation() {} });
@@ -772,18 +788,20 @@ test("the Machines panel: a click on the icon opens the picker, and each pick co
   assert.deepEqual(iconsIn(machinesMenu(view, theme)), [icons.iconPath(first.icon)]);
   press("machines-icon-vps");
   assert.equal(iconsIn(machinesMenu(view, theme)).length, icons.ICONS.length);
+  assert.equal(byId(machinesMenu(view, theme), "machine-color-orange"), undefined, "no colors before an icon");
   press("machine-icon-aws");
-  assert.deepEqual(kept(), { icon: "aws", color: first.color });
+  assert.deepEqual(iconsIn(machinesMenu(view, theme)), icons.colorsOf("aws").map(() => icons.iconPath("aws")));
+  assert.equal(kept(), undefined, "nothing kept before the color");
   press("machine-color-orange");
   assert.deepEqual(kept(), { icon: "aws", color: "orange" });
-  press("machines-menu-back");
+  // The list is back by itself.
+  assert.ok(byId(machinesMenu(view, theme), "machines-icon-vps"));
   assert.deepEqual(iconsIn(machinesMenu(view, theme)), [icons.iconPath("aws")]);
   // None is a choice too: it does not fall back to the one by its name.
   press("machines-icon-vps");
   press("machine-icon-none");
   assert.equal(icons.choiceOf(H.store.get(icons.MACHINE_ICONS), "vps"), null);
-  assert.equal(byId(machinesMenu(view, theme), "machine-icon-none"), undefined);
-  press("machines-menu-back");
+  assert.ok(byId(machinesMenu(view, theme), "machines-icon-vps"));
   assert.deepEqual(iconsIn(machinesMenu(view, theme)), []);
 });
 

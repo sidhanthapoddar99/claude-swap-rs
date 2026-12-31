@@ -513,6 +513,8 @@ The footer of the layout's sidebar has rows for herdr's settings, cswap, fastgat
 
 The bottom bar has a ring for each account that is enabled, signed in and shown on the Usage page: how much of its main limit is used (the weekly one, else the first with data), in its agent's colour. A dim ring has no usage or old usage; its hover says which. A click on the rings, or anywhere between them, opens every account's limits above the bar, with the time to each reset. The numbers are cswap's last refresh, read about once a minute with `cswap list --json`, which asks no vendor. The popup's header says when they were fetched, such as `3m ago`. Its refresh button, or the palette's **Refresh usage**, runs `cswap refresh` for every enabled, signed-in account, all at the same time. Each account's new numbers show as soon as it answers: most take under a second, Antigravity about six. The button at the end of an account's line refreshes that account and no other. These are the only times the bar asks a vendor. When some accounts fail, they keep their last numbers and a line under the header says so. When the bar is too narrow, the last rings give way to `+2`. The bar follows the machine of the selected space, like its left label: on another machine it shows that machine's accounts and agents, read by running cswap there, and the popup's title names the machine. When that machine is off or out of reach, or its cswap is missing or too old, the rings are grey and the popup says why.
 
+To see every machine at once, turn on **All machines in the bottom bar** in herdr under Settings › Look. Each machine then has its own part of the bar: its icon and name, its agents and its rings, which open that machine's usage.
+
 Six keys you can bind in herdr's `keys.json`: `cswap-chrome.dashboard` opens the dashboard popup, `cswap-chrome.fastgate` opens fastgate's, `cswap-chrome.restore` opens the restore dialog, `cswap-agents.accounts` flips the accounts view, `cswap-status.usage` opens or closes the usage popup, and `cswap-status.refresh` opens it and refreshes, like its button.
 
 ### After a reboot, with or without a window
@@ -631,7 +633,7 @@ cswap knows them from its saves, so the layout saves as soon as an agent or a te
 
 ### Machine icons
 
-Every other machine has an icon in a color. It stands after the agent's icon on each row in the sidebar that runs there, so a sub-agent on another machine is easy to tell. A machine starts with a random icon, which it keeps. To pick another, open **Machines** in the layout's footer and click the machine's icon: there are 80, such as Apple, NVIDIA, ASUS, AWS, Azure, Google Cloud, NAS, home server and laptop, in ten colors. **No icon** takes it away. The choice is this computer's own.
+Every other machine has an icon in a color. It stands after the agent's icon on each row in the sidebar that runs there, so a sub-agent on another machine is easy to tell. A machine starts with a random icon, which it keeps. To pick another, open **Machines** in the layout's footer and click the machine's icon. Pick one of 80, such as Apple, NVIDIA, ASUS, AWS, Azure, Google Cloud, NAS, home server and laptop, then one of ten colors. A brand also has its original color, the first one. **No icon** takes it away. The choice is this computer's own.
 
 ### Machines off and on
 

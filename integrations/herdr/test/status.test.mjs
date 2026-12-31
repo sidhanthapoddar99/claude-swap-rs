@@ -32,7 +32,7 @@ const el = "() => H.element()";
 const sources = {
   herdr: exportsOf({
     spaces: "() => H.spaces ?? []", agents: "() => H.agents ?? []", machines: "() => H.machines ?? []", keys: "() => []", run: "() => null", window: "() => ({ visible: true })",
-    theme: "() => new Proxy({}, { get: () => '#101010' })", exec: "(...a) => H.exec(...a)", home: "() => '/home/me'",
+    layoutOptions: "() => H.options ?? {}", theme: "() => new Proxy({}, { get: () => '#101010' })", exec: "(...a) => H.exec(...a)", home: "() => '/home/me'",
     checking: "() => false", shared: "(k) => H.store.get(k)", setShared: "(k, v) => { H.store.set(k, v); return null; }", nextCommand: "() => (H.commands?.length ? Promise.resolve(H.commands.shift()) : new Promise((r) => { H.wake = r; }))",
   }),
   "gpui-kit": exportsOf({ div: el, svg: el, View: "H.View", PathBuilder: "{ stroke: () => H.path(), fill: () => H.path() }" }),
@@ -773,4 +773,101 @@ test("an account's button on another machine asks that machine", async () => {
   await settle();
   assert.deepEqual(calls.slice(before), ["vps: refresh far", "vps: list --json"]);
   done();
+});
+
+// ---- every machine in the bar ----------------------------------------------------
+
+const { barMachines, shareRoom } = await import("../mods/cswap-status/bar.js");
+const ALL = [{ name: null, layout: "ready" }, { name: "vps", layout: "ready" }, { name: "attic", layout: "unavailable" }];
+const part = (drawn, m) => find(drawn, `cswap-bar-${m}`);
+async function everyMachine(answers) {
+  const s = await twoMachines(answers);
+  H.machines = ALL;
+  H.options = { bar_all_machines: true };
+  s.view.wide = 1200;
+  await s.show(HERE);
+  return s;
+}
+const allDone = () => { H.options = undefined; done(); };
+
+test("the machines of the bar: this computer first, then by name, and the shown one always", () => {
+  assert.deepEqual(barMachines([{ name: "vps" }, { name: null }, { name: "attic" }]), [null, "attic", "vps"]);
+  assert.deepEqual(barMachines([{ name: null }], "vps"), [null, "vps"]);
+  assert.deepEqual(barMachines(null, null), [null]);
+});
+
+test("the machines share the room: the small ones whole, the rest evenly", () => {
+  assert.deepEqual(shareRoom([19, 114], 500), [19, 114]);
+  assert.deepEqual(shareRoom([200, 19, 200], 119), [50, 19, 50]);
+  assert.deepEqual(shareRoom([19, 19], -40), [0, 0]);
+  assert.deepEqual(shareRoom([], 100), []);
+});
+
+test("off by default: only the machine on screen, and no other machine is asked", async () => {
+  const { view, calls } = await twoMachines({ here: () => ok([account("a")]), vps: () => far() });
+  H.machines = ALL;
+  const drawn = view.render();
+  assert.equal(find(drawn, "cswap-bar"), undefined);
+  assert.ok(!texts(drawn).includes("vps"));
+  assert.deepEqual(calls, ["here: list --json"]);
+  done();
+});
+
+test("on: each machine has its name, agents and rings, and one out of reach is not called", async () => {
+  const { view, calls, timers } = await everyMachine({ here: () => ok([account("a")]), vps: () => far() });
+  H.agents = [{ address: "t1", status: "idle" }, { address: "vps/t7", status: "blocked" }, { address: "vps/t8", status: "idle" }];
+  assert.deepEqual(calls, ["here: list --json", "vps: find", "vps: list --json"]);
+  const drawn = view.render();
+  assert.deepEqual(rings(part(drawn, "")), ["a"]);
+  assert.deepEqual(texts(part(drawn, "")).slice(0, 2), ["This computer", "1 agent"]);
+  assert.deepEqual(rings(part(drawn, "vps")), ["far"]);
+  assert.deepEqual(texts(part(drawn, "vps")).slice(0, 3), ["vps", "2 agents", "\u00b7 1 needs you"]);
+  assert.deepEqual(rings(part(drawn, "attic")), ["away"]);
+  assert.equal(find(part(drawn, "attic"), "cswap-usage-ring-away").tip, "attic is off or out of reach");
+  assert.equal(new Set(popovers(drawn).map((p) => p.key)).size, 3);
+  // The minute's read asks all that can answer.
+  const before = calls.length;
+  timers[0]({ ...cx, spawn: (f) => { f(cx); } });
+  await settle();
+  assert.deepEqual(calls.slice(before), ["here: list --json", "vps: list --json"]);
+  allDone();
+});
+
+test("on: a machine's rings open its own popup, whose button refreshes that machine", async () => {
+  const { view, calls, cx } = await everyMachine({
+    here: () => ok([account("a")]),
+    vps: (args) => (args[0] === "refresh" ? { code: 1, stdout: "", stderr: "Error: locked there" } : far()),
+  });
+  const popup = (m) => popovers(view.render()).find((p) => p.key === (m ? `cswap-usage@${m}` : "cswap-usage"));
+  popup("vps").opened(true, cx);
+  await settle();
+  assert.deepEqual([popup(null).isOpen, popup("vps").isOpen], [false, true]);
+  assert.ok(texts(popup("vps")).includes("Usage \u00b7 vps"));
+  view.refresh(cx, "vps");
+  await settle();
+  assert.ok(calls.includes("vps: refresh") && !calls.includes("here: refresh"));
+  assert.ok(texts(popup("vps")).some((x) => /locked there/.test(x)));
+  // Another machine's opens in its place, whichever of the two is told first.
+  popup(null).opened(true, cx);
+  popup("vps").opened(false, cx);
+  assert.deepEqual([popup(null).isOpen, popup("vps").isOpen], [true, false]);
+  popup(null).opened(false, cx);
+  assert.equal(view.open, false);
+  // Its machine goes away: closed, not moved to another one.
+  popup("vps").opened(true, cx);
+  H.machines = [{ name: null, layout: "ready" }];
+  view.render();
+  assert.equal(view.open, false);
+  allDone();
+});
+
+test("on, in a narrow bar: every machine keeps its name, and rings give way to +N", async () => {
+  const many = ok(["a", "b", "c", "d", "e", "f"].map((k) => account(k)));
+  const { view } = await everyMachine({ here: () => many, vps: () => far() });
+  view.wide = 690;
+  const drawn = view.render();
+  assert.equal(rings(part(drawn, "")).at(-1), "more");
+  assert.deepEqual(rings(part(drawn, "vps")), ["far"]);
+  assert.ok(["This computer", "vps", "attic"].every((n) => texts(drawn).includes(n)));
+  allDone();
 });

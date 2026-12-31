@@ -13,7 +13,8 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { shared, setShared, spaces, machines, run, closeOverlay, props, checking, hc } from "herdr";
 import { MACHINES_HIDDEN, PINS, hiddenSet, machineRows, renameRefusal, renamedKeys, renamedAddresses, renamedFolds } from "./decide.js";
-import { MACHINE_ICONS, PICKER_H, byItself, choiceOf, saveChoice, forgetChoice, machineIcon, iconPicker } from "./machine-icons.js";
+import { MACHINE_ICONS, choiceOf, saveChoice, forgetChoice, machineIcon } from "./machine-icons.js";
+import { PICKER_H, colorRows, iconRows } from "./icon-picker.js";
 import { popupFrame, popupAction, onOffSwitch, POPUP_MAX_H, POPUP_CHROME_H } from "./spaces.js";
 
 // Where the list keeps its folds (cswap-agents/main.js, KeptSet).
@@ -176,24 +177,23 @@ function deleteWarning(row) {
     : `Delete ${row.name}? Herdr here forgets how to reach it (${row.detail}) and its spaces leave this window; ${row.name}/… addresses stop working. Its terminals keep running there.`;
 }
 
-// The icons and colors for one machine. Each click counts at once, so the
-// list behind shows it; a color picked first waits for its icon.
+// Pick an icon for one machine, then its color, one click each. The color ends
+// it and the list is back, with the new icon; so does "No icon". Nothing is
+// kept before that. Escape goes one step back.
 function pickerMenu(view, t) {
-  const { name } = view.mPick;
+  const { name, icon } = view.mPick;
   const now = choiceOf(shared(MACHINE_ICONS), name);
-  const color = now?.color ?? view.mPick.color;
-  const back = (cx) => { view.mPick = null; cx.notify(); };
+  const go = (pick, cx) => { view.mPick = pick; cx.notify(); };
+  const done = (choice, cx) => { saveChoice(name, choice); go(null, cx); };
   return popupFrame(t, {
-    id: "machines-menu", handle: view.menuHandle, title: `Icon for ${name}`, hint: "shown after the agent's icon",
-    body: iconPicker(t, {
-      icon: now?.icon ?? null, color,
-      onColor: (c, cx) => { view.mPick.color = c; if (now) saveChoice(name, { icon: now.icon, color: c }); cx.notify(); },
-      onIcon: (icon, cx) => { view.mPick.color = color; saveChoice(name, icon && { icon, color }); cx.notify(); },
-    }),
-    foot: popupAction(t, "machines-menu-back", "mods/workspace-chrome/chevron-left.svg", "Back to machines", (_e, cx) => back(cx)),
+    id: "machines-menu", handle: view.menuHandle, title: `${icon ? "Color" : "Icon"} for ${name}`,
+    body: icon
+      ? colorRows(t, icon, now?.color ?? null, (color, cx) => done({ icon, color }, cx))
+      : iconRows(t, now?.icon ?? null, (picked, cx) => go({ name, icon: picked }, cx)),
+    foot: !icon && now ? popupAction(t, "machine-icon-none", "mods/cswap-agents/eye-off.svg", "No icon", (_e, cx) => done(null, cx)) : null,
     onKey: (e, cx) => {
       if (e.key !== "escape") return false;
-      back(cx);
+      go(icon ? { name, icon: null } : null, cx);
       return true;
     },
   });
@@ -228,7 +228,7 @@ export function machinesMenu(view, t) {
           .on_click((_e, cx) => {
             cx.stop_propagation();
             endEdit(view);
-            view.mPick = { name: row.name, color: byItself(row.name).color };
+            view.mPick = { name: row.name, icon: null };
             cx.notify();
           })
           .child(machineIcon(t, row.name, 15) ?? svg("mods/workspace-chrome/server.svg").size(14).text_color(t.dim)))

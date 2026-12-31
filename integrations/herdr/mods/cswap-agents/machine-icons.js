@@ -2,9 +2,10 @@
 // panel and shown after the agent's icon on each row that runs there. Kept on
 // this computer by machine name, in shared(). A machine nobody picked one for
 // gets one by its name, so it keeps it. icons/LICENSE.txt says where the icons
-// are from.
+// are from. cswap-agents and cswap-status each carry this same file, since a mod
+// cannot import another mod's; test/machine.test.mjs keeps the two copies equal.
 
-import { div, svg } from "gpui-kit";
+import { svg } from "gpui-kit";
 import { shared, setShared } from "herdr";
 
 // { "<machine>": { icon, color } }: names from the two lists below, or
@@ -31,6 +32,22 @@ export const COLORS = {
   default: null, gray: "#8b8f98", brown: "#b07d62", yellow: "#d9a21b", orange: "#e3772e",
   green: "#36a165", blue: "#4a8df0", purple: "#9a6cf0", pink: "#dc5a9c", red: "#e0524d",
 };
+// A brand's own color, the "original" one, as Simple Icons has it. Black (Apple,
+// ASUS) is null, the theme's text color, and AWS has the orange of its logo, not
+// its near-black: neither would show on a dark sidebar.
+const ORIGINAL = {
+  apple: null, nvidia: "#76b900", asus: null, aws: "#ff9900", azure: "#0078d4", "google-cloud": "#4285f4",
+  linux: "#fcc624", ubuntu: "#e95420", "raspberry-pi": "#a22846", proxmox: "#e57000", docker: "#2496ed",
+  intel: "#0071c5", amd: "#ed1c24", dell: "#007db8", lenovo: "#e2231a", synology: "#b5b5b6",
+};
+// The colors to pick from for an icon: a brand's own comes first. Where that is
+// the text color, the default would be the same one again.
+export function colorsOf(icon) {
+  const names = Object.keys(COLORS);
+  if (!Object.hasOwn(ORIGINAL, icon)) return names;
+  return ["original", ...(ORIGINAL[icon] ? names : names.filter((n) => n !== "default"))];
+}
+
 // What a machine can get by itself: no brand and no kind of machine, which
 // would say something of it that may be wrong, and no color that looks unset.
 const BY_ITSELF = ICONS.slice(ICONS.indexOf("rocket"));
@@ -47,7 +64,7 @@ export function byItself(machine) {
   return { icon: BY_ITSELF[h % BY_ITSELF.length], color: BY_ITSELF_COLORS[Math.floor(h / BY_ITSELF.length) % BY_ITSELF_COLORS.length] };
 }
 
-export const colorOf = (t, name) => COLORS[name] ?? t.foreground;
+export const colorOf = (t, name, icon) => (name === "original" ? ORIGINAL[icon] : COLORS[name]) ?? t.foreground;
 export const iconPath = (name) => `mods/cswap-agents/icons/${name}.svg`;
 
 // The icon and color of `machine` in `store`: the person's, else its own by its
@@ -56,7 +73,9 @@ export function choiceOf(store, machine) {
   if (!machine) return null;
   const c = store?.[machine];
   if (c?.icon === null) return null;
-  return c && ICONS.includes(c.icon) ? { icon: c.icon, color: c.color in COLORS ? c.color : byItself(machine).color } : byItself(machine);
+  if (!c || !ICONS.includes(c.icon)) return byItself(machine);
+  const known = c.color === "default" || colorsOf(c.icon).includes(c.color);
+  return { icon: c.icon, color: known ? c.color : byItself(machine).color };
 }
 
 // The store with `choice` for `machine`; null takes its icon away.
@@ -74,35 +93,5 @@ export function forgetChoice(machine) {
 // store once and passes it.
 export function machineIcon(t, machine, size, store = shared(MACHINE_ICONS)) {
   const c = choiceOf(store, machine);
-  return c && svg(iconPath(c.icon)).size(size).flex_none().text_color(colorOf(t, c.color));
-}
-
-// The picker's height in the Machines panel: the colors, then the icons.
-const CELL = 32;
-export const PICKER_H = 40 + (ICONS.length / PER_ROW) * CELL;
-
-// The colors and the icons. `color` is the one the icons are drawn in, `icon`
-// the one in use. `onColor(name, cx)`, `onIcon(name, cx)`; null for no icon.
-export function iconPicker(t, { icon, color, onColor, onIcon }) {
-  const swatch = (name) => div().id(`machine-color-${name}`).size(24).flex_none().flex().items_center().justify_center().rounded(6)
-    .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(name[0].toUpperCase() + name.slice(1))
-    .when(name === color, (el) => el.bg(t.selected))
-    .on_click((_e, cx) => onColor(name, cx))
-    .child(div().size(12).rounded_full().bg(colorOf(t, name)));
-  const cell = (name) => div().id(`machine-icon-${name}`).size(CELL).flex_none().flex().items_center().justify_center().rounded(7)
-    .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(name.replace(/-\d+$/, "").replace(/-/g, " "))
-    .when(name === icon, (el) => el.bg(t.selected))
-    .on_click((_e, cx) => onIcon(name, cx))
-    .child(svg(iconPath(name)).size(17).flex_none().text_color(colorOf(t, color)));
-  const lines = [];
-  for (let i = 0; i < ICONS.length; i += PER_ROW) lines.push(ICONS.slice(i, i + PER_ROW));
-  return [
-    div().h(36).px(8).flex().flex_none().items_center().gap(2)
-      .children(Object.keys(COLORS).map(swatch))
-      .child(div().flex_1())
-      .when(Boolean(icon), (el) => el.child(div().id("machine-icon-none").px(7).h(24).flex_none().flex().items_center().rounded(6)
-        .text_size(11.5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => onIcon(null, cx)).child("No icon"))),
-    ...lines.map((names) => div().px(8).flex().flex_none().children(names.map(cell))),
-  ];
+  return c && svg(iconPath(c.icon)).size(size).flex_none().text_color(colorOf(t, c.color, c.icon));
 }

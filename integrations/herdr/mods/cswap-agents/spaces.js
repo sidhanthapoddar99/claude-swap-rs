@@ -257,7 +257,7 @@ export function spacesMenuHeight(sp = shownSpaces(spaces(), hiddenMachines())) {
 
 // ------------------------------------------------- what the popups share
 // The Spaces popup and the Machines panel: a title row, a scrolling body, a
-// line, and one action at the foot. `onKey(e)` returns true for a key it took.
+// line, and one action at the foot, if any. `onKey(e)` returns true for a key it took.
 export const POPUP_MAX_H = 440;
 // Padding, title row, line and foot action: what a popup holds besides its body.
 export const POPUP_CHROME_H = 8 + 28 + 9 + 30;
@@ -275,8 +275,7 @@ export function popupFrame(t, { id, handle, title, hint = "", body, foot, onKey 
       .child(div().flex_1().child(title))
       .child(div().flex_none().child(hint)))
     .child(v_flex().id(`${id}-list`).flex_1().min_h(0).overflow_y_scrollbar().children(body))
-    .child(div().mx(4).my(4).h(1).flex_none().bg(t.border))
-    .child(foot);
+    .when(Boolean(foot), (el) => el.child(div().mx(4).my(4).h(1).flex_none().bg(t.border)).child(foot));
 }
 
 // A popup's foot action: an icon and a label, a whole row to click.
