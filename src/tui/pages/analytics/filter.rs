@@ -167,6 +167,11 @@ impl Span {
             (false, true) if self.first.year() == self.last.year() => {
                 format!("{} {}", fmt::days(self.first, self.last), self.last.year())
             }
+            // Under a year that ends in this one: its dates are clear without
+            // their years, which would take the room of what stands beside.
+            (false, false) if (self.last - self.first).num_days() < 365 => {
+                fmt::days_bare(self.first, self.last)
+            }
             _ => fmt::days(self.first, self.last),
         }
     }

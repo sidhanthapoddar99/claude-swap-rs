@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cli::Ctx;
+use crate::folders::{Moves, Now};
 use crate::harness::Harness;
 use crate::herdr::{self, hc, Terminal};
 use crate::herdr_plain::restore::{self as plain_restore, Back};
@@ -272,9 +273,68 @@ pub(crate) fn entry_of(term: &Terminal, pid: u32, acc: &Account) -> Result<Entry
     entry_of_talk(term, pid, acc, &talk)
 }
 
+/// `e` in the folder that its own is now, when that was moved or removed, and
+/// what to say of it. As it is when nothing says where the folder went.
+pub(crate) fn where_now(e: &Entry, moves: &Moves) -> (Entry, Option<String>) {
+    let Some(old) = e.cwd.as_deref() else {
+        return (e.clone(), None);
+    };
+    let (cwd, note) = match moves.now(old) {
+        Some(Now::Moved(to)) => {
+            let note = format!("its folder was moved: {old} is {to} now");
+            (to, note)
+        }
+        Some(Now::Repo(root)) => {
+            let note = format!("its folder {old} was removed: it starts in {root}");
+            (root, note)
+        }
+        Some(Now::Same) | None => return (e.clone(), None),
+    };
+    let mut e = e.clone();
+    // Codex asks which folder to go on in when it is not the conversation's,
+    // unless it is told.
+    if e.agent == Harness::Codex.id() {
+        e.options = in_folder(&e.options, &cwd);
+    }
+    e.cwd = Some(cwd);
+    (e, Some(note))
+}
+
+/// Codex's options with `--cd <dir>` in place of any other folder.
+fn in_folder(options: &[String], dir: &str) -> Vec<String> {
+    let mut out = vec!["--cd".to_string(), dir.to_string()];
+    let mut words = options.iter();
+    while let Some(word) = words.next() {
+        if word == "--cd" || word == "-C" {
+            words.next();
+        } else if !word.starts_with("--cd=") {
+            out.push(word.clone());
+        }
+    }
+    out
+}
+
+/// What a sleeper holds, in the folder it stands in when that was moved.
+pub(crate) fn held_now(held: &Entry, term: &Terminal) -> Entry {
+    let mut moves = Moves::load();
+    if let (Some(old), Some(now)) = (&held.cwd, &term.front_cwd) {
+        moves.learn(old, now);
+    }
+    where_now(held, &moves).0
+}
+
 /// A sleeping agent as a save writes it: what its sleeper holds, with the
 /// terminal as herdr describes it now.
 fn asleep_entry(term: &Terminal, held: &Entry) -> Entry {
+    let mut moves = Moves::default();
+    if let (Some(old), Some(now)) = (&held.cwd, &term.front_cwd) {
+        moves.learn(old, now);
+    }
+    // Only a move is written down. A removed folder may come back.
+    let held = match held.cwd.as_deref().and_then(|d| moves.now(d)) {
+        Some(Now::Moved(_)) => &where_now(held, &moves).0,
+        _ => held,
+    };
     Entry {
         terminal: term.address.clone(),
         name: term.name.clone(),
@@ -457,6 +517,7 @@ fn save(c: &Ctx, auto: bool, changed: bool, hold: Option<&dyn Fn() -> bool>) -> 
                 wrote,
             });
         }
+        learn_moves(&old.terminals, &terminals);
         retain_missing(&mut terminals, &old.terminals, stopped);
     }
     let (mut plain, idle) = plain_now(c, &terminals, old.as_ref());
@@ -483,6 +544,36 @@ fn save(c: &Ctx, auto: bool, changed: bool, hold: Option<&dyn Fn() -> bool>) -> 
         snapshot: Some(snapshot),
         wrote,
     })
+}
+
+/// Keep where the folders of the agents in `old` went, by where the same
+/// conversations run now.
+fn learn_moves(old: &[Entry], live: &[Entry]) {
+    let mut moves = Moves::load();
+    for was in old {
+        if let Some(is) = live.iter().find(|e| same_conversation(was, e)) {
+            if let (Some(from), Some(to)) = (&was.cwd, &is.cwd) {
+                moves.learn(from, to);
+            }
+        }
+    }
+    moves.store();
+}
+
+/// The moves that explain the folders missing in `saved`: those known, and
+/// those the agents' own terminals show. Herdr starts a kept terminal again
+/// where it stood, which is the new place of a folder that was moved.
+fn moves_of(saved: &[Entry]) -> Moves {
+    let mut moves = Moves::load();
+    for e in saved.iter().filter(|e| e.displaced_from.is_none()) {
+        let Some(old) = gone_folder(e) else { continue };
+        if let Ok(Some(term)) = Terminal::lookup(&e.terminal) {
+            for now in [&term.front_cwd, &term.cwd].into_iter().flatten() {
+                moves.learn(old, now);
+            }
+        }
+    }
+    moves
 }
 
 /// The terminals of the agents in `terminals` that run now. One that waits
@@ -1574,6 +1665,10 @@ fn restore(
     // old address. Its current entry is a reason to wait, not proof of a
     // session match.
     let latest = if how.previous { current()? } else { None };
+    let mut folders = moves_of(&snapshot.terminals);
+    if !how.dry_run {
+        folders.store();
+    }
     let mut moved = HashMap::new();
     let mut occupied_parents = HashSet::new();
     let mut attempted = HashSet::new();
@@ -1598,13 +1693,14 @@ fn restore(
             .parent
             .as_ref()
             .map(|p| moved.get(p).unwrap_or(p).clone());
-        let mut e = as_resumed(c, saved);
+        let (mut e, went) = where_now(&as_resumed(c, saved), &folders);
         e.waiting_since = None;
         e.restore_error = None;
         let manual = manual_line(c, &e);
         let r = if let Some(found) = present {
             e = found.clone();
-            let why = if let Some(cwd) = gone_folder(&e).filter(|_| e.asleep) {
+            let lost = gone_folder(&e).filter(|d| folders.now(d).is_none());
+            let why = if let Some(cwd) = lost.filter(|_| e.asleep) {
                 format!(
                     "asleep in {}, but cannot wake because its folder is gone: {cwd}",
                     e.terminal
@@ -1701,9 +1797,11 @@ fn restore(
             entry: r.entry(&e),
             saved: saved.clone(),
             parent,
+            note: r
+                .note
+                .or(went.filter(|_| !matches!(r.did, Did::Skipped(_) | Did::Failed(_)))),
             did: r.did,
             line: r.line,
-            note: r.note,
         });
     }
     // The plain terminals: those that wait, or those named. From the save
@@ -2108,6 +2206,7 @@ pub fn restore_cmd(only: &[String], how: How, by: Option<By>, as_json: bool) -> 
         || !(done.iter().any(|o| failed(&o.did))
             || plain.iter().any(|b| matches!(b.did, Did::Failed(_))));
     if as_json {
+        let known = Moves::load();
         let rows: Vec<Value> = done
             .iter()
             .map(|o| {
@@ -2154,7 +2253,7 @@ pub fn restore_cmd(only: &[String], how: How, by: Option<By>, as_json: bool) -> 
                     // Can an agent asleep there wake? `why` says what stops
                     // it. Null for one that is not asleep there.
                     "can_wake": matches!(o.did, Did::There { asleep: true, .. })
-                        .then(|| gone_folder(&o.entry).is_none()),
+                        .then(|| gone_folder(&o.entry).is_none_or(|d| known.now(d).is_some())),
                     // As it comes back: a restore decided that already, and a
                     // pinned one is awake even with `--asleep`.
                     "asleep": o.entry.asleep,
@@ -2584,6 +2683,34 @@ esac
             displaced_from: None,
             resume_pid: None,
         }
+    }
+
+    #[test]
+    fn codex_is_told_its_new_folder_and_the_others_just_start_in_it() {
+        let sb = crate::testutil::Sandbox::new();
+        let text = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+        let (old, new) = (sb.root().join("a/app"), sb.root().join("b/app"));
+        std::fs::create_dir_all(&new).unwrap();
+        let (old, new) = (text(old), text(new));
+        let mut moves = Moves::default();
+        moves.learn(&old, &new);
+        let mut e = entry("t7", None);
+        e.cwd = Some(old.clone());
+        e.options = ["--model", "m", "-C", &old, "--cd=/x"]
+            .map(Into::into)
+            .to_vec();
+        let (claude, note) = where_now(&e, &moves);
+        assert_eq!(
+            (claude.cwd.as_ref(), &claude.options),
+            (Some(&new), &e.options)
+        );
+        assert!(note.unwrap().contains("was moved"));
+        e.agent = "codex".into();
+        let codex = where_now(&e, &moves).0;
+        assert_eq!(codex.options, ["--cd", &new, "--model", "m"]);
+        // In its own folder nothing changes, and nothing is said.
+        let (same, note) = where_now(&codex, &moves);
+        assert_eq!((same, note), (codex, None));
     }
 
     #[test]

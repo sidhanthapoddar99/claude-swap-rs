@@ -561,6 +561,7 @@ fn reopen(c: &Ctx, list: &[Closed], which: &str) -> Result<Reopened> {
     let mut moved: HashMap<String, String> = HashMap::new();
     let mut done = Vec::new();
     let how = How::default();
+    let folders = crate::folders::Moves::load();
     for (i, row) in tree.iter().enumerate() {
         // The one clicked comes back awake; its sub-agents wait asleep, when
         // the settings let cswap put them to sleep by itself. Each on the
@@ -572,6 +573,7 @@ fn reopen(c: &Ctx, list: &[Closed], which: &str) -> Result<Reopened> {
                 ..row.entry.clone()
             },
         );
+        let (e, went) = herdr_saved::where_now(&e, &folders);
         if e.asleep && !cfg!(target_os = "linux") {
             continue;
         }
@@ -586,7 +588,8 @@ fn reopen(c: &Ctx, list: &[Closed], which: &str) -> Result<Reopened> {
         } else {
             let r = herdr_saved::restore_one(c, &e, Destination::Closed(parent.as_deref()), how);
             let entry = r.entry(&e);
-            (r.did, r.line, r.note, entry)
+            let note = r.note.or(went.filter(|_| herdr_saved::came_back(&r.did)));
+            (r.did, r.line, note, entry)
         };
         if let Did::Run { address } = &did {
             moved.insert(row.key.clone(), address.clone());

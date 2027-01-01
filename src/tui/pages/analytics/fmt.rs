@@ -178,12 +178,19 @@ pub fn weekday(d: NaiveDate) -> String {
 /// A day or a run of days: `8 Dec`, `1–7 Dec`, `28 Nov – 4 Dec`, with the
 /// years when it runs over one's end.
 pub fn days(from: NaiveDate, to: NaiveDate) -> String {
-    if from == to {
-        day(from)
-    } else if from.year() != to.year() {
+    if from.year() != to.year() {
         let full = |d: NaiveDate| d.format("%-d %b %Y").to_string();
         format!("{} – {}", full(from), full(to))
-    } else if from.month() == to.month() {
+    } else {
+        days_bare(from, to)
+    }
+}
+
+/// [`days`] without the years, for a run of under a year.
+pub fn days_bare(from: NaiveDate, to: NaiveDate) -> String {
+    if from == to {
+        day(from)
+    } else if (from.year(), from.month()) == (to.year(), to.month()) {
         format!("{}–{}", from.day(), day(to))
     } else {
         format!("{} – {}", day(from), day(to))
