@@ -1,6 +1,6 @@
 {
   "name": "herdr",
-  "version": "1.23.1",
+  "version": "1.24.0",
   "layout": "cswap",
   "files": [
     "layouts/cswap.json",

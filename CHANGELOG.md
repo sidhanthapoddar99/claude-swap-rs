@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.24.0] - 2027-01-02
+
 ### Changed
 - After a restart of herdr or of the computer, an agent that comes back in a new terminal can be found from its old address: `hc get <old address>` shows the new one as the label `cswap.now`. The agent that started it gets one short note with the old and new addresses, when it is awake itself. Until now all it heard was that its agents had stopped.
 - `cswap herdr service status` names cswap's own service, so it is not taken for another one, and says when its log was not written yet.
@@ -958,7 +960,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.23.1...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.24.0...HEAD
+[1.24.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.23.1...v1.24.0
 [1.23.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.23.0...v1.23.1
 [1.23.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.22.0...v1.23.0
 [1.22.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.1...v1.22.0
