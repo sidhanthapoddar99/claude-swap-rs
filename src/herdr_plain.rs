@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cli::Ctx;
+use crate::folders::Now;
 use crate::herdr::{self, hc, Kind, Terminal};
 use crate::herdr_saved::{quoted, Did};
 use crate::herdr_sleep;
@@ -393,13 +394,17 @@ pub(crate) fn start(
         line: String::new(),
         note: None,
     };
-    if let Some(cwd) = row
-        .cwd
-        .as_deref()
-        .filter(|d| !std::path::Path::new(d).is_dir())
-    {
-        return skip(format!("its folder is gone: {cwd}"));
+    // A moved folder is followed. A removed one is not replaced: a command
+    // could do harm in another folder.
+    let mut here = row.clone();
+    if let Some(cwd) = row.cwd.as_deref() {
+        match crate::folders::Moves::load().now(cwd) {
+            Some(Now::Same) => {}
+            Some(Now::Moved(to)) => here.cwd = Some(to),
+            Some(Now::Repo(_)) | None => return skip(format!("its folder is gone: {cwd}")),
+        }
     }
+    let row = &here;
     let mut name = row.name.as_deref();
     if let Some(taken) = name {
         match Terminal::lookup(taken) {

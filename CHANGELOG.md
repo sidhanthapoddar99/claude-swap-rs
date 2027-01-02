@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.23.1] - 2027-01-02
+
+### Fixed
+- After a restart of herdr or of the computer, agents come back when their project's folder was moved while they slept. Until now cswap looked only in the old place and left them out with "its folder is gone". It now learns where the folder went from the terminals that stand in it, and uses that for every other agent of the project, its worktrees included. Waking, switching and reopening an agent, and plain terminals, follow a move too.
+- An agent whose git worktree was removed comes back in the repository's own folder, and the restore says so.
+- Claude Code finds a conversation only from the folder it was held in. When that folder is gone, cswap links the conversation into the new folder's list as it starts Claude, so the conversation goes on there.
+- Analytics around New Year: the dates over the token chart leave out their years when they are clear without them, so the note on a partial week keeps its room.
+
 ## [1.23.0] - 2026-12-31
 
 ### Changed
@@ -946,7 +954,8 @@ The first release of cswap: a fast multi-account switcher for Claude Code, in on
 - cswap only reads `~/.claude` and `~/.claude.json`, talks only to Anthropic's token refresh and usage endpoints, and sends no telemetry.
 - Builds for Linux, WSL and macOS.
 
-[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.23.0...HEAD
+[Unreleased]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.23.1...HEAD
+[1.23.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.23.0...v1.23.1
 [1.23.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.22.0...v1.23.0
 [1.22.0]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.1...v1.22.0
 [1.21.1]: https://github.com/sidhanthapoddar99/claude-swap-rs/compare/v1.21.0...v1.21.1

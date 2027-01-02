@@ -1124,6 +1124,7 @@ fn switch_asleep(
             target.title()
         );
     }
+    let held = &crate::herdr_saved::held_now(held, &terminal);
     if let Some(cwd) = held.cwd.as_deref().filter(|d| !Path::new(d).is_dir()) {
         bail!("the folder {t} ran in is gone: {cwd}");
     }

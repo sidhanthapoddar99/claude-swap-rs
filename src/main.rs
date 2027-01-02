@@ -17,6 +17,7 @@ mod agent_install;
 mod claude_owner;
 mod cli;
 mod extensions;
+mod folders;
 mod fsx;
 mod global;
 mod harness;

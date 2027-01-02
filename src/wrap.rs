@@ -546,6 +546,10 @@ fn launch(
     manage::apply_env(&mut cmd, &acc);
     cmd.env(crate::shim::GUARD, format!("{}:{now}", depth + 1));
     crate::harness::launch::apply(&mut cmd, &acc, hs, args)?;
+    if let Some(id) = resumed(h, args) {
+        // Best effort: Claude says itself when it does not find it.
+        let _ = crate::claude_owner::reach(&acc.config_dir(), id, &std::env::current_dir()?);
+    }
     sessions::register(&acc, &cmd);
     platform::become_program(cmd)
 }

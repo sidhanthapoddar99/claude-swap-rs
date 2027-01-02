@@ -442,7 +442,7 @@ pub fn wake(c: &Ctx, t: &str) -> Result<Woke> {
         sleeper_entry(&term.front_argv).with_context(|| format!("{address} is not asleep"))?;
     // The sleeper wakes on the account that owns its conversation, as
     // `become_agent` decides it there, so Claude does not ask.
-    let held = herdr_saved::on_owner(c, &held);
+    let held = herdr_saved::held_now(&herdr_saved::on_owner(c, &held), &term);
     let acc = c.reg.get(&held.account);
     if let Some(why) = cannot_start(acc, &held.account_name, |a| c.signed_in(a)) {
         let others = Harness::from_id(&held.agent)
@@ -870,7 +870,12 @@ fn become_agent(
 ) -> anyhow::Error {
     let prev_cwd = std::env::current_dir().ok();
     let attempt = || -> Result<std::convert::Infallible> {
-        let (reg, mut e) = resumed(e)?;
+        let (reg, e) = resumed(e)?;
+        let mut folders = crate::folders::Moves::load();
+        if let (Some(old), Some(now)) = (&e.cwd, prev_cwd.as_deref().and_then(Path::to_str)) {
+            folders.learn(old, now);
+        }
+        let (mut e, _) = herdr_saved::where_now(&e, &folders);
         if let Some(o) = on {
             e.account = o.key.clone();
             e.account_name = o.name.clone();
@@ -910,6 +915,10 @@ pub fn sleeper_cmd(data: &str) -> Result<()> {
     let held = decode_entry(data)?;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("the sleeper needs a terminal to wait in");
+    }
+    // It stands in the agent's folder, and so goes along when that is moved.
+    if let Some(cwd) = &held.cwd {
+        let _ = std::env::set_current_dir(cwd);
     }
     let terminal = std::env::var("HC_TERMINAL_ID")
         .ok()

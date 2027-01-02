@@ -32,6 +32,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
+
 use crate::access;
 use crate::harness::Harness;
 use crate::store::{Account, Registry};
@@ -72,6 +74,66 @@ pub(crate) fn transcript(reg: &Registry, own: Option<&Account>, id: &str) -> Opt
         .flat_map(|dirs| dirs.flatten().map(|p| p.path().join(&file)))
         .filter(|p| p.is_file());
     crate::fsx::newest(found)
+}
+
+/// The name Claude gives the list of conversations of the folder `dir`. None
+/// for a path so long that Claude shortens it its own way.
+fn project_name(dir: &Path) -> Option<String> {
+    let name: String = dir
+        .to_str()?
+        .encode_utf16()
+        .map(|u| match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() => char::from(b),
+            _ => '-',
+        })
+        .collect();
+    (name.len() <= 200).then_some(name)
+}
+
+/// The folder a transcript began in.
+fn began_in(transcript: &Path) -> Option<PathBuf> {
+    let file = BufReader::new(File::open(transcript).ok()?);
+    file.lines().take(50).map_while(Result::ok).find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(&l).ok()?;
+        v["cwd"].as_str().map(PathBuf::from)
+    })
+}
+
+/// Let Claude find conversation `id` from the folder `dir`. It looks only in
+/// the list of the folder it starts in, so a conversation whose own folder was
+/// moved or removed would be lost to it. Such a one, and no other, gets a link
+/// in the list of `dir`: it stays one conversation in one file.
+pub(crate) fn reach(config: &Path, id: &str, dir: &Path) -> Result<()> {
+    let projects = config.join("projects").canonicalize()?;
+    let Some(name) = project_name(&dir.canonicalize()?) else {
+        return Ok(());
+    };
+    let here = projects.join(name);
+    let file = format!("{id}.jsonl");
+    if !crate::sessions::is_id(id) || here.join(&file).is_file() {
+        return Ok(());
+    }
+    let lists = std::fs::read_dir(&projects)?;
+    let found = crate::fsx::newest(
+        lists
+            .flatten()
+            .map(|d| d.path().join(&file))
+            .filter(|p| p.is_file()),
+    );
+    let Some(found) = found.and_then(|p| p.canonicalize().ok()) else {
+        return Ok(());
+    };
+    if began_in(&found).is_none_or(|d| d.is_dir()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&here)?;
+    crate::fsx::link_atomic(&found, &here.join(&file))?;
+    // What its sub-agents wrote, beside it.
+    let (beside, link) = (found.with_extension(""), here.join(id));
+    if beside.is_dir() && link.symlink_metadata().is_err() {
+        crate::fsx::link_atomic(&beside, &link)?;
+    }
+    Ok(())
 }
 
 /// The owner record on one line of a transcript, for conversation `id`.
@@ -240,6 +302,51 @@ mod tests {
     fn write(path: &Path, lines: &[String]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    /// Claude Code 2.1.358 looks for a conversation only in the list of the
+    /// folder it starts in, and follows a link there.
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_whose_folder_is_gone_is_linked_to_the_new_one() {
+        let sb = Sandbox::new();
+        let root = sb.root().canonicalize().unwrap();
+        let config = root.join("claude");
+        let (old, new) = (root.join("old/my.app"), root.join("new/my.app"));
+        fs::create_dir_all(&new).unwrap();
+        let list = |dir: &Path| config.join("projects").join(project_name(dir).unwrap());
+        let file = format!("{ID}.jsonl");
+        let first = serde_json::json!({"type": "user", "cwd": old, "sessionId": ID}).to_string();
+        write(&list(&old).join(&file), &[record(ME, None), first]);
+        fs::create_dir_all(list(&old).join(ID).join("subagents")).unwrap();
+
+        // Its own folder is there: Claude finds it from there, and only there.
+        fs::create_dir_all(&old).unwrap();
+        reach(&config, ID, &new).unwrap();
+        assert!(!list(&new).exists());
+
+        fs::remove_dir(&old).unwrap();
+        for _ in 0..2 {
+            reach(&config, ID, &new).unwrap();
+            let link = list(&new).join(&file);
+            assert!(link.is_symlink());
+            assert_eq!(link.canonicalize().unwrap(), list(&old).join(&file));
+            assert!(list(&new).join(ID).join("subagents").is_dir());
+        }
+        // Another conversation that is nowhere, and a name that is no id.
+        reach(&config, WORK, &new).unwrap();
+        reach(&config, "../../x", &new).unwrap();
+        assert_eq!(fs::read_dir(list(&new)).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_folder_has_the_name_claude_gives_it() {
+        let name = |p: &str| project_name(Path::new(p));
+        assert_eq!(
+            name("/home/me/01_a/b.c/.worktrees/x-1").as_deref(),
+            Some("-home-me-01-a-b-c--worktrees-x-1")
+        );
+        assert_eq!(name(&format!("/{}", "x".repeat(200))), None);
     }
 
     #[test]

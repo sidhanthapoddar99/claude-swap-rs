@@ -3480,6 +3480,63 @@ fn saves_go_on_after_a_stop_while_agents_wait() {
     assert_eq!(fs::read_to_string(h.join("hc/log")).unwrap(), log);
 }
 
+/// A project that was moved while its agents slept: herdr starts the kept
+/// terminal again in the new place, which says where the others in it go.
+#[test]
+fn restore_follows_a_moved_project_and_a_removed_worktree() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let file = env.cswap_home().join("herdr-saved.json");
+    let (old, new) = (h.join("labs/app"), h.join("cal/app"));
+    fs::create_dir_all(h.join("labs")).unwrap();
+    fs::create_dir_all(new.join(".worktrees/one")).unwrap();
+    fs::create_dir(new.join(".git")).unwrap();
+    let mut save: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    save["terminals"][0]["cwd"] = json!(old);
+    save["terminals"][1]["cwd"] = json!(old.join(".worktrees/one"));
+    fs::write(&file, save.to_string()).unwrap();
+    let plan = || -> Value {
+        serde_json::from_str(&env.ok(&["herdr", "restore", "--dry-run", "--json"])).unwrap()
+    };
+    // Nothing says where it went: left alone, as before.
+    for row in plan()["terminals"].as_array().unwrap() {
+        assert_eq!(row["did"], "skipped", "{row}");
+        assert!(row["why"].as_str().unwrap().contains("folder is gone"));
+    }
+    let shell = json!({"address": "t7", "state": "live", "keep": true, "argv": ["/bin/zsh"],
+        "cwd": new, "foreground": {"pid": 1, "name": "zsh", "argv": ["/bin/zsh"], "cwd": new}});
+    fs::write(h.join("hc/launched/t7"), shell.to_string()).unwrap();
+    let rows = plan()["terminals"].clone();
+    assert_eq!(rows[0]["did"], "typed", "{rows}");
+    assert_eq!(rows[0]["cwd"], json!(new));
+    assert!(rows[0]["note"].as_str().unwrap().contains("was moved"));
+    assert_eq!(rows[1]["did"], "run");
+    assert_eq!(rows[1]["cwd"], json!(new.join(".worktrees/one")));
+    assert!(rows[1]["note"].as_str().unwrap().contains("was moved"));
+    assert!(
+        !env.cswap_home().join("herdr-moved.json").exists(),
+        "a plan writes nothing"
+    );
+
+    // Its worktree did not survive: it goes on in the project itself.
+    fs::remove_dir(new.join(".worktrees/one")).unwrap();
+    let done: Value =
+        serde_json::from_str(&env.ok(&["herdr", "restore", "t8", "--asleep", "--json"])).unwrap();
+    let row = &done["terminals"][0];
+    assert_eq!(row["did"], "run", "{row}");
+    assert!(
+        row["note"].as_str().unwrap().contains("was removed"),
+        "{row}"
+    );
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert!(log.contains(&format!("--cwd {} ", new.display())), "{log}");
+    // The move is kept, for an agent with no terminal to ask.
+    let kept: Value =
+        serde_json::from_slice(&fs::read(env.cswap_home().join("herdr-moved.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept, json!([{"from": old, "to": new}]));
+}
+
 /// A sleeper whose folder was removed is there, and a wake would fail: the
 /// plan says both, so the Restore dialog does not tell a person to click it.
 #[test]
