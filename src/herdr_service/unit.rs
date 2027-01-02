@@ -77,8 +77,7 @@ pub fn refresh() -> Result<Option<Vec<String>>> {
 
 // ------------------------------------------------------------------ systemd
 
-#[cfg(any(target_os = "linux", test))]
-const SYSTEMD_UNIT: &str = "cswap-herdr.service";
+pub(crate) const SYSTEMD_UNIT: &str = "cswap-herdr.service";
 
 /// The unit, from its quoted program and its `Environment=` lines. It is
 /// wanted by `default.target`, which a login reaches with or without a

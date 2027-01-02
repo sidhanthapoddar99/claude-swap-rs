@@ -23,6 +23,7 @@ mod global;
 mod harness;
 mod health;
 mod herdr;
+mod herdr_address;
 mod herdr_closed;
 mod herdr_guard;
 mod herdr_machines;

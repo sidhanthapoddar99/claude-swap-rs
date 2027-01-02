@@ -2171,6 +2171,9 @@ pub(crate) fn restore_locked(only: &[String], how: How, by: Option<By>) -> Resul
             }
         }
         let (snapshot, done, plain) = result?;
+        if !how.dry_run {
+            crate::herdr_address::tell(&done);
+        }
         Ok((c, Restore::Done(snapshot, done, plain)))
     })
 }

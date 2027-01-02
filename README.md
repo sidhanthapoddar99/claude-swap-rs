@@ -576,11 +576,11 @@ In the layout, the row above the footer's line says when the agents were last sa
 A restore goes through the list, parents before their sub-agents:
 
 - **Its terminal is there, at a shell:** the launch is typed into it, on the account it had, with its model and other options, in the folder it ran in and in the same conversation.
-- **Its terminal is gone:** a new one is started with `hc run`, with the name it had and under the parent it had. It gets a new address, and its sub-agents are started under that.
+- **Its terminal is gone:** a new one is started with `hc run`, with the name it had and under the parent it had. It gets a new address, and its sub-agents are started under that. The old terminal keeps the new address as the label `cswap.now`, which `hc get` shows. An agent that started others and is awake gets one note that names their old and new addresses; one that sleeps gets none, as a note would wake it.
 - **Left alone:** a terminal where an agent or another program already runs, an account that is gone or signed out, a folder that is gone with nothing to say where it went, and an agent whose conversation cswap could not tell when it saved. `--fresh` starts that last one in a new conversation.
 - **Moved and removed folders:** when a project was moved, its agents come back in the new place. cswap learns the new place from a terminal that still stands in the folder, and keeps it in `~/.cswap/herdr-moved.json`. When only an agent's git worktree was removed, the agent comes back in the repository's folder, with a note. Claude Code lists conversations by folder, so cswap then links the conversation (`projects/<new folder>/<id>.jsonl`) to its one real file as it starts Claude.
 
-Every agent comes back idle: nothing is sent to it. A new terminal is not put in a tab; herdr's own commands show it. Run a restore twice and the second one finds everything running and does nothing.
+Every agent comes back idle: no message starts it working. A new terminal is not put in a tab; herdr's own commands show it. Run a restore twice and the second one finds everything running and does nothing.
 
 Saving goes on after a stop. Each agent in the list that does not run any more is kept and marked as waiting, beside the agents that run now, and no time ends the wait. It ends when the conversation runs again, in any terminal, or when you dismiss the agent. `cswap herdr restore --dry-run` prints the same lines as Copy command. A restore then saves what runs now, and the list it used stays as `herdr-saved.prev.json`; `cswap herdr restore --previous` uses that one.
 

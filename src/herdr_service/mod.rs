@@ -674,7 +674,8 @@ fn print_status(s: &Status, json_out: bool) -> Result<()> {
         if s.setting { "on" } else { "off" }
     );
     println!(
-        "Login service installed: {}, enabled: {}, running: {}",
+        "cswap's login service ({}) installed: {}, enabled: {}, running: {}",
+        unit::SYSTEMD_UNIT,
         yes(s.unit.installed),
         yes(s.unit.enabled),
         yes(s.runs)
@@ -687,7 +688,13 @@ fn print_status(s: &Status, json_out: bool) -> Result<()> {
         "Last save: {}",
         s.saved_at.map_or_else(|| "never".to_string(), ago)
     );
-    println!("Log: {}", paths::tilde(&log_file()));
+    let log = log_file();
+    let none = if log.exists() {
+        ""
+    } else {
+        " (not written yet)"
+    };
+    println!("Log: {}{none}", paths::tilde(&log));
     if let Some(notice) = &s.unit.notice {
         println!("{notice}");
     }

@@ -3289,10 +3289,13 @@ fn a_saved_agent_whose_terminal_is_gone_gets_a_new_one() {
     let log = fs::read_to_string(h.join("hc/log")).unwrap();
     assert_eq!(
         log.lines().collect::<Vec<_>>(),
-        [&format!(
-            "run --bg --json --name build --cwd {} --no-parent --no-notify cswap claude --cswap=root --resume {SESSION}",
-            h.display()
-        )]
+        [
+            &format!(
+                "run --bg --json --name build --cwd {} --no-parent --no-notify cswap claude --cswap=root --resume {SESSION}",
+                h.display()
+            ),
+            "label t7 cswap.now=t9",
+        ]
     );
 
     // `hc/gone` hid the first program from cswap; it still ran.
@@ -3393,13 +3396,7 @@ fn restore_keeps_missing_folders_across_autosaves_and_preserves_a_better_backup(
     assert!(restored
         .iter()
         .any(|e| e["terminal"] == pinned["now"] && e["pinned"] == true && e["asleep"] == false));
-    assert_eq!(
-        fs::read_to_string(h.join("hc/log"))
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert_eq!(launches(&h), 2);
 }
 
 /// After a stop the saves go on: what runs is saved, and each agent that is
@@ -3478,6 +3475,48 @@ fn saves_go_on_after_a_stop_while_agents_wait() {
         (&1.into(), &0.into())
     );
     assert_eq!(fs::read_to_string(h.join("hc/log")).unwrap(), log);
+}
+
+/// A new terminal has a new address: the old one says which, and an awake
+/// agent hears where those it started are now.
+#[test]
+fn a_restore_says_where_its_agents_are_now() {
+    let env = Env::new();
+    let h = closed_agents(&env);
+    let parent = json!({"address": "t7", "state": "live", "status": {"state": "idle"},
+        "argv": ["claude"], "foreground": {"pid": 1, "name": "claude", "argv": ["claude"]}});
+    let log = || fs::read_to_string(h.join("hc/log")).unwrap_or_default();
+    fs::write(h.join("hc/launched/t7"), parent.to_string()).unwrap();
+    env.ok(&["herdr", "restore", "t8", "--dry-run"]);
+    assert_eq!(log(), "", "a plan tells nobody");
+    env.ok(&["herdr", "restore", "t8", "--asleep"]);
+    // The note is typed on its own time.
+    for _ in 0..200 {
+        if log().contains("send t7") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let said = log();
+    assert!(said.contains("label t8 cswap.now=t10"), "{said}");
+    assert!(said.contains("scout: t8 is now t10, asleep"), "{said}");
+    assert_eq!(said.matches("send t7").count(), 1, "{said}");
+
+    // A parent that sleeps too is left asleep: a note would wake it.
+    let env = Env::new();
+    let h = closed_agents(&env);
+    env.ok(&["herdr", "restore", "--asleep"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let said = fs::read_to_string(h.join("hc/log")).unwrap();
+    assert!(said.contains("label t7 cswap.now=t9"), "{said}");
+    assert!(said.contains("label t8 cswap.now=t10"), "{said}");
+    assert!(!said.contains("send "), "{said}");
+}
+
+/// How many terminals herdr's stand-in was asked to start.
+fn launches(h: &Path) -> usize {
+    let log = fs::read_to_string(h.join("hc/log")).unwrap();
+    log.lines().filter(|l| l.starts_with("run ")).count()
 }
 
 /// A project that was moved while its agents slept: herdr starts the kept
@@ -3588,7 +3627,7 @@ fn restore_does_not_duplicate_a_moved_sleeper_or_replace_a_different_one() {
     fs::write(&file, save.to_string()).unwrap();
     env.ok(&["herdr", "restore", "--asleep", "--json"]);
     let log = fs::read_to_string(h.join("hc/log")).unwrap();
-    assert_eq!(log.lines().count(), 2);
+    assert_eq!(launches(&h), 2);
     let old: Value =
         serde_json::from_str(&env.ok(&["herdr", "restore", "--previous", "--asleep", "--json"]))
             .unwrap();
@@ -3741,13 +3780,7 @@ fn reopen_during_a_pending_restart_preserves_the_reopened_and_displaced_conversa
     assert!(rows
         .iter()
         .any(|e| e["terminal"] == "t8" && e["parent"] == displaced["terminal"]));
-    assert_eq!(
-        fs::read_to_string(h.join("hc/log"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(launches(&h), 1);
 }
 
 #[test]
@@ -3781,13 +3814,7 @@ fn restore_does_not_retry_an_unconfirmed_live_launch_even_without_a_name() {
             .unwrap()
             .contains("t9"));
     }
-    assert_eq!(
-        fs::read_to_string(h.join("hc/log"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(launches(&h), 1);
     fs::write(
         h.join("hc/launched/t9"),
         r#"{"address":"t9","state":"finished"}"#,
@@ -3806,13 +3833,7 @@ fn restore_does_not_retry_an_unconfirmed_live_launch_even_without_a_name() {
     let previous: Value =
         serde_json::from_str(&env.ok(&["herdr", "restore", "--previous", "--json"])).unwrap();
     assert_eq!(previous["terminals"][0]["did"], "skipped");
-    assert_eq!(
-        fs::read_to_string(h.join("hc/log"))
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert_eq!(launches(&h), 2);
     let pending: Value =
         serde_json::from_slice(&fs::read(env.cswap_home().join("herdr-starting.json")).unwrap())
             .unwrap();

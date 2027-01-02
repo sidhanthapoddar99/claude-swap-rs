@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- After a restart of herdr or of the computer, an agent that comes back in a new terminal can be found from its old address: `hc get <old address>` shows the new one as the label `cswap.now`. The agent that started it gets one short note with the old and new addresses, when it is awake itself. Until now all it heard was that its agents had stopped.
+- `cswap herdr service status` names cswap's own service, so it is not taken for another one, and says when its log was not written yet.
+
 ## [1.23.1] - 2027-01-02
 
 ### Fixed
