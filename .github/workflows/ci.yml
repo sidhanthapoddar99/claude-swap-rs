@@ -29,7 +29,7 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/sidhanthapoddar99/fastgate/v$version/install.sh" | sh -s -- --version "$version" --to "$HOME/.local/bin" --yes
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Lint, format, tests and the installer
-        run: fastgate gate --all
+        run: fastgate run
 
   # The tests use shell scripts as stand-in agents and a fabricated /proc, so
   # they run on Linux. macOS and Windows are built, and the binary is asked

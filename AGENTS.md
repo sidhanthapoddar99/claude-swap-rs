@@ -8,10 +8,10 @@ Every test, lint and format check runs through [fastgate](https://github.com/sid
 
 ```bash
 fastgate run rust.unit --filter NAME    # one test, while you work
-fastgate run --changed main             # the tests your branch reaches
-fastgate gate --delta main              # before you hand over: lint, format and tests of the branch
-fastgate gate --all                     # everything
-cargo fmt                               # fixes the format; the gate only reports it
+fastgate run --only tests --delta main  # the tests your branch reaches
+fastgate run --delta main               # before you hand over: lint, format and tests of the branch
+fastgate run                            # everything
+cargo fmt                               # fixes the format; fastgate only reports it
 ```
 
 - `herdr.mods` starts each herdr mod once with `herdr-app check`, so it needs herdr-app on this computer. CI has none and skips it, so run it here after an edit to a mod.
@@ -22,7 +22,7 @@ cargo fmt                               # fixes the format; the gate only report
 
 - A test never touches a real account. Use `Sandbox` (`src/testutil.rs`) or `Env` (`tests/cli.rs`): a made-up home, stand-in agents, no network. Stop every process that a test starts.
 - Never put a real name, email address, account or token in code, tests or docs. This repository is public.
-- Work on a branch in a worktree, `.worktrees/<name>`. Land it with `fastgate merge <branch>`: it merges into the local `main` once the merged result passes the gate, and never pushes.
+- Work on a branch in a worktree, `.worktrees/<name>`. Land it with `fastgate merge <branch>`: it merges into the local `main` once the merged result passes every check, and never pushes.
 - Add a line under `## [Unreleased]` in `CHANGELOG.md` for a change that a user sees.
 - Raise the version only for a release, in `Cargo.toml`, `Cargo.lock` and `integrations/herdr/manifest.json` together. A pushed tag `v<version>` on `main` builds and publishes the release.
 - A new file in `integrations/herdr/` also goes into its `manifest.json`. `integrations/herdr/RECIPE.md` says how the layout works and why.

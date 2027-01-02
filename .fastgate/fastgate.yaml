@@ -1,10 +1,10 @@
 # cswap's checks. Each part of the code has a file of its own in boundaries/.
-min-version: 0.9.5
+min-version: 0.12.0
 
 checks:
   fail-fast: false  # a red Node test does not hide a red Rust test
 
 # `fastgate merge <branch>` lands a branch on the local main once the merged tree
-# passes the gate. It never pushes, and it raises no version: a release does that.
+# passes every check. It never pushes, and it raises no version: a release does that.
 merge:
   into: main

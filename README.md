@@ -887,8 +887,8 @@ If you share an instruction file, run `cswap instructions unshare` for each agen
 ## Develop
 
 ```bash
-fastgate gate --all                          # every test, lint and format check
-fastgate run --changed main                  # only the tests your branch reaches
+fastgate run                                 # every test, lint and format check
+fastgate run --only tests --delta main       # only the tests your branch reaches
 CSWAP_SHOW=1 cargo test every_page -- --nocapture   # print every dashboard page
 scripts/shots.sh                             # make the pictures in docs/img again (needs a Chromium-family browser and ImageMagick)
 ```
